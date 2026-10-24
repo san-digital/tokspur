@@ -1,0 +1,19 @@
+site/src/index.html
+  s_d86f18f23009ee::t_fbb2b2ca3e96f0 309
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ae59476aa62df7ed52ac31a2af66fa813413e642",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "unknown"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
