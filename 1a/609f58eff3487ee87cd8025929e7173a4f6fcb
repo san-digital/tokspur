@@ -1,0 +1,29 @@
+docs/brand-site-verification.md
+  s_d86f18f23009ee::t_6700169484543f 57
+  s_d86f18f23009ee::t_9140b2e478b9bd 1-38,40-56,58-71
+  s_d86f18f23009ee::t_84f40c46d2284a 39
+site/build.mjs
+  s_d86f18f23009ee::t_84f40c46d2284a 13
+site/README.md
+  s_d86f18f23009ee::t_84f40c46d2284a 33,52
+docs/brand-name-screen.md
+  s_d86f18f23009ee::t_84f40c46d2284a 37,59
+.github/workflows/site.yml
+  s_d86f18f23009ee::t_84f40c46d2284a 34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1a609f58eff3487ee87cd8025929e7173a4f6fcb",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
