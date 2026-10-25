@@ -1,0 +1,19 @@
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_badfb56015a273 108-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6d44228585c7f382bd140872d6fc9dbb1e70cefc",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
