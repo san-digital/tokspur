@@ -1,0 +1,21 @@
+AGENTS.md
+  s_d86f18f23009ee::t_30ecb557b82c54 27
+docs/brand-site-verification.md
+  s_d86f18f23009ee::t_30ecb557b82c54 3,19,28-29,32-34,65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9acdc054acefbbf866ce151a2d3fc2dd4518e277",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
