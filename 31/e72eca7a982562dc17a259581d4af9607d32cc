@@ -1,0 +1,61 @@
+.github/workflows/pages.yml
+  s_a1732ff6812cf4::t_82cb75c9f0f9fc 34
+.github/workflows/site.yml
+  s_a1732ff6812cf4::t_fcbd172065a43e 20,22,26
+.gitignore
+  s_a1732ff6812cf4::t_fe7bf5d7056a0f 37-42
+AGENTS.md
+  s_a1732ff6812cf4::t_b046b2a69ba2ca 34-35
+CONTRIBUTING.md
+  s_a1732ff6812cf4::t_7ab7fd97009c74 1-35
+NOTICE
+  s_a1732ff6812cf4::t_8c6de37de7ea3b 29
+README.md
+  s_a1732ff6812cf4::t_bf55cb6e5d232f 3,5,7,9-11,15,32,42,46,57,59,61,68,74-85,89,93,95
+SECURITY.md
+  s_a1732ff6812cf4::t_a55c5deac4cb8a 1-20
+brand/social/og.html
+  s_a1732ff6812cf4::t_6b248f6b76c0e7 11,19,21,26
+brand/src/social.mjs
+  s_a1732ff6812cf4::t_842661f0fa2827 16-17,32,40,42,47
+docs/STATUS.md
+  s_a1732ff6812cf4::t_b9cf0b44a3f0b0 1-57
+docs/public-release.md
+  s_a1732ff6812cf4::t_9aa3a479b8323d 1-25
+house-style.config.json
+  s_a1732ff6812cf4::t_4ff86ff1cc9bca 3-6
+pyproject.toml
+  s_a1732ff6812cf4::t_10c2e619ff11e4 28-29
+scripts/text-forensics/UPSTREAM.md
+  s_a1732ff6812cf4::t_5c03fa027398d6 5,9
+scripts/text-forensics/scripts/clean-code
+  s_a1732ff6812cf4::t_bedd09905b8434 4,14,17,20
+scripts/writing-checks/references/lexicon.json
+  s_a1732ff6812cf4::t_6f6f52eb8f6b7b 529
+scripts/writing-checks/scripts/check-docs
+  s_a1732ff6812cf4::t_022e27b71c1cc1 6,11,51
+site/README.md
+  s_a1732ff6812cf4::t_232e73bd02fa64 54-55
+site/build.mjs
+  s_a1732ff6812cf4::t_2a403460da8062 301
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_a12019b92ae3dc 943
+site/src/pages/licence.html
+  s_a1732ff6812cf4::t_b2163c9dc07405 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "31e72eca7a982562dc17a259581d4af9607d32cc",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
