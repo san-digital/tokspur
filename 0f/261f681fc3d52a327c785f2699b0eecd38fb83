@@ -1,0 +1,22 @@
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_c7cb65c457b028 172
+  s_a1732ff6812cf4::t_9cce1715595077 173,206
+site/build.mjs
+  s_a1732ff6812cf4::t_9cce1715595077 285
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0f261f681fc3d52a327c785f2699b0eecd38fb83",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
