@@ -1,0 +1,42 @@
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_edc02eca2c84f8 263,266
+  s_d86f18f23009ee::t_201a25243c1989 239-241
+site/src/index.html
+  s_d86f18f23009ee::t_0b127a57183076 8-9,60-69,83-89,101-102,143,204-205,240-241
+  s_d86f18f23009ee::t_3f57de24fe9cef 135,142
+site/tools/webkit-check.mjs
+  s_d86f18f23009ee::t_4d321319748812 82-85
+site/src/assets/site.css
+  s_d86f18f23009ee::t_3f57de24fe9cef 305-306
+  s_d86f18f23009ee::t_fdc41c7affa5ae 24-32,34,36-38,50,219-224,227-259,532,534-551,760-761,763-809,811-823,828-835
+  s_d86f18f23009ee::t_edc02eca2c84f8 225-226,762,810
+  s_d86f18f23009ee::t_5c998196f91e53 824-827
+  s_d86f18f23009ee::t_e055bfcdea1c36 836
+brand/src/social.mjs
+  s_d86f18f23009ee::t_92d870fe19ead0 13-15,30,38,40-43,45,50,55
+site/src/assets/site.js
+  s_d86f18f23009ee::t_7eaa9162f0d87d 7-9,19-23,51
+  s_d86f18f23009ee::t_5c998196f91e53 10-18
+  s_d86f18f23009ee::t_201a25243c1989 81,83,141,165
+  s_d86f18f23009ee::t_edc02eca2c84f8 52,154-164,166-173
+brand/social/og.html
+  s_d86f18f23009ee::t_92d870fe19ead0 11,19,21-24,26,33,43-44
+site/build.mjs
+  s_d86f18f23009ee::t_fdc41c7affa5ae 172-175,182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1cfdfb213dc9e62f670ace148aae313ec4eb38b7",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
