@@ -1,0 +1,23 @@
+site/tools/illustrations.py
+  s_d86f18f23009ee::t_5f48e0c67275b7 1-47
+site/src/assets/site.css
+  s_d86f18f23009ee::t_e2b2b0c14dc9da 395-398,634,670-672
+site/src/index.html
+  s_d86f18f23009ee::t_e2b2b0c14dc9da 110,115,120,125,172,178,184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ce6d5f28755884b23fe162ffd7f1b6eab2028434",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
