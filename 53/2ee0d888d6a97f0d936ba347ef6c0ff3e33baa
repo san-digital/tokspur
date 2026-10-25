@@ -1,0 +1,46 @@
+site/src/pages.json
+  s_a1732ff6812cf4::t_5cf6ff32521835 14,28,91,112
+site/src/pages/404.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2
+site/src/pages/get-started.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2-3
+site/build.mjs
+  s_a1732ff6812cf4::t_4b9c478b4227fb 143
+  s_a1732ff6812cf4::t_358cd3644a310c 134,141,144
+site/src/pages/releases.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2
+site/check.mjs
+  s_a1732ff6812cf4::t_358cd3644a310c 186
+site/src/pages/docs-models.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2-3
+site/src/pages/docs-configuration.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2,6
+site/src/pages/docs-requirements.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2-3
+site/src/pages/docs-api.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2
+site/src/pages/privacy.html
+  s_a1732ff6812cf4::t_358cd3644a310c 2-3
+site/README.md
+  s_a1732ff6812cf4::t_9299587db02367 82,86
+site/src/pages/docs-troubleshooting.html
+  s_a1732ff6812cf4::t_cb0cd80254b853 2
+site/src/pages/docs.html
+  s_a1732ff6812cf4::t_f17587714cc98d 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "532ee0d888d6a97f0d936ba347ef6c0ff3e33baa",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
