@@ -1,0 +1,71 @@
+site/README.md
+  s_a1732ff6812cf4::t_39dd062ae8c2ca 12
+brand/src/illustrations/core.mjs
+  s_a1732ff6812cf4::t_ff934fc96594e5 84,90-94
+brand/src/illustrations/scenes-01-13.mjs
+  s_a1732ff6812cf4::t_ff934fc96594e5 141,157,201
+brand/src/illustrations/scenes-27-40.mjs
+  s_a1732ff6812cf4::t_ff934fc96594e5 32,48
+brand/src/illustrations/build.mjs
+  s_a1732ff6812cf4::t_ff934fc96594e5 34
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_3376b00c20c127 627,630-632
+  s_a1732ff6812cf4::t_70a6b93b90b489 476
+  s_a1732ff6812cf4::t_39dd062ae8c2ca 478,727-728,765,767,895,982-984,989,1002
+site/check.mjs
+  s_a1732ff6812cf4::t_39dd062ae8c2ca 179,181
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_2531ebb98bcfde 244-251,253,257
+brand/src/illustrations/scenes-14-26.mjs
+  s_a1732ff6812cf4::t_ff934fc96594e5 79,98,101,114,116,157,174,213
+brand/illustrations/vector/07-edit.svg
+  s_a1732ff6812cf4::t_34fb3b88398f04 1
+brand/illustrations/vector/09-again.svg
+  s_a1732ff6812cf4::t_82471b03186447 1
+brand/illustrations/vector/16-verified-speculation.svg
+  s_a1732ff6812cf4::t_3c16458fb9a04e 1
+brand/illustrations/vector/animated/06-read.svg
+  s_a1732ff6812cf4::t_f495748c8eb922 1
+brand/illustrations/vector/animated/07-edit.svg
+  s_a1732ff6812cf4::t_af998332157041 1
+brand/illustrations/vector/animated/09-again.svg
+  s_a1732ff6812cf4::t_84a7e1089b8f6f 1
+brand/illustrations/vector/animated/15-context-cache.svg
+  s_a1732ff6812cf4::t_eeaee2480ea2ba 1
+brand/illustrations/vector/animated/16-verified-speculation.svg
+  s_a1732ff6812cf4::t_c1e660ec63f01c 1
+brand/illustrations/vector/animated/19-file-reader.svg
+  s_a1732ff6812cf4::t_c2546f52f5982a 1
+brand/illustrations/vector/animated/20-local-api.svg
+  s_a1732ff6812cf4::t_938d9a8a9c5b74 1
+brand/illustrations/vector/animated/22-timing-rig.svg
+  s_a1732ff6812cf4::t_72dc6d4b4a1293 1
+brand/illustrations/vector/animated/32-gate.svg
+  s_a1732ff6812cf4::t_6014130027f9fd 1
+brand/illustrations/vector/animated/34-ruler.svg
+  s_a1732ff6812cf4::t_8b89fbbe454e86 1
+brand/illustrations/vector/index.html
+  s_a1732ff6812cf4::t_b154ded9c1561e 22,24,31
+brand/illustrations/vector/manifest.json
+  s_a1732ff6812cf4::t_d11dbb712a4c7d 32-37,60-65,87-92,115-120,143-148,171-176,197-202,205-207,222-227,249-254,257-259,274-279,301-306,328-333,358-363,384-389,412-417,443-448,451-453,466-471,492-497,516-521,543-548,570-575,596-601,623-628,648-653,674-679,702-707,727-732,752-757,777-782,803-808,827-832,851-856,876-881,901-906,924-929,948-953,973-978,997-1002,1019,1038
+site/build.mjs
+  s_a1732ff6812cf4::t_ff13b8ac72ac84 173-175,372
+site/src/assets/site.js
+  s_a1732ff6812cf4::t_a1bdf1b0c4b602 348,354,357,360,363-365,367-369,371,373,375,377-378,383-384,386,388-393
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fe8736697076dacf01a4075e68405688a9e68beb",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
