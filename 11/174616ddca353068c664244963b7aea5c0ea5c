@@ -1,0 +1,53 @@
+brand/src/prepare_pdf.py
+  s_d86f18f23009ee::t_412c3462488869 5-7
+site/src/assets/site.css
+  s_d86f18f23009ee::t_412c3462488869 207
+brand/src/logo.mjs
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 117
+brand/src/fonts.mjs
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 1
+brand/src/geometry.mjs
+  s_d86f18f23009ee::t_412c3462488869 3,133
+brand/src/chrome.mjs
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 1
+  s_d86f18f23009ee::t_412c3462488869 139
+brand/src/guide.mjs
+  s_d86f18f23009ee::t_412c3462488869 1
+brand/src/build.mjs
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 36
+site/src/assets/site.js
+  s_d86f18f23009ee::t_412c3462488869 1
+site/tools/screenshots.mjs
+  s_d86f18f23009ee::t_412c3462488869 3
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 1
+brand/src/export.mjs
+  s_d86f18f23009ee::t_412c3462488869 1
+site/build.mjs
+  s_d86f18f23009ee::t_412c3462488869 4,11,35
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 61
+site/check.mjs
+  s_d86f18f23009ee::t_412c3462488869 7
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_412c3462488869 1
+site/tools/webkit-check.mjs
+  s_d86f18f23009ee::t_26ff2cc5bf50aa 69
+  s_d86f18f23009ee::t_412c3462488869 1
+.claude/skills/check-ai-writing/scripts/check.ts
+  s_d86f18f23009ee::t_412c3462488869 378
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "11174616ddca353068c664244963b7aea5c0ea5c",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
