@@ -1,0 +1,25 @@
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_4c55eec9a8a974 223-224,233-234
+  s_d86f18f23009ee::t_1a3a48bf8d1402 213-219
+site/src/assets/site.js
+  s_d86f18f23009ee::t_00ab4e2259cf78 12-15
+site/src/assets/site.css
+  s_d86f18f23009ee::t_cf6c62a658a10f 473,492-493,505
+  s_d86f18f23009ee::t_63d787254c5c21 472,489,804-805
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c24ae6a117e38379021715fc1262eda15b72e480",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
