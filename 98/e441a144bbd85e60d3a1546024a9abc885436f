@@ -1,0 +1,37 @@
+site/tools/navigation-checks.mjs
+  s_a1732ff6812cf4::t_ff3714c952a917 14,21-24
+  s_a1732ff6812cf4::t_31bbe5b4df603d 85-103
+  s_a1732ff6812cf4::t_575bc68046ecca 7-13,15-20,25-29,43,46-47,50,74-76
+brand/src/logo.mjs
+  s_a1732ff6812cf4::t_4b5a725e8236ea 89-97
+site/src/assets/site.js
+  s_a1732ff6812cf4::t_4b5a725e8236ea 1,9-12,28-45
+site/README.md
+  s_a1732ff6812cf4::t_31bbe5b4df603d 47
+  s_a1732ff6812cf4::t_575bc68046ecca 18
+site/src/layout.html
+  s_a1732ff6812cf4::t_4b5a725e8236ea 33
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_575bc68046ecca 39,60
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_ff3714c952a917 188-189
+  s_a1732ff6812cf4::t_4b5a725e8236ea 144-147,186-187,193-195,199,418,475-476,614,681,725,736,745,878,953,960
+site/build.mjs
+  s_a1732ff6812cf4::t_4b5a725e8236ea 15,165,385
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "98e441a144bbd85e60d3a1546024a9abc885436f",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
