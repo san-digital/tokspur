@@ -1,0 +1,20 @@
+site/src/assets/site.css
+  s_d86f18f23009ee::t_87dbe14e172523 299-300,302-304
+  s_d86f18f23009ee::t_6b53d01dde8520 307
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "551844dc62263bb7978343ed0b6a51d1b8f17c99",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
