@@ -1,0 +1,31 @@
+site/README.md
+  s_a1732ff6812cf4::t_566b4a8c43814b 64-77
+site/build.mjs
+  s_a1732ff6812cf4::t_80db2e7944d788 255-261,264,279-283,350-351,356,359,361,365,377,379-385
+site/check.mjs
+  s_a1732ff6812cf4::t_55acf62026f609 52-56,84,175-186
+site/src/assets/clients/NOTICE.txt
+  s_a1732ff6812cf4::t_38fd98b6f694b9 46-49
+site/src/index.html
+  s_a1732ff6812cf4::t_38d2cf41bc294c 10,84-85,96-97
+site/src/pages.json
+  s_a1732ff6812cf4::t_80d44b1a39c380 16-17,24-25,32-33,40-41,48-49,56-57,64-65,72-73,80-81,88-89,96-97,104-105,112-113,120-121,128-129,144-145,152-153
+site/tools/optimise-images.sh
+  s_a1732ff6812cf4::t_3f0fe02343410a 1-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2f7a71a13293b94cebecd8771563cd89efdf8024",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
