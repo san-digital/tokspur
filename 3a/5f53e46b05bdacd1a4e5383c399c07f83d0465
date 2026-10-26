@@ -1,0 +1,21 @@
+site/src/index.html
+  s_d86f18f23009ee::t_df8953d0ffd599 5
+site/src/pages/licence.html
+  s_d86f18f23009ee::t_df8953d0ffd599 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a5f53e46b05bdacd1a4e5383c399c07f83d0465",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
