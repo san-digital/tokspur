@@ -525,6 +525,8 @@ def serve(
     speed_preset: bool = False,
     mtp_depth: int | None = None,
     dflash2_precision: str | None = None,
+    dflash2_tap_dtype: str | None = None,
+    dflash2_proposal_schedule: str | None = None,
     dflash2_max_drafts: int | None = None,
     dflash2_vocab_slice: int | None = None,
     dflash2_vocab_gather: str | None = None,
@@ -657,6 +659,10 @@ def serve(
                 verify_nax_m8_enabled = True
             if dflash2_precision is None:
                 dflash2_precision = "q8_0"
+            if dflash2_tap_dtype is None and dflash2_precision == "q8_0":
+                dflash2_tap_dtype = "bf16"
+            if dflash2_proposal_schedule is None:
+                dflash2_proposal_schedule = "horizon"
             if native_dflash2_defer_context is None:
                 native_dflash2_defer_context = "on"
             if dflash2_max_drafts is None:
@@ -734,6 +740,14 @@ def serve(
     if dflash2_precision not in (None, "q8_0", "bf16"):
         raise ValueError(
             f"Unsupported dflash2_precision: {dflash2_precision} (expected q8_0 or bf16)"
+        )
+    if dflash2_tap_dtype not in (None, "fp32", "bf16"):
+        raise ValueError(
+            f"Unsupported dflash2_tap_dtype: {dflash2_tap_dtype} (expected fp32 or bf16)"
+        )
+    if dflash2_proposal_schedule not in (None, "stock", "horizon"):
+        raise ValueError(
+            f"Unsupported dflash2_proposal_schedule: {dflash2_proposal_schedule} (expected stock or horizon)"
         )
     if allow_raw_gguf and (pack_v3 or derived_pack is not None):
         raise ValueError(
@@ -814,10 +828,18 @@ def serve(
             )
         if mtp_lookup not in (None, "off") or mtp_lookup_match is not None:
             raise ValueError("--mtp-lookup is incompatible with --drafter dflash2")
+        if dflash2_tap_dtype == "bf16" and dflash2_precision == "bf16":
+            raise ValueError(
+                "--dflash2-tap-dtype bf16 requires --dflash2-precision q8_0"
+            )
     elif dflash2_dir is not None:
         raise ValueError("--dflash2-dir requires --drafter dflash2")
     elif dflash2_precision is not None:
         raise ValueError("--dflash2-precision requires --drafter dflash2")
+    elif dflash2_tap_dtype is not None:
+        raise ValueError("--dflash2-tap-dtype requires --drafter dflash2")
+    elif dflash2_proposal_schedule is not None:
+        raise ValueError("--dflash2-proposal-schedule requires --drafter dflash2")
     elif dflash2_lookup not in (None, "off") or dflash2_lookup_match is not None:
         raise ValueError("--dflash2-lookup requires --drafter dflash2")
     effective_mtp_lookup = (
@@ -1165,6 +1187,16 @@ def serve(
                 *(
                     ["--native-dflash2-precision", dflash2_precision]
                     if dflash2_precision is not None
+                    else []
+                ),
+                *(
+                    ["--native-dflash2-tap-dtype", dflash2_tap_dtype]
+                    if dflash2_tap_dtype is not None
+                    else []
+                ),
+                *(
+                    ["--native-dflash2-proposal-schedule", dflash2_proposal_schedule]
+                    if dflash2_proposal_schedule is not None
                     else []
                 ),
                 *(
@@ -1742,6 +1774,22 @@ def main() -> None:
         help="Opt-in DFlash2 dense projection precision (default: q8_0)",
     )
     s.add_argument(
+        "--dflash2-tap-dtype",
+        "--native-dflash2-tap-dtype",
+        dest="dflash2_tap_dtype",
+        choices=["fp32", "bf16"],
+        default=None,
+        help="Opt-in DFlash2 context tap staging dtype (default: fp32; bf16 with --speed-preset)",
+    )
+    s.add_argument(
+        "--dflash2-proposal-schedule",
+        "--native-dflash2-proposal-schedule",
+        dest="dflash2_proposal_schedule",
+        choices=["stock", "horizon"],
+        default=None,
+        help="Opt-in DFlash2 lossless proposal schedule (default: stock; horizon with --speed-preset)",
+    )
+    s.add_argument(
         "--dflash2-max-drafts",
         "--native-dflash2-max-drafts",
         dest="dflash2_max_drafts",
@@ -2057,6 +2105,8 @@ def main() -> None:
                 speed_preset=args.speed_preset,
                 mtp_depth=args.mtp_depth,
                 dflash2_precision=args.dflash2_precision,
+                dflash2_tap_dtype=args.dflash2_tap_dtype,
+                dflash2_proposal_schedule=args.dflash2_proposal_schedule,
                 dflash2_max_drafts=args.dflash2_max_drafts,
                 dflash2_vocab_slice=args.dflash2_vocab_slice,
                 dflash2_vocab_gather=args.dflash2_vocab_gather,

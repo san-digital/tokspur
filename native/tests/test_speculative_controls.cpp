@@ -29,7 +29,28 @@ void tap_budgets() {
         const auto exact = test.known_bytes + 409600;
         check(dflash2_tap_plan(test.capacity, 5, 2560, exact).known_bytes == test.known_bytes, "exact tap bank budget refused");
         refuse([&] { static_cast<void>(dflash2_tap_plan(test.capacity, 5, 2560, exact - 1)); });
+
+        const auto bf16_plan8 = dflash2_tap_plan(test.capacity, 5, 2560, budget, 8, DFlash2TapDtype::bf16);
+        check(bf16_plan8.known_bytes == test.known_bytes / 2 && bf16_plan8.verify_bytes == 204800,
+              "BF16 DFlash tap bank 8-row extents differ from exact half-size target geometry");
+        const auto bf16_exact8 = bf16_plan8.known_bytes + bf16_plan8.verify_bytes;
+        check(dflash2_tap_plan(test.capacity, 5, 2560, bf16_exact8, 8, DFlash2TapDtype::bf16).known_bytes == test.known_bytes / 2,
+              "exact BF16 8-row tap bank budget refused");
+        refuse([&] { static_cast<void>(dflash2_tap_plan(test.capacity, 5, 2560, bf16_exact8 - 1, 8, DFlash2TapDtype::bf16)); });
+
+        const auto budget16 = dflash2_tap_budget(test.capacity, 16);
+        const auto bf16_plan16 = dflash2_tap_plan(test.capacity, 5, 2560, budget16, 16, DFlash2TapDtype::bf16);
+        check(bf16_plan16.known_bytes == test.known_bytes / 2 && bf16_plan16.verify_bytes == 409600,
+              "BF16 DFlash tap bank 16-row extents differ from exact half-size target geometry");
+        const auto bf16_exact16 = bf16_plan16.known_bytes + bf16_plan16.verify_bytes;
+        check(dflash2_tap_plan(test.capacity, 5, 2560, bf16_exact16, 16, DFlash2TapDtype::bf16).verify_bytes == 409600,
+              "exact BF16 16-row tap bank budget refused");
+        refuse([&] { static_cast<void>(dflash2_tap_plan(test.capacity, 5, 2560, bf16_exact16 - 1, 16, DFlash2TapDtype::bf16)); });
     }
+    check(dflash2_tap_plan(2048, 5, 2560, 160ull << 20, 16, DFlash2TapDtype::fp32).known_bytes == (100ull << 20) &&
+          dflash2_tap_plan(2048, 5, 2560, 160ull << 20, 16, DFlash2TapDtype::bf16).known_bytes == (50ull << 20),
+          "2048-row known tap bank must drop from 100 MiB (FP32) to 50 MiB (BF16)");
+    refuse([] { static_cast<void>(dflash2_tap_plan(8, 5, 2560, 8ull << 20, 8, static_cast<DFlash2TapDtype>(2))); });
     // This was the capacity-1024 startup budget before the repair. It cannot hold both banks.
     refuse([] { static_cast<void>(dflash2_tap_plan(1024, 5, 2560, 48ull << 20)); });
     for (const uint32_t capacity : {1u, 7u, 9u, 513u, 1023u, 1025u, 2049u, UINT32_MAX})
@@ -48,7 +69,10 @@ void tap_budgets() {
 int main() {
     using namespace tokspur;
     try {
-        if (parse_dflash2_precision("q8_0") != DFlash2Precision::q8_0 || parse_dflash2_precision("bf16") != DFlash2Precision::bf16 || parse_native_speculative_depth("1") != 1 || parse_native_speculative_depth("2") != 2 || parse_native_speculative_depth("3") != 3 || parse_native_speculative_depth("7") != 7) throw FormatError("supported speculative control changed");
+        if (parse_dflash2_precision("q8_0") != DFlash2Precision::q8_0 || parse_dflash2_precision("bf16") != DFlash2Precision::bf16 ||
+            parse_dflash2_tap_dtype("fp32") != DFlash2TapDtype::fp32 || parse_dflash2_tap_dtype("bf16") != DFlash2TapDtype::bf16 ||
+            parse_dflash2_proposal_schedule("stock") != DFlash2ProposalSchedule::stock || parse_dflash2_proposal_schedule("horizon") != DFlash2ProposalSchedule::horizon ||
+            parse_native_speculative_depth("1") != 1 || parse_native_speculative_depth("2") != 2 || parse_native_speculative_depth("3") != 3 || parse_native_speculative_depth("7") != 7) throw FormatError("supported speculative control changed");
         if (dflash2_default_max_drafts != 7 || dflash2_width4_max_drafts != 3 || dflash2_default_vocab_slice != 32768) throw FormatError("DFlash2 speculative constants changed");
         for (uint32_t k = 1; k <= 15; ++k) {
             const std::string s = std::to_string(k);
@@ -59,6 +83,12 @@ int main() {
         for (const auto value : {"fp16", "", "Q8_0", "BF16"}) {
             try { static_cast<void>(parse_dflash2_precision(value)); } catch (const FormatError&) { ++refused; }
         }
+        for (const auto value : {"fp16", "", "FP32", "BF16"}) {
+            try { static_cast<void>(parse_dflash2_tap_dtype(value)); } catch (const FormatError&) { ++refused; }
+        }
+        for (const auto value : {"conf_only", "", "STOCK", "HORIZON"}) {
+            try { static_cast<void>(parse_dflash2_proposal_schedule(value)); } catch (const FormatError&) { ++refused; }
+        }
         for (const auto value : {"0", "4", "8", "", "02", "03"}) {
             try { static_cast<void>(parse_native_speculative_depth(value)); } catch (const FormatError&) { ++refused; }
         }
@@ -68,7 +98,7 @@ int main() {
         for (const auto value : {"", "00", "32", "224", "32769", "032768", "2097152"}) {
             try { static_cast<void>(parse_dflash2_vocab_slice(value)); } catch (const FormatError&) { ++refused; }
         }
-        if (refused != 22) throw FormatError("unsupported speculative control admitted");
+        if (refused != 30) throw FormatError("unsupported speculative control admitted");
         // Gathered draft vocabulary: ascending IDs and inclusive ranges give one token ID per draft row.
         const auto gathered = parse_dflash2_vocab_gather("0-222,300,400-431", 1000);
         if (gathered.size() != 256 || gathered.front() != 0 || gathered[222] != 222 || gathered[223] != 300 || gathered[224] != 400 || gathered.back() != 431) throw FormatError("parse_dflash2_vocab_gather mismatch");
@@ -107,7 +137,7 @@ int main() {
         try { static_cast<void>(resolve_dflash2_vocab_gather("cjk48k", 248320, {})); } catch (const FormatError&) { ++preset_refused; }
         if (preset_refused != 2) throw FormatError("invalid named preset admitted");
         tap_budgets();
-        std::cout << "speculative controls: supported modes and 22 unsupported-mode refusals passed; " << tap_checks << " DFlash tap planning checks, no GPU execution\n";
+        std::cout << "speculative controls: supported modes and 30 unsupported-mode refusals passed; " << tap_checks << " DFlash tap planning checks, no GPU execution\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

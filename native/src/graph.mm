@@ -188,6 +188,7 @@ bool lane_kernel(const char* name) {
         std::strcmp(name, "nax_verify_dense_q8_swiglu_m8") == 0 ||
         std::strcmp(name, "nax_m8_dense_q8") == 0 ||
         std::strcmp(name, "nax_m8_qmv_q8") == 0 ||
+        std::strcmp(name, "nax_m8_qmv_q8_bf16in") == 0 ||
         std::strcmp(name, "nax_m8_dense_q8_swiglu") == 0 ||
         std::strcmp(name, "nax_grouped_moe") == 0 ||
         std::strcmp(name, "nax_grouped_moe_gate_up_swiglu") == 0 ||
@@ -5831,6 +5832,9 @@ void MetalGraph::prepare_verify_nax(std::span<const std::pair<uint32_t, PrefillW
         const auto sw8 = p.pipeline("nax_verify_dense_q8_swiglu_m8", 8, 128, false, layout);
         const auto nax_m8 = p.pipeline("nax_m8_dense_q8", 8, 64, false, layout);
         const auto nax_m8_qmv = p.pipeline("nax_m8_qmv_q8", 8, 128, false, layout);
+        const auto nax_m8_qmv_bf16 = p.pipeline("nax_m8_qmv_q8_bf16in", 8, 128, false, layout);
+        require(nax_m8_qmv_bf16.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
+            "NAX m8 dense Q8 bf16in threadgroup memory exceeds device capability");
         const auto nax_m8_sw = p.pipeline("nax_m8_dense_q8_swiglu", 8, 128, false, layout);
         require(m4.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
             m8.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
@@ -5996,6 +6000,60 @@ void MetalGraph::nax_m8_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 ou
     const GroupedMmArgs args{input.columns, output.columns, row_bytes, scale_bits, splits, input.rows, 1u, mode,
         matrix_bytes, input.stride_bytes, output.stride_bytes};
     p.select("nax_m8_qmv_q8", 8, {input.columns, output.columns, input.rows, uint32_t(layout)}, 128, uint32_t(layout));
+    p.bind(matrix, 0); p.bind(input.view, 1); p.bind(output.view, 2, true); p.parameter(args, 3);
+    if (splits > 1u) {
+        const uint32_t slot = (p.verify_nax_split_cursor++) % kVerifyNaxSplitSlots;
+        const auto part_view = slice(p.verify_nax_split_partials, uint64_t(slot) * kVerifyNaxSplitSlotPartialsBytes, kVerifyNaxSplitSlotPartialsBytes);
+        const auto cnt_view = slice(p.verify_nax_split_counters, uint64_t(slot) * kVerifyNaxSplitSlotCountersBytes, kVerifyNaxSplitSlotCountersBytes);
+        p.bind(part_view, 4, true);
+        p.bind(cnt_view, 5, true);
+    } else {
+        const auto idle = slice(p.verify_nax_split_counters, p.verify_nax_split_counters.bytes - 64ull, 64ull);
+        p.bind(idle, 4, false);
+        p.bind(idle, 5, false);
+    }
+    p.dispatch(true, MTLSizeMake((output.columns + cols_per_tile - 1u) / cols_per_tile, splits, (input.rows + 7u) / 8u), MTLSizeMake(128, 1, 1));
+}
+void MetalGraph::nax_m8_dense_q8_bf16in(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu, float silu_scale) {
+    auto& p = *impl_; p.active();
+    require(std::isfinite(silu_scale) && (!swiglu || silu_scale == 0.0f),
+        "NAX m8 dense Q8 bf16in cannot combine swiglu with scaled SiLU epilogue");
+    const bool allowed = (p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope) || (p.dflash2_prepared && p.dflash2_scope);
+    require(allowed && !p.recording && !p.compatible_pipelines,
+        "NAX m8 dense Q8 bf16in requires prepared active verify or DFlash2 scope and direct batches");
+    require(input.rows >= 1 && input.rows <= 16 && input.rows == output.rows &&
+        input.columns >= 32 && input.columns <= 65536 && input.columns % 32 == 0 &&
+        output.columns >= 1 && output.columns <= 524288,
+        "NAX m8 dense Q8 bf16in geometry mismatch");
+    require(input.stride_bytes >= uint64_t(input.columns) * 2ull && input.stride_bytes % 2 == 0 &&
+        output.stride_bytes >= uint64_t(output.columns) * 4ull && output.stride_bytes % 4 == 0,
+        "NAX m8 dense Q8 bf16in row stride mismatch");
+    const auto layout = prefill_weight_layout(matrix);
+    require(layout == PrefillWeightLayout::gguf ||
+        (layout == PrefillWeightLayout::q8_lanes_v1 && (input.columns < 512 || input.columns % 256 == 0)),
+        "NAX m8 dense Q8 bf16in layout mismatch");
+    const uint32_t row_bytes = (input.columns / 32u) * 34u;
+    const uint64_t matrix_bytes = uint64_t(row_bytes) * output.columns;
+    const uint64_t input_bytes = checked_add(checked_mul(uint64_t(input.rows - 1), input.stride_bytes), uint64_t(input.columns) * 2ull);
+    const uint64_t output_bytes = checked_add(checked_mul(uint64_t(output.rows - 1), output.stride_bytes), uint64_t(output.columns) * 4ull);
+    static_cast<void>(p.allocation(matrix)); static_cast<void>(p.allocation(input.view)); static_cast<void>(p.allocation(output.view, true));
+    require(matrix.bytes >= matrix_bytes && input.view.bytes >= input_bytes && output.view.bytes >= output_bytes &&
+        matrix.offset % 4 == 0 && input.view.offset % 2 == 0 && output.view.offset % 4 == 0,
+        "NAX m8 dense Q8 bf16in buffer span or alignment is invalid");
+    p.prefill_weight(matrix, layout, 8, input.columns, output.columns, 1);
+    separate(output.view, {matrix, input.view});
+    const uint32_t mode = swiglu ? 1u : (silu_scale != 0.0f ? 2u : 0u);
+    const uint32_t scale_bits = silu_scale != 0.0f ? std::bit_cast<uint32_t>(silu_scale) : 1u;
+    const uint32_t max_nr = input.rows <= 4u ? 4u : 2u;
+    const uint32_t nr = output.columns <= 1024u ? 1u : (output.columns <= 4096u ? 2u : max_nr);
+    const uint32_t cols_per_tile = 4u * nr;
+    const uint32_t splits = input.rows > 8u ? 1u : p.target_split(NaxSplitFamily::q8, input.columns, output.columns, input.rows, cols_per_tile, false,
+        (p.verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes
+            ? pick_nax_m8_q8_splits(input.columns, output.columns, cols_per_tile, false)
+            : 1u));
+    const GroupedMmArgs args{input.columns, output.columns, row_bytes, scale_bits, splits, input.rows, 1u, mode,
+        matrix_bytes, input.stride_bytes, output.stride_bytes};
+    p.select("nax_m8_qmv_q8_bf16in", 8, {input.columns, output.columns, input.rows, uint32_t(layout)}, 128, uint32_t(layout));
     p.bind(matrix, 0); p.bind(input.view, 1); p.bind(output.view, 2, true); p.parameter(args, 3);
     if (splits > 1u) {
         const uint32_t slot = (p.verify_nax_split_cursor++) % kVerifyNaxSplitSlots;
@@ -6548,6 +6606,7 @@ void MetalGraph::prepare_moe_router_window() {
         }
         if (p.prefill_dense_nax || p.prefill_grouped_nax) {
             static_cast<void>(p.pipeline("nax_f32_to_bf16"));
+        static_cast<void>(p.pipeline("nax_bf16_to_bf16_pad"));
             const auto nax_pipe = p.pipeline(p.router_window_fast ? "nax_router_bf16_fast" : "nax_router_f32");
             require(nax_pipe.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength, "NAX router threadgroup memory capability");
             const uint64_t min_bf16 = p.prefill_grouped_nax ? 188'743'680ull : 41'943'040ull;
@@ -6942,6 +7001,7 @@ void MetalGraph::prepare_hc_down_window() {
     if (p.hc_down_window_enabled) {
         if (p.prefill_dense_nax) {
             static_cast<void>(p.pipeline("nax_f32_to_bf16"));
+        static_cast<void>(p.pipeline("nax_bf16_to_bf16_pad"));
             for (const uint32_t layout : {0u, 1u}) {
                 const auto m32 = p.pipeline("nax_prefill_dense_q8_m32", 8, 128, false, layout);
                 const auto m8 = p.pipeline("nax_prefill_dense_q8_m8", 8, 128, false, layout);
@@ -7052,6 +7112,7 @@ void MetalGraph::prepare_dense_mm_q8(PrefillWeightLayout layout) {
         require(layout == PrefillWeightLayout::gguf || layout == PrefillWeightLayout::q8_lanes_v1,
             "NAX prefill dense requires GGUF or q8_lanes_v1 layout");
         static_cast<void>(p.pipeline("nax_f32_to_bf16"));
+        static_cast<void>(p.pipeline("nax_bf16_to_bf16_pad"));
         const auto m32 = p.pipeline("nax_prefill_dense_q8_m32", 8, 128, false, uint32_t(layout));
         const auto m8 = p.pipeline("nax_prefill_dense_q8_m8", 8, 128, false, uint32_t(layout));
         const auto sw32 = p.pipeline("nax_prefill_dense_q8_swiglu_m32", 8, 128, false, uint32_t(layout));
@@ -7205,6 +7266,53 @@ void MetalGraph::dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRows
     p.bind(matrix, 0); p.bind(input.view, 1); p.bind(output.view, 2, true); p.parameter(plan.args, 3);
     p.threadgroup_memory(plan.threadgroup_bytes, 0);
     p.groups(MTLSizeMake(plan.grid_x, plan.grid_y, 1));
+}
+void MetalGraph::dense_mm_q8_bf16in(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output) {
+    struct NaxConvertBf16Args {
+        uint32_t columns, rows, padded_rows, reserved;
+        uint64_t input_stride_bytes;
+    };
+    static_assert(sizeof(NaxConvertBf16Args) == 24, "NAX convert BF16 ABI");
+    auto& p = *impl_; p.active();
+    require(!p.recording && !p.compatible_pipelines && p.dense_mm_prepared.contains(uint32_t(layout)) && p.prefill_dense_nax,
+        "dense_mm_q8_bf16in requires prepared NAX prefill dense and direct batches");
+    require(layout == PrefillWeightLayout::gguf || layout == PrefillWeightLayout::q8_lanes_v1,
+        "dense_mm_q8_bf16in requires GGUF or q8_lanes_v1 layout");
+    require(input_bf16.rows == output.rows && input_bf16.columns >= 64 && input_bf16.columns % 64 == 0 &&
+        input_bf16.stride_bytes >= uint64_t(input_bf16.columns) * 2ull && input_bf16.stride_bytes % 2 == 0,
+        "dense_mm_q8_bf16in geometry or stride mismatch");
+    const auto plan = dense_mm_q8_plan(layout, input_bf16.columns, output.columns, input_bf16.rows,
+        uint64_t(input_bf16.columns) * 4ull, output.stride_bytes, true);
+    const uint64_t in_bf16_bytes = checked_add(checked_mul(uint64_t(input_bf16.rows - 1), input_bf16.stride_bytes), uint64_t(input_bf16.columns) * 2ull);
+    static_cast<void>(p.allocation(matrix)); static_cast<void>(p.allocation(input_bf16.view)); static_cast<void>(p.allocation(output.view, true));
+    require(matrix.bytes >= plan.matrix_bytes && input_bf16.view.bytes >= in_bf16_bytes && output.view.bytes >= plan.output_bytes &&
+        matrix.offset % 4 == 0 && input_bf16.view.offset % 2 == 0 && output.view.offset % 4 == 0,
+        "dense_mm_q8_bf16in buffer span or alignment mismatch");
+    p.prefill_weight(matrix, layout, 8, input_bf16.columns, output.columns, 1);
+    separate(output.view, {matrix, input_bf16.view});
+    const uint32_t padded_rows = ((input_bf16.rows + 31u) / 32u) * 32u;
+    const uint64_t bf16_bytes = checked_mul(checked_mul(uint64_t(padded_rows), uint64_t(input_bf16.columns)), 2ull);
+    require(p.nax_bf16_scratch.bytes >= bf16_bytes, "NAX prefill dense BF16 scratch too small");
+    const auto bf16 = slice(p.nax_bf16_scratch, 0, bf16_bytes);
+    const NaxConvertBf16Args conv{input_bf16.columns, input_bf16.rows, padded_rows, 0, input_bf16.stride_bytes};
+    p.select("nax_bf16_to_bf16_pad", uint32_t(-1), {input_bf16.columns, input_bf16.rows, padded_rows, 0});
+    p.bind(input_bf16.view, 0); p.bind(bf16, 1, true); p.parameter(conv, 2);
+    p.threads(padded_rows * (input_bf16.columns / 4u));
+    p.nax_dense_bf16_valid = false;
+    const bool use_m32 = input_bf16.rows >= 128u;
+    const uint32_t gx = (output.columns + 63u) / 64u;
+    const uint32_t gy = use_m32 ? (input_bf16.rows + 127u) / 128u : (input_bf16.rows + 31u) / 32u;
+    if (const auto* entry = p.q8_tile64_entry(matrix, input_bf16.columns, output.columns)) {
+        const char* kname = use_m32 ? "nax_prefill_dense_q8_t64_m32" : "nax_prefill_dense_q8_t64_m8";
+        p.select(kname, uint32_t(-1), {input_bf16.columns, output.columns, input_bf16.rows, uint32_t(layout)}, 128);
+        p.bind(entry->plane0, 0); p.bind(entry->meta, 1); p.bind(bf16, 2); p.bind(output.view, 3, true); p.parameter(plan.args, 4);
+        p.groups(MTLSizeMake(gx, gy, 1));
+        return;
+    }
+    const char* kname = use_m32 ? "nax_prefill_dense_q8_m32" : "nax_prefill_dense_q8_m8";
+    p.select(kname, 8, {input_bf16.columns, output.columns, input_bf16.rows, uint32_t(layout)}, 128, uint32_t(layout));
+    p.bind(matrix, 0); p.bind(bf16, 1); p.bind(output.view, 2, true); p.parameter(plan.args, 3);
+    p.groups(MTLSizeMake(gx, gy, 1));
 }
 void MetalGraph::nax_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16) {
     struct NaxConvertBf16Args {
@@ -7853,6 +7961,7 @@ void MetalGraph::prepare_qsa_prefill() {
     if (p.prefill_dense_nax) {
         static_cast<void>(p.pipeline("qsa_prefill_bf16_project_nax", uint32_t(-1), 128));
         static_cast<void>(p.pipeline("nax_f32_to_bf16"));
+        static_cast<void>(p.pipeline("nax_bf16_to_bf16_pad"));
         const auto bf32 = p.pipeline("nax_prefill_dense_bf16_m32", uint32_t(-1), 128);
         const auto bf8 = p.pipeline("nax_prefill_dense_bf16_m8", uint32_t(-1), 128);
         const auto nax_attn = p.pipeline("nax_qsa_attention", uint32_t(-1), 128);
@@ -9482,8 +9591,9 @@ void MetalGraph::sparse_attention_rows_bn(GpuView queries, GpuView keys, GpuView
 void MetalGraph::prepare_dflash2() {
     auto& p = *impl_; p.idle();
     require([p.device supportsFamily:MTLGPUFamilyMetal4], "DFlash2 requires Metal 4 support");
-    for (const auto& [name, threads] : std::array<std::pair<const char*, uint32_t>, 14>{{
+    for (const auto& [name, threads] : std::array<std::pair<const char*, uint32_t>, 15>{{
         {"dflash2_stream_mean", 256},
+        {"dflash2_stream_mean_bf16", 256},
         {"dflash2_context_kv_write", 128},
         {"dflash2_conv_f32", 256},
         {"dflash2_conv_finish_rms_f32", 128},
@@ -9516,6 +9626,7 @@ void MetalGraph::prepare_dflash2() {
     require(edges_pipe.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
         "DFlash2 selector threadgroup memory exceeds device capability");
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
+    static_cast<void>(p.pipeline("nax_bf16_to_bf16_pad", uint32_t(-1), 128));
     for (const uint32_t layout : {0u, 1u}) {
 #ifndef TOKSPUR_PRIVATE_LANE_LAYOUT
         if (layout != 0u) continue;
@@ -9526,6 +9637,9 @@ void MetalGraph::prepare_dflash2() {
         const auto sw8 = p.pipeline("nax_verify_dense_q8_swiglu_m8", 8, 128, false, layout);
         const auto nax_m8 = p.pipeline("nax_m8_dense_q8", 8, 64, false, layout);
         const auto nax_m8_qmv = p.pipeline("nax_m8_qmv_q8", 8, 128, false, layout);
+        const auto nax_m8_qmv_bf16 = p.pipeline("nax_m8_qmv_q8_bf16in", 8, 128, false, layout);
+        require(nax_m8_qmv_bf16.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
+            "NAX m8 dense Q8 bf16in threadgroup memory exceeds device capability");
         const auto nax_m8_sw = p.pipeline("nax_m8_dense_q8_swiglu", 8, 128, false, layout);
         require(m4.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
             m8.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
@@ -9596,27 +9710,29 @@ void MetalGraph::set_dflash2_scope(bool active) {
 }
 
 void MetalGraph::dflash2_stream_mean(GpuView streams, GpuView captured, uint32_t rows, uint32_t width,
-    uint32_t slot_index, uint32_t total_slots, uint64_t input_stride_bytes, uint64_t output_stride_bytes) {
+    uint32_t slot_index, uint32_t total_slots, uint64_t input_stride_bytes, uint64_t output_stride_bytes,
+    bool bf16_output) {
     struct DFlash2StreamMeanArgs {
         uint32_t rows, width, slot_index, total_slots;
         uint64_t input_stride_bytes, output_stride_bytes;
     };
     static_assert(sizeof(DFlash2StreamMeanArgs) == 32, "DFlash2 stream mean ABI");
     auto& p = *impl_; p.active();
+    const uint64_t elem_b = bf16_output ? 2ull : 4ull;
     require(p.dflash2_prepared && !p.recording && !p.compatible_pipelines, "DFlash2 stream mean requires prepared direct startup");
     require(rows >= 1 && rows <= 2048 && width >= 64 && width % 4 == 0 && slot_index < total_slots && total_slots <= 16 &&
         input_stride_bytes >= uint64_t(width) * 16ull && input_stride_bytes % 4 == 0 &&
-        output_stride_bytes >= uint64_t(total_slots) * width * 4ull && output_stride_bytes % 4 == 0,
+        output_stride_bytes >= uint64_t(total_slots) * width * elem_b && output_stride_bytes % elem_b == 0,
         "DFlash2 stream mean geometry mismatch");
     const uint64_t in_bytes = checked_add(checked_mul(uint64_t(rows - 1), input_stride_bytes), uint64_t(width) * 16ull);
-    const uint64_t out_bytes = checked_add(checked_mul(uint64_t(rows - 1), output_stride_bytes), uint64_t(total_slots) * width * 4ull);
+    const uint64_t out_bytes = checked_add(checked_mul(uint64_t(rows - 1), output_stride_bytes), uint64_t(total_slots) * width * elem_b);
     static_cast<void>(p.allocation(streams)); static_cast<void>(p.allocation(captured, true));
-    require(streams.bytes >= in_bytes && captured.bytes >= out_bytes && streams.offset % 4 == 0 && captured.offset % 4 == 0,
+    require(streams.bytes >= in_bytes && captured.bytes >= out_bytes && streams.offset % 4 == 0 && captured.offset % elem_b == 0,
         "DFlash2 stream mean buffer span or alignment mismatch");
     validate_disjoint(std::array{streams}, std::array{captured});
     const DFlash2StreamMeanArgs args{rows, width, slot_index, total_slots, input_stride_bytes, output_stride_bytes};
     const uint32_t quads = rows * (width / 4u);
-    p.select("dflash2_stream_mean", uint32_t(-1), {rows, width, slot_index, total_slots}, 256);
+    p.select(bf16_output ? "dflash2_stream_mean_bf16" : "dflash2_stream_mean", uint32_t(-1), {rows, width, slot_index, total_slots}, 256);
     p.bind(streams, 0); p.bind(captured, 1, true); p.parameter(args, 2);
     p.dispatch(true, MTLSizeMake((quads + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
@@ -9808,6 +9924,18 @@ void MetalGraph::dflash2_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 o
     require(p.dflash2_prepared && p.dflash2_scope && !p.recording && !p.compatible_pipelines,
         "DFlash2 dense Q8 requires prepared direct DFlash2 scope");
     nax_m8_dense_q8(matrix, input, output, swiglu, 0.0f);
+}
+
+void MetalGraph::dflash2_dense_q8_bf16in(GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output, bool swiglu) {
+    auto& p = *impl_; p.active();
+    require(p.dflash2_prepared && p.dflash2_scope && !p.recording && !p.compatible_pipelines,
+        "DFlash2 dense Q8 bf16in requires prepared direct DFlash2 scope");
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+    nax_m8_dense_q8_bf16in(matrix, input_bf16, output, swiglu, 0.0f);
+#else
+    (void)matrix; (void)input_bf16; (void)output; (void)swiglu;
+    throw FormatError("DFlash2 dense Q8 bf16in requires grouped MM NAX build");
+#endif
 }
 
 void MetalGraph::dflash2_gate_up_swiglu(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output, bool bf16) {

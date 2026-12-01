@@ -2582,6 +2582,8 @@ int target_cli(int argc, char** argv) {
     std::optional<std::filesystem::path> mtp_sidecar;
     std::optional<std::filesystem::path> dflash2_dir;
     DFlash2Precision dflash2_precision = DFlash2Precision::q8_0;
+    std::optional<DFlash2TapDtype> dflash2_tap_dtype;
+    std::optional<DFlash2ProposalSchedule> dflash2_proposal_schedule;
     bool dflash2_defer_context = false;
     bool dflash2_adaptive_budget = false;
     std::optional<std::filesystem::path> verify_cost_profile_path;
@@ -2655,6 +2657,12 @@ int target_cli(int argc, char** argv) {
         else if (option == "--dflash2-dir" || option == "--native-dflash2-dir") dflash2_dir = std::filesystem::path(value);
         else if (option == "--dflash2-precision" || option == "--native-dflash2-precision") {
             dflash2_precision = parse_dflash2_precision(value);
+        }
+        else if (option == "--dflash2-tap-dtype" || option == "--native-dflash2-tap-dtype") {
+            dflash2_tap_dtype = parse_dflash2_tap_dtype(value);
+        }
+        else if (option == "--dflash2-proposal-schedule" || option == "--native-dflash2-proposal-schedule") {
+            dflash2_proposal_schedule = parse_dflash2_proposal_schedule(value);
         }
         else if (option == "--native-verify-cost-profile") verify_cost_profile_path = std::filesystem::path(value);
         else if (option == "--native-dflash2-draft-policy") {
@@ -3327,6 +3335,12 @@ int target_cli(int argc, char** argv) {
     require(!dflash2_vocab_slice.has_value() || dflash2_dir.has_value(), "native DFlash2 vocab slice requires DFlash2");
     require(!dflash2_vocab_gather.has_value() || (dflash2_dir.has_value() && !dflash2_vocab_slice.has_value()),
         "native DFlash2 vocab gather requires DFlash2 and replaces the vocab slice");
+    require(!dflash2_tap_dtype.has_value() || dflash2_dir.has_value(),
+        "native DFlash2 tap dtype requires DFlash2");
+    require(dflash2_tap_dtype != DFlash2TapDtype::bf16 || dflash2_precision == DFlash2Precision::q8_0,
+        "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
+    require(!dflash2_proposal_schedule.has_value() || dflash2_dir.has_value(),
+        "native DFlash2 proposal schedule requires DFlash2");
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
     if (native_verify_nax_m8 == true && !native_verify_nax.has_value()) native_verify_nax = true;
     require(!native_verify_nax_m8.value_or(false) || native_verify_nax.value_or(false),
@@ -4643,7 +4657,9 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
                 || !carrier_identity_path.empty()
 #endif
-                ), target_context_length);
+                ), target_context_length,
+            dflash2_tap_dtype.value_or(DFlash2TapDtype::fp32),
+            dflash2_proposal_schedule.value_or(DFlash2ProposalSchedule::stock));
         dflash2->set_adaptive_budget(dflash2_adaptive_budget);
         if (dflash2_max_drafts.has_value()) dflash2->set_max_drafts(*dflash2_max_drafts);
         if (dflash2_vocab_slice.has_value()) dflash2->configure_draft_vocab_slice(*dflash2_vocab_slice);
@@ -4681,7 +4697,7 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
             mtp_chunked_prefill ? known_token_capacity :
 #endif
-            8u, dflash_tap_verify_rows), dflash_tap_verify_rows);
+            8u, dflash_tap_verify_rows), dflash_tap_verify_rows, dflash2->tap_dtype());
         if (dflash2_verify16) {
             stack.prepare_sampled_verification16(maximum_stack_verification16_budget, {true, QsaVerifyRowsMode::core_and_q8});
         } else {
@@ -4699,7 +4715,19 @@ int target_cli(int argc, char** argv) {
     const auto dump_dflash2_taps = [&](DFlash2TapDump::Source source, const StackDFlashCapture& cap, uint32_t first_position, std::span<const uint32_t> tokens) {
         if (!dflash2_tap_dump) return;
         const uint32_t width = cap.slot_count * cap.slot_width;
-        require(cap.count == tokens.size() && cap.stride_bytes == uint64_t(width) * sizeof(float), "DFlash2 tap dump capture layout differs");
+        require(cap.count == tokens.size(), "DFlash2 tap dump capture row count differs");
+        if (cap.stride_bytes == uint64_t(width) * sizeof(uint16_t)) {
+            const uint64_t elems = uint64_t(cap.count) * width;
+            const auto* raw = reinterpret_cast<const uint16_t*>(gpu.host_floats(cap.rows));
+            std::vector<float> unpacked(elems);
+            for (uint64_t idx = 0; idx < elems; ++idx) {
+                const uint32_t bits = uint32_t(raw[idx]) << 16u;
+                std::memcpy(&unpacked[idx], &bits, sizeof(float));
+            }
+            dflash2_tap_dump->write(source, first_position, tokens, unpacked, width);
+            return;
+        }
+        require(cap.stride_bytes == uint64_t(width) * sizeof(float), "DFlash2 tap dump capture layout differs");
         dflash2_tap_dump->write(source, first_position, tokens, std::span(gpu.host_floats(cap.rows), uint64_t(cap.count) * width), width);
     };
 #endif
@@ -4957,6 +4985,10 @@ int target_cli(int argc, char** argv) {
                 // Only a gathered vocabulary adds bytes here, so every other configuration keeps its checkpoint identity.
                 feed_str("dflash2-draft-vocab-gather-v1");
                 feed_bytes(std::as_bytes(dflash2->draft_vocab_gather()));
+            }
+            if (dflash2->tap_dtype() == DFlash2TapDtype::bf16) {
+                // Only BF16 tap staging adds bytes here, so FP32 tap configurations keep their checkpoint identity.
+                feed_str("dflash2-tap-dtype-bf16-v1");
             }
             for (auto layer : dflash2->target_layer_ids()) feed_pod(layer);
         }
@@ -5658,6 +5690,13 @@ int target_cli(int argc, char** argv) {
                     if (dflash2_vocab_gather.has_value()) {
                         fields.emplace_back("native_dflash2_vocab_gather", Json(*dflash2_vocab_gather));
                         fields.emplace_back("native_dflash2_vocab_gather_rows", Json::integer(dflash2->draft_vocab_gather().size()));
+                    }
+                    if (dflash2_tap_dtype.has_value()) {
+                        fields.emplace_back("native_dflash2_tap_dtype", Json(dflash2->tap_dtype() == DFlash2TapDtype::bf16 ? "bf16" : "fp32"));
+                        fields.emplace_back("native_dflash2_tap_gpu_bytes", Json::integer(stack.dflash_tap_memory().gpu_charged_bytes));
+                    }
+                    if (dflash2_proposal_schedule.has_value()) {
+                        fields.emplace_back("native_dflash2_proposal_schedule", Json(dflash2->proposal_schedule() == DFlash2ProposalSchedule::horizon ? "horizon" : "stock"));
                     }
 #ifdef TOKSPUR_DFLASH2_TAP_DUMP_ENABLED
                     fields.emplace_back("native_dflash2_tap_dump", Json(bool(dflash2_tap_dump)));

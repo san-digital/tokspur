@@ -1602,6 +1602,8 @@ pub fn copy_options(options: &WorkerOptions) -> WorkerOptions {
         mtp_sidecar: options.mtp_sidecar.clone(),
         dflash2_dir: options.dflash2_dir.clone(),
         dflash2_precision: options.dflash2_precision.clone(),
+        dflash2_tap_dtype: options.dflash2_tap_dtype.clone(),
+        dflash2_proposal_schedule: options.dflash2_proposal_schedule.clone(),
         drafter: options.drafter.clone(),
         mtp_depth: options.mtp_depth,
         mtp_request_carry: options.mtp_request_carry,

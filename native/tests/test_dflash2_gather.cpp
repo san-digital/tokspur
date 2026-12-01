@@ -386,6 +386,69 @@ void test_layout(const char* metallib, const Fixture& f, PrefillWeightLayout lay
         check(std::abs(double(second_counts[token]) / first_accepted - p1.probability(token)) < 0.015, "second committed token does not follow the target law");
     check(first_counts[tok_outside] > 0 && second_counts[3000u] > 0, "tokens outside the gathered set were not recoverable");
 
+    // Lossless horizon proposal schedule: cooled + nucleus/min_p actual_q with calibrated controller confidence must still
+    // produce exact target-law committed tokens and exact RNG entropy accounting across all 40,000 seeds.
+    {
+        const SamplingPolicy horizon_pol{0.8, 20u, 0.95, 0.02};
+        const auto hp0 = sampling_distribution(targets[0].logits, horizon_pol);
+        const auto hp1 = sampling_distribution(targets[1].logits, horizon_pol);
+        std::map<uint32_t, uint32_t> h_first, h_second;
+        uint32_t h_first_accepted = 0, h_outcomes = 0;
+        for (uint32_t seed = 0; seed < trials; ++seed) {
+            const SamplingRng rng(100000u + seed);
+            const auto drawn = dflash2_selector_proposals(
+                control.selector, positions, full_vocab, base_position, anchor, horizon_pol, rng, DFlash2ProposalSchedule::horizon);
+            if (seed == 0u) {
+                const auto stock_drawn = dflash2_selector_proposals(
+                    control.selector, positions, full_vocab, base_position, anchor, horizon_pol, rng, DFlash2ProposalSchedule::stock);
+                check(drawn.confidences[1] >= stock_drawn.confidences[1],
+                      "horizon controller confidence (tau_conf = 0.85) must not be flatter than raw stock confidence");
+                check(drawn.proposals[2].actual_q.size() <= stock_drawn.proposals[2].actual_q.size(),
+                      "horizon nucleus/min_p schedule must trim or preserve candidate count");
+            }
+            if (seed < 256u) {
+                auto replay = rng;
+                uint32_t previous = anchor;
+                for (uint32_t pos = 0; pos < positions; ++pos) {
+                    const auto& proposal = drawn.proposals[pos];
+                    check(proposal.actual_q.vocabulary() == full_vocab && proposal.predecessor == previous,
+                          "horizon proposal law or predecessor is not over full-vocabulary token IDs");
+                    uint64_t units = 0;
+                    for (uint32_t s = 0; s < proposal.actual_q.size(); ++s) {
+                        check(member[proposal.actual_q.identifiers()[s]] == 1,
+                              "horizon proposal law has mass on a token outside the gathered set");
+                        units += proposal.actual_q.mass_units()[s];
+                    }
+                    check(units == sampled_path_grid_size, "horizon proposal law does not sum to the whole grid");
+                    const uint64_t ticket = proposal.actual_q.deterministic() ? 0ull : uint64_t(std::ldexp(replay.uniform(), 53));
+                    check(proposal.actual_q.sample_at(ticket) == proposal.selected,
+                          "horizon proposal was not drawn from the law that verification will use");
+                    previous = proposal.selected;
+                }
+                check(replay == drawn.random_after, "horizon proposal entropy accounting differs");
+            }
+            const auto decision = decide_sampled_path(
+                identity_of_path, std::span(drawn.proposals).first(positions), identity_of_path, targets,
+                horizon_pol, 16u, {}, drawn.random_after, rng.words_consumed());
+            check(decision.count >= 1u, "horizon sampled path committed nothing");
+            ++h_first[decision.tokens[0].id];
+            h_outcomes |= 1u << std::min(decision.accepted, 3u);
+            if (decision.accepted >= 1u) {
+                ++h_first_accepted;
+                ++h_second[decision.tokens[1].id];
+            }
+        }
+        check((h_outcomes & 7u) == 7u, "horizon sampled path did not exercise rejection, one acceptance and two acceptances");
+        for (const auto token : {tok_end_turn, 7u, tok_outside}) {
+            check(std::abs(double(h_first[token]) / trials - hp0.probability(token)) < 0.015,
+                  "first committed token under horizon schedule does not follow exact target law");
+        }
+        for (const auto token : {tok_think_close, 5u, 3000u}) {
+            check(std::abs(double(h_second[token]) / h_first_accepted - hp1.probability(token)) < 0.015,
+                  "second committed token under horizon schedule does not follow exact target law");
+        }
+    }
+
     g.release(control_table);
     g.release(control_w);
     // The first-N slice can be chosen again once the gathered slice is released, with the same result as before.

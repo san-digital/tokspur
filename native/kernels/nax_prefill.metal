@@ -1507,6 +1507,32 @@ kernel void nax_f32_to_bf16(device const float* input [[buffer(0)]], device bflo
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
 
+kernel void nax_bf16_to_bf16_pad(device const bfloat* input [[buffer(0)]], device bfloat* output [[buffer(1)]],
+    constant nax_detail::NaxConvertBf16Args& p [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]) {
+    if (!p.columns || p.columns % 4 != 0 || !p.rows || p.padded_rows < p.rows || p.input_stride_bytes % 2 != 0 || p.input_stride_bytes < ulong(p.columns) * 2ul) {
+        if (!idx) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint quads_per_row = p.columns / 4;
+    const uint total_quads = p.padded_rows * quads_per_row;
+    if (idx >= total_quads) return;
+    const uint row = idx / quads_per_row, col4 = idx % quads_per_row;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(output + ulong(row) * p.columns + col4 * 4);
+    if (row >= p.rows) {
+        *dst = bfloat4(0);
+        return;
+    }
+    const ulong stride_bf16 = p.input_stride_bytes / sizeof(bfloat);
+    const bfloat4 src = *reinterpret_cast<device const bfloat4*>(input + ulong(row) * stride_bf16 + col4 * 4);
+    uint bad = 0;
+    for (uint c = 0; c < 4; ++c) {
+        if ((as_type<ushort>(src[c]) & 0x7f80u) == 0x7f80u) bad = 1;
+    }
+    *dst = bad ? bfloat4(0) : src;
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}
+
 kernel void nax_prefill_dense_q8_m32(device const uchar* w [[buffer(0)]], device bfloat* x [[buffer(1)]],
     device float* y [[buffer(2)]], constant nax_detail::GroupedMmArgs& a [[buffer(3)]],
     device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
@@ -6193,8 +6219,8 @@ static inline void store_q8_step_gguf_m8(thread const half4 (&w_src)[8], ushort 
 
 } // namespace nax_m8_split_detail
 
-template<uint T, uint NR>
-static inline void qmv_q8_split_rows(device const uchar* weights, device const float* input, device float* output,
+template<uint T, uint NR, typename InScalar = float>
+static inline void qmv_q8_split_rows(device const uchar* weights, device const InScalar* input, device float* output,
     constant nax_detail::GroupedMmArgs& a, device coherent(device) float* partials, device atomic_uint* counters,
     device atomic_uint* error, uint group_x, uint split, uint splits, ushort tid, ushort sg, ushort lane,
     threadgroup uint* arrival) {
@@ -6202,13 +6228,13 @@ static inline void qmv_q8_split_rows(device const uchar* weights, device const f
     const uint first_col = group_x * ColsPerTG;
     const uint sg_col0 = first_col + uint(sg) * NR;
     const uint active_cols = (sg_col0 < a.rows) ? min(NR, a.rows - sg_col0) : 0u;
-    const ulong in_stride = a.input_stride_bytes / sizeof(float);
+    const ulong in_stride = a.input_stride_bytes / sizeof(InScalar);
     const uint blocks = a.columns / 32u;
     const uint blocks_per_split = splits > 1u ? (blocks / splits) : blocks;
     uint b = split * blocks_per_split;
     const uint b_end = b + blocks_per_split;
 
-    device const float* in_rows[T];
+    device const InScalar* in_rows[T];
     #pragma unroll
     for (uint t = 0u; t < T; ++t) in_rows[t] = input + ulong(t) * in_stride;
 
@@ -6249,7 +6275,7 @@ static inline void qmv_q8_split_rows(device const uchar* weights, device const f
                         float xv[T];
                         #pragma unroll
                         for (uint t = 0u; t < T; ++t) {
-                            const float v = in_rows[t][(b + k) * 32u + uint(lane)];
+                            const float v = float(in_rows[t][(b + k) * 32u + uint(lane)]);
                             bad |= nax_detail::nonfinite_bit(v);
                             xv[t] = v;
                         }
@@ -6272,7 +6298,7 @@ static inline void qmv_q8_split_rows(device const uchar* weights, device const f
                 float xv[T];
                 #pragma unroll
                 for (uint t = 0u; t < T; ++t) {
-                    const float v = in_rows[t][b * 32u + uint(lane)];
+                    const float v = float(in_rows[t][b * 32u + uint(lane)]);
                     bad |= nax_detail::nonfinite_bit(v);
                     xv[t] = v;
                 }
@@ -6295,7 +6321,7 @@ static inline void qmv_q8_split_rows(device const uchar* weights, device const f
                 float xv[T];
                 #pragma unroll
                 for (uint t = 0u; t < T; ++t) {
-                    const float v = in_rows[t][b * 32u + uint(lane)];
+                    const float v = float(in_rows[t][b * 32u + uint(lane)]);
                     bad |= nax_detail::nonfinite_bit(v);
                     xv[t] = v;
                 }
@@ -6382,17 +6408,17 @@ static inline void qmv_q8_split_rows(device const uchar* weights, device const f
     if (!lane && bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
 }
 
-template<uint T>
-static inline void dispatch_qmv_q8_split(device const uchar* weights, device const float* input, device float* output,
+template<uint T, typename InScalar = float>
+static inline void dispatch_qmv_q8_split(device const uchar* weights, device const InScalar* input, device float* output,
     constant nax_detail::GroupedMmArgs& a, device coherent(device) float* partials, device atomic_uint* counters,
     device atomic_uint* error, uint group_x, uint split, uint splits, ushort tid, ushort sg, ushort lane,
     threadgroup uint* arrival) {
     if (a.rows <= 1024u) {
-        qmv_q8_split_rows<T, 1u>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
+        qmv_q8_split_rows<T, 1u, InScalar>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
     } else if (T > 4u || a.rows <= 4096u) {
-        qmv_q8_split_rows<T, 2u>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
+        qmv_q8_split_rows<T, 2u, InScalar>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
     } else {
-        qmv_q8_split_rows<T, 4u>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
+        qmv_q8_split_rows<T, 4u, InScalar>(weights, input, output, a, partials, counters, error, group_x, split, splits, tid, sg, lane, arrival);
     }
 }
 
@@ -6594,6 +6620,42 @@ kernel void nax_m8_qmv_q8(device const uchar* weights [[buffer(0)]], device cons
         case 6u: dispatch_qmv_q8_split<6>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
         case 7u: dispatch_qmv_q8_split<7>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
         default: dispatch_qmv_q8_split<8>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+    }
+}
+
+kernel void nax_m8_qmv_q8_bf16in(device const uchar* weights [[buffer(0)]], device const bfloat* input [[buffer(1)]],
+    device float* output [[buffer(2)]], constant nax_detail::GroupedMmArgs& a [[buffer(3)]],
+    device coherent(device) float* partials [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
+    device atomic_uint* error [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint arrival;
+
+    const uint splits = max(1u, a.selected);
+    if (!a.tokens || a.tokens > 16u || (a.tokens > 8u && splits > 1u) || !a.rows || !a.columns || a.columns % 32u != 0u || a.row_bytes != (a.columns / 32u) * 34u ||
+        a.maximum_tasks > 2u || splits > 32u || a.input_stride_bytes % 2u != 0u || a.output_stride_bytes % 4u != 0u ||
+        (splits > 1u && (a.columns % (splits * 512u)) != 0u) ||
+        (nax_layout == 1u && a.columns >= 512u && a.columns % 256u != 0u)) {
+        if (!tid && !group.x && !group.y && !group.z) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint t0 = group.z * 8u;
+    const uint max_nr = a.tokens <= 4u ? 4u : 2u;
+    const uint nr = a.rows <= 1024u ? 1u : (a.rows <= 4096u ? 2u : max_nr);
+    if (group.x * (4u * nr) >= a.rows || group.y >= splits || t0 >= a.tokens) return;
+    const uint nt = min(8u, a.tokens - t0);
+    input = reinterpret_cast<device const bfloat*>(reinterpret_cast<device const uchar*>(input) + ulong(t0) * a.input_stride_bytes);
+    output = reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(t0) * a.output_stride_bytes);
+
+    switch (nt) {
+        case 1u: dispatch_qmv_q8_split<1, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 2u: dispatch_qmv_q8_split<2, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 3u: dispatch_qmv_q8_split<3, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 4u: dispatch_qmv_q8_split<4, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 5u: dispatch_qmv_q8_split<5, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 6u: dispatch_qmv_q8_split<6, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        case 7u: dispatch_qmv_q8_split<7, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
+        default: dispatch_qmv_q8_split<8, bfloat>(weights, input, output, a, partials, counters, error, group.x, group.y, splits, tid, sg, lane, &arrival); break;
     }
 }
 

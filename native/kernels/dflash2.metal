@@ -164,6 +164,38 @@ kernel void dflash2_stream_mean(device const float* streams [[buffer(0)]], devic
     *reinterpret_cast<device packed_float4*>(captured + ulong(row) * out_stride + ulong(a.slot_index) * a.width + col4) = mean;
 }
 
+kernel void dflash2_stream_mean_bf16(device const float* streams [[buffer(0)]], device bfloat* captured [[buffer(1)]],
+    constant dflash2_detail::DFlash2StreamMeanArgs& a [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]) {
+    if (!a.rows || !a.width || (a.width % 4u) != 0u || a.slot_index >= a.total_slots ||
+        (a.input_stride_bytes % 4ul) != 0ul || (a.output_stride_bytes % 2ul) != 0ul) {
+        if (!idx) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint quads = a.width / 4u;
+    const uint total = a.rows * quads;
+    if (idx >= total) return;
+    const uint row = idx / quads, col4 = (idx % quads) * 4u;
+    const ulong in_stride = a.input_stride_bytes / sizeof(float);
+    const ulong out_stride = a.output_stride_bytes / sizeof(bfloat);
+    device const float* src = streams + ulong(row) * in_stride;
+    const float4 s0 = float4(*reinterpret_cast<device const packed_float4*>(src + 0u * a.width + col4));
+    const float4 s1 = float4(*reinterpret_cast<device const packed_float4*>(src + 1u * a.width + col4));
+    const float4 s2 = float4(*reinterpret_cast<device const packed_float4*>(src + 2u * a.width + col4));
+    const float4 s3 = float4(*reinterpret_cast<device const packed_float4*>(src + 3u * a.width + col4));
+    const float4 mean = 0.25f * ((s0 + s1) + (s2 + s3));
+    const bfloat4 out_bf = bfloat4(mean);
+    const uint bad = dflash2_detail::nonfinite_bit(mean.x) | dflash2_detail::nonfinite_bit(mean.y) |
+                     dflash2_detail::nonfinite_bit(mean.z) | dflash2_detail::nonfinite_bit(mean.w) |
+                     dflash2_detail::nonfinite_bf16_bit(out_bf.x) | dflash2_detail::nonfinite_bf16_bit(out_bf.y) |
+                     dflash2_detail::nonfinite_bf16_bit(out_bf.z) | dflash2_detail::nonfinite_bf16_bit(out_bf.w);
+    if (bad) {
+        atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    *reinterpret_cast<device bfloat4*>(captured + ulong(row) * out_stride + ulong(a.slot_index) * a.width + col4) = out_bf;
+}
+
 kernel void dflash2_context_kv_write(device const float* context_kv [[buffer(0)]],
     device const float* qk_norm_freq [[buffer(1)]], device bfloat* ring_k [[buffer(2)]],
     device bfloat* ring_v [[buffer(3)]], constant dflash2_detail::DFlash2ContextKvArgs& a [[buffer(4)]],

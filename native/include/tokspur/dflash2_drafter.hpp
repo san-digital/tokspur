@@ -34,7 +34,8 @@ struct DFlash2SelectorProposals {
     SamplingRng random_after{0};
 };
 [[nodiscard]] DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
-    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor);
+    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
 
 // Adapted from incoai/splash 1.4.0 runtime/model/VerifyBudget.hpp (Apache-2.0).
 class DFlash2VerifyBudget {
@@ -124,16 +125,18 @@ inline DFlash2VerifyBudget& DFlash2VerifyBudget::operator=(DFlash2VerifyBudget&&
 // The caller owns the fixed scratch allocation. Pending rows never borrow the target's reusable tap storage.
 class DFlash2ContextStage {
 public:
-    void prepare(GpuView storage, uint32_t width, uint32_t max_rows = 8);
+    void prepare(GpuView storage, uint32_t width, uint32_t max_rows = 8, DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32);
     void stage(MetalGraph& gpu, GpuView source, uint32_t rows, uint32_t start);
     void truncate(uint32_t position) noexcept;
     void clear() noexcept { rows_ = start_ = 0; }
     [[nodiscard]] GpuView storage() const noexcept { return storage_; }
     [[nodiscard]] uint32_t rows() const noexcept { return rows_; }
     [[nodiscard]] uint32_t start() const noexcept { return start_; }
+    [[nodiscard]] DFlash2TapDtype tap_dtype() const noexcept { return tap_dtype_; }
 private:
     GpuView storage_{};
     uint32_t width_ = 0, rows_ = 0, start_ = 0, max_rows_ = 8;
+    DFlash2TapDtype tap_dtype_ = DFlash2TapDtype::fp32;
 };
 
 class DFlash2Drafter {
@@ -143,7 +146,9 @@ public:
     DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& directory, GpuView borrowed_output_weight,
                    uint32_t known_token_capacity, const EmbedFn& embed_token,
                    DFlash2Precision precision = DFlash2Precision::q8_0, bool defer_context = false,
-                   bool bind_checkpoint_identity = true, uint32_t max_context = 65536);
+                   bool bind_checkpoint_identity = true, uint32_t max_context = 65536,
+                   DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32,
+                   DFlash2ProposalSchedule proposal_schedule = DFlash2ProposalSchedule::stock);
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&) = delete;
@@ -202,6 +207,9 @@ public:
     [[nodiscard]] bool adaptive_budget() const noexcept { return adaptive_budget_; }
 
     [[nodiscard]] DFlash2Precision precision() const noexcept { return precision_; }
+    [[nodiscard]] DFlash2TapDtype tap_dtype() const noexcept { return tap_dtype_; }
+    [[nodiscard]] DFlash2ProposalSchedule proposal_schedule() const noexcept { return proposal_schedule_; }
+    void set_proposal_schedule(DFlash2ProposalSchedule schedule);
     [[nodiscard]] bool deferred_context() const noexcept { return defer_context_; }
     [[nodiscard]] uint32_t deferred_context_rows() const noexcept { return pending_context_.rows(); }
     [[nodiscard]] std::span<const uint32_t> target_layer_ids() const noexcept { return target_layer_ids_; }
@@ -223,6 +231,8 @@ private:
     void encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
 
     DFlash2Precision precision_ = DFlash2Precision::q8_0;
+    DFlash2TapDtype tap_dtype_ = DFlash2TapDtype::fp32;
+    DFlash2ProposalSchedule proposal_schedule_ = DFlash2ProposalSchedule::stock;
     bool defer_context_ = false;
     DFlash2ContextStage pending_context_;
     struct LayerGpu {

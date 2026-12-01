@@ -35,7 +35,7 @@
   },
   "dflash2_draft": {
     "repo": "san-digital/Qwen3.8-Flash-Next-DFlash2",
-    "revision": "1ddcc67fa6916f58136a6ea3e99d2e816da90a0a",
+    "revision": "f951d24e0959ab87d3ec182ae9e68473ca964d42",
     "source_repo": "Qwen/Qwen3.8-Flash-Next",
     "source_revision": "34567a4712bc9766c4449e2e98e4468bfa24d915",
     "warm_start_repo": "incoai/Qwen3.8-Flash-Next-DFlash2",
@@ -49,7 +49,7 @@
       {
         "name": "model.safetensors",
         "size": 1206139992,
-        "sha256": "deb8523c250055a502b758233f5ea527fb981ec19942c76d9454fd13ac01b161"
+        "sha256": "d16351ab2ac9e2b1f3f10903e525994a7f9e48dd1a65d08a103b57528c87d769"
       }
     ]
   }

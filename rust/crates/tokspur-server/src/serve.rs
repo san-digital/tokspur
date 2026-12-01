@@ -731,6 +731,20 @@ fn options(args: &[OsString]) -> Result<Options> {
                 )?;
                 out.worker.dflash2_precision = Some(value.to_owned());
             }
+            "--dflash2-tap-dtype" | "--native-dflash2-tap-dtype" => {
+                require(
+                    value == "fp32" || value == "bf16",
+                    "DFlash2 tap dtype must be fp32 or bf16",
+                )?;
+                out.worker.dflash2_tap_dtype = Some(value.to_owned());
+            }
+            "--dflash2-proposal-schedule" | "--native-dflash2-proposal-schedule" => {
+                require(
+                    value == "stock" || value == "horizon",
+                    "DFlash2 proposal schedule must be stock or horizon",
+                )?;
+                out.worker.dflash2_proposal_schedule = Some(value.to_owned());
+            }
             "--native-mtp-depth" | "--mtp-depth" => {
                 let depth = integer(value, 1, 7)?;
                 require(
@@ -1475,6 +1489,19 @@ fn options(args: &[OsString]) -> Result<Options> {
     require(
         w.dflash2_precision.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 precision requires --dflash2-dir",
+    )?;
+    require(
+        w.dflash2_tap_dtype.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
+        "DFlash2 tap dtype requires --dflash2-dir",
+    )?;
+    require(
+        w.dflash2_tap_dtype.as_deref() != Some("bf16")
+            || w.dflash2_precision.as_deref() != Some("bf16"),
+        "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision",
+    )?;
+    require(
+        w.dflash2_proposal_schedule.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
+        "DFlash2 proposal schedule requires --dflash2-dir",
     )?;
     require(
         w.dflash2_max_drafts.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
@@ -2538,6 +2565,9 @@ impl Serving<'_> {
                 ready.push((b"native_dflash2_precision".to_vec(), prec.clone()));
             }
             for opt_name in [
+                "native_dflash2_tap_dtype",
+                "native_dflash2_tap_gpu_bytes",
+                "native_dflash2_proposal_schedule",
                 "native_dflash2_max_drafts",
                 "native_dflash2_burst_max_drafts",
                 "native_dflash2_vocab_slice",

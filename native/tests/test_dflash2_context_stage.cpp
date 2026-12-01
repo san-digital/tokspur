@@ -1,4 +1,6 @@
 #include "tokspur/dflash2_drafter.hpp"
+#include "tokspur/expert_lanes.hpp"
+#include "tokspur/grouped_mm.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -318,6 +320,188 @@ void check_dflash2_verify_budget_save_restore() {
     check(move_dst.label_count() == 0 && move_dst.labels().empty() && move_dst.cycles() == 0,
           "move-assigned source verify budget must reset next_label_ and cycles_");
 }
+
+void check_dflash2_bf16_tap_staging_and_q8_consumers(const char* metallib) {
+    MetalGraph graph(metallib, 32ull << 20);
+    graph.prepare_dflash2();
+    const auto initial_bytes = graph.memory().live_bytes;
+
+    // 1. dflash2_stream_mean_bf16: exact 4-stream mean -> BF16 rounding, slot isolation, and NaN/Inf/overflow refusal.
+    {
+        constexpr uint32_t rows = 5u, width = 64u, total_slots = 5u, target_slot = 2u;
+        const uint64_t in_stride = uint64_t(width) * 16ull;
+        const uint64_t out_stride = uint64_t(total_slots) * width * sizeof(uint16_t);
+        std::vector<float> streams_h(size_t(rows) * width * 4u);
+        for (size_t i = 0; i < streams_h.size(); ++i) {
+            streams_h[i] = float(int((i * 13 + 7) % 97) - 48) * 0.03125f + 0.00048828125f;
+        }
+        const auto streams_gpu = graph.upload(std::as_bytes(std::span(streams_h)), "bf16 tap streams", false);
+        const auto captured_gpu = graph.zeros(uint64_t(rows) * out_stride, "bf16 tap captured");
+
+        graph.begin();
+        graph.dflash2_stream_mean(streams_gpu, captured_gpu, rows, width, target_slot, total_slots, in_stride, out_stride, /*bf16_output=*/true);
+        static_cast<void>(graph.submit());
+
+        std::vector<uint16_t> got(size_t(rows) * total_slots * width);
+        graph.read(captured_gpu, std::as_writable_bytes(std::span(got)));
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t s = 0; s < total_slots; ++s) {
+                for (uint32_t c = 0; c < width; ++c) {
+                    const uint16_t actual = got[(size_t(r) * total_slots + s) * width + c];
+                    if (s != target_slot) {
+                        check(actual == 0u, "dflash2_stream_mean_bf16 modified non-target slot");
+                    } else {
+                        const size_t base = size_t(r) * width * 4u;
+                        const float mean = 0.25f * ((streams_h[base + c] + streams_h[base + width + c]) +
+                                                    (streams_h[base + 2u * width + c] + streams_h[base + 3u * width + c]));
+                        check(actual == f32_to_bf16(mean), "dflash2_stream_mean_bf16 rounding mismatch");
+                    }
+                }
+            }
+        }
+
+        // Non-finite stream value must trigger GPU error refusal.
+        auto bad_streams = streams_h;
+        bad_streams[9] = std::numeric_limits<float>::quiet_NaN();
+        graph.write(streams_gpu, std::as_bytes(std::span(bad_streams)));
+        rejects([&] {
+            graph.begin();
+            graph.dflash2_stream_mean(streams_gpu, captured_gpu, rows, width, target_slot, total_slots, in_stride, out_stride, /*bf16_output=*/true);
+            static_cast<void>(graph.submit());
+        });
+
+        graph.release(captured_gpu);
+        graph.release(streams_gpu);
+    }
+
+    // 2. DFlash2ContextStage in BF16 mode (max_rows = 16, exact half-byte storage, copy isolation, NaN/Inf refusal).
+    {
+        constexpr uint32_t width = 64u, max_rows = 16u;
+        const auto source = graph.zeros(uint64_t(max_rows) * width * sizeof(uint16_t), "bf16 tap source");
+        const auto owned = graph.zeros(source.bytes, "bf16 pending context");
+        DFlash2ContextStage stage;
+        // FP32 prepare on half-sized buffer must refuse; BF16 prepare must succeed.
+        rejects([&] { stage.prepare(owned, width, max_rows, DFlash2TapDtype::fp32); });
+        stage.prepare(owned, width, max_rows, DFlash2TapDtype::bf16);
+        check(stage.tap_dtype() == DFlash2TapDtype::bf16, "BF16 DFlash2ContextStage dtype mismatch");
+
+        std::vector<uint16_t> orig(size_t(max_rows) * width), repl(size_t(max_rows) * width), out(size_t(max_rows) * width);
+        for (size_t i = 0; i < orig.size(); ++i) {
+            orig[i] = f32_to_bf16(float(i + 1) * 0.25f);
+            repl[i] = f32_to_bf16(-float(i + 1) * 0.25f);
+        }
+        graph.write(source, std::as_bytes(std::span(orig)));
+        stage.stage(graph, source, 11u, 200u);
+        graph.write(source, std::as_bytes(std::span(repl)));
+        graph.read(stage.storage(), std::as_writable_bytes(std::span(out)));
+        check(std::equal(orig.begin(), orig.begin() + 11u * width, out.begin()), "BF16 tap overwrite corrupted pending context");
+        stage.truncate(205u);
+        check(stage.rows() == 5u && stage.start() == 200u, "BF16 pending context partial truncate mismatch");
+        stage.clear();
+
+        repl[3] = 0x7f80u; // +Inf in BF16
+        graph.write(source, std::as_bytes(std::span(repl)));
+        rejects([&] { stage.stage(graph, source, 2u, 210u); });
+        repl[3] = 0x7fc0u; // quiet NaN in BF16
+        graph.write(source, std::as_bytes(std::span(repl)));
+        rejects([&] { stage.stage(graph, source, 2u, 210u); });
+        check(stage.rows() == 0u, "BF16 non-finite refusal published pending context");
+
+        graph.release(owned);
+        graph.release(source);
+    }
+
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM) && defined(TOKSPUR_PRIVATE_LANE_LAYOUT)
+    // 3. Direct BF16-input Q8_0 consumers: dflash2_dense_q8_bf16in (rows <= 16) and dense_mm_q8_bf16in (rows > 16).
+    {
+        MetalGraph q8_graph(metallib, 128ull << 20);
+        q8_graph.configure_prefill_dense_f32(true);
+        q8_graph.configure_prefill_dense_nax(true);
+        q8_graph.prepare_dflash2();
+        const auto q8_initial_bytes = q8_graph.memory().live_bytes;
+        constexpr uint32_t cols = 256u, rows = 64u;
+        constexpr uint16_t scale_f16 = 0x2c00u; // FP16 2^-4 = 0.0625
+        constexpr float scale_f32 = 0.0625f;
+        const auto layout = lanes::row_layout(8, cols);
+        std::vector<std::byte> gguf_w(size_t(rows) * layout.row_bytes);
+        std::vector<std::byte> lane_w(size_t(rows) * layout.row_bytes);
+        std::vector<int8_t> quants(size_t(rows) * cols);
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::byte* raw_row = gguf_w.data() + size_t(r) * layout.row_bytes;
+            for (uint32_t b = 0; b < cols / 32u; ++b) {
+                std::memcpy(raw_row + b * 34u, &scale_f16, 2);
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    const int8_t q = int8_t(int((r * 17u + b * 7u + j * 3u) % 63u) - 31);
+                    quants[size_t(r) * cols + b * 32u + j] = q;
+                    raw_row[b * 34u + 2u + j] = static_cast<std::byte>(q);
+                }
+            }
+        }
+        lanes::pack_rows(layout, gguf_w, lane_w);
+        const auto w_gpu = q8_graph.upload(lane_w, "bf16in q8_lanes test weights", /*immutable=*/true);
+        q8_graph.register_lane_matrix(w_gpu, {8, cols, rows, 1});
+
+        for (uint32_t tokens : {1u, 8u, 16u, 33u}) {
+            std::vector<uint16_t> x_bf16(size_t(tokens) * cols);
+            for (size_t i = 0; i < x_bf16.size(); ++i) {
+                x_bf16[i] = f32_to_bf16(float(int((i * 11 + 5) % 41) - 20) * 0.125f);
+            }
+            const auto x_gpu = q8_graph.upload(std::as_bytes(std::span(x_bf16)), "bf16in x", false);
+            const auto y_gpu = q8_graph.zeros(size_t(tokens) * rows * sizeof(float), "bf16in y");
+            const GpuRowsF32 x_rows{x_gpu, tokens, cols, uint64_t(cols) * sizeof(uint16_t)};
+            const GpuRowsF32 y_rows{y_gpu, tokens, rows, uint64_t(rows) * sizeof(float)};
+
+            {
+                struct ScopeGuard {
+                    MetalGraph& g;
+                    ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
+                };
+                q8_graph.begin();
+                ScopeGuard sg{q8_graph};
+                q8_graph.set_dflash2_scope(true);
+                if (tokens <= 16u) q8_graph.dflash2_dense_q8_bf16in(w_gpu, x_rows, y_rows, false);
+                else q8_graph.dense_mm_q8_bf16in(PrefillWeightLayout::q8_lanes_v1, w_gpu, x_rows, y_rows);
+                static_cast<void>(q8_graph.submit());
+            }
+
+            std::vector<float> got(size_t(tokens) * rows);
+            q8_graph.read(y_gpu, std::as_writable_bytes(std::span(got)));
+            for (uint32_t t = 0; t < tokens; ++t) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    float ref = 0.0f;
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        ref += (scale_f32 * float(quants[size_t(r) * cols + c])) * bf16_to_f32(x_bf16[size_t(t) * cols + c]);
+                    }
+                    const float tol = tokens <= 16u ? 1e-4f : 5e-2f;
+                    check(std::fabs(got[size_t(t) * rows + r] - ref) <= tol, "BF16-input Q8 projection mismatch");
+                }
+            }
+
+            // Non-finite BF16 input must trigger GPU error refusal on both kernels.
+            x_bf16[cols / 2u] = 0x7fc0u;
+            q8_graph.write(x_gpu, std::as_bytes(std::span(x_bf16)));
+            rejects([&] {
+                struct ScopeGuard {
+                    MetalGraph& g;
+                    ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
+                };
+                q8_graph.begin();
+                ScopeGuard sg{q8_graph};
+                q8_graph.set_dflash2_scope(true);
+                if (tokens <= 16u) q8_graph.dflash2_dense_q8_bf16in(w_gpu, x_rows, y_rows, false);
+                else q8_graph.dense_mm_q8_bf16in(PrefillWeightLayout::q8_lanes_v1, w_gpu, x_rows, y_rows);
+                static_cast<void>(q8_graph.submit());
+            });
+
+            q8_graph.release(y_gpu);
+            q8_graph.release(x_gpu);
+        }
+        q8_graph.release(w_gpu);
+        check(q8_graph.memory().live_bytes == q8_initial_bytes, "BF16 Q8 consumer test leaked GPU storage");
+    }
+#endif
+    check(graph.memory().live_bytes == initial_bytes, "BF16 tap staging test leaked GPU storage");
+}
 }
 
 int main(int argc, char** argv) {
@@ -326,6 +510,7 @@ int main(int argc, char** argv) {
         check_dflash2_verify_budget_save_restore();
         check_dflash2_bf16_kernel(argv[1]);
         check_dflash2_nan_inf_propagation(argv[1]);
+        check_dflash2_bf16_tap_staging_and_q8_consumers(argv[1]);
         MetalGraph graph(argv[1], 1ull << 20);
         const auto initial_bytes = graph.memory().live_bytes;
         constexpr uint32_t width = 32;

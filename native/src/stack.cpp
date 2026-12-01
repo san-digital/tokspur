@@ -157,11 +157,23 @@ struct FinalHcTap {
 struct DFlashTap {
     std::vector<int32_t> slot_for_layer;
     uint32_t slot_count = 0, slot_width = 0, known_capacity = 0, verify_capacity = 8;
+    DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32;
     GpuView known_gpu{}, verify_gpu{};
     std::vector<GpuView> owned;
     uint64_t gpu_charged_bytes = 0;
     StackDFlashCapture last_capture{};
 };
+inline void require_all_finite_dflash_tap(const DFlashTap& tap, const void* host_ptr, uint32_t rows, const char* what) {
+    const uint64_t elems = uint64_t(rows) * tap.slot_count * tap.slot_width;
+    if (tap.tap_dtype == DFlash2TapDtype::bf16) {
+        const auto* raw = static_cast<const uint16_t*>(host_ptr);
+        for (uint64_t i = 0; i < elems; ++i) {
+            require((raw[i] & 0x7f80u) != 0x7f80u, what);
+        }
+    } else {
+        require_all_finite(std::span<const float>(static_cast<const float*>(host_ptr), elems), what);
+    }
+}
 #endif
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
 struct VerificationStore8 {
@@ -843,9 +855,10 @@ struct TextStack::Impl {
         const int32_t slot = dflash_tap->slot_for_layer[i];
         if (slot < 0) return;
         const uint64_t width = uint64_t(shape.residual.branches) * shape.residual.channels;
-        const uint64_t out_stride = uint64_t(dflash_tap->slot_count) * dflash_tap->slot_width * sizeof(float);
+        const uint64_t elem_bytes = dflash2_tap_element_bytes(dflash_tap->tap_dtype);
+        const uint64_t out_stride = uint64_t(dflash_tap->slot_count) * dflash_tap->slot_width * elem_bytes;
         g.dflash2_stream_mean(layer_out, dest, rows, dflash_tap->slot_width, uint32_t(slot), dflash_tap->slot_count,
-            width * sizeof(float), out_stride);
+            width * sizeof(float), out_stride, dflash_tap->tap_dtype == DFlash2TapDtype::bf16);
 #else
         static_cast<void>(i); static_cast<void>(layer_out); static_cast<void>(dest); static_cast<void>(rows);
 #endif
@@ -853,7 +866,8 @@ struct TextStack::Impl {
     void publish_dflash_tap(GpuView view, uint32_t rows) noexcept {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (!dflash_tap) return;
-        const uint64_t stride = uint64_t(dflash_tap->slot_count) * dflash_tap->slot_width * sizeof(float);
+        const uint64_t elem_bytes = dflash2_tap_element_bytes(dflash_tap->tap_dtype);
+        const uint64_t stride = uint64_t(dflash_tap->slot_count) * dflash_tap->slot_width * elem_bytes;
         dflash_tap->last_capture = rows ? StackDFlashCapture{view, rows, dflash_tap->slot_count, dflash_tap->slot_width, stride}
             : StackDFlashCapture{};
 #else
@@ -1908,12 +1922,14 @@ GpuView TextStack::last_final_hc_gpu_residual() const {
     return p.g.slice(rows, uint64_t(p.final_hc_tap->count - 1) * row_bytes, row_bytes);
 }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-void TextStack::prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t budget, uint32_t verify_rows) {
+void TextStack::prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t budget, uint32_t verify_rows,
+                                   DFlash2TapDtype tap_dtype) {
     auto& p = *impl_; p.check_thread();
     require(!p.dflash_tap && !p.prefix && !p.checkpoints && !p.verification &&
         p.execution == StackExecution::direct && !p.replay_prepared &&
         p.shape.residual.branches == 4 && p.shape.residual.channels % 4 == 0 &&
-        !layer_ids.empty() && layer_ids.size() <= 16 && budget && budget <= maximum_dflash2_tap_budget_bytes,
+        !layer_ids.empty() && layer_ids.size() <= 16 && budget && budget <= maximum_dflash2_tap_budget_bytes &&
+        uint32_t(tap_dtype) <= 1u,
         "DFlash tap requires an empty direct 4-branch stack and bounded budget");
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
     require(!p.verification8, "DFlash tap must precede verifier preparation");
@@ -1927,7 +1943,7 @@ void TextStack::prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t
     }
     const uint32_t slot_count = uint32_t(layer_ids.size());
     const uint32_t slot_width = p.shape.residual.channels;
-    const auto plan = dflash2_tap_plan(p.known_capacity, slot_count, slot_width, budget, verify_rows);
+    const auto plan = dflash2_tap_plan(p.known_capacity, slot_count, slot_width, budget, verify_rows, tap_dtype);
     p.g.prepare_dflash2();
     const auto before = p.g.memory().live_bytes;
     auto tap = std::make_unique<DFlashTap>();
@@ -1936,6 +1952,7 @@ void TextStack::prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t
     tap->slot_width = slot_width;
     tap->known_capacity = plan.known_capacity;
     tap->verify_capacity = verify_rows;
+    tap->tap_dtype = tap_dtype;
     try {
         tap->known_gpu = p.g.zeros(plan.known_bytes, "DFlash known tap rows");
         tap->owned.push_back(tap->known_gpu);
@@ -1956,7 +1973,7 @@ void TextStack::prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t
 StackDFlashTapMemory TextStack::dflash_tap_memory() const {
     const auto& p = *impl_; p.check_thread();
     return p.dflash_tap ? StackDFlashTapMemory{true, p.dflash_tap->known_capacity, p.dflash_tap->verify_capacity,
-        p.dflash_tap->slot_count, p.dflash_tap->slot_width, p.dflash_tap->gpu_charged_bytes}
+        p.dflash_tap->slot_count, p.dflash_tap->slot_width, p.dflash_tap->gpu_charged_bytes, p.dflash_tap->tap_dtype}
         : StackDFlashTapMemory{};
 }
 StackDFlashCapture TextStack::last_dflash_capture() const {
@@ -2151,8 +2168,7 @@ StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> r
         p.capture_final_hc(streams, 1);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (p.dflash_tap) {
-            require_all_finite(std::span<const float>(p.g.host_floats(p.dflash_tap->verify_gpu),
-                uint64_t(p.dflash_tap->slot_count) * p.dflash_tap->slot_width), "nonfinite DFlash2 tap");
+            require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->verify_gpu), 1, "nonfinite DFlash2 tap");
         }
 #endif
         // No fallible work after publication. Returning/moving the prepared
@@ -2325,8 +2341,7 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
         }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (p.dflash_tap) {
-            require_all_finite(std::span<const float>(p.g.host_floats(p.dflash_tap->known_gpu),
-                uint64_t(steps) * p.dflash_tap->slot_count * p.dflash_tap->slot_width), "nonfinite DFlash2 tap");
+            require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->known_gpu), steps, "nonfinite DFlash2 tap");
         }
 #endif
         // Every candidate is complete. No fallible operation may follow this
@@ -2966,8 +2981,7 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
         }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (p.dflash_tap) {
-            require_all_finite(std::span<const float>(p.g.host_floats(p.dflash_tap->verify_gpu),
-                uint64_t(steps) * p.dflash_tap->slot_count * p.dflash_tap->slot_width), "nonfinite DFlash2 tap");
+            require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->verify_gpu), steps, "nonfinite DFlash2 tap");
         }
 #endif
         poll();
@@ -3344,6 +3358,11 @@ StackVerificationResult8 TextStack::verify_greedy8(std::span<const uint32_t> tok
         result.evaluated = steps; result.head_dispatches = used_nax_final ? 1u : chunks;
         p.g.read(p.g.slice(v.logits, 0, uint64_t(steps) * vocabulary * 4), std::as_writable_bytes(std::span(v.host_logits).subspan(vocabulary, uint64_t(steps) * vocabulary)));
         for (uint32_t t = 1; t <= steps; ++t) static_cast<void>(greedy_id(logits(t))); // Every evaluated row must be finite.
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (p.dflash_tap) {
+            require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->verify_gpu), steps, "nonfinite DFlash2 tap");
+        }
+#endif
         result.accepted = 1;
         for (uint32_t t = 1; t < steps && tokens[t] == greedy_id(logits(t)); ++t) {
             result.source_logits[t] = logits(t)[tokens[t]]; ++result.accepted;

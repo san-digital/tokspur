@@ -325,6 +325,14 @@ Options options(int argc, char** argv) {
             require(value == "q8_0" || value == "bf16", "DFlash2 precision must be q8_0 or bf16");
             out.worker.dflash2_precision = std::string(value);
         }
+        else if (option == "--dflash2-tap-dtype" || option == "--native-dflash2-tap-dtype") {
+            require(value == "fp32" || value == "bf16", "DFlash2 tap dtype must be fp32 or bf16");
+            out.worker.dflash2_tap_dtype = std::string(value);
+        }
+        else if (option == "--dflash2-proposal-schedule" || option == "--native-dflash2-proposal-schedule") {
+            require(value == "stock" || value == "horizon", "DFlash2 proposal schedule must be stock or horizon");
+            out.worker.dflash2_proposal_schedule = std::string(value);
+        }
         else if (option == "--dflash2-max-drafts" || option == "--native-dflash2-max-drafts") {
             out.worker.dflash2_max_drafts = integer(value, 1, 7);
         }
@@ -562,6 +570,10 @@ Options options(int argc, char** argv) {
     require(out.worker.drafter != std::optional<std::string>("dflash2") || !out.worker.dflash2_dir.empty(), "dflash2 drafter requires --dflash2-dir");
     require(out.worker.drafter != std::optional<std::string>("mtp") || out.worker.dflash2_dir.empty(), "mtp drafter refuses --dflash2-dir");
     require(!out.worker.dflash2_precision || !out.worker.dflash2_dir.empty(), "dflash2 precision requires --dflash2-dir");
+    require(!out.worker.dflash2_tap_dtype || !out.worker.dflash2_dir.empty(), "dflash2 tap dtype requires --dflash2-dir");
+    require(out.worker.dflash2_tap_dtype != std::optional<std::string>("bf16") || out.worker.dflash2_precision != std::optional<std::string>("bf16"),
+        "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision");
+    require(!out.worker.dflash2_proposal_schedule || !out.worker.dflash2_dir.empty(), "dflash2 proposal schedule requires --dflash2-dir");
     if (!out.worker.dflash2_dir.empty()) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
         if (!out.worker.mtp_depth) out.worker.mtp_depth = 7;

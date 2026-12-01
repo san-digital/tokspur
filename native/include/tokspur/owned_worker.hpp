@@ -58,6 +58,8 @@ struct OwnedWorkerOptions {
     std::filesystem::path dflash2_dir; // Explicit DFlash2 block-8 non-causal speculative drafter directory.
     std::optional<std::string> drafter; // Optional explicit "mtp" or "dflash2" selector.
     std::optional<std::string> dflash2_precision; // Optional explicit "q8_0" or "bf16" DFlash2 dense precision.
+    std::optional<std::string> dflash2_tap_dtype; // Optional explicit "fp32" or "bf16" DFlash2 context tap staging dtype.
+    std::optional<std::string> dflash2_proposal_schedule; // Optional explicit "stock" or "horizon" DFlash2 proposal schedule.
     std::optional<uint32_t> dflash2_max_drafts;
     std::optional<uint32_t> dflash2_vocab_slice;
     std::optional<std::string> dflash2_vocab_gather;

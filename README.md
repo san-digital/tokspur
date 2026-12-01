@@ -41,7 +41,7 @@ tokspur serve /path/to/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF --speed-preset
 
 Connect to `http://127.0.0.1:18081/v1` with model `tokspur` and the generated API key.
 
-For faster block-8 speculative decoding across code, `<think>` reasoning and multilingual workloads, pull the optional drafter [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2):
+For faster block-16 speculative decoding across code, `<think>` reasoning and multilingual workloads, pull the optional drafter [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2):
 
 ```sh
 tokspur pull --dflash2

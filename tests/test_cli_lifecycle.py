@@ -1032,6 +1032,13 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
         df_default_cmd[df_default_cmd.index("--native-dflash2-precision") + 1] == "q8_0"
     )
     assert (
+        df_default_cmd[df_default_cmd.index("--native-dflash2-tap-dtype") + 1] == "bf16"
+    )
+    assert (
+        df_default_cmd[df_default_cmd.index("--native-dflash2-proposal-schedule") + 1]
+        == "horizon"
+    )
+    assert (
         df_default_cmd[df_default_cmd.index("--native-dflash2-max-drafts") + 1] == "7"
     )
     assert (
@@ -1064,6 +1071,11 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
         )
     df_command = harness.last_command
     assert df_command[df_command.index("--native-dflash2-precision") + 1] == "bf16"
+    assert "--native-dflash2-tap-dtype" not in df_command
+    assert (
+        df_command[df_command.index("--native-dflash2-proposal-schedule") + 1]
+        == "horizon"
+    )
     assert df_command[df_command.index("--native-dflash2-max-drafts") + 1] == "4"
     assert df_command[df_command.index("--native-dflash2-vocab-slice") + 1] == "32768"
     assert df_command[df_command.index("--native-dflash2-defer-context") + 1] == "on"
@@ -1072,6 +1084,30 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
     assert "--native-verify-nax-m8" not in df_command
     assert "--native-verify-hc-gdn-fused" not in df_command
     assert "--native-prepared-validation" not in df_command
+
+    with pytest.raises(SystemExit):
+        cli.serve(
+            drafter="dflash2",
+            dflash2_dir=dflash2_dir,
+            dflash2_tap_dtype="fp32",
+            dflash2_proposal_schedule="stock",
+            speed_preset=True,
+        )
+    v060_cmd = harness.last_command
+    assert v060_cmd[v060_cmd.index("--native-dflash2-tap-dtype") + 1] == "fp32"
+    assert v060_cmd[v060_cmd.index("--native-dflash2-proposal-schedule") + 1] == "stock"
+
+    with pytest.raises(ValueError, match="requires --drafter dflash2"):
+        cli.serve(dflash2_tap_dtype="bf16")
+    with pytest.raises(ValueError, match="requires --drafter dflash2"):
+        cli.serve(dflash2_proposal_schedule="horizon")
+    with pytest.raises(ValueError, match="requires --dflash2-precision q8_0"):
+        cli.serve(
+            drafter="dflash2",
+            dflash2_dir=dflash2_dir,
+            dflash2_precision="bf16",
+            dflash2_tap_dtype="bf16",
+        )
 
     with pytest.raises(SystemExit):
         cli.serve(verify_nax=True, native_verify_nax="off")

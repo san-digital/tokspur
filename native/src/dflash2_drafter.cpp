@@ -208,8 +208,36 @@ std::string read_small_text_file(const std::filesystem::path& path, size_t max_b
     return text;
 }
 
+inline double horizon_temperature(uint32_t pos, double base_temp) noexcept {
+    if (base_temp <= 0.0) return 0.0;
+    static constexpr std::array<double, 15> kMultipliers{
+        1.03, 0.98, 0.94, 0.90, 0.86, 0.82, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78, 0.78
+    };
+    const double mult = pos < kMultipliers.size() ? kMultipliers[pos] : 0.78;
+    return base_temp * mult;
+}
+
+inline double horizon_top_p(uint32_t pos, double policy_top_p) noexcept {
+    static constexpr std::array<double, 15> kTopP{
+        0.985, 0.96, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95
+    };
+    const double cap = pos < kTopP.size() ? kTopP[pos] : 0.95;
+    return policy_top_p < 1.0 ? std::max(policy_top_p, cap) : cap;
+}
+
+inline float selector_controller_confidence(std::span<const float, 16> scores, float best_score,
+                                            DFlash2ProposalSchedule schedule) noexcept {
+    const double tau = (schedule == DFlash2ProposalSchedule::horizon) ? 0.85 : 1.0;
+    double mass = 0.0;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        mass += std::exp(double(scores[i] - best_score) / tau);
+    }
+    return mass > 0.0 ? float(1.0 / mass) : 0.0f;
+}
+
 SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_t, 16> cands,
-                                    std::span<const float, 16> scores, const SamplingPolicy& policy) {
+                                    std::span<const float, 16> scores, const SamplingPolicy& policy,
+                                    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock) {
     validate_policy(policy);
     const auto canon = [](float v) -> float { return v == 0.0f ? 0.0f : v; };
     for (size_t i = 0; i < 16; ++i) {
@@ -241,13 +269,29 @@ SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_
     for (size_t i = 0; i < 16; ++i) {
         const uint32_t idx = order[i];
         const double w = (idx == order[0]) ? 1.0 : std::exp((double(canon(scores[idx])) - max_s) / policy.temperature);
-        if (!(w > 0.0)) continue;
+        if (!(w > 0.0) || (schedule == DFlash2ProposalSchedule::horizon && policy.min_p > 0.0 && i > 0 && w < policy.min_p)) continue;
         ids[count] = cands[idx];
         weights[count] = w;
         sum += w;
         ++count;
     }
     require(count > 0 && std::isfinite(sum) && sum > 0.0, "DFlash2 selector weight normalisation failed");
+    if (schedule == DFlash2ProposalSchedule::horizon && policy.top_p < 1.0) {
+        const double cutoff = policy.top_p * sum;
+        double csum = 0.0;
+        size_t keep = count;
+        for (size_t i = 0; i < count; ++i) {
+            csum += weights[i];
+            if (csum >= cutoff) {
+                keep = i + 1;
+                break;
+            }
+        }
+        count = keep;
+        sum = 0.0;
+        for (size_t i = 0; i < count; ++i) sum += weights[i];
+        require(count > 0 && std::isfinite(sum) && sum > 0.0, "DFlash2 selector nucleus normalisation failed");
+    }
 
     std::array<uint32_t, 16> final_ids{};
     std::array<uint64_t, 16> units{};
@@ -280,7 +324,9 @@ SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_
 } // namespace
 
 DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
-    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor) {
+    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
+    DFlash2ProposalSchedule schedule) {
+    require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal schedule");
     const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
     require(count >= 1u && count <= 15u && anchor_id < vocabulary &&
         selector_out.size() == max_pos * 16ull * (sizeof(uint32_t) + sizeof(float)) + max_pos * 256ull * sizeof(float),
@@ -312,13 +358,14 @@ DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> s
             require(finite_bits(scores[i]), "nonfinite DFlash2 candidate score");
             best_score = std::max(best_score, scores[i]);
         }
-        double mass = 0.0;
-        for (uint32_t i = 0; i < 16u; ++i) {
-            mass += std::exp(double(scores[i] - best_score));
-        }
-        out.confidences[pos] = mass > 0.0 ? float(1.0 / mass) : 0.0f;
+        out.confidences[pos] = selector_controller_confidence(scores, best_score, schedule);
 
-        auto law = build_selector_law(vocabulary, cands, scores, policy);
+        SamplingPolicy pos_policy = policy;
+        if (schedule == DFlash2ProposalSchedule::horizon && policy.temperature > 0.0) {
+            pos_policy.temperature = horizon_temperature(pos, policy.temperature);
+            pos_policy.top_p = horizon_top_p(pos, policy.top_p);
+        }
+        auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule);
         const uint64_t ticket = law.deterministic() ? 0ull : uint64_t(std::ldexp(trial_rng.uniform(), 53));
         const uint32_t selected = law.sample_at(ticket);
 
@@ -339,21 +386,32 @@ DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> s
     return out;
 }
 
-void DFlash2ContextStage::prepare(GpuView storage, uint32_t width, uint32_t max_rows) {
+void DFlash2ContextStage::prepare(GpuView storage, uint32_t width, uint32_t max_rows, DFlash2TapDtype tap_dtype) {
     require(!storage_.owner && storage.owner && width && width <= 16u * 2560u &&
-        (max_rows == 8u || max_rows == 16u) && storage.bytes == uint64_t(max_rows) * width * sizeof(float),
+        (max_rows == 8u || max_rows == 16u) && uint32_t(tap_dtype) <= 1u &&
+        storage.bytes == uint64_t(max_rows) * width * dflash2_tap_element_bytes(tap_dtype),
         "DFlash2 pending context storage bound");
     storage_ = storage;
     width_ = width;
     max_rows_ = max_rows;
+    tap_dtype_ = tap_dtype;
 }
 
 void DFlash2ContextStage::stage(MetalGraph& gpu, GpuView source, uint32_t rows, uint32_t start) {
     require(storage_.owner && !rows_ && rows && rows <= max_rows_ && start <= UINT32_MAX - rows, "DFlash2 pending context stage bound or undrained rows");
-    const auto bytes = uint64_t(rows) * width_ * sizeof(float);
+    const auto elem_bytes = dflash2_tap_element_bytes(tap_dtype_);
+    const auto bytes = uint64_t(rows) * width_ * elem_bytes;
     const auto input = gpu.slice(source, 0, bytes);
-    const auto values = std::span(gpu.host_floats(input), uint64_t(rows) * width_);
-    for (const auto value : values) require(finite_bits(value), "nonfinite DFlash2 pending target context");
+    if (tap_dtype_ == DFlash2TapDtype::bf16) {
+        const auto* raw = reinterpret_cast<const uint16_t*>(gpu.host_floats(input));
+        const uint64_t elems = uint64_t(rows) * width_;
+        for (uint64_t i = 0; i < elems; ++i) {
+            require((raw[i] & 0x7f80u) != 0x7f80u, "nonfinite DFlash2 BF16 pending target context");
+        }
+    } else {
+        const auto values = std::span(gpu.host_floats(input), uint64_t(rows) * width_);
+        for (const auto value : values) require(finite_bits(value), "nonfinite DFlash2 pending target context");
+    }
     const GraphCopy copy{input, gpu.slice(storage_, 0, bytes)};
     gpu.copy(std::span(&copy, 1));
     rows_ = rows;
@@ -368,11 +426,17 @@ void DFlash2ContextStage::truncate(uint32_t position) noexcept {
 DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& directory,
                                GpuView borrowed_output_weight, uint32_t known_token_capacity,
                                const EmbedFn& embed_token, DFlash2Precision precision, bool defer_context,
-                               bool bind_checkpoint_identity, uint32_t max_context)
-    : precision_(precision), defer_context_(defer_context), gpu_(gpu),
+                               bool bind_checkpoint_identity, uint32_t max_context,
+                               DFlash2TapDtype tap_dtype, DFlash2ProposalSchedule proposal_schedule)
+    : precision_(precision), tap_dtype_(tap_dtype), proposal_schedule_(proposal_schedule),
+      defer_context_(defer_context), gpu_(gpu),
       borrowed_output_weight_(borrowed_output_weight), max_context_(max_context) {
     try {
         require(precision == DFlash2Precision::q8_0 || precision == DFlash2Precision::bf16, "unsupported DFlash2 precision");
+        require(uint32_t(tap_dtype) <= 1u, "unsupported DFlash2 tap_dtype");
+        require(uint32_t(proposal_schedule) <= 1u, "unsupported DFlash2 proposal_schedule");
+        require(tap_dtype == DFlash2TapDtype::fp32 || precision == DFlash2Precision::q8_0,
+            "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
         require(max_context_ == 65536 || max_context_ == 131072, "unsupported DFlash2 context limit");
         require(borrowed_output_weight_.bytes > 0, "DFlash2 requires borrowed target output weight");
         require(bool(embed_token), "DFlash2 requires target embedding callback");
@@ -610,7 +674,8 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
         prime_projected_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * hidden_size_ * sizeof(float), "dflash2.prime_proj"));
         prime_hidden_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * hidden_size_ * sizeof(float), "dflash2.prime_hidden"));
         prime_kv_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * 2048ull * sizeof(float), "dflash2.prime_kv"));
-        if (defer_context_) pending_context_.prepare(track_workspace(gpu_.zeros(blk_rows * target_concat * sizeof(float), "dflash2.pending_context")), target_concat, checkpoint_block_size_);
+        const uint64_t tap_elem_b = dflash2_tap_element_bytes(tap_dtype_);
+        if (defer_context_) pending_context_.prepare(track_workspace(gpu_.zeros(blk_rows * target_concat * tap_elem_b, "dflash2.pending_context")), target_concat, checkpoint_block_size_, tap_dtype_);
 
         draft_hidden_[0] = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.hidden0"));
         draft_hidden_[1] = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.hidden1"));
@@ -708,6 +773,11 @@ void DFlash2Drafter::set_max_drafts(uint32_t max_drafts) {
     max_drafts_ = max_drafts;
 }
 
+void DFlash2Drafter::set_proposal_schedule(DFlash2ProposalSchedule schedule) {
+    require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal_schedule");
+    proposal_schedule_ = schedule;
+}
+
 uint32_t DFlash2Drafter::burst_max_drafts() const noexcept {
     if (checkpoint_block_size_ < 16u) return std::min(max_drafts_, 7u);
     if (max_drafts_ > 7u) return std::min(max_drafts_, 15u);
@@ -789,7 +859,7 @@ void DFlash2Drafter::dense_proj(GpuView matrix, GpuRowsF32 in, GpuRowsF32 out, b
 
 void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position) {
     const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
-    const uint64_t row_bytes = uint64_t(target_concat) * sizeof(float);
+    const uint64_t row_bytes = uint64_t(target_concat) * dflash2_tap_element_bytes(tap_dtype_);
     const auto in_slice = gpu_.slice(captured_target_hidden, 0, uint64_t(rows) * row_bytes);
     const auto proj_slice = gpu_.slice(prime_projected_, 0, uint64_t(rows) * hidden_size_ * sizeof(float));
     const auto hid_slice = gpu_.slice(prime_hidden_, 0, uint64_t(rows) * hidden_size_ * sizeof(float));
@@ -800,7 +870,12 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
     const GpuRowsF32 hid_rows{hid_slice, rows, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
     const GpuRowsF32 kv_rows{kv_slice, rows, 2048u, 2048ull * sizeof(float)};
 
-    dense_proj(fc_proj_, in_rows, proj_rows, false);
+    if (tap_dtype_ == DFlash2TapDtype::bf16) {
+        require(precision_ == DFlash2Precision::q8_0, "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
+        gpu_.dflash2_dense_q8_bf16in(fc_proj_, in_rows, proj_rows, false);
+    } else {
+        dense_proj(fc_proj_, in_rows, proj_rows, false);
+    }
     gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
     for (uint32_t l = 0; l < num_layers_; ++l) {
         dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
@@ -814,7 +889,7 @@ void DFlash2Drafter::stage_context_commit(GpuView captured_target_hidden, uint32
     require(rows > 0 && rows <= checkpoint_block_size_, "DFlash2 stage_context_commit row count exceeds block capacity");
     require(start_position == context_len_, "DFlash2 context continuity mismatch in stage_context_commit");
     const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
-    const uint64_t row_bytes = uint64_t(target_concat) * sizeof(float);
+    const uint64_t row_bytes = uint64_t(target_concat) * dflash2_tap_element_bytes(tap_dtype_);
     require(captured_target_hidden.bytes >= uint64_t(rows) * row_bytes, "DFlash2 captured target hidden buffer too small");
     pending_context_.stage(gpu_, captured_target_hidden, rows, start_position);
     context_len_ = start_position + rows;
@@ -847,9 +922,11 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
     require(rows > 0, "DFlash2 commit_context requires at least one row");
     require(start_position <= context_len_, "DFlash2 commit_context start_position leaves a context gap");
     const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
-    const uint64_t row_bytes = uint64_t(target_concat) * sizeof(float);
+    const uint64_t row_bytes = uint64_t(target_concat) * dflash2_tap_element_bytes(tap_dtype_);
     require(captured_target_hidden.bytes >= uint64_t(rows) * row_bytes, "DFlash2 captured target hidden buffer too small");
-    const uint32_t max_chunk = gpu_.prefill_dense_nax() ? priming_cap_ : std::min<uint32_t>(priming_cap_, 512u);
+    const uint32_t max_chunk = gpu_.prefill_dense_nax()
+        ? priming_cap_
+        : (tap_dtype_ == DFlash2TapDtype::bf16 ? 16u : std::min<uint32_t>(priming_cap_, 512u));
     const auto plan = dflash2_context_commit_plan(rows, remaining_after, sliding_window_);
     BatchResult total{};
     if (plan.discard_pending) pending_context_.clear();
@@ -879,7 +956,12 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         BatchResult part{};
         try {
             if (precision_ == DFlash2Precision::bf16 || chunk <= 16u) {
-                dense_proj(fc_proj_, in_rows, proj_rows, false);
+                if (tap_dtype_ == DFlash2TapDtype::bf16) {
+                    require(precision_ == DFlash2Precision::q8_0, "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
+                    gpu_.dflash2_dense_q8_bf16in(fc_proj_, in_rows, proj_rows, false);
+                } else {
+                    dense_proj(fc_proj_, in_rows, proj_rows, false);
+                }
                 gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
                 for (uint32_t l = 0; l < num_layers_; ++l) {
                     dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
@@ -887,7 +969,11 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                         chunk, pos, sliding_window_, rms_eps_);
                 }
             } else {
-                gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows, false);
+                if (tap_dtype_ == DFlash2TapDtype::bf16) {
+                    gpu_.dense_mm_q8_bf16in(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows);
+                } else {
+                    gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows, false);
+                }
                 gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
                 const bool can_reuse = gpu_.prefill_dense_nax();
                 for (uint32_t l = 0; l < num_layers_; ++l) {
@@ -1038,7 +1124,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     out.proposal_begin_words = after_anchor.words_consumed();
     out.batch = batch;
 
-    auto drawn = dflash2_selector_proposals(host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor);
+    auto drawn = dflash2_selector_proposals(host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor, proposal_schedule_);
     out.proposals = std::move(drawn.proposals);
     out.confidences = drawn.confidences;
     SamplingRng trial_rng = std::move(drawn.random_after);
