@@ -330,6 +330,8 @@ pub struct WorkerOptions {
     pub dflash2_dir: PathBuf,
     pub drafter: Option<String>,
     pub dflash2_precision: Option<String>,
+    pub dflash2_tap_dtype: Option<String>,
+    pub dflash2_proposal_schedule: Option<String>,
     pub mtp_depth: Option<u32>,
     pub mtp_request_carry: bool,
     pub mtp_draft_attention: Option<String>,
@@ -429,6 +431,8 @@ impl Default for WorkerOptions {
             dflash2_dir: PathBuf::new(),
             drafter: None,
             dflash2_precision: None,
+            dflash2_tap_dtype: None,
+            dflash2_proposal_schedule: None,
             mtp_depth: None,
             mtp_request_carry: false,
             mtp_draft_attention: None,
@@ -1711,6 +1715,12 @@ impl OwnedWorker {
                     if let Some(ref prec) = o.dflash2_precision {
                         text(&mut words, &["--dflash2-precision", prec]);
                     }
+                    if let Some(ref tap_dtype) = o.dflash2_tap_dtype {
+                        text(&mut words, &["--dflash2-tap-dtype", tap_dtype]);
+                    }
+                    if let Some(ref prop_sched) = o.dflash2_proposal_schedule {
+                        text(&mut words, &["--dflash2-proposal-schedule", prop_sched]);
+                    }
                     if let Some(max_drafts) = o.dflash2_max_drafts {
                         let s = max_drafts.to_string();
                         text(&mut words, &["--dflash2-max-drafts", &s]);
@@ -1918,6 +1928,24 @@ impl OwnedWorker {
                 "dflash2 precision requires --dflash2-dir and q8_0 or bf16",
             )?;
         }
+        if let Some(ref tap_dtype) = self.options.dflash2_tap_dtype {
+            require(
+                !self.options.dflash2_dir.as_os_str().is_empty()
+                    && matches!(tap_dtype.as_str(), "fp32" | "bf16"),
+                "dflash2 tap dtype requires --dflash2-dir and fp32 or bf16",
+            )?;
+            require(
+                tap_dtype != "bf16" || self.options.dflash2_precision.as_deref() != Some("bf16"),
+                "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision",
+            )?;
+        }
+        if let Some(ref prop_sched) = self.options.dflash2_proposal_schedule {
+            require(
+                !self.options.dflash2_dir.as_os_str().is_empty()
+                    && matches!(prop_sched.as_str(), "stock" | "horizon"),
+                "dflash2 proposal schedule requires --dflash2-dir and stock or horizon",
+            )?;
+        }
         if let Some(ref gather) = self.options.dflash2_vocab_gather {
             require(
                 !self.options.dflash2_dir.as_os_str().is_empty()
@@ -2120,6 +2148,23 @@ impl OwnedWorker {
                         worker_field(&self.ready_value, "native_dflash2_precision")?.string()?
                             == prec.as_bytes(),
                         "owned DFlash2 precision readiness differs",
+                    )?;
+                }
+                if let Some(ref tap_dtype) = self.options.dflash2_tap_dtype {
+                    require(
+                        worker_field(&self.ready_value, "native_dflash2_tap_dtype")?.string()?
+                            == tap_dtype.as_bytes()
+                            && worker_integer(&self.ready_value, "native_dflash2_tap_gpu_bytes")?
+                                > 0,
+                        "owned DFlash2 tap dtype readiness differs",
+                    )?;
+                }
+                if let Some(ref prop_sched) = self.options.dflash2_proposal_schedule {
+                    require(
+                        worker_field(&self.ready_value, "native_dflash2_proposal_schedule")?
+                            .string()?
+                            == prop_sched.as_bytes(),
+                        "owned DFlash2 proposal schedule readiness differs",
                     )?;
                 }
             }

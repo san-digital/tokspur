@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "model_asset_manifest_sha256": "df265e5c08309b213d308be079cd64fbe76b6a009f5d42013c473fa48ad5b8d4",
+  "model_asset_manifest_sha256": "346a4295e422e20fd39b0bfc99a5093f47b5d1bee76db2d415187d9ff9f90732",
   "scope": "existing derived tokenizer/template metadata; not additional model weights or engine code",
   "tokenizer": {
     "name": "tokenizer.json",

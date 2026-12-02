@@ -489,6 +489,12 @@ struct OwnedWorker::Impl {
         require(options.drafter != std::optional<std::string>("mtp") || options.dflash2_dir.empty(), "mtp drafter refuses --dflash2-dir");
         require(!options.dflash2_precision || (!options.dflash2_dir.empty() && (*options.dflash2_precision == "q8_0" || *options.dflash2_precision == "bf16")),
             "dflash2 precision requires --dflash2-dir and q8_0 or bf16");
+        require(!options.dflash2_tap_dtype || (!options.dflash2_dir.empty() && (*options.dflash2_tap_dtype == "fp32" || *options.dflash2_tap_dtype == "bf16")),
+            "dflash2 tap dtype requires --dflash2-dir and fp32 or bf16");
+        require(options.dflash2_tap_dtype != std::optional<std::string>("bf16") || options.dflash2_precision != std::optional<std::string>("bf16"),
+            "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision");
+        require(!options.dflash2_proposal_schedule || (!options.dflash2_dir.empty() && (*options.dflash2_proposal_schedule == "stock" || *options.dflash2_proposal_schedule == "horizon")),
+            "dflash2 proposal schedule requires --dflash2-dir and stock or horizon");
         if (options.dflash2_vocab_gather) {
             require(!options.dflash2_dir.empty() && !options.dflash2_vocab_slice.has_value(),
                 "dflash2 vocab gather requires --dflash2-dir and replaces --dflash2-vocab-slice");
@@ -576,6 +582,8 @@ struct OwnedWorker::Impl {
             if (!options.dflash2_dir.empty()) {
                 words.insert(words.end(), {"--drafter", "dflash2", "--dflash2-dir", options.dflash2_dir.string(), "--mtp-lookahead-anchor", "on"});
                 if (options.dflash2_precision) words.insert(words.end(), {"--dflash2-precision", *options.dflash2_precision});
+                if (options.dflash2_tap_dtype) words.insert(words.end(), {"--dflash2-tap-dtype", *options.dflash2_tap_dtype});
+                if (options.dflash2_proposal_schedule) words.insert(words.end(), {"--dflash2-proposal-schedule", *options.dflash2_proposal_schedule});
                 if (options.dflash2_max_drafts) words.insert(words.end(), {"--dflash2-max-drafts", std::to_string(*options.dflash2_max_drafts)});
                 if (options.dflash2_vocab_slice) words.insert(words.end(), {"--dflash2-vocab-slice", std::to_string(*options.dflash2_vocab_slice)});
                 if (options.dflash2_vocab_gather) words.insert(words.end(), {"--dflash2-vocab-gather", *options.dflash2_vocab_gather});
@@ -854,6 +862,15 @@ struct OwnedWorker::Impl {
                 if (options.dflash2_precision)
                     require(worker_field(ready_value, "native_dflash2_precision").string() == *options.dflash2_precision,
                         "owned DFlash2 precision readiness differs");
+                if (options.dflash2_tap_dtype) {
+                    require(worker_field(ready_value, "native_dflash2_tap_dtype").string() == *options.dflash2_tap_dtype &&
+                        worker_integer(ready_value, "native_dflash2_tap_gpu_bytes") > 0,
+                        "owned DFlash2 tap dtype readiness differs");
+                }
+                if (options.dflash2_proposal_schedule) {
+                    require(worker_field(ready_value, "native_dflash2_proposal_schedule").string() == *options.dflash2_proposal_schedule,
+                        "owned DFlash2 proposal schedule readiness differs");
+                }
                 if (options.dflash2_max_drafts)
                     require(worker_integer(ready_value, "native_dflash2_max_drafts") == *options.dflash2_max_drafts,
                         "owned DFlash2 max drafts readiness differs");

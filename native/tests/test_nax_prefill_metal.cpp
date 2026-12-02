@@ -2671,6 +2671,85 @@ void test_nax_dense_bf16_and_verify_bf16(const char* metallib) {
         }
     }
 
+    // 2b. Verify NAX BF16 tensor-core path (nax_m8_dense_bf16 for m<=8 and nax_m16_dense_bf16 for m=9..16, including K-splits and sticky nonfinite guards).
+    for (const auto [k, r] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{128u, 96u}, {2560u, 512u}}}) {
+        MetalGraph g(metallib, 256ull << 20);
+        g.configure_verify_nax(true);
+        g.configure_verify_nax_m8(true);
+        g.prepare_verify_nax({});
+        Arena a{g, {}};
+        std::mt19937 rng(71701u + k + r);
+        std::vector<uint16_t> w_bf16(uint64_t(r) * k);
+        for (auto& b : w_bf16) b = to_bf16(float(int(rng() % 2001) - 1000) / 1009.0f);
+        const auto wv = a.upload(std::as_bytes(std::span(w_bf16)));
+
+        for (const uint32_t m : {1u, 8u, 9u, 13u, 16u}) {
+            std::vector<float> x(uint64_t(m) * k);
+            for (auto& v : x) v = float(int(rng() % 1993) - 996) / 997.0f;
+            const uint64_t ys = uint64_t(r) * 4ull + 16ull;
+            const auto xv = a.floats(x);
+            const auto yv = a.zeros(uint64_t(m) * ys);
+
+            g.set_verify_nax_scope(true);
+            g.begin();
+            g.verify_nax_bf16(wv, {xv, m, k, uint64_t(k) * 4ull}, {yv, m, r, ys});
+            const auto batch = g.submit();
+            g.set_verify_nax_scope(false);
+            need(batch.dispatches == 1, "verify_nax_bf16 must execute in 1 dispatch");
+
+            const auto out_b = g.read(yv);
+            std::vector<float> raw_out(out_b.size() / 4ull), got(uint64_t(m) * r), ref(uint64_t(m) * r);
+            std::memcpy(raw_out.data(), out_b.data(), out_b.size());
+            for (uint32_t row = 0; row < m; ++row) {
+                for (uint32_t col = 0; col < r; ++col) {
+                    got[uint64_t(row) * r + col] = raw_out[uint64_t(row) * (ys / 4ull) + col];
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < k; ++c) {
+                        acc += double(from_bf16(to_bf16(x[uint64_t(row) * k + c]))) * double(from_bf16(w_bf16[uint64_t(col) * k + c]));
+                    }
+                    ref[uint64_t(row) * r + col] = float(acc);
+                    ++total_checks;
+                }
+            }
+            need(nmse_f32(got, ref) <= 1e-11, "verify_nax_bf16 (m8/m16) BF16xBF16->FP32 NMSE exceeded 1e-11");
+        }
+
+        if (k == 2560u) {
+            std::vector<float> bad_x(16ull * k, 0.25f);
+            bad_x[14ull * k + 19u] = std::numeric_limits<float>::quiet_NaN();
+            const auto xv_bad = a.floats(bad_x);
+            const auto y_bad = a.zeros(16ull * r * 4ull);
+            bool caught_in = false;
+            try {
+                g.set_verify_nax_scope(true);
+                g.begin();
+                g.verify_nax_bf16(wv, {xv_bad, 16u, k, uint64_t(k) * 4ull}, {y_bad, 16u, r, uint64_t(r) * 4ull});
+                static_cast<void>(g.submit());
+            } catch (const FormatError&) {
+                caught_in = true;
+            }
+            g.set_verify_nax_scope(false);
+            need(caught_in, "nax_m16_dense_bf16 must report sticky nonfinite input");
+
+            auto bad_w = w_bf16;
+            bad_w[9ull * k + 31u] = 0x7fc0u;
+            const auto w_bad = a.upload(std::as_bytes(std::span(bad_w)));
+            std::vector<float> ok_x(16ull * k, 0.25f);
+            const auto xv_ok = a.floats(ok_x);
+            bool caught_w = false;
+            try {
+                g.set_verify_nax_scope(true);
+                g.begin();
+                g.verify_nax_bf16(w_bad, {xv_ok, 16u, k, uint64_t(k) * 4ull}, {y_bad, 16u, r, uint64_t(r) * 4ull});
+                static_cast<void>(g.submit());
+            } catch (const FormatError&) {
+                caught_w = true;
+            }
+            g.set_verify_nax_scope(false);
+            need(caught_w, "nax_m16_dense_bf16 must report sticky nonfinite BF16 weight");
+        }
+    }
+
     // 3. End-to-end encode_qsa_prefill_indexers parity with 64-aligned indexer geometry (index_heads=4, index_width=128 -> iq=512).
     {
         MetalGraph g_nax(metallib, 512ull << 20), g_ref(metallib, 512ull << 20);
@@ -3887,6 +3966,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && std::strcmp(argv[2], "--dflash2-verify-budget-only") == 0) {
             test_dflash2_verify_budget();
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[2], "--verify-bf16-only") == 0) {
+            test_nax_dense_bf16_and_verify_bf16(argv[1]);
+            std::cout << "ALL NAX VERIFY BF16 CHECKS PASSED (" << total_checks << " checks)\n";
             return 0;
         }
         if (argc != 2) throw FormatError("usage: test-nax_prefill_metal OWNED_METALLIB [--target-shared-gu-splits 8|4 | --target-shared-down-splits 4|2 | --q8-cache-policy-only | --q8-t64-m32-only | --q8-t64-m32-control CONTROL_METALLIB | --q8-t64-m8-single-only | --q8-t64-m8-single-control CONTROL_METALLIB | --q8-t64-m8-concurrent-control CONTROL_METALLIB | --qsa-attention-only]");

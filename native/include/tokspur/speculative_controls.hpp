@@ -12,8 +12,14 @@
 namespace tokspur {
 
 enum class DFlash2Precision : uint32_t { q8_0 = 0, bf16 = 1 };
+enum class DFlash2TapDtype : uint32_t { fp32 = 0, bf16 = 1 };
+enum class DFlash2ProposalSchedule : uint32_t { stock = 0, horizon = 1 };
 
 inline constexpr uint64_t maximum_dflash2_tap_budget_bytes = 256ull << 20;
+
+inline constexpr uint64_t dflash2_tap_element_bytes(DFlash2TapDtype tap_dtype) noexcept {
+    return tap_dtype == DFlash2TapDtype::bf16 ? sizeof(uint16_t) : sizeof(float);
+}
 
 inline uint64_t dflash2_tap_budget(uint32_t known_capacity, uint32_t verify_rows = 8) {
     if (verify_rows != 8 && verify_rows != 16) throw FormatError("unsupported DFlash2 verify rows");
@@ -32,14 +38,15 @@ struct DFlash2TapPlan {
 };
 
 // Plan both live banks before any Metal allocation. The graph still checks the actual allocated-size charge against this budget.
-inline DFlash2TapPlan dflash2_tap_plan(uint32_t known_capacity, uint32_t slots, uint32_t width, uint64_t budget, uint32_t verify_rows = 8) {
+inline DFlash2TapPlan dflash2_tap_plan(uint32_t known_capacity, uint32_t slots, uint32_t width, uint64_t budget,
+    uint32_t verify_rows = 8, DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32) {
     static_cast<void>(dflash2_tap_budget(known_capacity));
     if (!slots || slots > 16 || !width || width % 4 || !budget || budget > maximum_dflash2_tap_budget_bytes ||
-        (verify_rows != 8 && verify_rows != 16))
+        (verify_rows != 8 && verify_rows != 16) || uint32_t(tap_dtype) > 1u)
         throw FormatError("invalid DFlash2 tap geometry or budget");
     const uint32_t capacity = known_capacity ? known_capacity : 8;
     // The admitted capacity and slot bounds keep these products within uint64_t even at the largest uint32_t width.
-    const uint64_t row_bytes = uint64_t(slots) * width * sizeof(float);
+    const uint64_t row_bytes = uint64_t(slots) * width * dflash2_tap_element_bytes(tap_dtype);
     const DFlash2TapPlan plan{capacity, uint64_t(capacity) * row_bytes, uint64_t(verify_rows) * row_bytes};
     if (plan.known_bytes + plan.verify_bytes > budget) throw FormatError("DFlash tap exceeds its explicit GPU budget");
     return plan;
@@ -49,6 +56,18 @@ inline DFlash2Precision parse_dflash2_precision(std::string_view value) {
     if (value == "q8_0") return DFlash2Precision::q8_0;
     if (value == "bf16") return DFlash2Precision::bf16;
     throw FormatError("native DFlash2 precision must be q8_0 or bf16");
+}
+
+inline DFlash2TapDtype parse_dflash2_tap_dtype(std::string_view value) {
+    if (value == "fp32") return DFlash2TapDtype::fp32;
+    if (value == "bf16") return DFlash2TapDtype::bf16;
+    throw FormatError("native DFlash2 tap_dtype must be fp32 or bf16");
+}
+
+inline DFlash2ProposalSchedule parse_dflash2_proposal_schedule(std::string_view value) {
+    if (value == "stock") return DFlash2ProposalSchedule::stock;
+    if (value == "horizon") return DFlash2ProposalSchedule::horizon;
+    throw FormatError("native DFlash2 proposal_schedule must be stock or horizon");
 }
 
 inline uint32_t parse_native_speculative_depth(std::string_view value) {

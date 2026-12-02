@@ -321,6 +321,8 @@ options:
   --drafter {mtp,dflash2}                     Speculative drafter mode (default: mtp)
   --dflash2-dir <dir>                         Opt-in DFlash2 safetensors checkpoint directory
   --dflash2-precision {q8_0,bf16}             Opt-in DFlash2 dense projection precision (default: q8_0)
+  --dflash2-tap-dtype {fp32,bf16}             Opt-in DFlash2 context tap staging dtype (default: fp32; bf16 with --speed-preset)
+  --dflash2-proposal-schedule {stock,horizon} Opt-in DFlash2 lossless proposal schedule (default: stock; horizon with --speed-preset)
   --concurrent-dispatch, --no-concurrent-dispatch Metal concurrent compute dispatch (default: on)
   --q8-gemv-rg4 {off,on,wide}                 Retired Q8 GEMV experiment (default: off)
   --q8-three-msg {off,on,wide}                Retired multi-SG Q8 experiment (default: off)
@@ -1093,6 +1095,24 @@ where
                         }
                         opts.dflash2_precision = Some(val);
                     }
+                    "--dflash2-tap-dtype" | "--native-dflash2-tap-dtype" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires fp32 or bf16")?;
+                        if !matches!(val.as_str(), "fp32" | "bf16") {
+                            return Err(CliError::Usage(format!(
+                                "invalid {flag} '{val}' (expected fp32 or bf16)"
+                            )));
+                        }
+                        opts.dflash2_tap_dtype = Some(val);
+                    }
+                    "--dflash2-proposal-schedule" | "--native-dflash2-proposal-schedule" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires stock or horizon")?;
+                        if !matches!(val.as_str(), "stock" | "horizon") {
+                            return Err(CliError::Usage(format!(
+                                "invalid {flag} '{val}' (expected stock or horizon)"
+                            )));
+                        }
+                        opts.dflash2_proposal_schedule = Some(val);
+                    }
                     "--dflash2-max-drafts" | "--native-dflash2-max-drafts" => {
                         let val = take_val(flag, inline_val, &mut i, "requires 1..15")?;
                         let md = val.parse::<u32>().map_err(|_| {
@@ -1443,6 +1463,17 @@ where
                     }
                     if opts.dflash2_precision.is_none() {
                         opts.dflash2_precision = Some("q8_0".to_owned());
+                    }
+                    if opts.dflash2_tap_dtype.is_none()
+                        && opts.dflash2_precision.as_deref() == Some("q8_0")
+                        && opts.verify_cost_profile.is_none()
+                    {
+                        opts.dflash2_tap_dtype = Some("bf16".to_owned());
+                    }
+                    if opts.dflash2_proposal_schedule.is_none()
+                        && opts.verify_cost_profile.is_none()
+                    {
+                        opts.dflash2_proposal_schedule = Some("horizon".to_owned());
                     }
                     if opts.dflash2_defer_context.is_none() {
                         opts.dflash2_defer_context = Some(true);
@@ -3066,6 +3097,11 @@ mod tests {
         assert!(preset_df.verify_nax_m8);
         assert!(preset_df.prepared_validation);
         assert_eq!(preset_df.dflash2_precision.as_deref(), Some("q8_0"));
+        assert_eq!(preset_df.dflash2_tap_dtype.as_deref(), Some("bf16"));
+        assert_eq!(
+            preset_df.dflash2_proposal_schedule.as_deref(),
+            Some("horizon")
+        );
         assert_eq!(preset_df.dflash2_defer_context, Some(true));
         assert_eq!(preset_df.dflash2_max_drafts, Some(7));
         assert_eq!(preset_df.dflash2_vocab_slice, Some(32_768));
@@ -3129,6 +3165,85 @@ mod tests {
             panic!("expected Serve");
         };
         assert!(serve::validate_serve_options(&conflict_df).is_err());
+
+        let Command::Serve(v060_df) = parse_args([
+            "serve",
+            "--speed-preset",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/dflash2",
+            "--dflash2-tap-dtype",
+            "fp32",
+            "--dflash2-proposal-schedule",
+            "stock",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        assert_eq!(v060_df.dflash2_tap_dtype.as_deref(), Some("fp32"));
+        assert_eq!(v060_df.dflash2_proposal_schedule.as_deref(), Some("stock"));
+        let v060_flags = serve::build_carrier_flags(
+            &v060_df,
+            serve::SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            v060_flags
+                .windows(2)
+                .any(|pair| pair == ["--native-dflash2-tap-dtype", "fp32"])
+        );
+        assert!(
+            v060_flags
+                .windows(2)
+                .any(|pair| pair == ["--native-dflash2-proposal-schedule", "stock"])
+        );
+        let preset_df_flags = serve::build_carrier_flags(
+            &preset_df,
+            serve::SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            preset_df_flags
+                .windows(2)
+                .any(|pair| pair == ["--native-dflash2-tap-dtype", "bf16"])
+        );
+        assert!(
+            preset_df_flags
+                .windows(2)
+                .any(|pair| pair == ["--native-dflash2-proposal-schedule", "horizon"])
+        );
+
+        assert!(parse_args(["serve", "--dflash2-tap-dtype", "fp16"]).is_err());
+        assert!(parse_args(["serve", "--dflash2-proposal-schedule", "conf_only"]).is_err());
+        let Command::Serve(bad_tap_mtp) = parse_args(["serve", "--dflash2-tap-dtype", "bf16"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Serve");
+        };
+        assert!(serve::validate_serve_options(&bad_tap_mtp).is_err());
+        let Command::Serve(bad_tap_bf16_prec) = parse_args([
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/dflash2",
+            "--dflash2-precision",
+            "bf16",
+            "--dflash2-tap-dtype",
+            "bf16",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        assert!(serve::validate_serve_options(&bad_tap_bf16_prec).is_err());
 
         for preset_first in [false, true] {
             let mut args = vec![

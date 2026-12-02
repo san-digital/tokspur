@@ -793,6 +793,7 @@ public:
     void verify_nax_dense_q8_swiglu(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output);
     void verify_nax_gate_up_swiglu_q8(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output);
     void nax_m8_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu = false, float silu_scale = 0.0f);
+    void nax_m8_dense_q8_bf16in(GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output, bool swiglu = false, float silu_scale = 0.0f);
     void verify_nax_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
     void verify_nax_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
     void verify_nax_gdn_gates_f32(GpuView alpha_w, GpuView beta_w, GpuView input, GpuView alpha_out, GpuView beta_out,
@@ -876,6 +877,7 @@ public:
     [[nodiscard]] VerifyNaxTop10MixtureTelemetry verify_nax_top10_mixture_telemetry() const;
     void prepare_dense_mm_q8(PrefillWeightLayout layout);
     void dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
+    void dense_mm_q8_bf16in(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output);
     void nax_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
     [[nodiscard]] bool can_nax_dense_q8_swiglu(PrefillWeightLayout l0, PrefillWeightLayout l1, uint32_t columns, uint32_t hidden, uint32_t batches) const;
     void nax_dense_q8_swiglu(PrefillWeightLayout l0, GpuView w0, PrefillWeightLayout l1, GpuView w1,
@@ -1159,7 +1161,8 @@ public:
     void prepare_dflash2();
     void set_dflash2_scope(bool active);
     void dflash2_stream_mean(GpuView streams, GpuView captured, uint32_t rows, uint32_t width, uint32_t slot_index,
-                             uint32_t total_slots, uint64_t input_stride_bytes, uint64_t output_stride_bytes);
+                             uint32_t total_slots, uint64_t input_stride_bytes, uint64_t output_stride_bytes,
+                             bool bf16_output = false);
     void dflash2_context_kv_write(GpuView context_kv, GpuView qk_norm_freq, GpuView ring_k, GpuView ring_v,
                                   uint32_t rows, uint32_t start_pos, uint32_t window = 2048, float eps = 1e-6f);
     void dflash2_conv_f32(GpuView input, GpuView dynamic, GpuView base, GpuView residual, GpuView output,
@@ -1174,6 +1177,7 @@ public:
                         uint32_t codebook_vocabulary = 0, GpuView row_token_ids = {});
     void dflash2_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu = false);
     void dflash2_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu = false);
+    void dflash2_dense_q8_bf16in(GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output, bool swiglu = false);
     void dflash2_gate_up_swiglu(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output, bool bf16 = false);
     void dflash2_conv_finish_rms_f32(GpuView input, GpuView dynamic, GpuView base, GpuView residual, GpuView gains,
                                      GpuView residual_out, GpuView norm_out, uint32_t hidden, float eps = 1e-6f,

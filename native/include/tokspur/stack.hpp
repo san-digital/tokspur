@@ -4,6 +4,7 @@
 #include "tokspur/memory.hpp"
 #include "tokspur/ple.hpp"
 #include "tokspur/sampling.hpp"
+#include "tokspur/speculative_controls.hpp"
 
 #include <memory>
 #include <string>
@@ -49,6 +50,7 @@ struct StackDFlashTapMemory {
     bool prepared = false;
     uint32_t known_capacity = 0, verify_capacity = 0, slot_count = 0, slot_width = 0;
     uint64_t gpu_charged_bytes = 0;
+    DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32;
 };
 struct StackDFlashCapture {
     GpuView rows{};
@@ -202,7 +204,8 @@ public:
     [[nodiscard]] GpuView last_final_hc_gpu_rows() const;
     [[nodiscard]] GpuView last_final_hc_gpu_residual() const;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-    void prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t byte_budget, uint32_t verify_rows = 8);
+    void prepare_dflash_tap(std::span<const uint32_t> layer_ids, uint64_t byte_budget, uint32_t verify_rows = 8,
+                            DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32);
     [[nodiscard]] StackDFlashTapMemory dflash_tap_memory() const;
     [[nodiscard]] StackDFlashCapture last_dflash_capture() const;
 #endif

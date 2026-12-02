@@ -119,6 +119,8 @@ pub struct ServeOptions {
     pub speed_preset: bool,
     pub mtp_depth: Option<u32>,
     pub dflash2_precision: Option<String>,
+    pub dflash2_tap_dtype: Option<String>,
+    pub dflash2_proposal_schedule: Option<String>,
     pub drafter: String,
     pub dflash2_dir: Option<PathBuf>,
     pub concurrent_dispatch: bool,
@@ -192,6 +194,8 @@ impl Default for ServeOptions {
             speed_preset: false,
             mtp_depth: None,
             dflash2_precision: None,
+            dflash2_tap_dtype: None,
+            dflash2_proposal_schedule: None,
             drafter: "mtp".to_owned(),
             dflash2_dir: None,
             concurrent_dispatch: true,
@@ -275,6 +279,8 @@ impl fmt::Debug for ServeOptions {
             .field("speed_preset", &self.speed_preset)
             .field("mtp_depth", &self.mtp_depth)
             .field("dflash2_precision", &self.dflash2_precision)
+            .field("dflash2_tap_dtype", &self.dflash2_tap_dtype)
+            .field("dflash2_proposal_schedule", &self.dflash2_proposal_schedule)
             .field("drafter", &self.drafter)
             .field(
                 "dflash2_dir",
@@ -586,6 +592,20 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
             "Unsupported dflash2_precision: {prec} (expected q8_0 or bf16)"
         )));
     }
+    if let Some(ref td) = opts.dflash2_tap_dtype
+        && !matches!(td.as_str(), "fp32" | "bf16")
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported dflash2_tap_dtype: {td} (expected fp32 or bf16)"
+        )));
+    }
+    if let Some(ref ps) = opts.dflash2_proposal_schedule
+        && !matches!(ps.as_str(), "stock" | "horizon")
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported dflash2_proposal_schedule: {ps} (expected stock or horizon)"
+        )));
+    }
     if let Some(md) = opts.dflash2_max_drafts
         && !(1..=15).contains(&md)
     {
@@ -656,6 +676,13 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
                 "--mtp-lookup is incompatible with --drafter dflash2".to_owned(),
             ));
         }
+        if opts.dflash2_tap_dtype.as_deref() == Some("bf16")
+            && opts.dflash2_precision.as_deref() == Some("bf16")
+        {
+            return Err(CliError::Validation(
+                "--dflash2-tap-dtype bf16 requires --dflash2-precision q8_0".to_owned(),
+            ));
+        }
     } else if opts.dflash2_dir.is_some() {
         return Err(CliError::Validation(
             "--dflash2-dir requires --drafter dflash2".to_owned(),
@@ -663,6 +690,14 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
     } else if opts.dflash2_precision.is_some() {
         return Err(CliError::Validation(
             "--dflash2-precision requires --drafter dflash2".to_owned(),
+        ));
+    } else if opts.dflash2_tap_dtype.is_some() {
+        return Err(CliError::Validation(
+            "--dflash2-tap-dtype requires --drafter dflash2".to_owned(),
+        ));
+    } else if opts.dflash2_proposal_schedule.is_some() {
+        return Err(CliError::Validation(
+            "--dflash2-proposal-schedule requires --drafter dflash2".to_owned(),
         ));
     } else if opts.dflash2_max_drafts.is_some() {
         return Err(CliError::Validation(
@@ -822,6 +857,14 @@ pub fn build_carrier_flags(
             if let Some(ref prec) = opts.dflash2_precision {
                 flags.push("--native-dflash2-precision".to_owned());
                 flags.push(prec.clone());
+            }
+            if let Some(ref td) = opts.dflash2_tap_dtype {
+                flags.push("--native-dflash2-tap-dtype".to_owned());
+                flags.push(td.clone());
+            }
+            if let Some(ref ps) = opts.dflash2_proposal_schedule {
+                flags.push("--native-dflash2-proposal-schedule".to_owned());
+                flags.push(ps.clone());
             }
             if let Some(md) = opts.dflash2_max_drafts {
                 flags.push("--native-dflash2-max-drafts".to_owned());

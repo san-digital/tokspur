@@ -355,7 +355,7 @@
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "ead71ace1d9c9c568b97da620f206f78e4ba8af7e00ddd49928c519ab7c577e7",
+      "sha256": "95ecc34b3b95a8e07630bee9545e5a871c584d85ff5c07c586ad1db8d08b0579",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -366,7 +366,7 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 7673
+      "lines": 8418
     },
     {
       "path": "native/kernels/raw_decode.metal",
@@ -430,7 +430,7 @@
     },
     {
       "path": "native/kernels/dflash2.metal",
-      "sha256": "60e0fc6851d6829462ed5b8412a82cc24c82859101e86fab9ccfb42e9a5131c6",
+      "sha256": "03d9f955f78064a3d2f32b3afae3f10ecf840715d4f9874d7c8e04689d5abd42",
       "sources": [
         "Splash"
       ],
@@ -442,7 +442,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "9c775065e2be04eb3cdaf9d1b0eacbcb5d406386246c9f61239a520d7862d04f",
+      "sha256": "4a3959835024b9dd3f66e3a235557276ad95796596ec85a7fc5ebb265f25d42e",
       "sources": [
         "Splash"
       ],
@@ -454,7 +454,7 @@
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "b439ecf6a6e7183f6a2dabb498362c690fc591d0e0008a32e884d83597206834",
+      "sha256": "68dc431ae71f822d8c831b537a3ea23cb88c56c8e0ac29d873a45f678b4ec951",
       "sources": [
         "Splash"
       ],
@@ -615,7 +615,7 @@
     "file": "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
     "sha256": "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08",
     "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/raw/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE",
-    "asset_manifest_sha256": "df265e5c08309b213d308be079cd64fbe76b6a009f5d42013c473fa48ad5b8d4",
+    "asset_manifest_sha256": "346a4295e422e20fd39b0bfc99a5093f47b5d1bee76db2d415187d9ff9f90732",
     "review_status": "runtime-only",
     "distribution_scope": {
       "weights": false,
