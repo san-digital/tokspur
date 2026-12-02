@@ -368,16 +368,16 @@ void test_sticky_nonfinite_guards(const char* metallib) {
         g.configure_small_gemv(sp);
         auto w_exp = make_f32_vector(512u * 2560u, 0x905u, 0.05f);
         auto w_sh = make_f32_vector(2560u, 0x906u, 0.05f);
-        auto x8 = make_f32_vector(8u * 2560u, 0x907u, 0.5f);
+        auto x16 = make_f32_vector(16u * 2560u, 0x907u, 0.5f);
         const auto w_exp_gpu = g.upload(std::as_bytes(std::span(w_exp)), "moe.router", true);
         const auto w_sh_gpu = g.upload(std::as_bytes(std::span(w_sh)), "moe.srouter", true);
-        const auto x8_gpu = g.upload(std::as_bytes(std::span(x8)), "moe.x8", false);
-        const auto ref_exp_gpu = g.zeros(8u * 512u * 4u, "moe.ref_exp");
-        const auto fus_exp_gpu = g.zeros(8u * 512u * 4u, "moe.fus_exp");
-        const auto ref_sh_gpu = g.zeros(8u * 4u, "moe.ref_sh");
-        const auto fus_sh_gpu = g.zeros(8u * 4u, "moe.fus_sh");
-        for (uint32_t m : {2u, 3u, 5u, 8u}) {
-            const GpuRowsF32 in_m{g.slice(x8_gpu, 0, uint64_t(m) * 2560u * 4u), m, 2560u, 2560ull * 4u};
+        const auto x16_gpu = g.upload(std::as_bytes(std::span(x16)), "moe.x16", false);
+        const auto ref_exp_gpu = g.zeros(16u * 512u * 4u, "moe.ref_exp");
+        const auto fus_exp_gpu = g.zeros(16u * 512u * 4u, "moe.fus_exp");
+        const auto ref_sh_gpu = g.zeros(16u * 4u, "moe.ref_sh");
+        const auto fus_sh_gpu = g.zeros(16u * 4u, "moe.fus_sh");
+        for (uint32_t m : {2u, 3u, 5u, 8u, 9u, 12u, 15u, 16u}) {
+            const GpuRowsF32 in_m{g.slice(x16_gpu, 0, uint64_t(m) * 2560u * 4u), m, 2560u, 2560ull * 4u};
             const GpuRowsF32 re_m{g.slice(ref_exp_gpu, 0, uint64_t(m) * 512u * 4u), m, 512u, 512ull * 4u};
             const GpuRowsF32 fe_m{g.slice(fus_exp_gpu, 0, uint64_t(m) * 512u * 4u), m, 512u, 512ull * 4u};
             const GpuRowsF32 rs_m{g.slice(ref_sh_gpu, 0, uint64_t(m) * 4u), m, 1u, 4ull};
@@ -397,26 +397,35 @@ void test_sticky_nonfinite_guards(const char* metallib) {
             assert_exact_f32(rs, fs, "verify_fused_shared_logit_f32 0-ULP parity failed");
         }
         if (sp == 16u) {
-            x8[3u * 2560u + 111u] = std::numeric_limits<float>::quiet_NaN();
-            g.write(x8_gpu, std::as_bytes(std::span(x8)));
+            x16[3u * 2560u + 111u] = std::numeric_limits<float>::quiet_NaN();
+            g.write(x16_gpu, std::as_bytes(std::span(x16)));
             rejects([&] {
                 g.begin();
-                g.verify_fused_expert_gate_f32(w_exp_gpu, GpuRowsF32{x8_gpu, 8u, 2560u, 2560ull * 4u},
+                g.verify_fused_expert_gate_f32(w_exp_gpu, GpuRowsF32{x16_gpu, 8u, 2560u, 2560ull * 4u},
                                                GpuRowsF32{fus_exp_gpu, 8u, 512u, 512ull * 4u});
                 static_cast<void>(g.submit());
-            }, "verify_fused_expert_gate_f32 accepted NaN input");
+            }, "verify_fused_expert_gate_f32 accepted NaN input (m=8)");
+            x16[3u * 2560u + 111u] = 0.25f;
+            x16[13u * 2560u + 111u] = std::numeric_limits<float>::quiet_NaN();
+            g.write(x16_gpu, std::as_bytes(std::span(x16)));
             rejects([&] {
                 g.begin();
-                g.verify_fused_shared_logit_f32(w_sh_gpu, GpuRowsF32{x8_gpu, 8u, 2560u, 2560ull * 4u},
-                                                GpuRowsF32{fus_sh_gpu, 8u, 1u, 4ull});
+                g.verify_fused_expert_gate_f32(w_exp_gpu, GpuRowsF32{x16_gpu, 16u, 2560u, 2560ull * 4u},
+                                               GpuRowsF32{fus_exp_gpu, 16u, 512u, 512ull * 4u});
                 static_cast<void>(g.submit());
-            }, "verify_fused_shared_logit_f32 accepted NaN input");
+            }, "verify_fused_expert_gate_f32_m16 accepted NaN input (m=16)");
+            rejects([&] {
+                g.begin();
+                g.verify_fused_shared_logit_f32(w_sh_gpu, GpuRowsF32{x16_gpu, 16u, 2560u, 2560ull * 4u},
+                                                GpuRowsF32{fus_sh_gpu, 16u, 1u, 4ull});
+                static_cast<void>(g.submit());
+            }, "verify_fused_shared_logit_f32 accepted NaN input (m=16)");
         }
         g.release(fus_sh_gpu);
         g.release(ref_sh_gpu);
         g.release(fus_exp_gpu);
         g.release(ref_exp_gpu);
-        g.release(x8_gpu);
+        g.release(x16_gpu);
         g.release(w_sh_gpu);
         g.release(w_exp_gpu);
     }

@@ -881,20 +881,19 @@ static inline void expert_gate_accum_f32(
     ulong output_stride_bytes,
     ushort lane,
     device atomic_uint* error) {
-    device const float* x_ptr[T];
     float s[T];
     #pragma unroll
     for (uint m = 0u; m < T; ++m) {
-        x_ptr[m] = reinterpret_cast<device const float*>(input_bytes + ulong(m) * input_stride_bytes);
         s[m] = 0.0f;
     }
 
+    device const uchar* x_col = input_bytes + ulong(lane) * sizeof(float);
     #pragma unroll 4
-    for (uint k = uint(lane); k < columns; k += 32u) {
+    for (uint k = uint(lane); k < columns; k += 32u, x_col += 128ul) {
         const float w = w_row[k];
         #pragma unroll
         for (uint m = 0u; m < T; ++m) {
-            s[m] += w * x_ptr[m][k];
+            s[m] += w * (*reinterpret_cast<device const float*>(x_col + ulong(m) * input_stride_bytes));
         }
     }
 
@@ -982,6 +981,39 @@ kernel void verify_fused_expert_gate_f32(
         case 6u: verify_fused_detail::expert_gate_accum_f32<6>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
         case 7u: verify_fused_detail::expert_gate_accum_f32<7>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
         default: verify_fused_detail::expert_gate_accum_f32<8>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+    }
+}
+
+// Single-dispatch multi-row FP32 expert-gate projection for 9..16 verify rows (zero barriers, single weight pass, 0-ULP exact).
+kernel void verify_fused_expert_gate_f32_m16(
+    device const float* weights [[buffer(0)]],
+    device const uchar* input_bytes [[buffer(1)]],
+    device uchar* output_bytes [[buffer(2)]],
+    constant verify_fused_detail::VerifyFusedRowsF32Args& a [[buffer(3)]],
+    device atomic_uint* error [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.tokens < 9u || a.tokens > 16u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
+        a.outputs <= 64u || a.outputs > 4096u ||
+        (a.input_stride_bytes % 4u) != 0u || (a.output_stride_bytes % 4u) != 0u) {
+        if (!group && !sg && !lane) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    const uint out = group * 4u + uint(sg);
+    if (out >= a.outputs) return;
+
+    device const float* w_row = weights + ulong(out) * a.columns;
+    switch (a.tokens) {
+        case 9u: verify_fused_detail::expert_gate_accum_f32<9>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 10u: verify_fused_detail::expert_gate_accum_f32<10>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 11u: verify_fused_detail::expert_gate_accum_f32<11>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 12u: verify_fused_detail::expert_gate_accum_f32<12>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 13u: verify_fused_detail::expert_gate_accum_f32<13>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 14u: verify_fused_detail::expert_gate_accum_f32<14>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        case 15u: verify_fused_detail::expert_gate_accum_f32<15>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
+        default: verify_fused_detail::expert_gate_accum_f32<16>(w_row, input_bytes, output_bytes, a.columns, out, a.input_stride_bytes, a.output_stride_bytes, lane, error); break;
     }
 }
 
