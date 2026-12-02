@@ -33,7 +33,7 @@ tokspur pull
 tokspur serve --speed-preset
 ```
 
-`tokspur pull` downloads the pinned model from [`san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF), checks every file by SHA-256 and sets up local state. No separate build step is needed. See the [model guide](https://tokspur.com/docs/models/) for details.
+`tokspur pull` downloads the pinned model from [`san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF), checks every file by SHA-256 and sets up local state with no extra `adopt`, `configure` or `pack build` step. See the [model guide](https://tokspur.com/docs/models/) for details.
 
 If you already downloaded that repository, serve it directly:
 
