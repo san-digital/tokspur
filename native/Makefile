@@ -407,7 +407,7 @@ $(BUILD)/tokspur-host-telemetry: $(OBJDIR)/host_telemetry_main.o $(TELEMETRY_OBJ
 	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o "$@"
 
 # Base Metal Shaders
-$(BUILD)/gemv.air: kernels/gemv.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/gemv.air: kernels/gemv.metal kernels/raw_decode_args.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math $(if $(filter native-plain-loads,$(NATIVE_CONFIG)),-DTOKSPUR_PRIVATE_NATIVE_PLAIN_LOADS=1) -c "$<" -o "$@"
 
 $(BUILD)/graph.air: kernels/graph.metal $(BUILD)/.metalflags $(call metal_policy_prerequisite,$(BUILD)/graph.air) | $(BUILD)
@@ -530,7 +530,7 @@ $(BUILD)/planar_moe_v3.air: kernels/planar_moe_v3.metal $(BUILD)/.metalflags $(c
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
 
-$(BUILD)/raw_decode.air: kernels/raw_decode.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/raw_decode.air: kernels/raw_decode.metal kernels/raw_decode_args.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 # Active Carrier Extensions: MoE Router

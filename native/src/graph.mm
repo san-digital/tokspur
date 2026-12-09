@@ -1112,6 +1112,13 @@ struct MetalGraph::Impl {
         require(qsa_sparse_bn_pending[slot] < UINT64_MAX - qsa_sparse_bn_completed[slot], "sparse QSA BN call counter overflow");
         ++qsa_sparse_bn_pending[slot];
     }
+    static bool qwen4_attention(QsaShape s) {
+        return s.channels == 2048 && s.query_heads == 16 && s.kv_heads == 2 && s.head_width == 256 && s.compression == 4;
+    }
+    uint32_t target_qsa_partitions(QsaShape s, uint32_t attended) const {
+        // The direct target uses eight independent FP32 accumulators at these lengths.
+        return clamp_qsa_sparse_bn(qwen4_attention(s) || attended <= 256 ? 8u : (attended <= 768 ? 16u : 32u));
+    }
     static const char* qsa_sparse_decode_name_for_bn(uint32_t bn, bool explicit_variant) {
         if (!explicit_variant && bn == qsa_sparse_decode_bn) return "qsa_sparse_attention";
         return bn == 8 ? "qsa_sparse_attention_bn8" : bn == 16 ? "qsa_sparse_attention_bn16" : bn == 32 ? "qsa_sparse_attention_bn32" : nullptr;
@@ -2137,6 +2144,29 @@ struct MetalGraph::Impl {
         after_dispatch();
     }
     void groups(MTLSize grid) { dispatch(true, grid, MTLSizeMake(128, 1, 1)); }
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM) && defined(TOKSPUR_PRIVATE_RAW_DECODE)
+    void raw_q4k_experts(GpuView gate, GpuView up, GpuView down, GpuView indices,
+        GpuRowsF32 input, GpuRowsF32 hidden, GpuRowsF32 output, uint32_t experts, uint32_t selected,
+        RawQ4kReduction reduction) {
+        const bool ordered = reduction == RawQ4kReduction::scalar_gemv;
+        const auto project = [&](GpuView matrix, GpuRowsF32 source, GpuRowsF32 dest, bool gate_up) {
+            const auto plan = raw_decode::make_plan(raw_decode::Format::q4_k, source.columns, dest.columns,
+                experts, selected, gate_up, source.stride_bytes, dest.stride_bytes);
+            const uint32_t threads = ordered ? 128u : 64u;
+            const char* kernel = ordered ? "graph_ordered_q4k_experts" :
+                (gate_up ? "verify_raw_q4_k_gate_up" : "verify_raw_q4_k_rows");
+            select(kernel, uint32_t(-1), {source.columns, dest.columns, selected, input.rows}, threads);
+            bind(matrix, 0); bind(source.view, 1); bind(dest.view, 2, true); parameter(plan.args, 3);
+            bind(indices, 4); parameter(input.rows, 5);
+            if (gate_up || ordered) bind(gate_up ? up : matrix, 6);
+            const uint32_t rows_per_group = ordered ? 8u : (!gate_up && source.columns == 512u ? 8u : 4u);
+            dispatch(true, MTLSizeMake((dest.columns + rows_per_group - 1) / rows_per_group, selected, input.rows),
+                MTLSizeMake(threads, 1, 1));
+        };
+        project(gate, input, hidden, true);
+        project(down, hidden, output, false);
+    }
+#endif
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
     void carrier_route(GpuView ids, GpuView weights, uint32_t rows, uint32_t selected_count, uint32_t experts) {
         if (!carrier_diagnostic.active() || !carrier_capture || carrier_layer == UINT32_MAX) return;
@@ -6183,6 +6213,7 @@ void MetalGraph::prepare_verify_nax(std::span<const std::pair<uint32_t, PrefillW
             "verify NAX routed MoE layout/encoding mismatch");
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
         if (p.qwen4_dflash2_verify && type == 12 && layout == PrefillWeightLayout::gguf) {
+            static_cast<void>(p.pipeline("graph_ordered_q4k_experts"));
             static_cast<void>(p.pipeline("verify_raw_q4_k_rows", uint32_t(-1), 64));
             static_cast<void>(p.pipeline("verify_raw_q4_k_gate_up", uint32_t(-1), 64));
         }
@@ -7082,7 +7113,8 @@ bool MetalGraph::raw_q4k_moe_direct_ready() const {
         p.verify_nax_moe_prepared.contains({12u, uint32_t(PrefillWeightLayout::gguf)});
 }
 void MetalGraph::raw_moe_q4k_direct_m8(GpuView gate_matrices, GpuView up_matrices, GpuView down_matrices, GpuView indices,
-    GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected) {
+    GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected,
+    RawQ4kReduction reduction) {
     auto& p = *impl_; p.active();
     require(raw_q4k_moe_direct_ready(), "raw Q4_K direct MoE requires prepared direct Qwen4 batches");
     const uint32_t tokens = input.rows;
@@ -7119,19 +7151,8 @@ void MetalGraph::raw_moe_q4k_direct_m8(GpuView gate_matrices, GpuView up_matrice
     separate(expert_down.view, {expert_hidden.view});
     p.discharge_routes(indices, tokens * selected, experts);
 
-    const auto project = [&](GpuView matrix, GpuRowsF32 source, GpuRowsF32 dest, bool gate_up) {
-        const auto plan = raw_decode::make_plan(raw_decode::Format::q4_k, source.columns, dest.columns,
-            experts, selected, gate_up, source.stride_bytes, dest.stride_bytes);
-        const char* kernel = gate_up ? "verify_raw_q4_k_gate_up" : "verify_raw_q4_k_rows";
-        p.select(kernel, uint32_t(-1), {source.columns, dest.columns, selected, tokens}, 64);
-        p.bind(matrix, 0); p.bind(source.view, 1); p.bind(dest.view, 2, true); p.parameter(plan.args, 3);
-        p.bind(indices, 4); p.parameter(tokens, 5);
-        if (gate_up) p.bind(up_matrices, 6);
-        const uint32_t groups = !gate_up && source.columns == 512u ? (dest.columns + 7u) / 8u : plan.grid_x;
-        p.dispatch(true, MTLSizeMake(groups, selected, tokens), MTLSizeMake(64, 1, 1));
-    };
-    project(gate_matrices, input, expert_hidden, true);
-    project(down_matrices, expert_hidden, expert_down, false);
+    p.raw_q4k_experts(gate_matrices, up_matrices, down_matrices, indices,
+        input, expert_hidden, expert_down, experts, selected, reduction);
 }
 #endif
 void MetalGraph::verify_nax_moe_union(uint32_t up_type, PrefillWeightLayout up_layout, GpuView gate_matrices, GpuView up_matrices,
@@ -7203,20 +7224,8 @@ void MetalGraph::verify_nax_moe_union(uint32_t up_type, PrefillWeightLayout up_l
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     if (use_raw_q4_k_moe(up_type, up_layout, down_type, down_layout, input.columns, gate_scratch.columns,
             experts, std::max({input_bytes, gate_bytes, down_bytes}))) {
-        // Each token owns its route IDs. The gate and up projections share the input load.
-        const auto project = [&](GpuView matrix, GpuRowsF32 source, GpuRowsF32 dest, bool gate_up) {
-            const auto plan = raw_decode::make_plan(raw_decode::Format::q4_k, source.columns, dest.columns,
-                experts, selected, gate_up, source.stride_bytes, dest.stride_bytes);
-            const char* kernel = gate_up ? "verify_raw_q4_k_gate_up" : "verify_raw_q4_k_rows";
-            p.select(kernel, uint32_t(-1), {source.columns, dest.columns, selected, tokens}, 64);
-            p.bind(matrix, 0); p.bind(source.view, 1); p.bind(dest.view, 2, true); p.parameter(plan.args, 3);
-            p.bind(indices, 4); p.parameter(tokens, 5);
-            if (gate_up) p.bind(up_matrices, 6);
-            const uint32_t groups = !gate_up && source.columns == 512u ? (dest.columns + 7u) / 8u : plan.grid_x;
-            p.dispatch(true, MTLSizeMake(groups, selected, tokens), MTLSizeMake(64, 1, 1));
-        };
-        project(gate_matrices, input, gate_scratch, true);
-        project(down_matrices, gate_scratch, down_output, false);
+        p.raw_q4k_experts(gate_matrices, up_matrices, down_matrices, indices, input, gate_scratch, down_output,
+            experts, selected, RawQ4kReduction::superblock);
         return;
     }
 #endif
@@ -10241,8 +10250,7 @@ void MetalGraph::sparse_attention(GpuView query, GpuView keys, GpuView values, G
         p.floats(ids) == qsa_block_budget(s), "sparse attention GPU buffers/prefix mismatch");
     validate_disjoint(std::array{query, keys, values, ids}, std::array{output});
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
-    if (s.channels == 2048 && s.query_heads == 16 && s.kv_heads == 2 && s.head_width == 256 &&
-        s.compression == 4 && prefix >= 32 && !p.recording && !p.compatible_pipelines) {
+    if (Impl::qwen4_attention(s) && prefix >= 32 && !p.recording && !p.compatible_pipelines) {
         constexpr uint32_t threads = 32 * 8;
         p.select("qsa_sparse_attention_bn8", uint32_t(-1), {prefix, s.query_heads, s.head_width, 0}, threads);
         p.bind(query, 0); p.bind(keys, 1); p.bind(values, 2); p.bind(ids, 3); p.bind(output, 4, true);
@@ -10301,8 +10309,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
 #endif
         if (p.qwen4_dflash2_verify && !p.qsa_sparse_enabled && !qsa_route_shadow) {
             require(!p.profiling_active() || p.dispatches < p.profile_capacity, "sparse QSA requires one available profiling slot");
-            const uint32_t desired_bn = b.attended_tokens <= 256 ? 8u : (b.attended_tokens <= 768 ? 16u : 32u);
-            const uint32_t bn = p.clamp_qsa_sparse_bn(desired_bn);
+            const uint32_t bn = p.target_qsa_partitions(s, b.attended_tokens);
             const uint32_t threads = 32u * bn;
             const char* kname = Impl::qsa_sparse_decode_name_for_bn(bn, true);
             static_cast<void>(p.pipeline(kname, uint32_t(-1), threads));
@@ -10452,8 +10459,7 @@ void MetalGraph::sparse_attention_rows_chronological(GpuView queries, GpuView ke
         for (size_t i = 0; i < delta.size(); ++i) require(p.qsa_rows_completed[i] <= UINT64_MAX - delta[i] &&
             p.qsa_rows_pending[i] <= UINT64_MAX - delta[i] - p.qsa_rows_completed[i], "QSA row route counter overflow");
         require(!p.profiling_active() || p.dispatches < p.profile_capacity, "sparse QSA rows require one available profiling slot");
-        const uint32_t desired_bn = plan.maximum_attended <= 256 ? 8u : (plan.maximum_attended <= 768 ? 16u : 32u);
-        const uint32_t bn = p.clamp_qsa_sparse_bn(desired_bn);
+        const uint32_t bn = p.target_qsa_partitions(shape, plan.maximum_attended);
         const uint32_t threads = 32u * bn;
         const char* kname = Impl::qsa_sparse_verify_name_for_bn(bn, true);
         static_cast<void>(p.pipeline(kname, uint32_t(-1), threads));

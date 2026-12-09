@@ -809,6 +809,60 @@ void test_bn_capability_mask_and_qwen4_fallback(const char* library) {
     }
 }
 
+// Include the tile that crosses the ordinary Qwen4 kernel switch and a tile
+// with sparse block IDs. Each row must give the ordinary single-token result.
+void test_qwen4_greedy_rows(const char* library) {
+    constexpr QsaShape shape{2048, 16, 2, 256, 4, 128, 64, 4, 2048, 65536};
+    constexpr uint32_t rows = 8, cache_rows = 2064;
+    const uint32_t width = shape.query_heads * shape.head_width;
+    const uint32_t kv_width = shape.kv_heads * shape.head_width, budget = qsa_block_budget(shape);
+    MetalGraph direct(library, 256ull << 20), batched(library, 256ull << 20);
+    batched.configure_small_gemv(16);
+    batched.configure_block_gemv(3);
+    batched.configure_hc_exact(HcExactMode::combined);
+    batched.configure_qsa_stage_v8(true);
+    batched.configure_qsa_channel_chronological(true);
+    try {
+        batched.configure_verify_nax(true, true);
+    } catch (const FormatError&) {
+        return; // The DFlash2 verify route requires Metal 4.
+    }
+    batched.prepare_qsa_verify_rows();
+    std::vector<float> queries(rows * width);
+    std::vector<uint16_t> keys(cache_rows * kv_width), values(keys.size());
+    fill_pattern(queries, keys, values, shape, rows, cache_rows, 0);
+    Arena da{direct, {}}, ba{batched, {}};
+    const auto dq = da.array<float>(queries, true), bq = ba.array<float>(queries, true);
+    const auto dk = da.array<uint16_t>(keys, true), bk = ba.array<uint16_t>(keys, true);
+    const auto dv = da.array<uint16_t>(values, true), bv = ba.array<uint16_t>(values, true);
+    const auto expected = da.floats(rows * width), actual_rows = ba.floats(rows * width);
+    const auto scores = ba.floats(maximum_qsa_verify_rows_scores / 4);
+    const auto factor_storage = ba.floats(maximum_qsa_verify_rows_factors / 4 + 2);
+    const auto factors = batched.slice(factor_storage, 4, maximum_qsa_verify_rows_factors);
+    for (uint32_t base : {0u, 24u, 31u, 249u, 503u, 764u, 2045u}) {
+        std::vector<uint32_t> ids(rows * budget, UINT32_MAX);
+        for (uint32_t t = 0; t < rows; ++t) {
+            const uint32_t prefix = base + t + 1;
+            if (prefix / shape.compression > budget) {
+                const auto selected = canonical_selected_ids(prefix, shape, t);
+                std::copy(selected.begin(), selected.end(), ids.begin() + t * budget);
+            }
+        }
+        const auto di = da.array<uint32_t>(ids, true), bi = ba.array<uint32_t>(ids, true);
+        direct.begin();
+        for (uint32_t t = 0; t < rows; ++t) {
+            direct.sparse_attention(direct.slice(dq, t * width * 4, width * 4), dk, dv,
+                direct.slice(di, t * budget * 4, budget * 4), direct.slice(expected, t * width * 4, width * 4),
+                base + t + 1, shape);
+        }
+        static_cast<void>(direct.submit());
+        batched.begin();
+        batched.sparse_attention_rows_chronological(bq, bk, bv, bi, actual_rows, scores, factors, base, rows, shape);
+        static_cast<void>(batched.submit());
+        require(direct.read(expected) == batched.read(actual_rows), "Qwen4 attention tile differs from direct greedy");
+    }
+}
+
 int screen_bn(const char* library) {
     MetalGraph base_g(library, 1536ull << 20);
     MetalGraph sparse_g(library, 1536ull << 20);
@@ -931,6 +985,7 @@ int main(int argc, char** argv) {
             return screen_bn(argv[1]);
         }
 
+        test_qwen4_greedy_rows(argv[1]);
         test_refusals_and_rollback(argv[1]);
         test_bn_capability_mask_and_qwen4_fallback(argv[1]);
 

@@ -92,7 +92,8 @@ void encode_qwen4_known_moe_rows(MetalGraph& g, const MoeWeights& w, const MoeSc
         g.planar_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs, e, k);
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     } else if (qwen4_raw_direct_moe_supported(g, w, shape, steps)) {
-        g.raw_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs, e, k);
+        g.raw_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs,
+            e, k, MetalGraph::RawQ4kReduction::scalar_gemv);
 #endif
     } else {
         const auto active_up = g.slice(moe.up, 0, active_gate.bytes);

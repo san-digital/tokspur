@@ -4,12 +4,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct DecodeArgs {
-    uint columns, rows, experts, selected;
-    uint row_bytes, broadcast, reserved0, reserved1;
-    ulong input_stride, output_stride, expert_stride, matrix_bytes;
-};
-static_assert(sizeof(DecodeArgs) == 64, "decode argument ABI");
+#include "raw_decode_args.h"
 
 inline bool decode_valid(constant DecodeArgs& a, uint block_columns, uint block_bytes) {
     return a.columns && a.columns <= 65536 && !(a.columns % block_columns) && a.rows && a.rows <= 1000000 &&
