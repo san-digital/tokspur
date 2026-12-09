@@ -97,6 +97,7 @@ class Releases(http.server.BaseHTTPRequestHandler):
     files: dict[str, bytes] = {}
     latest = ""
     latest_checks = 0
+    release_check_pings: list[tuple[str, str]] = []
 
     def do_HEAD(self):
         self.respond(head=True)
@@ -105,6 +106,17 @@ class Releases(http.server.BaseHTTPRequestHandler):
         self.respond(head=False)
 
     def respond(self, head):
+        if self.path == "/check/releases/latest":
+            type(self).release_check_pings.append(
+                (
+                    self.headers.get("X-Tokspur-Mode", ""),
+                    self.headers.get("X-Tokspur-Version", ""),
+                )
+            )
+            self.send_response(307)
+            self.send_header("Location", f"/releases/tag/{self.latest}")
+            self.end_headers()
+            return
         if self.path == "/releases/latest":
             type(self).latest_checks += 1
             self.send_response(302)
@@ -141,7 +153,12 @@ def publish(tag, **kwargs):
 
 @pytest.fixture
 def server():
-    Releases.files, Releases.latest, Releases.latest_checks = {}, "", 0
+    (
+        Releases.files,
+        Releases.latest,
+        Releases.latest_checks,
+        Releases.release_check_pings,
+    ) = {}, "", 0, []
     publish("v0.1.0")
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -168,6 +185,12 @@ class Host:
         (shims / "id").write_text(
             '#!/bin/sh\ncase "${1:-}" in -u) echo "${FAKE_UID:-501}" ;; '
             '*) exec /usr/bin/id "$@" ;; esac\n'
+        )
+        (shims / "sysctl").write_text(
+            '#!/bin/sh\nif [ "${1:-}" = -n ] && [ "${2:-}" = hw.memsize ]; then\n'
+            "    echo $(( ${FAKE_MEM_GIB:-128} * 1073741824 ))\n"
+            "    exit 0\n"
+            'fi\nexec /usr/sbin/sysctl "$@"\n'
         )
         (shims / "codesign").write_text(FAKE_CODESIGN)
         for shim in shims.iterdir():
@@ -362,7 +385,17 @@ def test_refuses_other_platforms(host):
 
 
 @pytest.mark.parametrize(
-    "arguments", [(), ("--update",), ("--auto",), ("--check",), ("--off",), ("--on",)]
+    "arguments",
+    [
+        (),
+        ("--update",),
+        ("--auto",),
+        ("--check",),
+        ("--off",),
+        ("--on",),
+        ("--uninstall",),
+        ("--uninstall", "--purge-data"),
+    ],
 )
 def test_refuses_to_run_as_root(host, arguments):
     result = host.install(*arguments, FAKE_UID="0")
@@ -474,5 +507,103 @@ def test_a_download_that_stops_part_way_runs_nothing(host):
 
     whole = piped("".join(lines))
     assert whole.returncode == 0, whole.stderr
+    assert whole.stdout != ""
     assert host.current() == "v0.1.0"
     assert host.command.exists()
+
+
+def test_release_check_reporting_and_opt_out_and_offline_fallback(host):
+    base_origin = host.env["TOKSPUR_RELEASES_URL"].removesuffix("/releases")
+    check_url = f"{base_origin}/check/releases/latest"
+
+    # By default with custom TOKSPUR_RELEASES_URL and no TOKSPUR_CHECK_URL, nothing pings tokspur.com.
+    assert (
+        host.install(TOKSPUR_ANALYTICS="0", TOKSPUR_CHECK_URL=check_url).returncode == 0
+    )
+    assert Releases.release_check_pings == []
+    # Persisted TOKSPUR_ANALYTICS=0 keeps future `tokspur update` opted out too.
+    publish("v0.2.0")
+    assert host.tokspur("update", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+    assert Releases.release_check_pings == []
+
+    # Reinstalling with analytics on sends install/update/check/auto pings.
+    assert host.install("--uninstall", "--purge-data").returncode == 0
+    publish("v0.1.0")
+    assert host.install(TOKSPUR_CHECK_URL=check_url).returncode == 0
+    assert Releases.release_check_pings == [("install", "none")]
+
+    assert host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+    assert Releases.release_check_pings[-1] == ("check", "v0.1.0")
+
+    publish("v0.2.0")
+    assert host.tokspur("update", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+    assert Releases.release_check_pings[-1] == ("update", "v0.1.0")
+
+    publish("v0.3.0")
+    assert host.tokspur("doctor").returncode == 0
+    assert host.wait_for_current("v0.3.0")
+    assert Releases.release_check_pings[-1] == ("auto", "v0.2.0")
+
+    # Unreachable check endpoint falls through silently without failing install/update.
+    publish("v0.4.0")
+    unreachable = host.install(
+        "--update", TOKSPUR_CHECK_URL="http://127.0.0.1:9/releases/latest"
+    )
+    assert unreachable.returncode == 0, unreachable.stderr
+    assert host.current() == "v0.4.0"
+
+
+def test_ram_aware_post_install_guidance(host):
+    res_64 = host.install(FAKE_MEM_GIB="64")
+    assert res_64.returncode == 0, res_64.stderr
+    assert "Next (64 GB Mac): tokspur --model qwen4 pull --dflash2" in res_64.stdout
+    assert "API key:  tokspur key" in res_64.stdout
+
+    res_128 = host.install(FAKE_MEM_GIB="128")
+    assert res_128.returncode == 0, res_128.stderr
+    assert "Next: tokspur pull, then tokspur serve --speed-preset" in res_128.stdout
+
+    res_16 = host.install(FAKE_MEM_GIB="16")
+    assert res_16.returncode == 0, res_16.stderr
+    assert "requires 32 GB" in res_16.stdout
+
+
+def test_uninstall_preserves_data_unless_purged_and_refuses_live_server(host, tmp_path):
+    assert host.install().returncode == 0
+    state_dir = host.base / "data/.tokspur-qwen4-35b/state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    key_file = state_dir / "api-key"
+    key_file.write_text("a" * 64 + "\n")
+    receipt = state_dir / "process.json"
+
+    # A reused PID whose command does not contain "tokspur" does not block uninstall.
+    receipt.write_text(f'{{"pid": {os.getpid()}}}\n')
+
+    # A live tokspur server PID blocks uninstall cleanly.
+    fake_srv = tmp_path / "tokspur-fake-server"
+    fake_srv.write_text("#!/bin/sh\nsleep 30\n")
+    fake_srv.chmod(0o755)
+    proc = subprocess.Popen([str(fake_srv)])
+    try:
+        receipt.write_text(f'{{"pid": {proc.pid}}}\n')
+        blocked = host.tokspur("uninstall", TOKSPUR_AUTO_UPDATE="0")
+        assert blocked.returncode == 1
+        assert "tokspur stop" in blocked.stderr
+        assert host.command.exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    kept = host.tokspur("uninstall", TOKSPUR_AUTO_UPDATE="0")
+    assert kept.returncode == 0, kept.stderr
+    assert not host.command.exists()
+    assert not (host.base / "releases").exists()
+    assert key_file.exists()
+
+    assert host.install().returncode == 0
+    bad_arg = host.tokspur("uninstall", "--bogus", TOKSPUR_AUTO_UPDATE="0")
+    assert bad_arg.returncode == 2
+    purged = host.tokspur("uninstall", "--purge-data", TOKSPUR_AUTO_UPDATE="0")
+    assert purged.returncode == 0, purged.stderr
+    assert not host.command.exists()
+    assert not host.base.exists()

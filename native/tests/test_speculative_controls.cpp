@@ -114,6 +114,10 @@ int main() {
         if (ctrl32k.size() != 32768 || ctrl32k[32734] != 32734 || ctrl32k[32735] != 248044 || ctrl32k.back() != 248076) {
             throw FormatError("control32k preset mismatch");
         }
+        const auto qwen98k = resolve_dflash2_vocab_gather("qwen4-98k", 248320);
+        if (qwen98k.size() != 98304 || qwen98k[98270] != 98270 || qwen98k[98271] != 248044 || qwen98k.back() != 248076) {
+            throw FormatError("qwen4-98k preset mismatch");
+        }
         std::vector<std::string> synthetic_tokens(248320, "a");
         // Encode Hiragana 'あ' (\xe3\x81\x82 -> U+00E3, U+0123, U+0124 -> \xc3\xa3\xc4\xa3\xc4\xa4) and Kanji '契' (\xe5\xa5\x91 -> U+00E5, U+00A5, U+0133 -> \xc3\xa5\xc2\xa5\xc4\xb3).
         synthetic_tokens[40000] = "\xc3\xa3\xc4\xa3\xc4\xa4";
@@ -134,8 +138,9 @@ int main() {
         }
         unsigned preset_refused = 0;
         try { admit_dflash2_vocab_gather("control32k", 65536); } catch (const FormatError&) { ++preset_refused; }
+        try { admit_dflash2_vocab_gather("qwen4-98k", 98304); } catch (const FormatError&) { ++preset_refused; }
         try { static_cast<void>(resolve_dflash2_vocab_gather("cjk48k", 248320, {})); } catch (const FormatError&) { ++preset_refused; }
-        if (preset_refused != 2) throw FormatError("invalid named preset admitted");
+        if (preset_refused != 3) throw FormatError("invalid named preset admitted");
         tap_budgets();
         std::cout << "speculative controls: supported modes and 30 unsupported-mode refusals passed; " << tap_checks << " DFlash tap planning checks, no GPU execution\n";
         return 0;

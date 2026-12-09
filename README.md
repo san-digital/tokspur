@@ -11,7 +11,7 @@ tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Conn
 
 ## Install
 
-Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.0 includes both Qwen4 and Flash-Next.
+Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.1 includes both Qwen4 and Flash-Next.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -51,7 +51,7 @@ tokspur serve --speed-preset --drafter dflash2 --shared-prefix-cache
 
 ## Connect a client
 
-Set the base URL to `http://127.0.0.1:18081/v1`, the model to `tokspur` and the API key to the local key for the model you started. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
+Set the base URL to `http://127.0.0.1:18081/v1`, the model to `tokspur` and the API key to the output of `tokspur key` (or `tokspur --model qwen4 key` for Qwen4). Use `tokspur status` to check local servers and `tokspur stop` to stop them. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
 
 ## How fast is it?
 
@@ -64,7 +64,7 @@ These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of 
 | Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.2 tokens/s. The server reused a 2,059-token prompt. The first payload arrived in 75 ms. |
 | Flash-Next, four scored Rust completions | **230.5 tokens/s** | Complete HTTP time with the default DFlash2 speed preset. Each request reused all 2,048 prompt tokens. All four completions passed. |
 
-To use the 98K Qwen4 setting, add `--dflash2-vocab-gather 0-98270,248044-248076` to the Qwen4 serve command. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
+To use the 98K Qwen4 setting, run `tokspur --model qwen4 serve --speed-preset` or pass `--dflash2-vocab-gather qwen4-98k`. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
 
 ## Build from source
 

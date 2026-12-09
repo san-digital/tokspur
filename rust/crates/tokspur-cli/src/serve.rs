@@ -358,7 +358,10 @@ impl fmt::Debug for SpeculativeAsset<'_> {
 }
 
 pub fn is_valid_dflash2_vocab_gather(value: &str, vocabulary: u32) -> bool {
-    if matches!(value, "control32k" | "cjk48k" | "cjk64k" | "cjk80k") {
+    if matches!(
+        value,
+        "control32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+    ) {
         return vocabulary > 248_076;
     }
     if value.is_empty() || value.len() > 65_536 || vocabulary == 0 {
@@ -673,7 +676,7 @@ pub fn validate_serve_options_for_model(
     if let Some(ref vg) = opts.dflash2_vocab_gather {
         if !is_valid_dflash2_vocab_gather(vg, 248_320) {
             return Err(CliError::Validation(format!(
-                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
             )));
         }
         if opts.dflash2_vocab_slice.is_some() {
@@ -2283,13 +2286,29 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
     let mut supervisor = SupervisorGuard::new(child, process_receipt, opts.timeouts);
 
     // SupervisorGuard owns the child before process.json is written, so a failed receipt write still drains the child group with stop handlers active.
+    let supervisor_pid = std::process::id();
+    let mut receipt_fields = vec![
+        ("pid", Json::integer(u64::from(child_pid))),
+        ("supervisor", Json::integer(u64::from(supervisor_pid))),
+        ("model", Json::from(layout.model().cli_name())),
+        ("port", Json::integer(u64::from(port))),
+        ("drafter", Json::from(opts.drafter.as_str())),
+    ];
+    if let Ok(Some(child_bsd)) = process_bsd_identity(child_pid as i32) {
+        receipt_fields.push(("start_tvsec", Json::integer(child_bsd.start_tvsec)));
+        receipt_fields.push(("start_tvusec", Json::integer(child_bsd.start_tvusec)));
+    }
+    if let Ok(Some(sup_bsd)) = process_bsd_identity(supervisor_pid as i32) {
+        receipt_fields.push(("supervisor_start_tvsec", Json::integer(sup_bsd.start_tvsec)));
+        receipt_fields.push((
+            "supervisor_start_tvusec",
+            Json::integer(sup_bsd.start_tvusec),
+        ));
+    }
     write_private_json(
         &tokspur_base,
         Path::new("state/process.json"),
-        &Json::new_object([
-            ("pid", Json::integer(u64::from(child_pid))),
-            ("supervisor", Json::integer(u64::from(std::process::id()))),
-        ]),
+        &Json::new_object(receipt_fields),
     )?;
 
     let mut natural_exit: Option<ExitStatus> = None;

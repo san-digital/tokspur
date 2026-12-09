@@ -5,6 +5,7 @@
 pub mod error;
 pub mod layout;
 mod model_config;
+pub mod ops;
 mod pack_command;
 pub mod pull;
 pub mod serve;
@@ -45,6 +46,9 @@ pub enum HelpTopic {
     General,
     Pull,
     Doctor,
+    Status,
+    Stop,
+    Key,
     CheckModelConfig,
     Adopt,
     Configure,
@@ -95,6 +99,15 @@ pub enum Command {
     PrintHelp(HelpTopic),
     Pull(PullOptions),
     Doctor,
+    Status {
+        json: bool,
+        all_models: bool,
+    },
+    Stop {
+        timeout_seconds: u64,
+        all_models: bool,
+    },
+    Key,
     CheckModelConfig(PathBuf),
     Adopt {
         target: Option<PathBuf>,
@@ -131,6 +144,20 @@ impl fmt::Debug for Command {
             Self::PrintHelp(topic) => formatter.debug_tuple("PrintHelp").field(topic).finish(),
             Self::Pull(opts) => formatter.debug_tuple("Pull").field(opts).finish(),
             Self::Doctor => formatter.write_str("Doctor"),
+            Self::Status { json, all_models } => formatter
+                .debug_struct("Status")
+                .field("json", json)
+                .field("all_models", all_models)
+                .finish(),
+            Self::Stop {
+                timeout_seconds,
+                all_models,
+            } => formatter
+                .debug_struct("Stop")
+                .field("timeout_seconds", timeout_seconds)
+                .field("all_models", all_models)
+                .finish(),
+            Self::Key => formatter.write_str("Key"),
             Self::CheckModelConfig(_) => formatter.write_str("CheckModelConfig([redacted])"),
             Self::Adopt {
                 target,
@@ -210,6 +237,9 @@ usage: tokspur [--version] [--model flash-next|qwen4] [--state-root <abs-path>] 
 commands:
   pull              Download and verify pinned weights; configures local state
   serve             Foreground API; refuses other inference workers
+  status            Show whether local model servers are running or stopped
+  stop              Cooperatively stop a running local server and drain its worker
+  key               Print the local bearer API key for the selected model
   doctor            Read-only readiness summary; never loads a model
   check-model-config  Compare a local config.json with the native text model profiles
   adopt             Verify existing weights in place without copying them
@@ -218,21 +248,52 @@ commands:
   verify-build      Verify built or staged executables, metallib and provenance
   pack plan         Plan the selected lossless pack layout and check 50 GiB reserve
   pack build        Stream and seal a lossless pack with byte-exact inverse proof
+
+packaged install commands (via ~/.local/bin/tokspur):
+  update            Update to the latest signed release (--check, --off, --on)
+  uninstall         Remove installed tokspur binaries (keeps weights unless --purge-data)
 ";
 
 const PULL_HELP_TEXT: &str = "\
-usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>]
+usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>] [--allow-unsupported-host]
 
 Download and verify pinned weights from Hugging Face over HTTPS without sending tokens, then configure local state.
 
 options:
-  --dir <dir>         Custom target and MTP weight destination directory
-  --mtp               Also download the optional Qwen4 MTP head
-  --dflash2           Also download the pinned DFlash2 speculative drafter checkpoint
-  --all               Download all pinned target and drafter weights
-  --dflash2-dir <dir> Custom DFlash2 checkpoint destination directory (implies --dflash2)
-  --port <port>       Unprivileged local TCP port to record in configured.json (1024..65535)
-  -h, --help          Show this help message and exit
+  --dir <dir>                 Custom target and MTP weight destination directory
+  --mtp                       Also download the optional Qwen4 MTP head
+  --dflash2                   Also download the pinned DFlash2 speculative drafter checkpoint
+  --all                       Download all pinned target and drafter weights
+  --dflash2-dir <dir>         Custom DFlash2 checkpoint destination directory (implies --dflash2)
+  --port <port>               Unprivileged local TCP port to record in configured.json (1024..65535)
+  --allow-unsupported-host    Download and stage weights even if this Mac has less RAM than required to serve
+  -h, --help                  Show this help message and exit
+";
+
+const STATUS_HELP_TEXT: &str = "\
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] status [--json] [-h | --help]
+
+Show whether local model servers are running or stopped. Without --model, inspects both Flash-Next and Qwen4.
+
+options:
+  --json       Emit structured JSON status output
+  -h, --help   Show this help message and exit
+";
+
+const STOP_HELP_TEXT: &str = "\
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] stop [--timeout-seconds <1..300>] [-h | --help]
+
+Cooperatively stop a running local server (SIGTERM) and wait for clean worker drain. Without --model, stops any active Flash-Next or Qwen4 server under the state root.
+
+options:
+  --timeout-seconds <1..300>  Maximum seconds to wait for clean drain (default: 60)
+  -h, --help                  Show this help message and exit
+";
+
+const KEY_HELP_TEXT: &str = "\
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] key [-h | --help]
+
+Print the local bearer API key for the selected model (for example: tokspur --model qwen4 key | pbcopy).
 ";
 
 const DOCTOR_HELP_TEXT: &str = "\
@@ -393,6 +454,9 @@ impl HelpTopic {
             Self::General => HELP_TEXT,
             Self::Pull => PULL_HELP_TEXT,
             Self::Doctor => DOCTOR_HELP_TEXT,
+            Self::Status => STATUS_HELP_TEXT,
+            Self::Stop => STOP_HELP_TEXT,
+            Self::Key => KEY_HELP_TEXT,
             Self::CheckModelConfig => {
                 "usage: tokspur check-model-config <config.json>\n\nCompare the text architecture and dimensions offline before downloading weights. Exit 0 means the checked fields match; asset adoption is a separate check.\n"
             }
@@ -402,7 +466,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter.\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-98k|<spec>] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter; --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache.\n"
             }
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
@@ -511,6 +575,89 @@ where
             reject_extra_args("doctor", rest)?;
             Command::Doctor
         }
+        "key" => {
+            if matches!(rest.first().map(String::as_str), Some("--help" | "-h")) {
+                return Ok(CliArgs {
+                    model,
+                    state_root,
+                    command: Command::PrintHelp(HelpTopic::Key),
+                });
+            }
+            reject_extra_args("key", rest)?;
+            Command::Key
+        }
+        "status" => {
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "--help" | "-h" => {
+                        return Ok(CliArgs {
+                            model,
+                            state_root,
+                            command: Command::PrintHelp(HelpTopic::Status),
+                        });
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unrecognised status argument: {other}"
+                        )));
+                    }
+                }
+            }
+            Command::Status {
+                json,
+                all_models: !model_seen,
+            }
+        }
+        "stop" => {
+            let mut timeout_seconds: u64 = 60;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline_val) = split_inline_value(&rest[i]);
+                match flag {
+                    "--timeout-seconds" => {
+                        let val = if let Some(v) = inline_val {
+                            v.to_owned()
+                        } else {
+                            i += 1;
+                            rest.get(i).cloned().ok_or_else(|| {
+                                CliError::Usage("--timeout-seconds requires 1..300".to_owned())
+                            })?
+                        };
+                        let secs = val.parse::<u64>().map_err(|_| {
+                            CliError::Usage(format!("invalid --timeout-seconds integer: {val}"))
+                        })?;
+                        if !(1..=300).contains(&secs) {
+                            return Err(CliError::Usage(format!(
+                                "invalid --timeout-seconds '{secs}' (expected 1..300)"
+                            )));
+                        }
+                        timeout_seconds = secs;
+                    }
+                    "--help" | "-h" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage(format!("{flag} does not take a value")));
+                        }
+                        return Ok(CliArgs {
+                            model,
+                            state_root,
+                            command: Command::PrintHelp(HelpTopic::Stop),
+                        });
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unrecognised stop argument: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            Command::Stop {
+                timeout_seconds,
+                all_models: !model_seen,
+            }
+        }
         "plan" => {
             if matches!(rest.first().map(String::as_str), Some("--help" | "-h")) {
                 return Ok(CliArgs {
@@ -593,6 +740,14 @@ where
                             CliError::Usage(format!("invalid --port integer: {val}"))
                         })?;
                         opts.port = Some(parsed);
+                    }
+                    "--allow-unsupported-host" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage(
+                                "--allow-unsupported-host does not take a value".to_owned(),
+                            ));
+                        }
+                        opts.allow_unsupported_host = true;
                     }
                     "--help" | "-h" => {
                         if inline_val.is_some() {
@@ -786,6 +941,7 @@ where
             let mut dflash2_lookup_explicit = false;
             let mut tool_enum_explicit = false;
             let mut tool_arg_explicit = false;
+            let mut drafter_explicit = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, inline_val) = split_inline_value(&rest[i]);
@@ -848,6 +1004,7 @@ where
                             | "--parked-lanes-mib"
                             | "--output-packet"
                             | "--first-output-packet"
+                            | "--speed-preset"
                             | "--help"
                             | "-h"
                     )
@@ -1226,6 +1383,7 @@ where
                             ));
                         }
                         opts.drafter = val;
+                        drafter_explicit = true;
                     }
                     "--dflash2-dir" => {
                         let val = take_val(flag, inline_val, &mut i, "requires a directory path")?;
@@ -1301,11 +1459,11 @@ where
                             flag,
                             inline_val,
                             &mut i,
-                            "requires control32k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges",
+                            "requires control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges",
                         )?;
                         if !serve::is_valid_dflash2_vocab_gather(&val, 248_320) {
                             return Err(CliError::Usage(format!(
-                                "invalid {flag} '{val}' (expected control32k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                                "invalid {flag} '{val}' (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
                             )));
                         }
                         opts.dflash2_vocab_gather = Some(val);
@@ -1574,6 +1732,14 @@ where
                 ));
             }
             if opts.speed_preset {
+                if model == layout::ModelProfile::Qwen4 {
+                    if !drafter_explicit {
+                        opts.drafter = "dflash2".to_owned();
+                    }
+                    if opts.shared_prefix_cache.is_none() {
+                        opts.shared_prefix_cache = Some(true);
+                    }
+                }
                 if !prefill_dense_explicit {
                     opts.prefill_dense = "nax".to_owned();
                 }
@@ -1649,11 +1815,11 @@ where
                         opts.dflash2_max_drafts = Some(7);
                     }
                     if opts.dflash2_vocab_slice.is_none() && opts.dflash2_vocab_gather.is_none() {
-                        opts.dflash2_vocab_slice = Some(if model == layout::ModelProfile::Qwen4 {
-                            0
+                        if model == layout::ModelProfile::Qwen4 {
+                            opts.dflash2_vocab_gather = Some("qwen4-98k".to_owned());
                         } else {
-                            32_768
-                        });
+                            opts.dflash2_vocab_slice = Some(32_768);
+                        }
                     }
                     if model != layout::ModelProfile::Qwen4 && opts.dflash2_verify_rows.is_none() {
                         opts.dflash2_verify_rows = Some("auto".to_owned());
@@ -1950,6 +2116,20 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
             })?;
             Ok(0)
         }
+        Command::Key => ops::print_api_key(&layout, out),
+        Command::Status { json, all_models } => {
+            ops::print_status(cli.state_root.as_deref(), cli.model, !all_models, json, out)
+        }
+        Command::Stop {
+            timeout_seconds,
+            all_models,
+        } => ops::stop_servers(
+            cli.state_root.as_deref(),
+            cli.model,
+            !all_models,
+            timeout_seconds,
+            out,
+        ),
         Command::Doctor => {
             let tokspur_base = layout.tokspur_base()?;
             let profile = read_json_file(&layout.hardware_profile_path())?;
@@ -2337,7 +2517,8 @@ mod tests {
                 .is_ok()
             );
         }
-        assert!(parse_args(["--model", "qwen4", "serve", "--speed-preset"]).is_err());
+        assert!(parse_args(["--model", "qwen4", "serve", "--checkpoint-cap-gib", "8.0"]).is_err());
+        assert!(parse_args(["--model", "qwen4", "serve", "--speed-preset"]).is_ok());
         assert!(parse_args(["--model", "qwen4", "serve", "--drafter", "dflash2"]).is_ok());
         assert!(
             parse_args([
@@ -3973,6 +4154,7 @@ mod tests {
                 dflash2: false,
                 dflash2_dir: None,
                 port: None,
+                allow_unsupported_host: false,
             })
         );
 
@@ -3983,6 +4165,7 @@ mod tests {
             "/Users/secret/dflash2-dir",
             "--port",
             "18999",
+            "--allow-unsupported-host",
         ])
         .unwrap();
         assert!(
@@ -3997,6 +4180,7 @@ mod tests {
                 dflash2: true,
                 dflash2_dir: Some(PathBuf::from("/Users/secret/dflash2-dir")),
                 port: Some(18999),
+                allow_unsupported_host: true,
             })
         );
         assert!(parse_args(["pull", "/tmp/a", "--dir", "/tmp/b"]).is_err());
@@ -4292,6 +4476,82 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(flash_err.contains("tokspur pull --dflash2"));
+
+        let qwen4_speed = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--speed-preset",
+            "--dflash2-dir",
+            "/tmp/qwen4-dflash2",
+        ])
+        .unwrap();
+        let Command::Serve(qwen4_speed_opts) = qwen4_speed.command else {
+            panic!("expected Serve");
+        };
+        assert_eq!(qwen4_speed_opts.drafter, "dflash2");
+        assert_eq!(
+            qwen4_speed_opts.dflash2_vocab_gather.as_deref(),
+            Some("qwen4-98k")
+        );
+        assert_eq!(qwen4_speed_opts.shared_prefix_cache, Some(true));
+        let qwen4_speed_flags = serve::build_carrier_flags(
+            &qwen4_speed_opts,
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            qwen4_speed_flags
+                .windows(2)
+                .any(|w| w == ["--native-dflash2-vocab-gather", "qwen4-98k"])
+        );
+
+        let qwen4_speed_full = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--speed-preset",
+            "--dflash2-vocab-slice",
+            "0",
+        ])
+        .unwrap();
+        let Command::Serve(qwen4_speed_full_opts) = qwen4_speed_full.command else {
+            panic!("expected Serve");
+        };
+        assert_eq!(qwen4_speed_full_opts.dflash2_vocab_slice, Some(0));
+        assert_eq!(qwen4_speed_full_opts.dflash2_vocab_gather, None);
+
+        assert_eq!(
+            parse_args(["status"]).unwrap().command,
+            Command::Status {
+                json: false,
+                all_models: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["--model", "qwen4", "status", "--json"])
+                .unwrap()
+                .command,
+            Command::Status {
+                json: true,
+                all_models: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["stop", "--timeout-seconds", "15"])
+                .unwrap()
+                .command,
+            Command::Stop {
+                timeout_seconds: 15,
+                all_models: true,
+            }
+        );
+        assert!(parse_args(["stop", "--timeout-seconds", "0"]).is_err());
+        assert_eq!(
+            parse_args(["--model", "qwen4", "key"]).unwrap().command,
+            Command::Key
+        );
     }
 }
 

@@ -3,18 +3,21 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{IsTerminal, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use tokspur_json::Json;
+use tokspur_sys::fd::filesystem_space;
+use tokspur_sys::host::hw_memsize;
 
 use crate::error::CliError;
 use crate::layout::{
-    RuntimeLayout, at_or_below_directory, ensure_no_symlink_components,
+    ModelProfile, RuntimeLayout, at_or_below_directory, ensure_no_symlink_components,
     validate_clean_absolute_path,
 };
 use crate::serve::SignalGuard;
@@ -35,6 +38,7 @@ pub struct PullOptions {
     pub dflash2: bool,
     pub dflash2_dir: Option<PathBuf>,
     pub port: Option<u32>,
+    pub allow_unsupported_host: bool,
 }
 
 impl fmt::Debug for PullOptions {
@@ -49,6 +53,7 @@ impl fmt::Debug for PullOptions {
                 &self.dflash2_dir.as_ref().map(|_| "[redacted]"),
             )
             .field("port", &self.port)
+            .field("allow_unsupported_host", &self.allow_unsupported_host)
             .finish()
     }
 }
@@ -554,6 +559,119 @@ fn resolve_pull_port(
         .unwrap_or(18081))
 }
 
+const PULL_GIB: u64 = 1024 * 1024 * 1024;
+const PULL_DISK_HEADROOM_THRESHOLD: u64 = 64 * 1024 * 1024;
+const PULL_DISK_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn check_pull_host_memory(
+    total_mem: u64,
+    required_gib: u64,
+    model: ModelProfile,
+    allow_unsupported_host: bool,
+) -> Result<(), CliError> {
+    if allow_unsupported_host || total_mem >= required_gib.saturating_mul(PULL_GIB) {
+        return Ok(());
+    }
+    let host_gib = total_mem / PULL_GIB;
+    if model == ModelProfile::FlashNext && total_mem >= 32 * PULL_GIB {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; Flash-Next requires {required_gib} GiB. Run 'tokspur --model qwen4 pull --dflash2' for Qwen4-35B-A3B, or pass --allow-unsupported-host to stage weights on disk."
+        )))
+    } else {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; the selected profile requires {required_gib} GiB. Pass --allow-unsupported-host to stage weights on disk."
+        )))
+    }
+}
+
+pub(crate) fn check_pull_disk_budget(
+    available_bytes: u64,
+    remaining_bytes: u64,
+) -> Result<(), CliError> {
+    if remaining_bytes == 0 {
+        return Ok(());
+    }
+    let reserve = if remaining_bytes >= PULL_DISK_HEADROOM_THRESHOLD {
+        PULL_DISK_HEADROOM_BYTES
+    } else {
+        0
+    };
+    let Some(required_bytes) = remaining_bytes.checked_add(reserve) else {
+        return Err(CliError::Validation(
+            "Insufficient disk space: required download size overflowed".to_owned(),
+        ));
+    };
+    if available_bytes < required_bytes {
+        let avail_gib = (available_bytes as f64) / (PULL_GIB as f64);
+        let req_gib = (required_bytes as f64) / (PULL_GIB as f64);
+        return Err(CliError::Validation(format!(
+            "Insufficient free disk space: {avail_gib:.2} GiB available, {req_gib:.2} GiB required"
+        )));
+    }
+    Ok(())
+}
+
+fn query_available_disk_bytes(dest_dir: &Path) -> Result<u64, CliError> {
+    let mut probe = dest_dir;
+    while !probe.exists() {
+        probe = probe.parent().ok_or_else(|| {
+            CliError::Validation("destination directory has no existing ancestor".to_owned())
+        })?;
+    }
+    let dir_file = File::open(probe).map_err(|source| CliError::Io {
+        context: "cannot open destination ancestor for disk space check".to_owned(),
+        source,
+    })?;
+    let space = filesystem_space(dir_file.as_fd()).map_err(|source| CliError::Io {
+        context: "cannot query free disk space (fstatvfs)".to_owned(),
+        source,
+    })?;
+    Ok(space.available_bytes)
+}
+
+fn group_remaining_bytes(specs: &Json, group_key: &str, dest_dir: &Path) -> Result<u64, CliError> {
+    let group_obj = specs.find(group_key).ok().flatten().ok_or_else(|| {
+        CliError::Validation(format!("flash-next-assets.json missing {group_key}"))
+    })?;
+    let files = group_obj
+        .find("files")
+        .ok()
+        .flatten()
+        .and_then(|f| f.array().ok())
+        .ok_or_else(|| {
+            CliError::Validation(format!("flash-next-assets.json {group_key} missing files"))
+        })?;
+    let mut total: u64 = 0;
+    for spec in files {
+        let expected_size = json_u64(spec, "size")?;
+        let needed = if let Ok(name) = json_str(spec, "name")
+            && let Ok(rel) = validate_asset_rel_path(name)
+        {
+            let final_path = dest_dir.join(rel);
+            let mut part_os = OsString::from(&final_path);
+            part_os.push(".part");
+            let part_path = PathBuf::from(part_os);
+            if let Ok(meta) = fs::symlink_metadata(&final_path)
+                && meta.file_type().is_file()
+                && meta.len() == expected_size
+            {
+                0
+            } else if let Ok(pmeta) = fs::symlink_metadata(&part_path)
+                && pmeta.file_type().is_file()
+                && pmeta.len() <= expected_size
+            {
+                expected_size - pmeta.len()
+            } else {
+                expected_size
+            }
+        } else {
+            expected_size
+        };
+        total = total.saturating_add(needed);
+    }
+    Ok(total)
+}
+
 /// Downloads and verifies pinned weights into the managed models directory (or `--dir`), writes `adoption.json`, and configures local state.
 pub fn pull_weights(
     layout: &RuntimeLayout,
@@ -613,6 +731,52 @@ pub fn pull_weights(
         None
     };
 
+    let include_mtp = !crate::state::target_only(&specs)
+        || opts.mtp
+        || crate::state::directory_has_candidate_assets(&specs, "draft", &draft_dir)?;
+
+    let total_mem = hw_memsize().map_err(|source| CliError::Io {
+        context: "cannot query hw.memsize".to_owned(),
+        source,
+    })?;
+    let hw_profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
+    let required_gib = hw_profile
+        .find("hardware")
+        .ok()
+        .flatten()
+        .and_then(|h| h.find("unified_memory_gib").ok().flatten())
+        .and_then(|v| v.unsigned_integer().ok())
+        .unwrap_or(128);
+    check_pull_host_memory(
+        total_mem,
+        required_gib,
+        layout.model(),
+        opts.allow_unsupported_host,
+    )?;
+
+    let mut per_dir_needed: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    *per_dir_needed.entry(target_dir.clone()).or_insert(0) = per_dir_needed
+        .get(&target_dir)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(group_remaining_bytes(&specs, "target", &target_dir)?);
+    if include_mtp {
+        let add = group_remaining_bytes(&specs, "draft", &draft_dir)?;
+        let cur = per_dir_needed.entry(draft_dir.clone()).or_insert(0);
+        *cur = cur.saturating_add(add);
+    }
+    if let Some((df_key, ref df_dir)) = dflash2_plan {
+        let add = group_remaining_bytes(&specs, df_key, df_dir)?;
+        let cur = per_dir_needed.entry(df_dir.clone()).or_insert(0);
+        *cur = cur.saturating_add(add);
+    }
+    for (dir, needed) in &per_dir_needed {
+        if *needed > 0 {
+            let avail = query_available_disk_bytes(dir)?;
+            check_pull_disk_budget(avail, *needed)?;
+        }
+    }
+
     let licence = match layout.model() {
         crate::layout::ModelProfile::FlashNext => {
             format!("Qwen Community License Agreement 1.0 ({QWEN_LICENCE_URL})")
@@ -660,9 +824,6 @@ pub fn pull_weights(
             out,
         )?,
     ));
-    let include_mtp = !crate::state::target_only(&specs)
-        || opts.mtp
-        || crate::state::directory_has_candidate_assets(&specs, "draft", &draft_dir)?;
     if include_mtp {
         fields.push((
             "draft",
@@ -792,5 +953,28 @@ mod tests {
         assert_eq!(transfer_cap(1015, 0), MIN_TRANSFER_CAP);
         assert_eq!(transfer_cap(40 * GIB, 40 * GIB - 100), MIN_TRANSFER_CAP);
         assert_eq!(transfer_cap(1015, 1015), MIN_TRANSFER_CAP);
+    }
+
+    #[test]
+    fn pull_host_memory_and_disk_guards_recommend_qwen4_and_honour_override() {
+        const GIB: u64 = 1 << 30;
+        let err_64 =
+            check_pull_host_memory(64 * GIB, 128, ModelProfile::FlashNext, false).unwrap_err();
+        assert!(
+            err_64
+                .to_string()
+                .contains("tokspur --model qwen4 pull --dflash2")
+        );
+        assert!(check_pull_host_memory(64 * GIB, 128, ModelProfile::FlashNext, true).is_ok());
+
+        let err_16 = check_pull_host_memory(16 * GIB, 32, ModelProfile::Qwen4, false).unwrap_err();
+        assert!(err_16.to_string().contains("--allow-unsupported-host"));
+        assert!(check_pull_host_memory(32 * GIB, 32, ModelProfile::Qwen4, false).is_ok());
+
+        assert!(check_pull_disk_budget(0, 0).is_ok());
+        assert!(check_pull_disk_budget(4096, 2048).is_ok());
+        assert!(check_pull_disk_budget(1024, 2048).is_err());
+        assert!(check_pull_disk_budget(33 * GIB, 33 * GIB).is_err());
+        assert!(check_pull_disk_budget(34 * GIB, 33 * GIB).is_ok());
     }
 }

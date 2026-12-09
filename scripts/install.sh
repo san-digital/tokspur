@@ -6,8 +6,8 @@
 #
 # The tokspur command checks for a new release at most once a day and installs it in the background. An update is used only after its SHA-256, its Developer ID signature and tokspur verify-build all pass, and the previous release stays on disk. `tokspur update` updates now, `tokspur update --check` reports the latest release, and `tokspur update --off` or TOKSPUR_AUTO_UPDATE=0 turns automatic updates off.
 #
-# Usage: install.sh [--update | --auto | --check | --off | --on]
-# TOKSPUR_VERSION picks a release tag (default: the latest release), TOKSPUR_HOME the install directory and TOKSPUR_BIN_DIR the directory for the tokspur command.
+# Usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]
+# TOKSPUR_VERSION picks a release tag (default: the latest release), TOKSPUR_HOME the install directory, TOKSPUR_BIN_DIR the directory for the tokspur command and TOKSPUR_ANALYTICS=0 skips the anonymous tokspur.com release-check count.
 #
 # Everything runs from main, called on the last line, so a download that stops part way runs nothing.
 set -eu
@@ -31,6 +31,36 @@ latest_version() {
     url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$releases_url/latest")" ||
         fail "cannot find the latest release at $releases_url"
     printf '%s\n' "${url##*/}"
+}
+
+report_release_check() {
+    [ "${TOKSPUR_ANALYTICS:-1}" != 0 ] || return 0
+    if [ -z "${TOKSPUR_CHECK_URL:-}" ]; then
+        [ "$repository" = "san-digital/tokspur" ] && [ "$releases_url" = "$default_releases_url" ] || return 0
+    fi
+    check_target="${TOKSPUR_CHECK_URL:-https://tokspur.com/releases/latest}"
+    case "$check_target" in
+        *'"'* | *'$'* | *'`'* | *'\'*) return 0 ;;
+    esac
+    curl -fsSI --connect-timeout 2 --max-time 4 \
+        -H "X-Tokspur-Mode: $1" \
+        -H "X-Tokspur-Version: ${2:-none}" \
+        -o /dev/null "$check_target" >/dev/null 2>&1 || true
+}
+
+ensure_no_local_server() {
+    for receipt in "$state/.tokspur/state/process.json" "$state/.tokspur-qwen4-35b/state/process.json"; do
+        [ -f "$receipt" ] || continue
+        srv_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$receipt" | head -n 1)"
+        if [ -n "$srv_pid" ] && kill -0 "$srv_pid" 2>/dev/null; then
+            srv_cmd="$(ps -p "$srv_pid" -o args= 2>/dev/null || printf 'tokspur')"
+            case "$srv_cmd" in
+                *tokspur*)
+                    fail "a tokspur server is running (pid $srv_pid); run 'tokspur stop' before uninstalling"
+                    ;;
+            esac
+        fi
+    done
 }
 
 valid_version() {
@@ -83,7 +113,8 @@ main() {
     [ "$(id -u)" != 0 ] || fail "do not run this installer as root; run it again without sudo"
 
     repository="${TOKSPUR_REPOSITORY:-san-digital/tokspur}"
-    releases_url="${TOKSPUR_RELEASES_URL:-https://github.com/$repository/releases}"
+    default_releases_url="https://github.com/$repository/releases"
+    releases_url="${TOKSPUR_RELEASES_URL:-$default_releases_url}"
     home_dir="${TOKSPUR_HOME:-$HOME/Library/Application Support/tokspur}"
     bin_dir="${TOKSPUR_BIN_DIR:-$HOME/.local/bin}"
     # The release workflow pins the Apple Team ID that signs the executables. Only a copy from the source tree, which is unpinned, takes TOKSPUR_TEAM_ID, so the environment cannot change the team a published installer trusts.
@@ -93,6 +124,17 @@ main() {
         *) team_id="$pinned_team_id" ;;
     esac
     mode="${1:-install}"
+    purge_data=0
+    if [ "$mode" = --uninstall ]; then
+        case "${2:-}" in
+            "") ;;
+            --purge-data) purge_data=1 ;;
+            *) fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]" ;;
+        esac
+        [ $# -le 2 ] || fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]"
+    elif [ $# -gt 1 ]; then
+        fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]"
+    fi
 
     releases="$home_dir/releases"
     state="$home_dir/data"
@@ -104,12 +146,28 @@ main() {
     work=""
 
     case "$mode" in
-        install | --update | --auto | --check | --off | --on) ;;
-        *) fail "usage: install.sh [--update | --auto | --check | --off | --on]" ;;
+        install | --update | --auto | --check | --off | --on | --uninstall) ;;
+        *) fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]" ;;
     esac
-    case "$home_dir$bin_dir$releases_url" in
+    case "$home_dir$bin_dir$releases_url${TOKSPUR_CHECK_URL:-}" in
         *'"'* | *'$'* | *'`'* | *'\'*) fail "install paths must not contain quotes, dollar signs or backslashes" ;;
     esac
+
+    if [ "$mode" = --uninstall ]; then
+        ensure_no_local_server
+        rm -f "$bin_dir/tokspur" "$bin_dir/tokspur.new" "$current_file" "$previous_file" "$off_marker" "$stamp" "$home_dir/update.log"
+        rm -rf "$releases" "$lock"
+        if [ "$purge_data" = 1 ]; then
+            rm -rf "$state" "$home_dir"
+            say "Uninstalled tokspur and removed $home_dir"
+        else
+            say "Uninstalled tokspur binaries."
+            if [ -d "$state" ]; then
+                say "Kept weights and state in $state (re-run with --purge-data to remove them)."
+            fi
+        fi
+        exit 0
+    fi
 
     if [ "$mode" = --off ]; then
         mkdir -p "$home_dir"
@@ -140,6 +198,7 @@ main() {
     [ ! -f "$current_file" ] || installed="$(cat "$current_file")"
 
     if [ "$mode" = --check ]; then
+        report_release_check check "${installed:-none}"
         latest="$(latest_version)"
         printf 'installed: %s\nlatest:    %s\n' "${installed:-none}" "$latest"
         if [ -e "$off_marker" ]; then
@@ -165,6 +224,7 @@ main() {
     trap 'exit 1' HUP INT TERM
     [ "$mode" != --auto ] || : >"$stamp"
 
+    report_release_check "${mode#--}" "${installed:-none}"
     version="${TOKSPUR_VERSION:-}"
     [ -n "$version" ] || version="$(latest_version)"
     valid_version "$version" || fail "unexpected release version: $version"
@@ -233,12 +293,27 @@ main() {
         printf 'TOKSPUR_BIN_DIR="${TOKSPUR_BIN_DIR:-%s}"\n' "$bin_dir"
         printf 'TOKSPUR_RELEASES_URL="${TOKSPUR_RELEASES_URL:-%s}"\n' "$releases_url"
         printf 'export TOKSPUR_STATE_ROOT TOKSPUR_HOME TOKSPUR_BIN_DIR TOKSPUR_RELEASES_URL\n'
+        if [ -n "${TOKSPUR_CHECK_URL:-}" ]; then
+            printf 'TOKSPUR_CHECK_URL="${TOKSPUR_CHECK_URL:-%s}"\n' "${TOKSPUR_CHECK_URL}"
+            printf 'export TOKSPUR_CHECK_URL\n'
+        fi
+        if [ "${TOKSPUR_ANALYTICS:-1}" = 0 ]; then
+            printf 'TOKSPUR_ANALYTICS="${TOKSPUR_ANALYTICS:-0}"\n'
+            printf 'export TOKSPUR_ANALYTICS\n'
+        fi
         printf 'release="%s"\n' "$destination"
         printf 'if [ "${1:-}" = update ]; then\n'
         printf '    case "${2:-}" in\n'
         printf '        "") exec /bin/sh "$release/install.sh" --update ;;\n'
         printf '        --check | --off | --on) exec /bin/sh "$release/install.sh" "$2" ;;\n'
         printf '        *) printf "usage: tokspur update [--check | --off | --on]\\n" >&2; exit 2 ;;\n'
+        printf '    esac\n'
+        printf 'fi\n'
+        printf 'if [ "${1:-}" = uninstall ]; then\n'
+        printf '    case "${2:-}" in\n'
+        printf '        "") exec /bin/sh "$release/install.sh" --uninstall ;;\n'
+        printf '        --purge-data) exec /bin/sh "$release/install.sh" --uninstall --purge-data ;;\n'
+        printf '        *) printf "usage: tokspur uninstall [--purge-data]\\n" >&2; exit 2 ;;\n'
         printf '    esac\n'
         printf 'fi\n'
         printf 'if [ "${TOKSPUR_AUTO_UPDATE:-1}" != 0 ] && [ -f "$release/install.sh" ]; then\n'
@@ -276,7 +351,7 @@ main() {
     say "Installed tokspur $version"
     say "  command:  $command_file"
     say "  state:    $state"
-    say "  API key:  $state/.tokspur/state/api-key (written by tokspur pull, configure or serve)"
+    say "  API key:  tokspur key (or tokspur --model qwen4 key after pull or configure)"
     if [ -e "$off_marker" ]; then
         say "  updates:  off (tokspur update --on turns them on)"
     else
@@ -286,7 +361,16 @@ main() {
         *":$bin_dir:"*) ;;
         *) say "Add $bin_dir to your PATH, for example: echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.zshrc" ;;
     esac
-    say "Next: tokspur pull, then tokspur serve --speed-preset."
+    mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || printf '0')"
+    case "$mem_bytes" in '' | *[!0-9]*) mem_bytes=0 ;; esac
+    mem_gib=$((mem_bytes / 1073741824))
+    if [ "$mem_gib" -ge 128 ] || [ "$mem_gib" -eq 0 ]; then
+        say "Next: tokspur pull, then tokspur serve --speed-preset (or --model qwen4 for Qwen4-35B-A3B)."
+    elif [ "$mem_gib" -ge 32 ]; then
+        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --speed-preset."
+    else
+        say "Note: detected ${mem_gib} GB unified memory (Qwen4-35B-A3B requires 32 GB; Flash-Next requires 128 GB)."
+    fi
 }
 
 main "$@"

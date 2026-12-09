@@ -3739,3 +3739,194 @@ fn pull_interrupted_while_verifying_adopts_and_configures_nothing() {
     assert_eq!(fs::metadata(&part).unwrap().len(), ZEROS_LEN);
     assert!(!managed.join("draft.gguf").exists());
 }
+
+#[test]
+fn key_status_stop_and_pull_host_guard_lifecycle() {
+    let _serial = SERVE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = SyntheticCheckout::create("ops-key-status-stop");
+
+    // 1. `tokspur key` before configure refuses with a helpful setup hint.
+    let key_missing = Command::new(fixture.cli_bin()).arg("key").output().unwrap();
+    assert!(!key_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&key_missing.stderr).contains("API key not found"),
+        "stderr={}",
+        String::from_utf8_lossy(&key_missing.stderr)
+    );
+
+    // 2. Adopt + configure, then verify `tokspur key` prints the exact 64-char key.
+    let adopt = Command::new(fixture.cli_bin())
+        .arg("adopt")
+        .arg("--target")
+        .arg(&fixture.target_dir)
+        .arg("--draft")
+        .arg(&fixture.draft_dir)
+        .status()
+        .unwrap();
+    assert!(adopt.success());
+    let port = free_loopback_port();
+    let cfg = Command::new(fixture.cli_bin())
+        .args(["configure", "--port", &port.to_string()])
+        .status()
+        .unwrap();
+    assert!(cfg.success());
+
+    let expected_key = fs::read_to_string(fixture.root.join(".tokspur/state/api-key")).unwrap();
+    let key_ok = Command::new(fixture.cli_bin()).arg("key").output().unwrap();
+    assert!(key_ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&key_ok.stdout), expected_key);
+
+    // 3. `tokspur status` and `tokspur status --json` when stopped, and `tokspur stop` no-op.
+    let st_idle = Command::new(fixture.cli_bin())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_idle.status.success());
+    let st_idle_text = String::from_utf8_lossy(&st_idle.stdout);
+    assert!(
+        st_idle_text.contains("flash-next: stopped"),
+        "stdout={st_idle_text}"
+    );
+    assert!(
+        st_idle_text.contains("qwen4: stopped"),
+        "stdout={st_idle_text}"
+    );
+
+    let stop_idle = Command::new(fixture.cli_bin())
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(stop_idle.status.success());
+    assert!(
+        String::from_utf8_lossy(&stop_idle.stdout).contains("No tokspur server is running."),
+        "stdout={}",
+        String::from_utf8_lossy(&stop_idle.stdout)
+    );
+
+    // 4. Spawn fake server, verify `tokspur key` + `tokspur status --json` work while serve holds serve.lock, then stop via `tokspur stop`.
+    let process_receipt = fixture.root.join(".tokspur/state/process.json");
+    let server_pid_file = fixture._tmp.path().join("srv-ops-stop.pid");
+    let (mut child, srv_pid) = spawn_serve_with_pid_file(
+        || {
+            let mut cmd = Command::new(fixture.cli_bin());
+            cmd.args([
+                "serve",
+                "--raw-gguf",
+                "--drain-timeouts-ms",
+                "400,400,400,400",
+            ])
+            .env("TOKSPUR_FAKE_SERVER_MODE", "sleep_sigterm")
+            .env("TOKSPUR_FAKE_SERVER_PID_FILE", &server_pid_file);
+            cmd
+        },
+        &server_pid_file,
+        Duration::from_secs(15),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !process_receipt.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(process_receipt.exists());
+
+    let key_live = Command::new(fixture.cli_bin()).arg("key").output().unwrap();
+    assert!(key_live.status.success());
+    assert_eq!(String::from_utf8_lossy(&key_live.stdout), expected_key);
+
+    let st_live = Command::new(fixture.cli_bin())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_live.status.success());
+    let st_doc = parse_json(&st_live.stdout).unwrap();
+    assert_eq!(
+        st_doc
+            .find("active_servers")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        1
+    );
+
+    let stop_live = Command::new(fixture.cli_bin())
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(
+        stop_live.status.success(),
+        "stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_live.stdout),
+        String::from_utf8_lossy(&stop_live.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop_live.stdout).contains("Stopped tokspur (flash-next"));
+    let serve_status = wait_with_deadline(&mut child, Duration::from_secs(5), "stopped serve");
+    assert_eq!(serve_status.code(), Some(0));
+    assert!(!process_receipt.exists());
+    wait_until_pid_gone(srv_pid, Duration::from_secs(2));
+
+    // 5. Stale `process.json` pointing to a mismatched start_tvsec (simulating PID reuse) is cleaned without signalling the live process.
+    fs::write(
+        &process_receipt,
+        format!(
+            "{{\"pid\":{},\"supervisor\":{},\"start_tvsec\":1,\"start_tvusec\":1,\"supervisor_start_tvsec\":1,\"supervisor_start_tvusec\":1}}\n",
+            std::process::id(),
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    let st_stale = Command::new(fixture.cli_bin())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_stale.status.success());
+    assert!(String::from_utf8_lossy(&st_stale.stdout).contains("flash-next: stale"));
+    let stop_stale = Command::new(fixture.cli_bin())
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(stop_stale.status.success());
+    assert!(String::from_utf8_lossy(&stop_stale.stdout).contains("Removed stale process record"));
+    assert!(!process_receipt.exists());
+
+    // 6. `tokspur pull` refuses upfront when unified_memory_gib exceeds host RAM, unless `--allow-unsupported-host` is passed.
+    let target = PinnedFile::of("target.gguf", b"synthetic-pull-target\n");
+    let draft = PinnedFile::of("draft.gguf", b"synthetic-pull-draft\n");
+    let managed = pin_pull_profile(&fixture, &target, &draft);
+    fs::create_dir_all(&managed).unwrap();
+    fs::write(managed.join("target.gguf"), b"synthetic-pull-target\n").unwrap();
+    fs::write(managed.join("draft.gguf"), b"synthetic-pull-draft\n").unwrap();
+
+    let hw_path = fixture.root.join("profiles/m5-max-128.json");
+    let orig_hw = fs::read_to_string(&hw_path).unwrap();
+    let updated_hw = orig_hw
+        .replace("\"unified_memory_gib\":1", "\"unified_memory_gib\":512")
+        .replace("\"unified_memory_gib\": 1", "\"unified_memory_gib\": 512");
+    assert_ne!(updated_hw, orig_hw);
+    fs::write(&hw_path, updated_hw).unwrap();
+
+    let pull_refused = Command::new(fixture.cli_bin())
+        .env("TOKSPUR_HF_BASE_URL", "http://127.0.0.1:9")
+        .arg("pull")
+        .output()
+        .unwrap();
+    assert!(!pull_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&pull_refused.stderr).contains("--allow-unsupported-host"),
+        "stderr={}",
+        String::from_utf8_lossy(&pull_refused.stderr)
+    );
+
+    let pull_override = Command::new(fixture.cli_bin())
+        .env("TOKSPUR_HF_BASE_URL", "http://127.0.0.1:9")
+        .args(["pull", "--allow-unsupported-host"])
+        .output()
+        .unwrap();
+    assert!(
+        pull_override.status.success(),
+        "override pull failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pull_override.stdout),
+        String::from_utf8_lossy(&pull_override.stderr)
+    );
+}

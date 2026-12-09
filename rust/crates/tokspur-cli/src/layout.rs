@@ -39,6 +39,12 @@ pub enum ModelProfile {
 }
 
 impl ModelProfile {
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::FlashNext => "flash-next",
+            Self::Qwen4 => "qwen4",
+        }
+    }
     pub(crate) fn assets(self) -> &'static str {
         match self {
             Self::FlashNext => "flash-next-assets.json",

@@ -4879,7 +4879,7 @@ int target_cli(int argc, char** argv) {
         if (dflash2_vocab_slice.has_value()) dflash2->configure_draft_vocab_slice(*dflash2_vocab_slice);
         if (dflash2_vocab_gather.has_value()) {
             std::vector<std::string_view> gguf_tokens;
-            if (is_dflash2_vocab_gather_preset(*dflash2_vocab_gather) && *dflash2_vocab_gather != "control32k") {
+            if (is_dflash2_vocab_gather_preset(*dflash2_vocab_gather) && *dflash2_vocab_gather != "control32k" && *dflash2_vocab_gather != "qwen4-98k") {
                 for (const auto& shard : files.shards()) {
                     if (!shard.find("tokenizer.ggml.tokens")) continue;
                     gguf_tokens = shard.string_array("tokenizer.ggml.tokens");
