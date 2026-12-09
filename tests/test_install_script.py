@@ -603,11 +603,65 @@ def test_uninstall_preserves_data_unless_purged_and_refuses_live_server(host, tm
     assert host.install().returncode == 0
     bad_arg = host.tokspur("uninstall", "--bogus", TOKSPUR_AUTO_UPDATE="0")
     assert bad_arg.returncode == 2
+    extra = host.tokspur("uninstall", "--purge-data", "extra", TOKSPUR_AUTO_UPDATE="0")
+    assert extra.returncode == 2
+    assert key_file.exists()
     # Finder metadata alone does not keep the install directory.
     (host.base / ".DS_Store").write_bytes(b"")
     purged = host.tokspur("uninstall", "--purge-data", TOKSPUR_AUTO_UPDATE="0")
     assert purged.returncode == 0, purged.stderr
     assert not host.command.exists()
+    assert not host.base.exists()
+
+
+@pytest.mark.parametrize("downloading", [False, True])
+def test_uninstall_during_the_legacy_launchers_background_update(
+    host, monkeypatch, downloading
+):
+    assert host.install().returncode == 0
+    publish("v0.2.0")
+    checking = threading.Event()
+    resume = threading.Event()
+    respond = Releases.respond
+
+    pause_at = (
+        "/releases/download/v0.2.0/tokspur-v0.2.0-macos-arm64.tar.gz"
+        if downloading
+        else "/releases/latest"
+    )
+
+    def pause_request(request, head):
+        if request.path == pause_at:
+            checking.set()
+            resume.wait(timeout=15)
+        return respond(request, head)
+
+    monkeypatch.setattr(Releases, "respond", pause_request)
+    with subprocess.Popen(
+        [host.shell, str(INSTALLER), "--auto"], env=host.env
+    ) as updating:
+        try:
+            assert checking.wait(timeout=10)
+            with subprocess.Popen(
+                [str(host.command), "uninstall", "--purge-data"], env=host.env
+            ) as removing:
+                try:
+                    if downloading:
+                        with pytest.raises(subprocess.TimeoutExpired):
+                            removing.wait(timeout=0.2)
+                    else:
+                        assert removing.wait(timeout=5) == 0
+                finally:
+                    resume.set()
+                assert removing.wait(timeout=15) == 0
+        finally:
+            resume.set()
+        assert updating.wait(timeout=15) == 0
+    assert not host.command.exists()
+    assert not host.base.exists()
+    checks = Releases.latest_checks
+    assert host.install("--auto").returncode == 0
+    assert Releases.latest_checks == checks
     assert not host.base.exists()
 
 

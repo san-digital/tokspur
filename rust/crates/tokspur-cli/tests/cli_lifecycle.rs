@@ -244,6 +244,69 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     hex(&h.finalize())
 }
 
+#[test]
+fn legacy_launcher_can_uninstall_the_upgraded_release() {
+    let dir = TempDir::new("legacy-uninstall");
+    let home = dir.path().join("install home");
+    let bin = dir.path().join("command bin");
+    let launcher = bin.join("tokspur");
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let release = home.join("releases").join(&tag);
+    let cli = release.join("package/tokspur");
+    let data = home.join("data/saved-model");
+    let run = |exe: &Path, args: &[&str]| {
+        Command::new(exe)
+            .env("TOKSPUR_HOME", &home)
+            .env("TOKSPUR_BIN_DIR", &bin)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for purge in [false, true] {
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_tokspur"), &cli).unwrap();
+        write_mode(
+            &release.join("install.sh"),
+            include_bytes!("../../../../scripts/install.sh"),
+            0o700,
+        );
+        // v0.7.0 forwards commands it does not handle to the newly installed binary.
+        let forward =
+            format!("#!/bin/sh\nexec \"$TOKSPUR_HOME/releases/{tag}/package/tokspur\" \"$@\"\n");
+        write_mode(&launcher, forward.as_bytes(), 0o700);
+        write_mode(&data, b"keep", 0o600);
+        fs::write(home.join("current"), "v0.7.0\n").unwrap();
+        assert_eq!(run(&launcher, &["uninstall"]).status.code(), Some(1));
+        fs::write(home.join("current"), format!("{tag}\n")).unwrap();
+        assert_eq!(
+            run(Path::new(env!("CARGO_BIN_EXE_tokspur")), &["uninstall"])
+                .status
+                .code(),
+            Some(1)
+        );
+        assert_eq!(
+            run(&launcher, &["uninstall", "--purge-data", "extra"])
+                .status
+                .code(),
+            Some(2)
+        );
+        let args: &[&str] = if purge {
+            &["uninstall", "--purge-data"]
+        } else {
+            &["uninstall"]
+        };
+        let result = run(&launcher, args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!launcher.exists());
+        assert!(!release.exists());
+        assert_eq!(data.exists(), !purge);
+    }
+}
+
 fn free_loopback_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.local_addr().unwrap().port()
