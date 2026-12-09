@@ -158,8 +158,20 @@ main() {
         rm -f "$bin_dir/tokspur" "$bin_dir/tokspur.new" "$current_file" "$previous_file" "$off_marker" "$stamp" "$home_dir/update.log"
         rm -rf "$releases" "$lock"
         if [ "$purge_data" = 1 ]; then
-            rm -rf "$state" "$home_dir"
-            say "Uninstalled tokspur and removed $home_dir"
+            # Only what the installer put here is removed. TOKSPUR_HOME can name a directory that also holds other files, so the directory itself goes only once it is empty.
+            rm -rf "$state"
+            rm -f "$home_dir"/release-files-*.actual "$home_dir"/release-files-*.expected
+            if ! rmdir "$home_dir" 2>/dev/null && [ "$(ls -A "$home_dir" 2>/dev/null)" = .DS_Store ]; then
+                # Finder leaves its metadata file in a directory that is otherwise empty.
+                rm -f "$home_dir/.DS_Store"
+                rmdir "$home_dir" 2>/dev/null || :
+            fi
+            if [ -e "$home_dir" ]; then
+                say "Uninstalled tokspur and removed its weights and state in $state"
+                say "Left $home_dir in place because it holds other files."
+            else
+                say "Uninstalled tokspur and removed $home_dir"
+            fi
         else
             say "Uninstalled tokspur binaries."
             if [ -d "$state" ]; then

@@ -603,7 +603,35 @@ def test_uninstall_preserves_data_unless_purged_and_refuses_live_server(host, tm
     assert host.install().returncode == 0
     bad_arg = host.tokspur("uninstall", "--bogus", TOKSPUR_AUTO_UPDATE="0")
     assert bad_arg.returncode == 2
+    # Finder metadata alone does not keep the install directory.
+    (host.base / ".DS_Store").write_bytes(b"")
     purged = host.tokspur("uninstall", "--purge-data", TOKSPUR_AUTO_UPDATE="0")
     assert purged.returncode == 0, purged.stderr
     assert not host.command.exists()
     assert not host.base.exists()
+
+
+def test_purge_keeps_other_files_in_the_install_directory(host, tmp_path):
+    shared = tmp_path / "shared tools"
+    (shared / "other-project").mkdir(parents=True)
+    notes = shared / "notes.txt"
+    notes.write_text("keep me\n")
+    project_file = shared / "other-project/file"
+    project_file.write_text("keep me too\n")
+
+    assert host.install(TOKSPUR_HOME=str(shared)).returncode == 0
+    key_file = shared / "data/.tokspur/state/api-key"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text("a" * 64 + "\n")
+    (shared / "release-files-1.actual").write_text("left by a stopped install\n")
+
+    purged = host.tokspur("uninstall", "--purge-data", TOKSPUR_AUTO_UPDATE="0")
+    assert purged.returncode == 0, purged.stderr
+    assert not host.command.exists()
+    assert sorted(path.name for path in shared.iterdir()) == [
+        "notes.txt",
+        "other-project",
+    ]
+    assert notes.read_text() == "keep me\n"
+    assert project_file.read_text() == "keep me too\n"
+    assert f"Left {shared} in place" in purged.stdout
