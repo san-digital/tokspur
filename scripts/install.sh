@@ -27,6 +27,33 @@ cleanup() {
     [ ! -d "$lock/held-by-$$" ] || rm -rf "$lock"
 }
 
+lock_installation() {
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+        rm -rf "$lock"
+    fi
+    waited=0
+    while ! mkdir "$lock" 2>/dev/null; do
+        [ "$mode" != --auto ] || exit 0
+        # A v0.7.0 launcher starts a background update even when forwarding uninstall.
+        if [ "$mode" != --uninstall ] || [ ! -w "$home_dir" ] || [ "$waited" -ge 30 ]; then
+            fail "another install or update is running; try again shortly"
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    mkdir "$lock/held-by-$$"
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+}
+
+installed_version() {
+    if [ -f "$current_file" ]; then cat "$current_file"; fi
+}
+
+checked_recently() {
+    [ -f "$stamp" ] && [ -n "$(find "$stamp" -mtime -1 2>/dev/null)" ]
+}
+
 latest_version() {
     url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$releases_url/latest")" ||
         fail "cannot find the latest release at $releases_url"
@@ -154,13 +181,15 @@ main() {
     esac
 
     if [ "$mode" = --uninstall ]; then
+        if [ -d "$home_dir" ]; then lock_installation; fi
         ensure_no_local_server
         rm -f "$bin_dir/tokspur" "$bin_dir/tokspur.new" "$current_file" "$previous_file" "$off_marker" "$stamp" "$home_dir/update.log"
-        rm -rf "$releases" "$lock"
+        rm -rf "$releases"
         if [ "$purge_data" = 1 ]; then
             # Only what the installer put here is removed. TOKSPUR_HOME can name a directory that also holds other files, so the directory itself goes only once it is empty.
             rm -rf "$state"
             rm -f "$home_dir"/release-files-*.actual "$home_dir"/release-files-*.expected
+            cleanup
             if ! rmdir "$home_dir" 2>/dev/null && [ "$(ls -A "$home_dir" 2>/dev/null)" = .DS_Store ]; then
                 # Finder leaves its metadata file in a directory that is otherwise empty.
                 rm -f "$home_dir/.DS_Store"
@@ -194,9 +223,7 @@ main() {
     fi
     if [ "$mode" = --auto ]; then
         [ "${TOKSPUR_AUTO_UPDATE:-1}" != 0 ] && [ ! -e "$off_marker" ] || exit 0
-        if [ -e "$stamp" ] && [ -n "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
-            exit 0
-        fi
+        if checked_recently; then exit 0; fi
     fi
 
     if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -206,10 +233,8 @@ main() {
         command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
     done
 
-    installed=""
-    [ ! -f "$current_file" ] || installed="$(cat "$current_file")"
-
     if [ "$mode" = --check ]; then
+        installed="$(installed_version)"
         report_release_check check "${installed:-none}"
         latest="$(latest_version)"
         printf 'installed: %s\nlatest:    %s\n' "${installed:-none}" "$latest"
@@ -221,20 +246,20 @@ main() {
         exit 0
     fi
 
-    mkdir -p "$home_dir"
-    chmod 700 "$home_dir"
-    # One install or update at a time. A lock older than an hour belongs to an update that died.
-    if [ -n "$(find "$lock" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
-        rm -rf "$lock"
+    if [ "$mode" != --auto ]; then
+        mkdir -p "$home_dir"
+        chmod 700 "$home_dir"
     fi
-    if ! mkdir "$lock" 2>/dev/null; then
-        [ "$mode" = --auto ] && exit 0
-        fail "another install or update is running; try again shortly"
+    lock_installation
+    installed="$(installed_version)"
+    if [ "$mode" = --auto ]; then
+        # An uninstall may have finished after the old launcher spawned this check.
+        [ -n "$installed" ] || exit 0
+        if checked_recently; then exit 0; fi
+        : >"$stamp"
+        # A release lookup can be slow or offline. Only hold the lock while mutating the installation.
+        cleanup
     fi
-    mkdir "$lock/held-by-$$"
-    trap cleanup EXIT
-    trap 'exit 1' HUP INT TERM
-    [ "$mode" != --auto ] || : >"$stamp"
 
     report_release_check "${mode#--}" "${installed:-none}"
     version="${TOKSPUR_VERSION:-}"
@@ -244,8 +269,10 @@ main() {
     if [ -z "${TOKSPUR_VERSION:-}" ] && [ -n "$installed" ] && older "$version" "$installed"; then
         fail "the latest release, $version, is older than the installed $installed"
     fi
-    if [ "$mode" = --auto ] && [ "$version" = "$installed" ]; then
-        exit 0
+    if [ "$mode" = --auto ]; then
+        [ "$version" != "$installed" ] || exit 0
+        lock_installation
+        [ "$(installed_version)" = "$installed" ] && [ ! -e "$off_marker" ] || exit 0
     fi
 
     archive="tokspur-$version-macos-arm64.tar.gz"
@@ -322,9 +349,9 @@ main() {
         printf '    esac\n'
         printf 'fi\n'
         printf 'if [ "${1:-}" = uninstall ]; then\n'
-        printf '    case "${2:-}" in\n'
-        printf '        "") exec /bin/sh "$release/install.sh" --uninstall ;;\n'
-        printf '        --purge-data) exec /bin/sh "$release/install.sh" --uninstall --purge-data ;;\n'
+        printf '    case "$#:${2:-}" in\n'
+        printf '        1:) exec /bin/sh "$release/install.sh" --uninstall ;;\n'
+        printf '        2:--purge-data) exec /bin/sh "$release/install.sh" --uninstall --purge-data ;;\n'
         printf '        *) printf "usage: tokspur uninstall [--purge-data]\\n" >&2; exit 2 ;;\n'
         printf '    esac\n'
         printf 'fi\n'
