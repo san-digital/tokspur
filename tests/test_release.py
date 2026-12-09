@@ -493,11 +493,18 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
     write("scripts/install.sh", (ROOT / "scripts/install.sh").read_bytes(), 0o755)
     stage_script = (ROOT / "scripts/stage_owned_native_package.py").read_bytes()
     write("scripts/stage_owned_native_package.py", stage_script, 0o755)
-    for rel in (
+    profiles = (
         "profiles/owned-target-experimental.json",
         "profiles/m5-max-128.json",
+        "profiles/m5-max-64.json",
+        "profiles/qwen4-48gb.json",
+        "profiles/qwen4-36gb.json",
+        "profiles/qwen4-32gb.json",
         "profiles/flash-next-assets.json",
-    ):
+        "profiles/qwen4-35b-assets.json",
+        "profiles/qwen4-35b-target.json",
+    )
+    for rel in profiles:
         write(rel, b'{"schema":1}\n')
     macho = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
     executables = {
@@ -539,11 +546,7 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
         "rust_sources": stage.rust_sources(root),
         "profile_digests": {
             rel: hashlib.sha256((root / rel).read_bytes()).hexdigest()
-            for rel in (
-                "profiles/owned-target-experimental.json",
-                "profiles/m5-max-128.json",
-                "profiles/flash-next-assets.json",
-            )
+            for rel in profiles
         },
         "artifacts": {
             rel: record(rel)
@@ -562,8 +565,14 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
     assert sorted(p.name for p in package.iterdir()) == [
         "flash-next-assets.json",
         "m5-max-128.json",
+        "m5-max-64.json",
         "owned-target-experimental.json",
         "provenance.json",
+        "qwen4-32gb.json",
+        "qwen4-35b-assets.json",
+        "qwen4-35b-target.json",
+        "qwen4-36gb.json",
+        "qwen4-48gb.json",
         "scalar-channel-target",
         "tokspur",
         "tokspur-native",

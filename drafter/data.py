@@ -11,9 +11,57 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 
 from drafter import contract, taps, train
+
+
+@dataclass
+class TeacherRows:
+    """One NPZ named for its conversations.json ID.
+
+    positions and tokens identify each generated token. Row i in top_ids and
+    top_probs gives the teacher distribution at the prefix ending just before
+    that token. tail_prob is the total probability outside those IDs.
+    """
+
+    ids: np.ndarray
+    probs: np.ndarray
+    tail: np.ndarray
+
+    @classmethod
+    def load(cls, path: Path, prompt: int, tokens: np.ndarray) -> TeacherRows:
+        with np.load(path, allow_pickle=False) as rows:
+            if not np.array_equal(
+                rows["positions"], np.arange(prompt, len(tokens))
+            ) or not np.array_equal(rows["tokens"], tokens[prompt:]):
+                raise ValueError(
+                    f"teacher positions or token IDs differ from the tap dump in {path}"
+                )
+            ids, probs, tail = rows["top_ids"], rows["top_probs"], rows["tail_prob"]
+        if (
+            ids.ndim != 2
+            or ids.shape[0] != len(tokens) - prompt
+            or not 0 < ids.shape[1] < contract.VOCABULARY
+            or ids.dtype.kind not in "iu"
+            or probs.shape != ids.shape
+            or tail.shape != (len(ids),)
+            or np.any(ids < 0)
+            or np.any(ids >= contract.VOCABULARY)
+            or np.any(np.diff(np.sort(ids, axis=1).astype(np.int64), axis=1) == 0)
+            or not np.isfinite(probs).all()
+            or not np.isfinite(tail).all()
+            or np.any(probs < 0)
+            or np.any(tail < 0)
+            or not np.allclose(
+                probs.sum(axis=1, dtype=np.float64) + tail, 1.0, rtol=0, atol=1e-5
+            )
+        ):
+            raise ValueError(f"invalid sparse teacher distribution in {path}")
+        return cls(
+            ids.astype(np.int32), probs.astype(np.float32), tail.astype(np.float32)
+        )
 
 
 @dataclass
@@ -22,6 +70,7 @@ class Trace:
     prompt_tokens: int
     conversation: taps.Conversation
     payload: np.ndarray
+    teacher: TeacherRows | None = None
 
     def __len__(self) -> int:
         return len(self.tokens)
@@ -75,7 +124,7 @@ class Trace:
         return weights
 
 
-def load_dump(path: Path) -> list[Trace]:
+def load_dump(path: Path, teacher_directory: Path | None = None) -> list[Trace]:
     """The traces of one dump. A file conversations.json beside it may give each conversation's prompt length; without it the leading prefill records count as the prompt."""
     path = path / "taps.bin" if path.is_dir() else path
     payload, conversations = taps.conversations(path)
@@ -106,7 +155,19 @@ def load_dump(path: Path) -> list[Trace]:
             raise ValueError(
                 f"conversation {index} of {path} has an impossible prompt length {prompt}"
             )
-        traces.append(Trace(conversation.tokens, prompt, conversation, payload))
+        teacher = None
+        if teacher_directory is not None:
+            key = declared[index].get("id") if declared is not None else None
+            if not isinstance(key, str) or not key or Path(key).name != key:
+                raise ValueError(
+                    "teacher rows require a conversation ID in conversations.json"
+                )
+            teacher = TeacherRows.load(
+                teacher_directory / f"{key}.npz", prompt, conversation.tokens
+            )
+        traces.append(
+            Trace(conversation.tokens, prompt, conversation, payload, teacher)
+        )
     return traces
 
 
@@ -115,8 +176,12 @@ class TraceSet:
     traces: list[Trace]
 
     @classmethod
-    def load(cls, dumps: list[Path]) -> "TraceSet":
-        return cls([trace for dump in dumps for trace in load_dump(dump)])
+    def load(
+        cls, dumps: list[Path], teacher_directory: Path | None = None
+    ) -> "TraceSet":
+        return cls(
+            [trace for dump in dumps for trace in load_dump(dump, teacher_directory)]
+        )
 
     def __len__(self) -> int:
         return len(self.traces)
@@ -202,10 +267,25 @@ class TraceSet:
         trace = self.traces[index]
         low = max(0, int(anchors.min()) - (window - 1))
         high = min(len(trace), int(anchors.max()) + block)
-        return train.build_batch(
+        batch = train.build_batch(
             trace.tokens[low:high],
             trace.conversation.taps(trace.payload, low, high),
             anchors - low,
             block,
             first_position=low,
         )
+        if trace.teacher is not None:
+            # Teacher row i predicts generated token i at its exact committed prefix.
+            labels = anchors[:, None] + np.arange(1, block)[None, :]
+            if np.any(labels < trace.prompt_tokens):
+                raise ValueError(
+                    "teacher distributions are only available for generated tokens"
+                )
+            indices = np.minimum(labels, len(trace) - 1) - trace.prompt_tokens
+            rows = trace.teacher
+            batch.teacher = train.TeacherDistribution(
+                mx.array(rows.ids[indices]),
+                mx.array(rows.probs[indices]),
+                mx.array(rows.tail[indices]),
+            )
+        return batch

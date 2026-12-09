@@ -377,7 +377,7 @@ struct OwnedWorker::Impl {
     }
     void start() {
         require(options.stack_execution == "direct" || options.stack_execution == "recurrent-replay", "unsupported owned startup execution mode");
-        require(options.context_length == 65536 || options.context_length == 131072, "unsupported owned worker context length");
+        require(options.context_length == 8192 || options.context_length == 32768 || options.context_length == 65536 || options.context_length == 131072, "unsupported owned worker context length");
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
 #ifdef TOKSPUR_PRIVATE_HTTP_MTP_CONCURRENT
         require(!options.raw_decode.has_value() || owned_concurrent_transport(options), "raw routed decode HTTP requires the current fixed MTP transport");

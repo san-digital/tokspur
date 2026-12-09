@@ -51,6 +51,12 @@ struct VerifyNaxScopeGuard {
 
 [[nodiscard]] uint64_t verify_nax_projection_dispatches(const MetalGraph& g, GpuMatrix matrix, uint32_t columns, uint32_t rows, uint32_t steps);
 void encode_verify_nax_projection(MetalGraph& g, GpuMatrix matrix, GpuView input, GpuView output, uint32_t columns, uint32_t rows, uint32_t steps);
+[[nodiscard]] bool verify_nax_dense_q8_seg2_supported(const MetalGraph& g, GpuMatrix w0, GpuMatrix w1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps);
+void encode_verify_nax_dense_q8_seg2(MetalGraph& g, GpuMatrix w0, GpuMatrix w1, GpuView input, GpuView out0, GpuView out1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps);
+[[nodiscard]] bool verify_nax_dense_q8_seg3_supported(const MetalGraph& g, GpuMatrix w0, GpuMatrix w1, GpuMatrix w2, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t steps);
+void encode_verify_nax_dense_q8_seg3(MetalGraph& g, GpuMatrix w0, GpuMatrix w1, GpuMatrix w2, GpuView input, GpuView out0, GpuView out1, GpuView out2, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t steps);
+[[nodiscard]] bool verify_nax_bf16_seg2_supported(const MetalGraph& g, GpuMatrix w0, GpuMatrix w1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps);
+void encode_verify_nax_bf16_seg2(MetalGraph& g, GpuMatrix w0, GpuMatrix w1, GpuView input, GpuView out0, GpuView out1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps);
 
 [[nodiscard]] uint64_t verify_nax_residual_read_dispatches(const MetalGraph& g, const ResidualWeights& weights, ResidualShape shape, uint32_t steps);
 void encode_verify_nax_residual_read(MetalGraph& g, const ResidualWeights& weights, const ResidualScratch& scratch, GpuView input_streams, ResidualShape shape, uint32_t steps, float epsilon);
@@ -61,15 +67,21 @@ void encode_verify_nax_residual_write(MetalGraph& g, GpuView streams, GpuView va
 
 [[nodiscard]] bool verify_nax_hc_write_rms_gains_supported(const MetalGraph& g, GpuView gains, ResidualShape shape);
 [[nodiscard]] bool verify_nax_hc_write_rms_supported(const MetalGraph& g, const ResidualWeights& next_read, ResidualShape shape);
+[[nodiscard]] bool verify_nax_fused_mixture_hc_write_rms_supported(const MetalGraph& g, const MoeWeights& moe_weights,
+    MoeShape moe_shape, GpuView next_gains, ResidualShape res_shape, uint32_t steps);
 void encode_verify_nax_residual_write_rms(MetalGraph& g, GpuView streams, GpuView values, GpuView scales, GpuView next_gains,
     GpuView destination, GpuView next_normalized, ResidualShape shape, uint32_t steps, float next_epsilon);
+void encode_verify_nax_mixture_residual_write_rms(MetalGraph& g, const MoeScratch& moe_scratch, GpuView streams,
+    GpuView ffn_output, GpuView scales, GpuView next_gains, GpuView destination, GpuView next_normalized,
+    MoeShape moe_shape, ResidualShape res_shape, uint32_t steps, float next_epsilon);
 [[nodiscard]] uint64_t verify_nax_residual_write_read_dispatches(const MetalGraph& g, const ResidualWeights& next_read, ResidualShape shape, uint32_t steps);
 void encode_verify_nax_residual_write_read(MetalGraph& g, const ResidualWeights& next_read, const ResidualScratch& scratch,
     GpuView streams, GpuView values, GpuView scales, GpuView destination, ResidualShape shape, uint32_t steps, float epsilon);
 
 [[nodiscard]] uint64_t verify_nax_moe_dispatches(const MetalGraph& g, const MoeWeights& weights, MoeShape shape, uint32_t steps);
-void encode_verify_nax_moe(MetalGraph& g, const MoeWeights& weights, const MoeScratch& scratch, const VerifyNaxMoeScratch& nax_moe, GpuView input, GpuView output, MoeShape shape, RouterMode mode, bool normalise, uint32_t steps);
+void encode_verify_nax_moe(MetalGraph& g, const MoeWeights& weights, const MoeScratch& scratch, const VerifyNaxMoeScratch& nax_moe, GpuView input, GpuView output, MoeShape shape, RouterMode mode, bool normalise, uint32_t steps, bool skip_mixture = false);
 
+[[nodiscard]] bool verify_nax_gdn_qwen4_fused_supported(const MetalGraph& g, const GdnWeights& weights, GdnShape shape, uint32_t steps, bool ported);
 [[nodiscard]] uint64_t verify_nax_gdn_core_dispatches(const MetalGraph& g, const GdnWeights& weights, GdnShape shape, uint32_t steps, bool ported);
 void encode_verify_nax_gdn_f32_gates(MetalGraph& g, const GdnWeights& weights, const GdnScratch& scratch, GpuView input, GdnShape shape, GdnPolicy policy, uint32_t steps);
 

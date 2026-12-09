@@ -54,7 +54,13 @@ RUNTIME_FILES = {
     "tokspur-owned.metallib",
     "provenance.json",
     "m5-max-128.json",
+    "m5-max-64.json",
+    "qwen4-48gb.json",
+    "qwen4-36gb.json",
+    "qwen4-32gb.json",
     "flash-next-assets.json",
+    "qwen4-35b-assets.json",
+    "qwen4-35b-target.json",
     "owned-target-experimental.json",
 }
 API = "https://api.github.com"

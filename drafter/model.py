@@ -19,7 +19,7 @@ MASKED = -1e9
 
 @dataclass(frozen=True)
 class DraftConfig:
-    """Geometry of the drafter. The defaults are the only values the native loader accepts; tests use smaller ones."""
+    """Drafter geometry. New models default to Flash-Next, warm starts use the checkpoint."""
 
     hidden: int = contract.HIDDEN
     intermediate: int = contract.INTERMEDIATE
@@ -42,6 +42,29 @@ class DraftConfig:
     selector_tables: bool = True
     # Optional low-rank semantic residual projections added on top of warm-started selector tables and folded into the exported codebooks.
     selector_delta_projections: bool = False
+    causal: bool = False
+
+    @classmethod
+    def from_checkpoint(
+        cls, config: dict, *, selector_delta_projections: bool = False
+    ) -> DraftConfig:
+        problems = contract.check_config(config)
+        if problems:
+            raise ValueError("; ".join(problems))
+        draft = config["dflash_config"]
+        return cls(
+            hidden=config["hidden_size"],
+            intermediate=config["intermediate_size"],
+            query_heads=config["num_attention_heads"],
+            key_value_heads=config["num_key_value_heads"],
+            taps=len(draft["target_layer_ids"]),
+            block=draft["block_size"],
+            mask_token_id=draft["mask_token_id"],
+            rms_eps=config["rms_norm_eps"],
+            rope_theta=config["rope_parameters"]["rope_theta"],
+            causal=config["is_causal"],
+            selector_delta_projections=selector_delta_projections,
+        )
 
     @property
     def heads_per_group(self) -> int:
@@ -225,6 +248,13 @@ class Attention(nn.Module):
             mx.tile(mask, (1, per_group, 1))[:, None], context_scores, MASKED
         )
         block_scores = (queries @ keys.swapaxes(-1, -2)) * scale
+        if config.causal:
+            row = mx.arange(rows)
+            distance = row[:, None] - row[None, :]
+            visible = (distance >= 0) & (distance < config.window)
+            block_scores = mx.where(
+                mx.tile(visible, (per_group, 1)), block_scores, MASKED
+            )
         weights = mx.softmax(
             mx.concatenate([context_scores, block_scores], axis=-1), axis=-1
         )

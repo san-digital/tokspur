@@ -78,6 +78,71 @@ void borrowed_shape(const Tensor& tensor, std::string_view name) {
             tensor.type == 8 && tensor.elements == 635'699'200 && tensor.bytes == 675'430'400,
             "unsupported borrowed MTP tensor");
 }
+MtpSharedLayout inspect_qwen4_mtp(const ModelFiles& target, const Gguf& metadata, const ModelFiles& draft,
+                                  MtpTemplatePolicy policy) {
+    const auto& side = draft.shards().front();
+    const auto& g = qwen4_geometry;
+    require(policy == MtpTemplatePolicy::require_exact_identity || policy == MtpTemplatePolicy::target_rendered_ids_only,
+        "unknown MTP template policy");
+    require(side.file_size() == 2'006'806'176 && side.string_value("general.architecture") == "qwen4exp" &&
+        side.unsigned_value("qwen4exp.block_count") == g.layers + 1 &&
+        side.unsigned_value("qwen4exp.nextn_predict_layers") == 1, "unsupported Qwen4 MTP sidecar");
+    MtpSharedLayout layout;
+    layout.geometry = g;
+    layout.template_policy = policy;
+    for (const auto& [suffix, value] : common_scalars()) {
+        static_cast<void>(value);
+        same_metadata(side, metadata, std::string("qwen4exp.") + suffix);
+    }
+    for (const auto key : {"qwen4exp.rope.dimension_sections", "qwen4exp.rope.freq_base",
+                           "qwen4exp.attention.layer_norm_rms_epsilon"}) same_metadata(side, metadata, key);
+    auto ratios = metadata.unsigned_array("qwen4exp.attention.compress_ratios");
+    ratios.push_back(4);
+    require(side.unsigned_array("qwen4exp.attention.compress_ratios") == ratios, "Qwen4 MTP compression schedule mismatch");
+    for (const auto& [key, field] : metadata.metadata()) {
+        static_cast<void>(field);
+        if (key.starts_with("tokenizer.ggml.")) { same_metadata(side, metadata, key); ++layout.identical_tokenizer_records; }
+    }
+    for (const auto& [key, field] : side.metadata()) {
+        static_cast<void>(field);
+        if (key.starts_with("tokenizer.ggml.")) require(metadata.find(key), "unexpected Qwen4 MTP tokenizer record");
+    }
+    const auto side_template = side.string_value("tokenizer.chat_template");
+    const auto target_template = metadata.string_value("tokenizer.chat_template");
+    layout.sidecar_template_bytes = side_template.size();
+    layout.target_template_bytes = target_template.size();
+    layout.templates_identical = !side_template.empty() && side_template == target_template;
+    require(layout.templates_identical || policy == MtpTemplatePolicy::target_rendered_ids_only, "Qwen4 MTP template mismatch");
+    for (const auto name : {"token_embd.weight", "output.weight"}) {
+        const auto& original = target.tensor(name);
+        const auto& copy = draft.tensor(name);
+        require(copy.dimensions == original.dimensions && copy.type == original.type &&
+            std::ranges::equal(target.tensor_bytes(name), draft.tensor_bytes(name)), "Qwen4 MTP vocabulary tensor differs from target");
+        layout.borrowed_tensor_bytes += original.bytes;
+    }
+    const auto check = [&](const std::string& name, const std::vector<uint64_t>& dimensions, uint32_t type) {
+        const auto& tensor = draft.tensor("blk.40." + name);
+        require(tensor.dimensions == dimensions && tensor.type == type, "unsupported Qwen4 MTP head tensor");
+        layout.owned_tensor_bytes += tensor.bytes;
+        ++layout.owned_tensor_count;
+    };
+    for (const auto& req : text_requirements(g, 1)) {
+        if (!req.name.starts_with("blk.3.")) continue;
+        const auto suffix = req.name.substr(6);
+        const bool expert = suffix.ends_with("_exps.weight");
+        check(suffix, req.shape, expert ? 8 : req.encodings.front());
+    }
+    const uint64_t c = g.channels, h = g.residual_width(), rank = g.residual_rank;
+    check("nextn.eh_proj.weight", {2*c, c}, 8);
+    check("nextn.enorm.weight", {c}, 0);
+    check("nextn.hnorm.weight", {h}, 0);
+    check("nextn.hc_head_norm.weight", {h}, 0);
+    check("nextn.hc_head_down.weight", {h, rank}, 8);
+    check("nextn.hc_head_up.weight", {rank, h}, 8);
+    require(draft.tensors().size() == layout.owned_tensor_count + 2, "unexpected Qwen4 MTP head tensors");
+    layout.full_target_profile_checked = true;
+    return layout;
+}
 } // namespace
 
 std::vector<MtpTensorRequirement> mtp_shared_q8_requirements() {
@@ -219,9 +284,9 @@ MtpSharedLayout inspect_mtp_shared_q8_catalogue(
 
 Json MtpSharedLayout::describe() const {
     return Json(Json::Object{
-        {"profile", Json("mtp-shared-q8-catalogue-v1")}, {"scope", Json("metadata and retained target descriptor ownership only")},
-        {"expected_revision", Json(std::string(mtp_shared_q8_revision))}, {"expected_sidecar_sha256", Json(std::string(mtp_shared_q8_sha256))},
-        {"expected_sidecar_file_bytes", Json::integer(mtp_shared_q8_file_bytes)},
+        {"profile", Json(geometry.fused_projections ? "qwen4-35b-mtp-q8" : "mtp-shared-q8-catalogue-v1")}, {"scope", Json("metadata and retained target descriptor ownership only")},
+        {"expected_revision", Json(geometry.fused_projections ? "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e" : std::string(mtp_shared_q8_revision))}, {"expected_sidecar_sha256", Json(geometry.fused_projections ? "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4" : std::string(mtp_shared_q8_sha256))},
+        {"expected_sidecar_file_bytes", Json::integer(geometry.fused_projections ? 2'006'806'176ull : mtp_shared_q8_file_bytes)},
         {"owned_tensor_count", Json::integer(owned_tensor_count)}, {"owned_tensor_bytes", Json::integer(owned_tensor_bytes)},
         {"borrowed_tensor_count", Json::integer(2)}, {"borrowed_tensor_bytes", Json::integer(borrowed_tensor_bytes)},
         {"identical_tokenizer_records", Json::integer(identical_tokenizer_records)},
@@ -239,7 +304,15 @@ MtpSharedBinding::MtpSharedBinding(std::shared_ptr<const ModelFiles> target,
     : target_(std::move(target)), sidecar_(std::make_shared<const ModelFiles>(std::vector<std::filesystem::path>{sidecar})),
       pack_(std::move(pack)) {
     require(bool(target_), "MTP target ownership is required");
-    static_cast<void>(inspect_flash_next(*target_, pack_.get()));
+    const auto target_layout = inspect_text_target(*target_, pack_.get());
+    if (target_layout.geometry.fused_projections) {
+        const auto& shards = target_->shards();
+        const auto metadata = std::ranges::find_if(shards, [](const Gguf& shard) { return shard.find("qwen4exp.block_count"); });
+        require(metadata != shards.end() && shards.size() == 3, "Qwen4 MTP requires the three target shards");
+        layout_ = inspect_qwen4_mtp(*target_, *metadata, *sidecar_, policy);
+        assert_unchanged();
+        return;
+    }
     const Gguf* metadata = nullptr;
     if (target_->shards().size() == 4) {
         constexpr std::array<uint64_t, 4> sizes{0, 49'859'583'136, 49'376'141'504, 12'087'983'520};

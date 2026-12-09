@@ -1576,10 +1576,12 @@ pub fn fake_target(args: &[String]) -> i32 {
 /// `OwnedWorkerOptions` is copied per worker in C++; its startup probe is not copyable here and every fixture leaves it unset.
 pub fn copy_options(options: &WorkerOptions) -> WorkerOptions {
     WorkerOptions {
+        prompt_lookup: false,
         executable: options.executable.clone(),
         policy: options.policy.clone(),
         library: options.library.clone(),
         shards: options.shards.clone(),
+        qwen4: options.qwen4,
         stack_execution: options.stack_execution.clone(),
         checkpoint_slots: options.checkpoint_slots,
         checkpoint_budget_bytes: options.checkpoint_budget_bytes,
@@ -1641,12 +1643,15 @@ pub fn copy_options(options: &WorkerOptions) -> WorkerOptions {
         prepared_validation: options.prepared_validation,
         verify_cost_profile: options.verify_cost_profile.clone(),
         verify_m8_splits: options.verify_m8_splits.clone(),
+        verify_early_commit: options.verify_early_commit,
         dflash2_draft_policy: options.dflash2_draft_policy.clone(),
         dflash2_max_drafts: options.dflash2_max_drafts,
         dflash2_vocab_slice: options.dflash2_vocab_slice,
         dflash2_vocab_gather: options.dflash2_vocab_gather.clone(),
         known_token_capacity: options.known_token_capacity,
         context_length: options.context_length,
+        native_memory_gib: options.native_memory_gib,
+        q8_tile64_cache: options.q8_tile64_cache,
         checkpoint_ssd: options.checkpoint_ssd,
         checkpoint_ssd_budget_bytes: options.checkpoint_ssd_budget_bytes,
         checkpoint_ssd_floor_bytes: options.checkpoint_ssd_floor_bytes,
@@ -1966,6 +1971,7 @@ pub fn session_codec() -> ServeCodec {
             let messages = array(request, "messages");
             let last = messages.last().expect("fixture chat has a message");
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: String::from_utf8(text(last, "content").to_vec())
                     .unwrap()
                     .replace("[fixture_end]", "<|im_end|>")

@@ -54,8 +54,8 @@ int pack_v3_cli(int argc, char** argv) {
         else if (flag == "--chunk-bytes") chunk_bytes = byte_count(value);
         else throw FormatError("unknown pack v3 option");
     }
-    if (output.empty() || mtp_path.empty() || targets.empty()) {
-        throw FormatError("pack v3 requires --output, --mtp, and at least one --gguf");
+    if (output.empty() || targets.empty()) {
+        throw FormatError("pack v3 requires --output and at least one --gguf");
     }
     validate_pack_v3_output_name(output);
     if (chunk_bytes < 32'768 || chunk_bytes > 67'108'864) throw FormatError("invalid chunk_bytes bound");
@@ -69,7 +69,12 @@ int pack_v3_cli(int argc, char** argv) {
         throw FormatError("cannot install pack v3 interruption handler");
     }
     const auto source = std::make_shared<ModelFiles>(targets);
-    const auto mtp = std::make_shared<ModelFiles>(std::vector<std::filesystem::path>{mtp_path});
+    if (mtp_path.empty() && !is_qwen4_source(*source)) {
+        throw FormatError("pack v3 requires --output, --mtp, and at least one --gguf");
+    }
+    const auto mtp = mtp_path.empty()
+        ? std::shared_ptr<ModelFiles>{}
+        : std::make_shared<ModelFiles>(std::vector<std::filesystem::path>{mtp_path});
     auto plan = plan_derived_pack_v3(*source, mtp.get());
     require_full_pack_v3_census(plan);
     const auto budget = measure_pack_v3_budget(plan, output.parent_path(), {}, experts_per_chunk, reserve_bytes, chunk_bytes);

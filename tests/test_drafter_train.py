@@ -23,6 +23,23 @@ finally:
 
 mx.set_default_device(mx.cpu)
 
+
+def test_teacher_kl_keeps_tail_mass_and_its_gradient():
+    q = np.array([0.52, 0.2, 0.18, 0.1], dtype=np.float32)
+    p = np.array([0.65, 0.24, 0.11])
+    teacher = train.TeacherDistribution(
+        mx.array([0, 2]), mx.array(p[:2], mx.float32), mx.array(p[2], mx.float32)
+    )
+    logits = mx.array(np.log(q))
+    buckets = np.array([q[0], q[2], q[1] + q[3]])
+    assert train.teacher_kl(logits, teacher).item() == pytest.approx(
+        np.sum(p * np.log(p / buckets)), abs=1e-6
+    )
+    gradient = np.array(mx.grad(lambda x: train.teacher_kl(x, teacher))(logits))
+    target = np.array([p[0], p[2] * q[1] / buckets[2], p[1], p[2] * q[3] / buckets[2]])
+    np.testing.assert_allclose(gradient, q - target, atol=1e-6)
+
+
 TINY = DraftConfig(
     hidden=32,
     intermediate=48,

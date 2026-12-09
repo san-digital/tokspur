@@ -79,7 +79,8 @@ inline constexpr std::array<const char*, 2> mtp_qsa_sparse_counter_names{
     "native_qsa_sparse_decode_calls", "native_qsa_sparse_verify_calls"};
 inline constexpr std::array<const char*, 2> mtp_qsa_sparse_request_names{
     "native_qsa_sparse_decode_request_calls", "native_qsa_sparse_verify_request_calls"};
-Json::Object mtp_qsa_sparse_fields(std::array<uint64_t, 2> completed = {}, std::array<uint64_t, 2> request = {});
+Json::Object mtp_qsa_sparse_fields(std::array<uint64_t, 2> completed = {}, std::array<uint64_t, 2> request = {},
+    uint32_t decode_bn = TOKSPUR_QSA_SPARSE_DECODE_BN, uint32_t verify_bn = TOKSPUR_QSA_SPARSE_VERIFY_BN);
 [[nodiscard]] bool mtp_qsa_sparse(const Json&);
 void validate_mtp_qsa_sparse_selection(const Json&, bool expected);
 #ifndef TOKSPUR_GDN_VERIFY_DB

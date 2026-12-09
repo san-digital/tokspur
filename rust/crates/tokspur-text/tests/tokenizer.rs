@@ -179,6 +179,25 @@ fn vocabulary_words_without_a_merge_stay_split() {
 }
 
 #[test]
+fn qwen4_uses_vocabulary_ranks_for_whole_and_embedded_pieces() {
+    let mut vocabulary: Vec<Vec<u8>> = (0..=u8::MAX).map(|byte| vec![byte]).collect();
+    vocabulary.extend([bytes("ab"), bytes("abc"), bytes("bc"), bytes("<X>")]);
+    let data = BpeData {
+        vocabulary,
+        merges: vec![(bytes("a"), bytes("b"))],
+        added: vec![AddedToken {
+            id: 259,
+            content: bytes("<X>"),
+            special: true,
+        }],
+    };
+    let bpe = ByteBpe::from_data(data, true).unwrap();
+    assert_eq!(bpe.encode_piece(b"abc").unwrap(), [257]);
+    assert_eq!(bpe.encode_piece(b"!abc!").unwrap(), [33, 257, 33]);
+    assert_eq!(bpe.encode_piece(b"<X>").unwrap(), [60, 88, 62]);
+}
+
+#[test]
 fn longest_added_marker_wins() {
     // "longest added marker"
     let ids = model().unwrap().encode(b"ab<X>!aa<Y>", &Identity).unwrap();

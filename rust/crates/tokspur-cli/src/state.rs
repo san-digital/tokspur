@@ -573,6 +573,10 @@ fn group_candidate_file_specs<'a>(
     Ok(out)
 }
 
+pub(crate) fn target_only(profile: &Json) -> bool {
+    profile.find("target_only").ok().flatten() == Some(&Json::Bool(true))
+}
+
 pub(crate) fn dflash2_profile_group_key(assets_profile: &Json) -> Option<&'static str> {
     if assets_profile
         .find("dflash2_draft")
@@ -1175,6 +1179,12 @@ pub fn check_adoption(adoption: &Json, assets_profile: &Json) -> Result<(), CliE
     }
 
     for group in ["target", "draft"] {
+        if group == "draft"
+            && target_only(assets_profile)
+            && adoption.find("draft").ok().flatten().is_none()
+        {
+            continue;
+        }
         check_adoption_group(adoption, assets_profile, group, group, true)?;
     }
     if adoption
@@ -1222,7 +1232,11 @@ pub(crate) fn verify_group_directory(
             let mut all_exist = true;
             for spec in *cand {
                 let name = json_str(spec, "name")?;
-                if !directory.join(name).exists() {
+                let expected_size = json_u64(spec, "size")?;
+                // Local DFlash2 variants use the same filenames. The size selects
+                // a candidate here; verify_asset checks its complete SHA-256 below.
+                if !fs::metadata(directory.join(name)).is_ok_and(|file| file.len() == expected_size)
+                {
                     all_exist = false;
                     break;
                 }
@@ -1296,7 +1310,7 @@ pub(crate) fn finalize_and_write_adoption(
         .ok_or_else(|| CliError::Validation("empty target assets".to_owned()))?;
     let first_path = Path::new(json_str(first, "path")?);
     if json_str(first, "sha256")? == crate::text_assets::SHARD1_SHA256
-        || crate::text_assets::has_flash_next_text_metadata(first_path)
+        || crate::text_assets::has_text_metadata(first_path)
     {
         crate::text_assets::derive(tokspur_base, first_path)?;
         writeln!(
@@ -1327,6 +1341,13 @@ pub(crate) fn adopt_weights_locked(
         ("verification", Json::from("full-sha256")),
     ];
     for (group, raw_dir) in [("target", target_dir), ("draft", draft_dir)] {
+        if group == "draft"
+            && target_only(&specs)
+            && raw_dir == target_dir
+            && !directory_has_candidate_assets(&specs, group, raw_dir)?
+        {
+            continue;
+        }
         fields.push((
             group,
             verify_group_directory(&specs, group, group, raw_dir, out)?,

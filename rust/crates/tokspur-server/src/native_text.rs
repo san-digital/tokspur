@@ -247,17 +247,21 @@ struct Parsed {
     merge_fingerprint: String,
 }
 
-fn parse_model(root: &Json) -> Result<Parsed> {
+fn parse_model(root: &Json, qwen4: bool) -> Result<Parsed> {
     require(
         string_of(get(root, "version"))? == b"1.0",
         "unsupported tokenizer JSON version",
     )?;
     null_or_missing(get(root, "truncation"))?;
     null_or_missing(get(root, "padding"))?;
-    require(
-        string_of(get(dictionary(get(root, "normalizer"))?, "type"))? == b"NFC",
-        "unsupported tokenizer normalizer",
-    )?;
+    if qwen4 {
+        null_or_missing(get(root, "normalizer"))?;
+    } else {
+        require(
+            string_of(get(dictionary(get(root, "normalizer"))?, "type"))? == b"NFC",
+            "unsupported tokenizer normalizer",
+        )?;
+    }
     let sequence = dictionary(get(root, "pre_tokenizer"))?;
     require(
         string_of(get(sequence, "type"))? == b"Sequence",
@@ -295,15 +299,24 @@ fn parse_model(root: &Json) -> Result<Parsed> {
         string_of(get(model, "type"))? == b"BPE",
         "unsupported tokenizer model",
     )?;
-    for name in [
-        "dropout",
-        "unk_token",
-        "continuing_subword_prefix",
-        "end_of_word_suffix",
-    ] {
+    for name in ["continuing_subword_prefix", "end_of_word_suffix"] {
+        if qwen4 {
+            require(
+                string_of(get(model, name))?.is_empty(),
+                "unsupported subword affix",
+            )?;
+        } else {
+            null_or_missing(get(model, name))?;
+        }
+    }
+    for name in ["dropout", "unk_token"] {
         null_or_missing(get(model, name))?;
     }
-    for name in ["fuse_unk", "byte_fallback", "ignore_merges"] {
+    require(
+        boolean(get(model, "ignore_merges"))? == qwen4,
+        "unsupported BPE merge policy",
+    )?;
+    for name in ["fuse_unk", "byte_fallback"] {
         require(!boolean(get(model, name))?, "unsupported BPE option")?;
     }
     let mut data = BpeData::default();
@@ -386,6 +399,7 @@ fn parse_model(root: &Json) -> Result<Parsed> {
 /// `AppleProcessor`: NFC, then the declared split through `NSRegularExpression`.
 struct AppleProcessor {
     regex: Regex,
+    normalize: bool,
 }
 
 impl AppleProcessor {
@@ -397,7 +411,10 @@ impl AppleProcessor {
         let compiled = Utf16String::new(&utf16(pattern)?)
             .and_then(|units| Regex::new(&units))
             .map_err(TextError::SplitCompile)?;
-        Ok(Self { regex: compiled })
+        Ok(Self {
+            regex: compiled,
+            normalize: true,
+        })
     }
 }
 
@@ -415,7 +432,11 @@ impl AppleProcessor {
             segment.len() <= TEXT_LIMIT,
             "normalizer input exceeds limit",
         )?;
-        let units = utf16(&normalize_nfc9(segment)?)?;
+        let units = if self.normalize {
+            utf16(&normalize_nfc9(segment)?)?
+        } else {
+            utf16(segment)?
+        };
         let normalized = Utf16String::new(&units).map_err(TextError::Utf16String)?;
         let mut output = Vec::new();
         let mut last = 0;
@@ -506,10 +527,12 @@ impl NativeText {
             .map_err(TextError::ModelParse)?;
         drop(bytes);
         require(root.kind() == Kind::Object, "expected JSON object")?;
-        let parsed = parse_model(&root)?;
+        let qwen4 = expected_sha256 == tokspur_text::chat::qwen4::TOKENIZER_PIN;
+        let parsed = parse_model(&root, qwen4)?;
         drop(root);
-        let processor = AppleProcessor::new(&parsed.pattern)?;
-        let bpe = ByteBpe::new(parsed.data)?;
+        let mut processor = AppleProcessor::new(&parsed.pattern)?;
+        processor.normalize = !qwen4;
+        let bpe = ByteBpe::from_data(parsed.data, qwen4)?;
         file.assert_unchanged()?;
         Ok(Self {
             bpe,
@@ -543,6 +566,30 @@ impl NativeText {
             memo.clear();
             memo
         });
+        if !rendered.segments.is_empty() {
+            let mut start = 0;
+            let mut ids = Vec::new();
+            for &(end, ordinary) in &rendered.segments {
+                let segment = rendered
+                    .prompt
+                    .get(start..end)
+                    .ok_or(TextError::Refused("invalid chat segment"))?;
+                let range = 0..segment.len();
+                let literals = if ordinary {
+                    std::slice::from_ref(&range)
+                } else {
+                    &[]
+                };
+                ids.extend(
+                    self.bpe
+                        .encode_with_literals_memo(segment, &self.processor, literals, &mut memo)
+                        .map_err(TextError::Tokenizer)?,
+                );
+                start = end;
+            }
+            require(start == rendered.prompt.len(), "incomplete chat segments")?;
+            return Ok(ids);
+        }
         self.bpe
             .encode_with_literals_memo(
                 &rendered.prompt,
@@ -736,8 +783,14 @@ pub fn text_cli(
     )?;
     let mut renderer = None;
     if chat_mode {
+        let qwen4 = pin == tokspur_text::chat::qwen4::TOKENIZER_PIN;
+        let expected_template = if qwen4 {
+            tokspur_text::chat::qwen4::TEMPLATE_PIN
+        } else {
+            SUPPORTED_TEMPLATE_PIN
+        };
         require(
-            !template_path.as_os_str().is_empty() && template_pin == SUPPORTED_TEMPLATE_PIN,
+            !template_path.as_os_str().is_empty() && template_pin == expected_template,
             "chat requires the supported pinned template",
         )?;
         let file = MappedFile::new(&template_path)?;
@@ -747,10 +800,8 @@ pub fn text_cli(
             hex(&sha256(&bytes)) == template_pin,
             "chat template differs from its pin",
         )?;
-        let strings = tokspur_text::chat::extract_flash_next_literals(&bytes)
-            .map_err(|error| TextCliError::Chat(Box::new(error)))?;
         renderer = Some(
-            tokspur_text::chat::ChatRenderer::new(strings)
+            tokspur_text::chat::ModelChatRenderer::from_template(&bytes, qwen4)
                 .map_err(|error| TextCliError::Chat(Box::new(error)))?,
         );
         file.assert_unchanged()?;
@@ -785,7 +836,7 @@ pub fn text_cli(
 /// One `text_cli` request (the C++ per-line `try`).
 fn text_reply(
     tokenizer: &NativeText,
-    renderer: Option<&tokspur_text::chat::ChatRenderer>,
+    renderer: Option<&tokspur_text::chat::ModelChatRenderer>,
     request: &[u8],
     oversized: bool,
 ) -> std::result::Result<Json, Box<dyn std::error::Error + Send + Sync>> {

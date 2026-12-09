@@ -71,11 +71,11 @@ void encode_gdn_core_tile(MetalGraph& g, const GdnWeights& w, const GdnScratch& 
             "GDN core tile requires supported F32/block-Q8 policy");
         const auto raw = static_cast<uint32_t>(gdn_qkv_count(shape)), value = shape.value_heads * shape.value_width;
         require(w.qkv.encoding == 8 && w.gate.encoding == 8 && w.output.encoding == 8 &&
-            w.alpha.encoding == 0 && w.beta.encoding == 0, "GDN core tile projection encoding mismatch");
+            (w.alpha.encoding == 0 || w.alpha.encoding == 30) && w.beta.encoding == w.alpha.encoding, "GDN core tile projection encoding mismatch");
         bytes(w.qkv.view, q8_many_bytes({shape.channels, raw, 1}).matrix);
         bytes(w.gate.view, q8_many_bytes({shape.channels, value, 1}).matrix);
         bytes(w.output.view, q8_many_bytes({value, shape.channels, 1}).matrix);
-        bytes(w.alpha.view, uint64_t(shape.channels) * shape.value_heads * 4); bytes(w.beta.view, w.alpha.view.bytes);
+        bytes(w.alpha.view, uint64_t(shape.channels) * shape.value_heads * encoding(w.alpha.encoding).bytes_per_block); bytes(w.beta.view, w.alpha.view.bytes);
         bytes(w.convolution, uint64_t(raw) * 16); bytes(w.negative_rates, uint64_t(shape.value_heads) * 4);
         bytes(w.dt_bias, w.negative_rates.bytes); bytes(w.gains, uint64_t(shape.value_width) * 4);
         state_bytes(accepted, shape); state_bytes(candidate, shape); tape_bytes(s, shape, tile);
@@ -85,61 +85,110 @@ void encode_gdn_core_tile(MetalGraph& g, const GdnWeights& w, const GdnScratch& 
         std::array<GpuView, 16> writes{output, candidate.matrix, candidate.convolution};
         const auto workspace = s.views(); std::copy(workspace.begin(), workspace.end(), writes.begin() + 3);
         g.validate_disjoint(reads, writes);
+        [[maybe_unused]] bool ported_flag = false;
+#ifdef TOKSPUR_PRIVATE_GDN_PORTED
+        ported_flag = g.gdn_use_ported();
+#endif
+        [[maybe_unused]] bool qwen4_known_gdn_batch = false;
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         const bool use_verify_nax = g.verify_nax_active() && tile.steps >= 2 && tile.steps <= 16;
+        qwen4_known_gdn_batch = !use_verify_nax && g.qwen4_known_batch_ready() &&
+            tile.capacity <= 16u && tile.steps >= 2u && tile.steps <= 8u &&
+            !(g.q8_three_rows_enabled() && tile.steps == 3u) && !ported_flag;
+        const bool gdn_qwen4_fused = use_verify_nax &&
+            verify_nax_gdn_qwen4_fused_supported(g, w, shape, tile.steps, ported_flag);
         if (use_verify_nax) {
-            encode_verify_nax_projection(g, w.qkv, input, s.projected, shape.channels, raw, tile.steps);
-            encode_verify_nax_projection(g, w.gate, input, s.gate, shape.channels, value, tile.steps);
-            encode_verify_nax_gdn_f32_gates(g, w, s, input, shape, policy, tile.steps);
+            if (verify_nax_dense_q8_seg2_supported(g, w.qkv, w.gate, shape.channels, raw, value, tile.steps)) {
+                encode_verify_nax_dense_q8_seg2(g, w.qkv, w.gate, input, s.projected, s.gate, shape.channels, raw, value, tile.steps);
+            } else {
+                encode_verify_nax_projection(g, w.qkv, input, s.projected, shape.channels, raw, tile.steps);
+                encode_verify_nax_projection(g, w.gate, input, s.gate, shape.channels, value, tile.steps);
+            }
+            if (gdn_qwen4_fused) {
+                const auto active_in = g.slice(input, 0, uint64_t(tile.steps) * shape.channels * 4);
+                const auto active_decay = g.slice(s.decay, 0, uint64_t(tile.steps) * shape.value_heads * 4);
+                const auto active_wg = g.slice(s.write_gate, 0, uint64_t(tile.steps) * shape.value_heads * 4);
+                g.verify_nax_gdn_gates_decay_bf16(w.alpha.view, w.beta.view, active_in,
+                    w.negative_rates, w.dt_bias, active_decay, active_wg,
+                    shape.channels, shape.value_heads, tile.steps);
+            } else {
+                encode_verify_nax_gdn_f32_gates(g, w, s, input, shape, policy, tile.steps);
+            }
         } else
 #endif
         {
             many(g, w.qkv, input, s.projected, shape.channels, raw, tile.steps);
             many(g, w.gate, input, s.gate, shape.channels, value, tile.steps);
-            for (uint32_t step = 0; step < tile.steps; ++step) {
-                const auto t = token(g, s, shape, step); const auto x = row(g, input, shape.channels, step);
-                g.gemv(0, w.alpha.view, x, t.alpha, shape.channels, shape.value_heads);
-                g.gemv(0, w.beta.view, x, t.beta, shape.channels, shape.value_heads);
+            const bool qwen4_bf16_gates = g.qwen4_known_batch_ready() &&
+                tile.capacity <= 16u && tile.steps >= 2u && tile.steps <= 8u &&
+                !(g.q8_three_rows_enabled() && tile.steps == 3u) &&
+                w.alpha.encoding == 30u && w.beta.encoding == 30u;
+            if (qwen4_bf16_gates) {
+                const GpuRowsF32 in_rows{
+                    g.slice(input, 0, uint64_t(tile.steps) * shape.channels * 4),
+                    tile.steps, shape.channels, uint64_t(shape.channels) * 4};
+                const GpuRowsF32 alpha_rows{
+                    g.slice(s.alpha, 0, uint64_t(tile.steps) * shape.value_heads * 4),
+                    tile.steps, shape.value_heads, uint64_t(shape.value_heads) * 4};
+                const GpuRowsF32 beta_rows{
+                    g.slice(s.beta, 0, uint64_t(tile.steps) * shape.value_heads * 4),
+                    tile.steps, shape.value_heads, uint64_t(shape.value_heads) * 4};
+                g.bf16_gemv_rows(w.alpha.view, in_rows, alpha_rows);
+                g.bf16_gemv_rows(w.beta.view, in_rows, beta_rows);
+            } else {
+                for (uint32_t step = 0; step < tile.steps; ++step) {
+                    const auto t = token(g, s, shape, step); const auto x = row(g, input, shape.channels, step);
+                    g.gemv(w.alpha.encoding, w.alpha.view, x, t.alpha, shape.channels, shape.value_heads);
+                    g.gemv(w.beta.encoding, w.beta.view, x, t.beta, shape.channels, shape.value_heads);
+                }
             }
         }
-        g.gdn_convolution_tile(accepted.convolution, s.projected, w.convolution, candidate.convolution, s.convolved, raw, tile);
-#ifdef TOKSPUR_PRIVATE_GDN_PORTED
-        if (g.gdn_use_ported()) {
-            const auto active_conv = g.slice(s.convolved, 0, uint64_t(tile.steps) * raw * 4);
-            g.activate(active_conv, active_conv, Activation::silu);
-            g.gdn_prepare_rows(s.convolved, s.query, s.key, s.value, shape, policy, tile);
-            TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_projections_convolution_activation_prepare",{tile.steps,shape.channels,shape.value_heads,shape.value_width});
-            g.gdn_verify_main(accepted.matrix, s.query, s.key, s.value, s.alpha, s.beta, w.negative_rates, w.dt_bias,
-                candidate.matrix, s.raw, s.decay, s.write_gate, shape.value_heads, shape.value_width, tile, true);
-            TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_core",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
-            g.gdn_norm_gate(s.raw, w.gains, s.gate, s.gated, shape.value_heads, shape.value_width, policy.rms_epsilon, tile);
-            TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_rms_gate",{tile.steps,value,0,0});
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            if (use_verify_nax) encode_verify_nax_projection(g, w.output, s.gated, output, value, shape.channels, tile.steps);
-            else
-#endif
-            many(g, w.output, s.gated, output, value, shape.channels, tile.steps);
-            TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_output_gemv",{tile.steps,value,shape.channels,w.output.encoding});
-            return;
-        }
-#endif
-#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        if (verify_gdn_row_batch && gdn_core_batch_elementwise && use_verify_nax) {
-            g.gdn_gates_verify_rows(s.alpha, s.beta, w.negative_rates, w.dt_bias,
-                s.decay, s.write_gate, shape.value_heads, tile);
-            g.gdn_silu_prepare_verify_rows(s.convolved, s.query, s.key, s.value, shape, policy, tile);
+        if (gdn_qwen4_fused) {
+            g.gdn_conv_silu_prepare_qwen4(accepted.convolution, s.projected, w.convolution,
+                candidate.convolution, s.query, s.key, s.value, shape, policy, tile);
         } else
 #endif
         {
-            if constexpr (gdn_core_batch_elementwise) {
-                const auto active = g.slice(s.convolved, 0, uint64_t(tile.steps) * raw * 4);
-                g.activate(active, active, Activation::silu);
+            g.gdn_convolution_tile(accepted.convolution, s.projected, w.convolution, candidate.convolution, s.convolved, raw, tile);
+#ifdef TOKSPUR_PRIVATE_GDN_PORTED
+            if (g.gdn_use_ported()) {
+                const auto active_conv = g.slice(s.convolved, 0, uint64_t(tile.steps) * raw * 4);
+                g.activate(active_conv, active_conv, Activation::silu);
+                g.gdn_prepare_rows(s.convolved, s.query, s.key, s.value, shape, policy, tile);
+                TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_projections_convolution_activation_prepare",{tile.steps,shape.channels,shape.value_heads,shape.value_width});
+                g.gdn_verify_main(accepted.matrix, s.query, s.key, s.value, s.alpha, s.beta, w.negative_rates, w.dt_bias,
+                    candidate.matrix, s.raw, s.decay, s.write_gate, shape.value_heads, shape.value_width, tile, true);
+                TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_core",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
+                g.gdn_norm_gate(s.raw, w.gains, s.gate, s.gated, shape.value_heads, shape.value_width, policy.rms_epsilon, tile);
+                TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_rms_gate",{tile.steps,value,0,0});
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+                if (use_verify_nax) encode_verify_nax_projection(g, w.output, s.gated, output, value, shape.channels, tile.steps);
+                else
+#endif
+                many(g, w.output, s.gated, output, value, shape.channels, tile.steps);
+                TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_output_gemv",{tile.steps,value,shape.channels,w.output.encoding});
+                return;
             }
-            for (uint32_t step = 0; step < tile.steps; ++step) {
-                const auto t = token(g, s, shape, step);
-                if constexpr (!gdn_core_batch_elementwise) g.activate(t.convolved, t.convolved, Activation::silu);
-                g.gdn_prepare(t.convolved, t.query, t.key, t.value, shape, policy);
-                g.gdn_gates(t.alpha, t.beta, w.negative_rates, w.dt_bias, t.decay, t.write_gate);
+#endif
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            if (verify_gdn_row_batch && gdn_core_batch_elementwise && (use_verify_nax || qwen4_known_gdn_batch)) {
+                g.gdn_gates_verify_rows(s.alpha, s.beta, w.negative_rates, w.dt_bias,
+                    s.decay, s.write_gate, shape.value_heads, tile);
+                g.gdn_silu_prepare_verify_rows(s.convolved, s.query, s.key, s.value, shape, policy, tile);
+            } else
+#endif
+            {
+                if constexpr (gdn_core_batch_elementwise) {
+                    const auto active = g.slice(s.convolved, 0, uint64_t(tile.steps) * raw * 4);
+                    g.activate(active, active, Activation::silu);
+                }
+                for (uint32_t step = 0; step < tile.steps; ++step) {
+                    const auto t = token(g, s, shape, step);
+                    if constexpr (!gdn_core_batch_elementwise) g.activate(t.convolved, t.convolved, Activation::silu);
+                    g.gdn_prepare(t.convolved, t.query, t.key, t.value, shape, policy);
+                    g.gdn_gates(t.alpha, t.beta, w.negative_rates, w.dt_bias, t.decay, t.write_gate);
+                }
             }
         }
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_projections_convolution_activation_prepare",{tile.steps,shape.channels,shape.value_heads,shape.value_width});
@@ -151,7 +200,7 @@ void encode_gdn_core_tile(MetalGraph& g, const GdnWeights& w, const GdnScratch& 
             // RMS groups share the same per-channel gains. Slice only committed
             // input rows; inactive scratch/tape tails remain untouched.
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            if (verify_gdn_row_batch && use_verify_nax) {
+            if (verify_gdn_row_batch && (use_verify_nax || qwen4_known_gdn_batch)) {
                 g.rms_sigmoid_gate(active(s.raw), w.gains, active(s.gate), active(s.gated), shape.value_width, policy.rms_epsilon);
             } else
 #endif
@@ -213,18 +262,20 @@ void encode_gdn_core_tape_prefix(MetalGraph& g, GpuView weights, const GdnCoreTa
         std::copy(views.begin(), views.end(), reads.begin() + 3);
         const std::array writes{candidate.matrix, candidate.convolution, scratch.convolution_output, scratch.delta_output};
         g.validate_disjoint(reads, writes);
-        g.gdn_convolution_tile(accepted.convolution, tape.projected, weights, candidate.convolution,
-            scratch.convolution_output, static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
 #ifdef TOKSPUR_PRIVATE_GDN_PORTED
         if (g.gdn_use_ported()) {
+            g.gdn_convolution_history_only(accepted.convolution, tape.projected, weights, candidate.convolution,
+                static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
             g.gdn_verify_replay(accepted.matrix, tape.key, tape.value, tape.decay, tape.write_gate,
                 candidate.matrix, shape.value_heads, shape.value_width, tile);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_replay",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
             return;
         }
 #endif
-        g.gdn_delta_tile(accepted.matrix, tape.query, tape.key, tape.value, tape.decay, tape.write_gate,
-            candidate.matrix, scratch.delta_output, shape.value_heads, shape.value_width, tile);
+        g.gdn_convolution_history_only(accepted.convolution, tape.projected, weights, candidate.convolution,
+            static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
+        g.gdn_delta_state_only(accepted.matrix, tape.query, tape.key, tape.value, tape.decay, tape.write_gate,
+            candidate.matrix, shape.value_heads, shape.value_width, tile);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_replay",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
     } catch (...) { abort(g); throw; }
 }
@@ -242,18 +293,20 @@ void encode_gdn_core_prefix(MetalGraph& g, GpuView weights, const GdnScratch& ta
         const auto views = tape.views(); std::copy(views.begin(), views.end(), reads.begin() + 4);
         const std::array writes{candidate.matrix, candidate.convolution, scratch.convolution_output, scratch.delta_output};
         g.validate_disjoint(reads, writes);
-        g.gdn_convolution_tile(accepted.convolution, tape.projected, weights, candidate.convolution,
-            scratch.convolution_output, static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
 #ifdef TOKSPUR_PRIVATE_GDN_PORTED
         if (g.gdn_use_ported()) {
+            g.gdn_convolution_history_only(accepted.convolution, tape.projected, weights, candidate.convolution,
+                static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
             g.gdn_verify_replay(accepted.matrix, tape.key, tape.value, tape.decay, tape.write_gate,
                 candidate.matrix, shape.value_heads, shape.value_width, tile);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_replay",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
             return;
         }
 #endif
-        g.gdn_delta_tile(accepted.matrix, tape.query, tape.key, tape.value, tape.decay, tape.write_gate,
-            candidate.matrix, scratch.delta_output, shape.value_heads, shape.value_width, tile);
+        g.gdn_convolution_history_only(accepted.convolution, tape.projected, weights, candidate.convolution,
+            static_cast<uint32_t>(gdn_qkv_count(shape)), tile);
+        g.gdn_delta_state_only(accepted.matrix, tape.query, tape.key, tape.value, tape.decay, tape.write_gate,
+            candidate.matrix, shape.value_heads, shape.value_width, tile);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","verify_replay",{tile.steps,shape.value_heads,shape.key_width,shape.value_width});
     } catch (...) { abort(g); throw; }
 }

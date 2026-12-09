@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "m-series-36-qwen4",
+  "hardware": {"chip": "Apple Silicon (36 GiB)", "gpu_cores": 30, "unified_memory_gib": 36},
+  "context_tokens": 65536,
+  "native_memory_gib": 27,
+  "api_memory_ceiling_gib": 30,
+  "q8_tile64_cache": true,
+  "kv_format": "bf16",
+  "state_format": "fp32",
+  "verify_rows": "all",
+  "ple_memory_mib": 256,
+  "resident_experts": true,
+  "ane_prefill": false,
+  "temporary_ssd_cache_gib": 0,
+  "persistent_cache": false,
+  "text_only": true,
+  "queue_size": 1,
+  "serialize_requests": true,
+  "host": "127.0.0.1",
+  "port": 18081,
+  "public_model": "tokspur"
+}

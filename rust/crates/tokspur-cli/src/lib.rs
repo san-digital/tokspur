@@ -51,6 +51,7 @@ pub enum HelpTopic {
     Plan,
     VerifyBuild,
     Serve,
+    ServeQwen4,
     Pack,
     PackPlan,
     PackBuild,
@@ -185,6 +186,7 @@ impl fmt::Debug for Command {
 /// Parsed CLI invocation including optional `--state-root`.
 #[derive(Clone, PartialEq)]
 pub struct CliArgs {
+    pub model: layout::ModelProfile,
     pub state_root: Option<PathBuf>,
     pub command: Command,
 }
@@ -203,13 +205,13 @@ impl fmt::Debug for CliArgs {
 }
 
 const HELP_TEXT: &str = "\
-usage: tokspur [--version] [--state-root <abs-path>] <command> [options]
+usage: tokspur [--version] [--model flash-next|qwen4] [--state-root <abs-path>] <command> [options]
 
 commands:
   pull              Download and verify pinned weights; configures local state
   serve             Foreground API; refuses other inference workers
   doctor            Read-only readiness summary; never loads a model
-  check-model-config  Compare a local config.json with the Flash-Next text profile
+  check-model-config  Compare a local config.json with the native text model profiles
   adopt             Verify existing weights in place without copying them
   configure         Write isolated settings; never starts inference
   plan              Show the selected native policy
@@ -219,13 +221,15 @@ commands:
 ";
 
 const PULL_HELP_TEXT: &str = "\
-usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--dflash2] [--dflash2-dir <dir>] [--port <port>]
+usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>]
 
 Download and verify pinned weights from Hugging Face over HTTPS without sending tokens, then configure local state.
 
 options:
   --dir <dir>         Custom target and MTP weight destination directory
-  --dflash2, --all    Also download the pinned DFlash2 speculative drafter checkpoint
+  --mtp               Also download the optional Qwen4 MTP head
+  --dflash2           Also download the pinned DFlash2 speculative drafter checkpoint
+  --all               Download all pinned target and drafter weights
   --dflash2-dir <dir> Custom DFlash2 checkpoint destination directory (implies --dflash2)
   --port <port>       Unprivileged local TCP port to record in configured.json (1024..65535)
   -h, --help          Show this help message and exit
@@ -291,7 +295,8 @@ options:
   --prefill-dense {f32-staged,nax,f32,f16}    Dense Q8 prefill kernel mode (default: f32-staged)
   --prefill-grouped {f32,auto,serial,nax}     Grouped MoE prefill kernel mode (default: f32)
   --known-token-capacity {512,1024,2048}           Known-token IPC packet capacity (default: 2048)
-  --context-length {65536,131072}             Active prompt and generation context length (default: 65536)
+  --context-length {8192,32768,65536,131072}  Active prompt and generation context length (default: 65536)
+  --native-verify-early-commit {0,2,4,8}      Verifier early command-buffer commit boundary (default: 2)
   --native-host-logit-views {off,on}          Opt-in native host logit views (default: off)
   --native-logit-topk {off,on}                Opt-in GPU two-stage logit top-k verification (default: off)
   --native-ple-async-gather {off,on}          Opt-in asynchronous 16-bucket PLE gather overlap (default: off)
@@ -318,7 +323,7 @@ options:
   --request-timeout-seconds <1..86400>         Overall request deadline (default: 3600 seconds)
   --speed-preset                              Opt-in Pack v3, NAX, MTP3/DFlash2, first8/output64, parked lanes and executor speed preset
   --mtp-depth {2,3}                           Opt-in MTP speculative lookahead depth (default: 2)
-  --drafter {mtp,dflash2}                     Speculative drafter mode (default: mtp)
+  --drafter {off,mtp,dflash2}                 Drafter (default: mtp for Flash-Next, off for Qwen4)
   --dflash2-dir <dir>                         Opt-in DFlash2 safetensors checkpoint directory
   --dflash2-precision {q8_0,bf16}             Opt-in DFlash2 dense projection precision (default: q8_0)
   --dflash2-tap-dtype {fp32,bf16}             Opt-in DFlash2 context tap staging dtype (default: fp32; bf16 with --speed-preset)
@@ -396,6 +401,9 @@ impl HelpTopic {
             Self::Plan => PLAN_HELP_TEXT,
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
+            Self::ServeQwen4 => {
+                "usage: tokspur --model qwen4 serve [model-dir] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter.\n"
+            }
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
             Self::PackBuild => PACK_BUILD_HELP_TEXT,
@@ -409,11 +417,36 @@ where
     S: Into<String>,
 {
     let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    let mut model = layout::ModelProfile::FlashNext;
+    let mut model_seen = false;
     let mut state_root: Option<PathBuf> = None;
     let mut filtered: Vec<String> = Vec::with_capacity(raw.len());
     let mut idx = 0usize;
     while idx < raw.len() {
         match raw[idx].as_str() {
+            arg if arg == "--model" || arg.starts_with("--model=") => {
+                if model_seen {
+                    return Err(CliError::Usage("duplicate --model".to_owned()));
+                }
+                model_seen = true;
+                let value = if let Some(v) = arg.strip_prefix("--model=") {
+                    v
+                } else {
+                    idx += 1;
+                    raw.get(idx).ok_or_else(|| {
+                        CliError::Usage("--model requires flash-next or qwen4".to_owned())
+                    })?
+                };
+                model = match value.to_ascii_lowercase().as_str() {
+                    "flash-next" => layout::ModelProfile::FlashNext,
+                    "qwen4" | "qwen4-35b-a3b" => layout::ModelProfile::Qwen4,
+                    _ => {
+                        return Err(CliError::Usage(
+                            "--model requires flash-next or qwen4".to_owned(),
+                        ));
+                    }
+                };
+            }
             "--state-root" => {
                 idx += 1;
                 let Some(val) = raw.get(idx) else {
@@ -438,12 +471,14 @@ where
     match filtered[0].as_str() {
         "--version" | "-V" => {
             return Ok(CliArgs {
+                model,
                 state_root,
                 command: Command::PrintVersion,
             });
         }
         "--help" | "-h" | "help" => {
             return Ok(CliArgs {
+                model,
                 state_root,
                 command: Command::PrintHelp(HelpTopic::General),
             });
@@ -468,6 +503,7 @@ where
         "doctor" => {
             if matches!(rest.first().map(String::as_str), Some("--help" | "-h")) {
                 return Ok(CliArgs {
+                    model,
                     state_root,
                     command: Command::PrintHelp(HelpTopic::Doctor),
                 });
@@ -478,6 +514,7 @@ where
         "plan" => {
             if matches!(rest.first().map(String::as_str), Some("--help" | "-h")) {
                 return Ok(CliArgs {
+                    model,
                     state_root,
                     command: Command::PrintHelp(HelpTopic::Plan),
                 });
@@ -488,6 +525,7 @@ where
         "verify-build" => {
             if matches!(rest.first().map(String::as_str), Some("--help" | "-h")) {
                 return Ok(CliArgs {
+                    model,
                     state_root,
                     command: Command::PrintHelp(HelpTopic::VerifyBuild),
                 });
@@ -526,11 +564,18 @@ where
                         }
                         opts.dir = Some(PathBuf::from(val));
                     }
+                    "--mtp" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage("--mtp does not take a value".to_owned()));
+                        }
+                        opts.mtp = true;
+                    }
                     "--dflash2" | "--all" => {
                         if inline_val.is_some() {
                             return Err(CliError::Usage(format!("{flag} does not take a value")));
                         }
                         opts.dflash2 = true;
+                        opts.mtp |= flag == "--all";
                     }
                     "--dflash2-dir" => {
                         let val = take_val(flag, inline_val, &mut i, "requires a directory path")?;
@@ -554,6 +599,7 @@ where
                             return Err(CliError::Usage(format!("{flag} does not take a value")));
                         }
                         return Ok(CliArgs {
+                            model,
                             state_root,
                             command: Command::PrintHelp(HelpTopic::Pull),
                         });
@@ -640,6 +686,7 @@ where
                             return Err(CliError::Usage(format!("{flag} does not take a value")));
                         }
                         return Ok(CliArgs {
+                            model,
                             state_root,
                             command: Command::PrintHelp(HelpTopic::Adopt),
                         });
@@ -705,6 +752,7 @@ where
                     }
                     "--help" | "-h" if inline_val.is_none() => {
                         return Ok(CliArgs {
+                            model,
                             state_root,
                             command: Command::PrintHelp(HelpTopic::Configure),
                         });
@@ -722,6 +770,10 @@ where
         }
         "serve" => {
             let mut opts = ServeOptions::default();
+            if model == layout::ModelProfile::Qwen4 {
+                opts.raw_gguf = true;
+                opts.drafter = "off".to_owned();
+            }
             let mut prefill_dense_explicit = false;
             let mut prefill_grouped_explicit = false;
             let mut mtp_draft_slice_explicit = false;
@@ -756,6 +808,54 @@ where
                     }
                     Ok(())
                 };
+                if model == layout::ModelProfile::Qwen4
+                    && flag.starts_with('-')
+                    && !matches!(
+                        flag,
+                        "--model-dir"
+                            | "--port"
+                            | "--raw-gguf"
+                            | "--pack-v3"
+                            | "--derived-pack"
+                            | "--derived-pack-trust-mode"
+                            | "--context-length"
+                            | "--native-context-length"
+                            | "--native-q8-tile64-cache"
+                            | "--native-verify-early-commit"
+                            | "--verify-early-commit"
+                            | "--native-memory-gib"
+                            | "--memory-budget-gib"
+                            | "--request-timeout-seconds"
+                            | "--tool-enum-validation"
+                            | "--tool-arg-validation"
+                            | "--telemetry-stdout"
+                            | "--drain-timeouts-ms"
+                            | "--drafter"
+                            | "--mtp-depth"
+                            | "--mtp-lookup"
+                            | "--mtp-lookup-match"
+                            | "--prompt-lookup"
+                            | "--dflash2-max-drafts"
+                            | "--dflash2-dir"
+                            | "--dflash2-proposal-schedule"
+                            | "--dflash2-vocab-slice"
+                            | "--dflash2-vocab-gather"
+                            | "--dflash2-lookup"
+                            | "--dflash2-lookup-match"
+                            | "--native-dflash2-verify-rows"
+                            | "--shared-prefix-cache"
+                            | "--no-shared-prefix-cache"
+                            | "--parked-lanes-mib"
+                            | "--output-packet"
+                            | "--first-output-packet"
+                            | "--help"
+                            | "-h"
+                    )
+                {
+                    return Err(CliError::Usage(format!(
+                        "{flag} is unavailable for the Qwen4 profile"
+                    )));
+                }
                 match flag {
                     "--model-dir" => {
                         let val = take_val(flag, inline_val, &mut i, "requires a directory path")?;
@@ -779,6 +879,7 @@ where
                     "--raw-gguf" => {
                         forbid_val(flag, inline_val)?;
                         opts.raw_gguf = true;
+                        opts.raw_gguf_explicit = true;
                     }
                     "--pack-v3" => {
                         forbid_val(flag, inline_val)?;
@@ -877,16 +978,33 @@ where
                         opts.known_token_capacity = cap;
                     }
                     "--context-length" | "--native-context-length" => {
-                        let val = take_val(flag, inline_val, &mut i, "requires 65536 or 131072")?;
+                        let val = take_val(
+                            flag,
+                            inline_val,
+                            &mut i,
+                            "requires 8192, 32768, 65536 or 131072",
+                        )?;
                         let ctx = val.parse::<u32>().map_err(|_| {
                             CliError::Usage(format!("invalid {flag} integer: {val}"))
                         })?;
-                        if !matches!(ctx, 65_536 | 131_072) {
+                        if !matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072) {
                             return Err(CliError::Usage(format!(
-                                "invalid {flag} '{ctx}' (expected 65536 or 131072)"
+                                "invalid {flag} '{ctx}' (expected 8192, 32768, 65536 or 131072)"
                             )));
                         }
                         opts.context_length = ctx;
+                    }
+                    "--native-verify-early-commit" | "--verify-early-commit" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires 0, 2, 4 or 8")?;
+                        let layers = val.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid {flag} integer: {val}"))
+                        })?;
+                        if !matches!(layers, 0 | 2 | 4 | 8) {
+                            return Err(CliError::Usage(format!(
+                                "invalid {flag} '{layers}' (expected 0, 2, 4 or 8)"
+                            )));
+                        }
+                        opts.verify_early_commit = Some(layers);
                     }
                     "--native-host-logit-views"
                     | "--native-logit-topk"
@@ -900,6 +1018,7 @@ where
                     | "--native-dflash2-defer-context"
                     | "--native-mtp-draft-slice"
                     | "--native-verify-nax"
+                    | "--native-q8-tile64-cache"
                     | "--native-verify-nax-m8" => {
                         let value = take_val(flag, inline_val, &mut i, "requires off or on")?;
                         let enabled = match value.as_str() {
@@ -934,6 +1053,14 @@ where
                                 opts.verify_nax = enabled;
                                 opts.verify_nax_selection = Some(enabled);
                                 verify_nax_explicit = true;
+                            }
+                            "--native-q8-tile64-cache" => {
+                                if model != layout::ModelProfile::Qwen4 {
+                                    return Err(CliError::Usage(
+                                        "--native-q8-tile64-cache requires qwen4".to_owned(),
+                                    ));
+                                }
+                                opts.q8_tile64_cache = Some(enabled);
                             }
                             "--native-verify-nax-m8" => {
                                 opts.verify_nax_m8 = enabled;
@@ -1056,6 +1183,23 @@ where
                         forbid_val(flag, inline_val)?;
                         opts.speed_preset = true;
                     }
+                    "--native-memory-gib" | "--memory-budget-gib" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires 24..96")?;
+                        let mem_gib = val.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid {flag} integer: {val}"))
+                        })?;
+                        if !(24..=96).contains(&mem_gib) {
+                            return Err(CliError::Usage(format!(
+                                "invalid {flag} '{mem_gib}' (expected 24..96)"
+                            )));
+                        }
+                        if model == layout::ModelProfile::FlashNext && mem_gib != 96 {
+                            return Err(CliError::Usage(
+                                "Flash-Next requires --native-memory-gib 96".to_owned(),
+                            ));
+                        }
+                        opts.native_memory_gib = Some(mem_gib);
+                    }
                     "--mtp-depth" => {
                         let val = take_val(flag, inline_val, &mut i, "requires 2 or 3")?;
                         let depth = val.parse::<u32>().map_err(|_| {
@@ -1069,11 +1213,17 @@ where
                         opts.mtp_depth = Some(depth);
                     }
                     "--drafter" => {
-                        let val = take_val(flag, inline_val, &mut i, "requires mtp or dflash2")?;
-                        if val != "mtp" && val != "dflash2" {
+                        let val =
+                            take_val(flag, inline_val, &mut i, "requires off, mtp or dflash2")?;
+                        if !matches!(val.as_str(), "off" | "mtp" | "dflash2") {
                             return Err(CliError::Usage(format!(
-                                "invalid --drafter '{val}' (expected mtp or dflash2)"
+                                "invalid --drafter '{val}' (expected off, mtp or dflash2)"
                             )));
+                        }
+                        if val == "off" && model == layout::ModelProfile::FlashNext {
+                            return Err(CliError::Usage(
+                                "Flash-Next supports --drafter mtp or dflash2".to_owned(),
+                            ));
                         }
                         opts.drafter = val;
                     }
@@ -1321,6 +1471,10 @@ where
                         forbid_val(flag, inline_val)?;
                         opts.private_prefix_trace = true;
                     }
+                    "--prompt-lookup" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.prompt_lookup = true;
+                    }
                     "--telemetry-stdout" => {
                         forbid_val(flag, inline_val)?;
                         opts.telemetry_stdout = true;
@@ -1382,8 +1536,13 @@ where
                     "--help" | "-h" => {
                         forbid_val(flag, inline_val)?;
                         return Ok(CliArgs {
+                            model,
                             state_root,
-                            command: Command::PrintHelp(HelpTopic::Serve),
+                            command: Command::PrintHelp(if model == layout::ModelProfile::Qwen4 {
+                                HelpTopic::ServeQwen4
+                            } else {
+                                HelpTopic::Serve
+                            }),
                         });
                     }
                     other if !other.starts_with('-') => {
@@ -1406,6 +1565,13 @@ where
                     }
                 }
                 i += 1;
+            }
+            if model == layout::ModelProfile::Qwen4
+                && opts.dflash2_max_drafts.is_some_and(|n| n > 7)
+            {
+                return Err(CliError::Usage(
+                    "Qwen4 DFlash2 supports up to seven draft tokens".to_owned(),
+                ));
             }
             if opts.speed_preset {
                 if !prefill_dense_explicit {
@@ -1464,7 +1630,8 @@ where
                     if opts.dflash2_precision.is_none() {
                         opts.dflash2_precision = Some("q8_0".to_owned());
                     }
-                    if opts.dflash2_tap_dtype.is_none()
+                    if model != layout::ModelProfile::Qwen4
+                        && opts.dflash2_tap_dtype.is_none()
                         && opts.dflash2_precision.as_deref() == Some("q8_0")
                         && opts.verify_cost_profile.is_none()
                     {
@@ -1482,9 +1649,13 @@ where
                         opts.dflash2_max_drafts = Some(7);
                     }
                     if opts.dflash2_vocab_slice.is_none() && opts.dflash2_vocab_gather.is_none() {
-                        opts.dflash2_vocab_slice = Some(32_768);
+                        opts.dflash2_vocab_slice = Some(if model == layout::ModelProfile::Qwen4 {
+                            0
+                        } else {
+                            32_768
+                        });
                     }
-                    if opts.dflash2_verify_rows.is_none() {
+                    if model != layout::ModelProfile::Qwen4 && opts.dflash2_verify_rows.is_none() {
                         opts.dflash2_verify_rows = Some("auto".to_owned());
                     }
                 }
@@ -1507,6 +1678,27 @@ where
             {
                 opts.dflash2_lookup = "hybrid".to_owned();
             }
+            if opts.raw_gguf_explicit && (opts.pack_v3 || opts.derived_pack.is_some()) {
+                return Err(CliError::Usage(
+                    "--raw-gguf cannot be combined with --pack-v3 or --derived-pack".to_owned(),
+                ));
+            }
+            if model == layout::ModelProfile::Qwen4
+                && !opts.raw_gguf_explicit
+                && (opts.pack_v3 || opts.derived_pack.is_some())
+            {
+                opts.raw_gguf = false;
+            }
+            if model == layout::ModelProfile::Qwen4
+                && matches!(opts.drafter.as_str(), "mtp" | "dflash2")
+            {
+                if !output_packet_explicit {
+                    opts.output_packet = 64;
+                }
+                if opts.output_packet == 64 && opts.first_output_packet.is_none() {
+                    opts.first_output_packet = Some(8);
+                }
+            }
             if !parked_lanes_explicit && opts.shared_prefix_cache.unwrap_or(true) {
                 opts.parked_lanes_mib = SPEED_PRESET_PARKED_LANES_MIB;
             }
@@ -1520,6 +1712,7 @@ where
             };
             if matches!(action, "--help" | "-h") {
                 return Ok(CliArgs {
+                    model,
                     state_root,
                     command: Command::PrintHelp(HelpTopic::Pack),
                 });
@@ -1555,6 +1748,7 @@ where
                             "--check" if inline_val.is_none() => check = true,
                             "--help" | "-h" if inline_val.is_none() => {
                                 return Ok(CliArgs {
+                                    model,
                                     state_root,
                                     command: Command::PrintHelp(HelpTopic::PackPlan),
                                 });
@@ -1567,6 +1761,11 @@ where
                             }
                         }
                         i += 1;
+                    }
+                    if model == layout::ModelProfile::Qwen4 && format == PackFormat::V2 {
+                        return Err(CliError::Usage(
+                            "Qwen4-35B-A3B supports Planar Pack v3 (--format v3) only".to_owned(),
+                        ));
                     }
                     if chunk_mib.is_some() && format == PackFormat::V2 {
                         return Err(CliError::Usage(
@@ -1607,6 +1806,7 @@ where
                             }
                             "--help" | "-h" if inline_val.is_none() => {
                                 return Ok(CliArgs {
+                                    model,
                                     state_root,
                                     command: Command::PrintHelp(HelpTopic::PackBuild),
                                 });
@@ -1619,6 +1819,11 @@ where
                             }
                         }
                         i += 1;
+                    }
+                    if model == layout::ModelProfile::Qwen4 && format == PackFormat::V2 {
+                        return Err(CliError::Usage(
+                            "Qwen4-35B-A3B supports Planar Pack v3 (--format v3) only".to_owned(),
+                        ));
                     }
                     Command::PackBuild {
                         format,
@@ -1640,6 +1845,7 @@ where
     };
 
     Ok(CliArgs {
+        model,
         state_root,
         command,
     })
@@ -1719,7 +1925,7 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
         _ => {}
     }
 
-    let layout = RuntimeLayout::detect(cli.state_root.as_deref())?;
+    let layout = RuntimeLayout::for_model(cli.state_root.as_deref(), cli.model)?;
 
     match cli.command {
         Command::PrintVersion | Command::PrintHelp(_) | Command::CheckModelConfig(_) => Ok(0),
@@ -1765,7 +1971,16 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
                 })
                 .collect();
 
+            let total_mem = tokspur_sys::host::hw_memsize().map_err(|source| CliError::Io {
+                context: "cannot query hw.memsize".to_owned(),
+                source,
+            })?;
             let summary = Json::new_object([
+                ("host_memory_gib", Json::integer(total_mem / (1 << 30))),
+                (
+                    "selected_hardware_profile",
+                    Json::from(layout.model().hardware_profile_for_ram(total_mem)),
+                ),
                 ("version", Json::from(VERSION)),
                 ("cli_implementation", Json::from("rust")),
                 ("layout", Json::from(layout.kind_name())),
@@ -1928,6 +2143,9 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
                 );
             }
             let (shard_paths, mtp_path) = pack_command::adopted_pack_sources(&layout)?;
+            let mtp_path = mtp_path.ok_or_else(|| {
+                CliError::Validation("adopted draft missing MTP sidecar".to_owned())
+            })?;
             let out_path = if let Some(explicit) = output {
                 explicit
             } else {
@@ -2018,6 +2236,122 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn qwen4_drafters_use_their_verified_assets_and_qualified_verifiers() {
+        let path = std::path::Path::new("/verified");
+        for (name, asset, option, verifier) in [
+            (
+                "mtp",
+                serve::SpeculativeAsset::Qwen4Mtp(path),
+                "--native-mtp-sidecar",
+                "on",
+            ),
+            (
+                "dflash2",
+                serve::SpeculativeAsset::Qwen4DFlash2(path),
+                "--native-dflash2-dir",
+                "on",
+            ),
+        ] {
+            let mut args = vec!["--model", "qwen4", "serve", "--drafter", name];
+            if name == "dflash2" {
+                args.extend(["--dflash2-dir", "/verified"]);
+            }
+            let parsed = parse_args(args).unwrap();
+            let Command::Serve(opts) = parsed.command else {
+                panic!("expected serve")
+            };
+            let flags = serve::build_carrier_flags(&opts, asset, path).unwrap();
+            assert!(flags.windows(2).any(|pair| pair == [option, "/verified"]));
+            assert!(
+                flags
+                    .windows(2)
+                    .any(|pair| pair == ["--native-verify-nax", verifier])
+            );
+            if name == "dflash2" {
+                for (flag, value) in [
+                    ("--native-verify-nax-m8", "on"),
+                    ("--native-verify-hc-gdn-fused", "on"),
+                    ("--native-logit-topk", "on"),
+                ] {
+                    assert!(flags.windows(2).any(|pair| pair == [flag, value]));
+                }
+                assert!(
+                    flags
+                        .windows(2)
+                        .any(|pair| pair == ["--native-dflash2-max-drafts", "7"])
+                );
+            }
+        }
+        let parsed = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/verified",
+            "--dflash2-max-drafts",
+            "2",
+        ])
+        .unwrap();
+        let Command::Serve(opts) = parsed.command else {
+            panic!("expected serve")
+        };
+        let flags =
+            serve::build_carrier_flags(&opts, serve::SpeculativeAsset::Qwen4DFlash2(path), path)
+                .unwrap();
+        assert!(
+            flags
+                .windows(2)
+                .any(|pair| pair == ["--native-dflash2-max-drafts", "2"])
+        );
+        let parsed = parse_args(["--model", "qwen4", "pull", "--all"]).unwrap();
+        let Command::Pull(opts) = parsed.command else {
+            panic!("expected pull")
+        };
+        assert!(opts.mtp && opts.dflash2);
+    }
+
+    #[test]
+    fn qwen4_selection_is_isolated_and_uses_direct_decoding() {
+        for args in [
+            vec!["--model", "qwen4", "serve"],
+            vec!["serve", "--model=Qwen4-35B-A3B", "--drafter", "off"],
+        ] {
+            let parsed = parse_args(args).unwrap();
+            assert_eq!(parsed.model, layout::ModelProfile::Qwen4);
+            let Command::Serve(opts) = parsed.command else {
+                panic!("expected serve")
+            };
+            assert!(opts.raw_gguf);
+            assert_eq!(opts.drafter, "off");
+            assert!(
+                serve::build_carrier_flags(
+                    &opts,
+                    serve::SpeculativeAsset::Off,
+                    std::path::Path::new("/unused")
+                )
+                .is_ok()
+            );
+        }
+        assert!(parse_args(["--model", "qwen4", "serve", "--speed-preset"]).is_err());
+        assert!(parse_args(["--model", "qwen4", "serve", "--drafter", "dflash2"]).is_ok());
+        assert!(
+            parse_args([
+                "--model",
+                "qwen4",
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--dflash2-max-drafts",
+                "8"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["serve", "--drafter", "off"]).is_err());
     }
 
     #[test]
@@ -3508,24 +3842,26 @@ mod tests {
         assert!(!ctx64_flags.iter().any(|arg| arg == "--context-length"));
 
         for flag in ["--context-length", "--native-context-length"] {
-            let Command::Serve(ctx128) = parse_args(["serve", flag, "131072"]).unwrap().command
-            else {
-                panic!("expected Serve");
-            };
-            assert_eq!(ctx128.context_length, 131_072);
-            let ctx128_flags = build_carrier_flags(
-                &ctx128,
-                SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
-                Path::new("/tmp/state"),
-            )
-            .unwrap();
-            assert!(
-                ctx128_flags
-                    .windows(2)
-                    .any(|pair| pair == ["--context-length", "131072"])
-            );
+            for (raw, expected) in [("8192", 8_192), ("32768", 32_768), ("131072", 131_072)] {
+                let Command::Serve(ctx_opts) = parse_args(["serve", flag, raw]).unwrap().command
+                else {
+                    panic!("expected Serve");
+                };
+                assert_eq!(ctx_opts.context_length, expected);
+                let ctx_flags = build_carrier_flags(
+                    &ctx_opts,
+                    SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
+                    Path::new("/tmp/state"),
+                )
+                .unwrap();
+                assert!(
+                    ctx_flags
+                        .windows(2)
+                        .any(|pair| pair == ["--context-length", raw])
+                );
+            }
         }
-        for bad in ["0", "32768", "100000", "262144", "abc"] {
+        for bad in ["0", "4096", "16384", "100000", "262144", "abc"] {
             assert!(parse_args(["serve", "--context-length", bad]).is_err());
         }
 
@@ -3632,6 +3968,7 @@ mod tests {
         assert_eq!(
             pull_default.command,
             Command::Pull(PullOptions {
+                mtp: false,
                 dir: None,
                 dflash2: false,
                 dflash2_dir: None,
@@ -3655,6 +3992,7 @@ mod tests {
         assert_eq!(
             pull_full.command,
             Command::Pull(PullOptions {
+                mtp: false,
                 dir: Some(PathBuf::from("/Users/secret/models-dir")),
                 dflash2: true,
                 dflash2_dir: Some(PathBuf::from("/Users/secret/dflash2-dir")),
@@ -3712,6 +4050,248 @@ mod tests {
         );
         assert_eq!(serve_opts.port, Some(18123));
         assert!(parse_args(["serve", "/tmp/a", "--model-dir", "/tmp/b"]).is_err());
+    }
+
+    #[test]
+    fn qwen4_memory_tiers_and_tile64_override() -> Result<(), CliError> {
+        for (gib, name) in [
+            (31, "qwen4-32gb.json"),
+            (32, "qwen4-32gb.json"),
+            (35, "qwen4-32gb.json"),
+            (36, "qwen4-36gb.json"),
+            (47, "qwen4-36gb.json"),
+            (48, "qwen4-48gb.json"),
+            (63, "qwen4-48gb.json"),
+            (64, "m5-max-64.json"),
+            (128, "m5-max-64.json"),
+        ] {
+            assert_eq!(
+                layout::ModelProfile::Qwen4.hardware_profile_for_ram(gib << 30),
+                name
+            );
+            assert_eq!(
+                layout::ModelProfile::FlashNext.hardware_profile_for_ram(gib << 30),
+                "m5-max-128.json"
+            );
+        }
+        for (value, enabled) in [("off", false), ("on", true)] {
+            let args = parse_args([
+                "--model",
+                "qwen4",
+                "serve",
+                "--native-q8-tile64-cache",
+                value,
+            ])?;
+            let Command::Serve(opts) = args.command else {
+                panic!("expected serve")
+            };
+            assert_eq!(opts.q8_tile64_cache, Some(enabled));
+            let flags = serve::build_carrier_flags(
+                &opts,
+                serve::SpeculativeAsset::Off,
+                Path::new("/tmp/state"),
+            )?;
+            assert_eq!(
+                flags
+                    .windows(2)
+                    .filter(|pair| *pair == ["--native-q8-tile64-cache", value])
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            parse_args([
+                "--model",
+                "qwen4",
+                "serve",
+                "--native-q8-tile64-cache",
+                "auto"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["serve", "--native-q8-tile64-cache", "off"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn qwen4_pack_v3_and_serve_derived_pack_parse() {
+        let plan = parse_args(["--model", "qwen4", "pack", "plan", "--json"]).unwrap();
+        assert_eq!(plan.model, layout::ModelProfile::Qwen4);
+        assert_eq!(
+            plan.command,
+            Command::PackPlan {
+                format: PackFormat::V3,
+                target_dir: None,
+                chunk_mib: None,
+                reserve_gb: 50.0,
+                json: true,
+                check: false,
+            }
+        );
+        assert!(parse_args(["--model", "qwen4", "pack", "plan", "--format", "v2"]).is_err());
+        assert!(parse_args(["--model", "qwen4", "pack", "build", "--format", "v2"]).is_err());
+
+        let build = parse_args([
+            "--model",
+            "qwen4",
+            "pack",
+            "build",
+            "--output",
+            "/tmp/qwen4-pack-v3.asa.gguf",
+            "--reserve-gb",
+            "12",
+        ])
+        .unwrap();
+        assert_eq!(
+            build.command,
+            Command::PackBuild {
+                format: PackFormat::V3,
+                output: Some(PathBuf::from("/tmp/qwen4-pack-v3.asa.gguf")),
+                reserve_gb: 12.0,
+                chunk_mib: 16,
+            }
+        );
+
+        let default_serve = parse_args(["--model", "qwen4", "serve"]).unwrap();
+        let Command::Serve(default_opts) = default_serve.command else {
+            panic!("expected Serve");
+        };
+        assert!(default_opts.raw_gguf);
+        assert!(!default_opts.raw_gguf_explicit);
+        assert!(!default_opts.pack_v3);
+
+        let explicit_raw = parse_args(["--model", "qwen4", "serve", "--raw-gguf"]).unwrap();
+        let Command::Serve(raw_opts) = explicit_raw.command else {
+            panic!("expected Serve");
+        };
+        assert!(raw_opts.raw_gguf);
+        assert!(raw_opts.raw_gguf_explicit);
+        assert!(parse_args(["--model", "qwen4", "serve", "--raw-gguf", "--pack-v3"]).is_err());
+
+        let packed_serve = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--pack-v3",
+            "--derived-pack",
+            "/tmp/qwen4-pack-v3.asa.gguf",
+            "--derived-pack-trust-mode",
+            "local-seal",
+            "--drafter",
+            "dflash2",
+        ])
+        .unwrap();
+        let Command::Serve(packed_opts) = packed_serve.command else {
+            panic!("expected Serve");
+        };
+        assert!(!packed_opts.raw_gguf);
+        assert!(packed_opts.pack_v3);
+        assert_eq!(
+            packed_opts.derived_pack,
+            Some(PathBuf::from("/tmp/qwen4-pack-v3.asa.gguf"))
+        );
+        assert_eq!(packed_opts.derived_pack_trust_mode, "local-seal");
+
+        assert_eq!(
+            layout::ModelProfile::FlashNext.hardware_profile(),
+            "m5-max-128.json"
+        );
+        assert_eq!(
+            layout::ModelProfile::Qwen4.hardware_profile(),
+            "m5-max-64.json"
+        );
+        let qwen4_64 =
+            parse_args(["--model", "qwen4", "serve", "--native-memory-gib", "48"]).unwrap();
+        let Command::Serve(qwen4_64_opts) = qwen4_64.command else {
+            panic!("expected Serve");
+        };
+        assert_eq!(qwen4_64_opts.native_memory_gib, Some(48));
+        let df_path = Path::new("/tmp/qwen4-dflash2");
+        let qwen4_64_flags = serve::build_carrier_flags(
+            &ServeOptions {
+                drafter: "dflash2".to_owned(),
+                dflash2_dir: Some(df_path.to_path_buf()),
+                native_memory_gib: Some(48),
+                ..*qwen4_64_opts
+            },
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            qwen4_64_flags
+                .windows(2)
+                .any(|w| w == ["--native-memory-gib", "48"])
+        );
+        assert!(
+            qwen4_64_flags
+                .windows(2)
+                .any(|w| w == ["--native-dflash2-vocab-slice", "0"])
+        );
+        for (choice, value, flag) in [
+            (
+                "--dflash2-vocab-slice",
+                "16384",
+                "--native-dflash2-vocab-slice",
+            ),
+            (
+                "--dflash2-vocab-gather",
+                "control32k",
+                "--native-dflash2-vocab-gather",
+            ),
+        ] {
+            let args = parse_args([
+                "--model",
+                "qwen4",
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/qwen4-dflash2",
+                choice,
+                value,
+            ])
+            .unwrap();
+            let Command::Serve(opts) = args.command else {
+                panic!("expected Serve");
+            };
+            let flags = serve::build_carrier_flags(
+                &opts,
+                serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+                Path::new("/tmp/state"),
+            )
+            .unwrap();
+            assert!(flags.windows(2).any(|w| w == [flag, value]));
+            assert_eq!(
+                flags
+                    .iter()
+                    .filter(|f| f.starts_with("--native-dflash2-vocab-"))
+                    .count(),
+                1
+            );
+        }
+        assert!(parse_args(["--model", "qwen4", "serve", "--native-memory-gib", "23"]).is_err());
+        assert!(parse_args(["--model", "qwen4", "serve", "--native-memory-gib", "97"]).is_err());
+        assert!(parse_args(["serve", "--native-memory-gib", "48"]).is_err());
+        assert!(parse_args(["serve", "--native-memory-gib", "96"]).is_ok());
+
+        let missing_df = parse_args(["--model", "qwen4", "serve", "--drafter", "dflash2"]).unwrap();
+        let Command::Serve(missing_df_opts) = missing_df.command else {
+            panic!("expected Serve");
+        };
+        let qwen4_err =
+            serve::validate_serve_options_for_model(&missing_df_opts, layout::ModelProfile::Qwen4)
+                .unwrap_err()
+                .to_string();
+        assert!(qwen4_err.contains("tokspur --model qwen4 pull --dflash2"));
+        let flash_err = serve::validate_serve_options_for_model(
+            &missing_df_opts,
+            layout::ModelProfile::FlashNext,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(flash_err.contains("tokspur pull --dflash2"));
     }
 }
 

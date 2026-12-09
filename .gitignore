@@ -16,6 +16,7 @@ weights/
 .huggingface/
 .cache/
 .tokspur/
+.tokspur-qwen4-35b/
 *.egg-info/
 *.safetensors
 *.gguf

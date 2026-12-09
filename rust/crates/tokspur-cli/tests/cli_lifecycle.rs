@@ -62,6 +62,28 @@ fn check_model_config_before_adoption() {
     let nested = format!(
         r#"{{"model_type":"qwen4_exp","vision_config":{{"hidden_size":64}},"text_config":{text}}}"#
     );
+    let qwen4 = text
+        .replace("qwen4_exp_text", "qwen4_moe_text")
+        .replace("2560", "2048")
+        .replace("640", "512")
+        .replace(r#""num_experts":512"#, r#""num_experts":256"#)
+        .replace(r#""num_experts_per_tok":10"#, r#""num_experts_per_tok":8"#)
+        .replace(r#""num_attention_heads":24"#, r#""num_attention_heads":16"#)
+        .replace(r#""num_hidden_layers":48"#, r#""num_hidden_layers":40"#)
+        .replace(
+            r#""linear_num_value_heads":48"#,
+            r#""linear_num_value_heads":32"#,
+        )
+        .replace(r#""hc_lowrank":320"#, r#""hc_lowrank":256"#)
+        .replace(&format!("{layers:?}"), &format!("{:?}", &layers[..40]));
+    let positive = check(&qwen4);
+    assert!(positive.status.success(), "{positive:?}");
+    assert!(String::from_utf8_lossy(&positive.stdout).contains("Qwen4-35B-A3B"));
+    assert!(
+        !check(&qwen4.replace(r#""hc_lowrank":256"#, r#""hc_lowrank":320"#))
+            .status
+            .success()
+    );
     let duplicate = nested.replace(r#""vision_config":"#, r#""hidden_size":2560,"rms_norm_eps":0.000001,"rope_scaling":{"rope_theta":1e7},"vision_config":"#);
     let valid_bounds = nested.replace("1e-6", "0.01").replace("10000000", "1.01");
     for config in [&text, &nested, &duplicate, &valid_bounds] {
@@ -1936,6 +1958,68 @@ fn serve_subprocess_lifecycle_signals_escalation_receipt_failure_descendants_and
         );
         assert!(!process_receipt.exists());
     }
+}
+
+#[test]
+fn adopts_pinned_dflash2_variants_with_shared_filenames() {
+    let mut fixture = SyntheticCheckout::create("dflash2-variants");
+    let dir = fixture._tmp.path().join("trained");
+    fs::create_dir(&dir).unwrap();
+    let files = [
+        (
+            "config.json",
+            b"{\"architectures\":[\"DFlash2\"]}\n".as_slice(),
+        ),
+        ("model.safetensors", b"trained fixture".as_slice()),
+    ];
+    let mut specs = Vec::new();
+    for (name, bytes) in files {
+        fs::write(dir.join(name), bytes).unwrap();
+        specs.push(Json::new_object([
+            ("name", Json::from(name)),
+            ("size", Json::integer(bytes.len() as u64)),
+            ("sha256", Json::from(sha256_bytes(bytes))),
+        ]));
+    }
+    let profile_path = fixture.root.join("profiles/flash-next-assets.json");
+    let mut profile = parse_json(&fs::read(&profile_path).unwrap()).unwrap();
+    let Json::Object(groups) = &mut profile else {
+        unreachable!()
+    };
+    let (_, Json::Object(draft)) = groups
+        .iter_mut()
+        .find(|(k, _)| k == b"dflash2_draft")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    draft.push((
+        b"variants".to_vec(),
+        Json::Array(vec![Json::new_object([("files", Json::Array(specs))])]),
+    ));
+    write_mode(&profile_path, &dump_json(&profile), 0o644);
+    fixture.refresh_build_manifest();
+    let adopt = || {
+        Command::new(fixture.cli_bin())
+            .args(["adopt", "--target"])
+            .arg(&fixture.target_dir)
+            .arg("--draft")
+            .arg(&fixture.draft_dir)
+            .arg("--dflash2-dir")
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let good = adopt();
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    fs::write(dir.join("model.safetensors"), b"changed fixture").unwrap();
+    let bad = adopt();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Checksum mismatch"));
 }
 
 #[test]

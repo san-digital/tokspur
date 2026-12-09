@@ -7,9 +7,10 @@
 namespace tokspur {
 
 struct ResidualShape { uint32_t branches, channels, rank; };
-struct ResidualWeights { GpuView gains; GpuMatrix down, up, inject; };
+struct ResidualWeights { GpuView gains; GpuMatrix down, up, inject; GpuMatrix down_inject{}; };
 struct ResidualScratch {
     GpuView normalized, bottleneck, scores, inject_logits, input, scales;
+    GpuView down_inject{}; // Optional parent view of bottleneck and inject_logits.
     [[nodiscard]] std::array<GpuView, 6> views() const;
 };
 void validate_residual_shape(ResidualShape shape);
@@ -21,6 +22,7 @@ void encode_residual_read(MetalGraph& graph, const ResidualWeights& weights, con
 struct GdnWeights {
     GpuMatrix qkv, gate, alpha, beta, output;
     GpuView convolution, negative_rates, dt_bias, gains;
+    GpuMatrix qkv_gate{}, beta_alpha{};
 };
 // Current and next state must be distinct. Completion alone doesn't publish a
 // prefix: the caller may swap them only after successful submit and ownership
@@ -31,6 +33,7 @@ struct GdnState {
 };
 struct GdnScratch {
     GpuView projected, convolved, query, key, value, gate, alpha, beta, decay, write_gate, raw, normalized, gated;
+    GpuView qkv_gate{}, beta_alpha{}; // Optional parents of the single-token projection outputs.
     [[nodiscard]] std::array<GpuView, 13> views() const;
 };
 GdnState allocate_gdn_state(MetalGraph& graph, GdnShape shape);
@@ -48,6 +51,7 @@ struct RecurrentScratch {
     GdnScratch gdn;
     MoeScratch moe;
     GpuView intermediate_streams, attention_output, ffn_output;
+    GpuRowsF32 mixed_tap{};
     [[nodiscard]] std::array<GpuView, 32> views() const;
 };
 void validate_recurrent_shape(RecurrentShape shape);

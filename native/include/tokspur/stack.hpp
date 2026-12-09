@@ -191,6 +191,8 @@ public:
     void read_verified_committed_logits(uint32_t committed_1based, std::span<float> destination);
 #endif
     [[nodiscard]] bool known_residual_reuse() const; // Never changes ordinary step.
+    void configure_verify_early_commit(uint32_t layers);
+    [[nodiscard]] uint32_t verify_early_commit() const;
     // Prepare once at an empty direct stack, before a verifier. Capacity eight
     // covers ordinary steps/known prefill. Persistent checkpoints are refused.
     void prepare_final_hc_tap(uint64_t byte_budget, uint32_t minimum_capacity = 8);

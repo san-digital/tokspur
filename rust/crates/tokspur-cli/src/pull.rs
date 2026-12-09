@@ -31,6 +31,7 @@ const QWEN_LICENCE_URL: &str = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/b
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PullOptions {
     pub dir: Option<PathBuf>,
+    pub mtp: bool,
     pub dflash2: bool,
     pub dflash2_dir: Option<PathBuf>,
     pub port: Option<u32>,
@@ -41,6 +42,7 @@ impl fmt::Debug for PullOptions {
         formatter
             .debug_struct("PullOptions")
             .field("dir", &self.dir.as_ref().map(|_| "[redacted]"))
+            .field("mtp", &self.mtp)
             .field("dflash2", &self.dflash2)
             .field(
                 "dflash2_dir",
@@ -594,10 +596,10 @@ pub fn pull_weights(
     let include_dflash2 = opts.dflash2 || opts.dflash2_dir.is_some();
     let dflash2_plan = if include_dflash2 {
         let df_key = dflash2_profile_group_key(&specs).ok_or_else(|| {
-            CliError::Validation("flash-next-assets.json missing dflash2_draft".to_owned())
+            CliError::Validation("selected model profile is missing dflash2_draft".to_owned())
         })?;
         let df_obj = specs.find(df_key).ok().flatten().ok_or_else(|| {
-            CliError::Validation("flash-next-assets.json missing dflash2_draft".to_owned())
+            CliError::Validation("selected model profile is missing dflash2_draft".to_owned())
         })?;
         let df_repo = json_str(df_obj, "repo")?;
         let df_dir = resolve_destination_dir(
@@ -611,20 +613,26 @@ pub fn pull_weights(
         None
     };
 
-    writeln!(
-        out,
-        "Model licence: Qwen Community License Agreement 1.0 ({QWEN_LICENCE_URL})"
-    )
-    .map_err(|source| CliError::Io {
+    let licence = match layout.model() {
+        crate::layout::ModelProfile::FlashNext => {
+            format!("Qwen Community License Agreement 1.0 ({QWEN_LICENCE_URL})")
+        }
+        crate::layout::ModelProfile::Qwen4 => "Apache-2.0 (Qwen/Qwen4-35B-A3B)".to_owned(),
+    };
+    writeln!(out, "Model licence: {licence}").map_err(|source| CliError::Io {
         context: "stdout write failed".to_owned(),
         source,
     })?;
     if include_dflash2 {
-        writeln!(
-            out,
-            "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License Agreement 1.0"
-        )
-        .map_err(|source| CliError::Io {
+        let drafter_terms = match layout.model() {
+            crate::layout::ModelProfile::FlashNext => {
+                "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License Agreement 1.0"
+            }
+            crate::layout::ModelProfile::Qwen4 => {
+                "Drafter checkpoint: Apache-2.0 (https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2)"
+            }
+        };
+        writeln!(out, "{drafter_terms}").map_err(|source| CliError::Io {
             context: "stdout write failed".to_owned(),
             source,
         })?;
@@ -652,19 +660,24 @@ pub fn pull_weights(
             out,
         )?,
     ));
-    fields.push((
-        "draft",
-        pull_group(
-            &specs,
+    let include_mtp = !crate::state::target_only(&specs)
+        || opts.mtp
+        || crate::state::directory_has_candidate_assets(&specs, "draft", &draft_dir)?;
+    if include_mtp {
+        fields.push((
             "draft",
-            &draft_dir,
-            &base_url,
-            allow_http,
-            &env,
-            &mut verified_cache,
-            out,
-        )?,
-    ));
+            pull_group(
+                &specs,
+                "draft",
+                &draft_dir,
+                &base_url,
+                allow_http,
+                &env,
+                &mut verified_cache,
+                out,
+            )?,
+        ));
+    }
     if let Some((df_key, df_dir)) = dflash2_plan {
         fields.push((
             "dflash2_draft",
@@ -689,7 +702,22 @@ pub fn pull_weights(
     let port = resolve_pull_port(layout, &tokspur_base, opts.port)?;
     configure_runtime_locked(layout, &tokspur_base, port, opts.port.is_some(), out)?;
 
-    if include_dflash2 {
+    if crate::state::target_only(&specs) && include_dflash2 {
+        writeln!(
+            out,
+            "Ready. Start serving with: tokspur --model qwen4 serve --drafter dflash2"
+        )
+    } else if crate::state::target_only(&specs) && include_mtp {
+        writeln!(
+            out,
+            "Ready. Start serving with: tokspur --model qwen4 serve --drafter mtp"
+        )
+    } else if crate::state::target_only(&specs) {
+        writeln!(
+            out,
+            "Ready. Start serving with: tokspur --model qwen4 serve"
+        )
+    } else if include_dflash2 {
         writeln!(
             out,
             "Ready. Start serving with: tokspur serve --speed-preset --drafter dflash2"

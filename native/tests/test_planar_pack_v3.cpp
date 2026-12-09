@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace tokspur;
@@ -103,15 +104,18 @@ void write_file_bytes(const std::filesystem::path& path, const Bytes& bytes, mod
     ::close(fd);
 }
 
-void write_gguf_shard(const std::filesystem::path& path, std::string_view architecture, const std::vector<SyntheticTensorSpec>& specs) {
+void write_gguf_shard(const std::filesystem::path& path, std::string_view architecture, const std::vector<SyntheticTensorSpec>& specs, uint32_t block_count = 0) {
     constexpr uint64_t alignment = 32;
     Bytes header;
     push_u(header, 0x46554747, 4);
     push_u(header, 3, 4);
     push_u(header, specs.size(), 8);
-    push_u(header, 2, 8);
+    push_u(header, block_count ? 3 : 2, 8);
     push_meta_str(header, "general.architecture", architecture);
     push_meta_u32(header, "general.alignment", uint32_t(alignment));
+    if (block_count) {
+        push_meta_u32(header, std::string(architecture) + ".block_count", block_count);
+    }
 
     std::vector<uint64_t> offsets;
     uint64_t rel = 0;
@@ -364,6 +368,10 @@ void test_pack_v3_builder_adoption_and_tamper() {
     std::cout << "PASS planar_v3 builder, multi-worker adoption, zero-footer check and tamper refusal\n";
 }
 
+struct RawExpertWeights {
+    Bytes gate, up, down;
+};
+
 struct PackedColocPair {
     Bytes pair_lo;
     Bytes pair_hi;
@@ -373,8 +381,9 @@ struct PackedColocPair {
     std::vector<float> down_ref;
 };
 
-PackedColocPair build_coloc_fixture(uint32_t gu_type, uint32_t dn_type, uint32_t channels, uint32_t hidden, uint32_t experts, bool distinct_up = false, bool materialise_reference = true) {
-    const auto raw_gate = grouped_fixture::weights({gu_type, channels, hidden, experts, 1u, 1u, true});
+PackedColocPair build_coloc_fixture(uint32_t gu_type, uint32_t dn_type, uint32_t channels, uint32_t hidden, uint32_t experts, bool distinct_up = false,
+        bool materialise_reference = true, RawExpertWeights* raw = nullptr) {
+    auto raw_gate = grouped_fixture::weights({gu_type, channels, hidden, experts, 1u, 1u, true});
     auto raw_up = grouped_fixture::weights({gu_type, channels, hidden, experts, 1u, 1u, true});
     if (distinct_up) {
         const uint32_t block_bytes = encoding(gu_type).bytes_per_block;
@@ -382,7 +391,7 @@ PackedColocPair build_coloc_fixture(uint32_t gu_type, uint32_t dn_type, uint32_t
         for (size_t at = 0; at < raw_up.size(); at += block_bytes)
             for (uint32_t i = codes; i < block_bytes; ++i) raw_up[at + i] ^= std::byte{0x5a};
     }
-    const auto raw_down = grouped_fixture::weights({dn_type, hidden, channels, experts, 1u, 1u, true});
+    auto raw_down = grouped_fixture::weights({dn_type, hidden, channels, experts, 1u, 1u, true});
 
     PackedColocPair out;
     if (materialise_reference) {
@@ -418,6 +427,7 @@ PackedColocPair build_coloc_fixture(uint32_t gu_type, uint32_t dn_type, uint32_t
             std::span<const std::byte>(raw_down).subspan(uint64_t(e) * dn_spec.source_expert_bytes, dn_spec.source_expert_bytes),
             std::span<std::byte>(out.down).subspan(uint64_t(e) * dn_spec.planar_expert_bytes, dn_spec.planar_expert_bytes));
     }
+    if (raw) *raw = {std::move(raw_gate), std::move(raw_up), std::move(raw_down)};
     return out;
 }
 
@@ -428,6 +438,7 @@ std::pair<PlanarKind, PlanarKind> coloc_kinds_for(uint32_t gu_type) {
 }
 
 PlanarKind down_kind_for(uint32_t dn_type) {
+    if (dn_type == 12u) return PlanarKind::q4k_planar_v3;
     return dn_type == 7u ? PlanarKind::q51_planar_v3 : PlanarKind::q8_planar_v3;
 }
 
@@ -738,8 +749,8 @@ void test_gpu_isolation_and_numerical_parity(const char* metallib, std::vector<f
     std::cout << "PASS planar_v3 GPU isolation, small-M (m=1..8) and NAX grouped (5-dispatch) parity\n";
 }
 
-void test_sticky_finite_contract(const char* metallib, uint32_t gu_type = 12u, uint32_t dn_type = 7u, uint32_t rows = 4u, bool nax_only = false) {
-    const uint32_t channels = 256u, hidden = 64u, experts = 4u, selected = 2u;
+void test_sticky_finite_contract(const char* metallib, uint32_t gu_type = 12u, uint32_t dn_type = 7u, uint32_t rows = 4u, bool nax_only = false, uint32_t hidden_override = 0u) {
+    const uint32_t channels = 256u, hidden = hidden_override ? hidden_override : ((dn_type == 12u || dn_type == 13u) ? 512u : 64u), experts = 4u, selected = 2u;
     const auto base_fx = build_coloc_fixture(gu_type, dn_type, channels, hidden, experts);
     const auto gu_spec = make_expert_spec(gu_type, channels, hidden);
     const auto dn_spec = make_expert_spec(dn_type, hidden, channels);
@@ -893,7 +904,9 @@ void test_sticky_finite_contract(const char* metallib, uint32_t gu_type = 12u, u
             auto bad_dn = base_fx.down;
             const uint16_t large_h = 0x7bffu;
             std::memcpy(bad_dn.data() + dn_spec.dm_offset, &large_h, 2);
-            std::fill_n(bad_dn.begin() + std::ptrdiff_t(dn_spec.qs_offset), dn_type == 8u ? 32u : 16u, std::byte{0x7f});
+            if (dn_type == 12u || dn_type == 13u) bad_dn[size_t(dn_spec.sm_offset)] = std::byte{63};
+            std::fill_n(bad_dn.begin() + std::ptrdiff_t(dn_spec.qs_offset),
+                (dn_type == 12u || dn_type == 13u) ? 128u : (dn_type == 8u ? 32u : 16u), std::byte{0x7f});
             refuses([&] { run_case(base_fx.pair_lo, base_fx.pair_hi, bad_dn, clean_x, clean_ids, use_nax); },
                     "planar MoE must refuse finite down weights overflowing its FP16 stage at registration", "nonfinite");
         }
@@ -1425,9 +1438,259 @@ void test_union_tiles(const char* candidate, const char* control) {
     std::cout << "PASS union tiles exact outputs, padding, fixed routes and generated component ABBA\n";
 }
 
+void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
+    // 1. Qwen4 synthetic pack v3 builder + adoption: Q4_K down [512, 256, 4] expands to I8 [296, 256, 4],
+    //    fused .attn_qkv_gate.weight and _down_inject.weight remain plain, and trailing blk.40.* skips when mtp == nullptr.
+    {
+        TempDir dir;
+        const auto src_path = dir.path / "qwen4-source.gguf";
+        const auto mtp_path = dir.path / "qwen4-mtp.gguf";
+        const auto pack_no_mtp = dir.path / "tokspur-pack-v3-qwen4-nomtp.asa.gguf";
+        const auto pack_with_mtp = dir.path / "tokspur-pack-v3-qwen4-mtp.asa.gguf";
+
+        const auto q4k_gate = grouped_fixture::weights({12u, 256u, 512u, 4u, 1u, 1u, true});
+        const auto q4k_up = grouped_fixture::weights({12u, 256u, 512u, 4u, 1u, 1u, true});
+        const auto q4k_down = grouped_fixture::weights({12u, 512u, 256u, 4u, 1u, 1u, true});
+        const auto fused_qkv_gate = grouped_fixture::weights({8u, 256u, 64u, 1u, 1u, 1u, true});
+        const auto fused_down_inject = grouped_fixture::weights({8u, 512u, 32u, 1u, 1u, 1u, true});
+        const auto q8_mtp_gate = grouped_fixture::weights({8u, 256u, 512u, 4u, 1u, 1u, true});
+        const auto q8_mtp_up = grouped_fixture::weights({8u, 256u, 512u, 4u, 1u, 1u, true});
+        const auto q8_mtp_down = grouped_fixture::weights({8u, 512u, 256u, 4u, 1u, 1u, true});
+
+        const std::vector<SyntheticTensorSpec> src_specs{
+            {"blk.0.attn_qkv_gate.weight", 8u, {256u, 64u}, fused_qkv_gate},
+            {"blk.0.ffn_down_exps.weight", 12u, {512u, 256u, 4u}, q4k_down},
+            {"blk.0.ffn_gate_exps.weight", 12u, {256u, 512u, 4u}, q4k_gate},
+            {"blk.0.ffn_up_exps.weight", 12u, {256u, 512u, 4u}, q4k_up},
+            {"blk.3.attn_o_down_inject.weight", 8u, {512u, 32u}, fused_down_inject},
+            {"blk.40.ffn_down_exps.weight", 8u, {512u, 256u, 4u}, q8_mtp_down},
+        };
+        const std::vector<SyntheticTensorSpec> mtp_specs{
+            {"blk.40.attn_qkv_gate.weight", 8u, {256u, 64u}, fused_qkv_gate},
+            {"blk.40.ffn_down_exps.weight", 8u, {512u, 256u, 4u}, q8_mtp_down},
+            {"blk.40.ffn_gate_exps.weight", 8u, {256u, 512u, 4u}, q8_mtp_gate},
+            {"blk.40.ffn_up_exps.weight", 8u, {256u, 512u, 4u}, q8_mtp_up},
+        };
+        write_gguf_shard(src_path, "qwen4exp", src_specs, 40u);
+        write_gguf_shard(mtp_path, "qwen4exp", mtp_specs, 41u);
+
+        const auto source = std::make_shared<const ModelFiles>(std::vector<std::filesystem::path>{src_path});
+        const auto mtp = std::make_shared<const ModelFiles>(std::vector<std::filesystem::path>{mtp_path});
+        need(is_qwen4_source(*source), "is_qwen4_source must identify 40-layer qwen4exp GGUF");
+
+        const auto built_no_mtp = build_derived_pack_v3(source, nullptr, pack_no_mtp, 2u, 1024ull * 1024ull);
+        // 2 plain fused tensors + 1 down + 2 coloc halves = 5 tensors; trailing blk.40.* from source skipped when mtp == nullptr.
+        need(built_no_mtp.tensors.size() == 5u, "Qwen4 target-only pack v3 must skip trailing blk.40.* and emit 5 tensors");
+        bool saw_q4k_down = false, saw_plain_qkv_gate = false, saw_plain_down_inject = false;
+        for (const auto& t : built_no_mtp.tensors) {
+            if (t.name == "blk.0.ffn_down_exps.weight") {
+                saw_q4k_down = true;
+                need(t.kind == PlanarKind::q4k_planar_v3 && t.type == 24u, "Qwen4 Q4_K down must plan as q4k_planar_v3 with I8 directory type 24");
+                need(t.dimensions == std::vector<uint64_t>{296u, 256u, 4u}, "Qwen4 Q4_K down planar row bytes mismatch");
+            } else if (t.name == "blk.0.attn_qkv_gate.weight") {
+                saw_plain_qkv_gate = true;
+                need(t.kind == PlanarKind::plain && t.type == 8u, "Qwen4 fused attn_qkv_gate.weight must remain plain Q8_0");
+            } else if (t.name == "blk.3.attn_o_down_inject.weight") {
+                saw_plain_down_inject = true;
+                need(t.kind == PlanarKind::plain && t.type == 8u, "Qwen4 fused _down_inject.weight must remain plain");
+            }
+        }
+        need(saw_q4k_down && saw_plain_qkv_gate && saw_plain_down_inject, "missing expected Qwen4 pack v3 tensor entries");
+        const auto adopted_no_mtp = adopt_derived_pack_v3(source, nullptr, pack_no_mtp, 2u, derived_pack::default_chunk_bytes, 2u, derived_pack::TrustMode::full, false);
+        need(adopted_no_mtp.plan.tensors.size() == 5u, "adopt_derived_pack_v3 Qwen4 target-only tensor count mismatch");
+
+        const auto built_mtp = build_derived_pack_v3(source, mtp, pack_with_mtp, 2u, 1024ull * 1024ull);
+        need(built_mtp.tensors.size() == 9u, "Qwen4 target+MTP pack v3 tensor count mismatch");
+        const auto adopted_mtp = adopt_derived_pack_v3(source, mtp, pack_with_mtp, 2u, derived_pack::default_chunk_bytes, 2u, derived_pack::TrustMode::full, false);
+        need(adopted_mtp.plan.tensors.size() == 9u, "adopt_derived_pack_v3 Qwen4 target+MTP tensor count mismatch");
+    }
+
+    // 2. Metal numerical parity for {12u, 12u} across hidden = 256 (1 sb), 512 (Qwen4 exact 2 sb), and 768 (3 sb).
+    for (const uint32_t hidden : {256u, 512u, 768u}) {
+        const uint32_t channels = (hidden == 512u) ? 2048u : 256u;
+        const uint32_t experts = 16u, selected = 8u;
+        RawExpertWeights raw;
+        const auto fx = build_coloc_fixture(12u, 12u, channels, hidden, experts, true, true, &raw);
+        MetalGraph g(metallib, 512ull << 20);
+        Arena a{g, {}};
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+        g.configure_verify_nax(true, true);
+        const std::array layouts{std::pair{12u, PrefillWeightLayout::gguf}};
+        g.prepare_verify_nax(layouts);
+        const auto gate_raw = a.upload(raw.gate), up_raw = a.upload(raw.up), down_raw = a.upload(raw.down);
+#endif
+        const auto v_lo = a.upload(fx.pair_lo);
+        const auto v_hi = a.upload(fx.pair_hi);
+        const auto v_dn = a.upload(fx.down);
+        const auto [k_lo, k_hi] = coloc_kinds_for(12u);
+        g.register_planar_matrix(v_lo, {12u, uint32_t(k_lo), channels, hidden, experts});
+        g.register_planar_matrix(v_hi, {12u, uint32_t(k_hi), channels, hidden, experts});
+        g.register_planar_matrix(v_dn, {12u, uint32_t(PlanarKind::q4k_planar_v3), hidden, channels, experts});
+        g.prepare_planar_moe_v3(12u, 12u, true, 64u, experts, selected, channels, hidden);
+
+        for (const uint32_t m : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 12u, 15u, 16u}) {
+            std::vector<float> x(uint64_t(m) * channels);
+            uint32_t rng = 4242u + m * 17u + hidden;
+            for (auto& val : x) {
+                rng = rng * 1664525u + 1013904223u;
+                val = float(int(rng % 1993) - 996) / 997.0f;
+            }
+            std::vector<uint32_t> ids(m * selected);
+            for (uint32_t t = 0; t < m; ++t) {
+                for (uint32_t s = 0; s < selected; ++s) {
+                    ids[t * selected + s] = (s == 0u) ? 0u : (1u + (t * 3u + s - 1u) % (experts - 1u));
+                }
+            }
+            const auto vx = a.floats(x);
+            const auto vix = a.upload(std::as_bytes(std::span(ids)));
+            const auto vh = a.zeros(uint64_t(m * selected) * hidden * 4u);
+            const auto vy = a.zeros(uint64_t(m * selected) * channels * 4u);
+
+            g.begin();
+            g.planar_moe_routed_m8(
+                v_lo, v_hi, v_dn, vix,
+                {vx, m, channels, uint64_t(channels) * 4u},
+                {vh, m * selected, hidden, uint64_t(hidden) * 4u},
+                {vy, m * selected, channels, uint64_t(channels) * 4u},
+                experts, selected);
+            const auto batch = g.submit();
+            need(batch.dispatches == (m == 1u ? 2u : 3u), "q4k_planar_v3 planar_moe_routed_m8 dispatch count mismatch");
+
+            std::vector<float> got_h(m * selected * hidden), got_y(m * selected * channels);
+            g.read(vh, std::as_writable_bytes(std::span(got_h)));
+            g.read(vy, std::as_writable_bytes(std::span(got_y)));
+            std::vector<float> ref_h(got_h.size()), ref_y(got_y.size());
+            for (uint32_t rid = 0; rid < m * selected; ++rid) {
+                const uint32_t tok = rid / selected;
+                const uint32_t exp = ids[rid];
+                for (uint32_t r = 0; r < hidden; ++r) {
+                    double dg = 0.0, du = 0.0;
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        const double xv = x[uint64_t(tok) * channels + c];
+                        dg += double(fx.gate_ref[(uint64_t(exp) * hidden + r) * channels + c]) * xv;
+                        du += double(fx.up_ref[(uint64_t(exp) * hidden + r) * channels + c]) * xv;
+                    }
+                    ref_h[uint64_t(rid) * hidden + r] = silu_f32(float(dg)) * float(du);
+                }
+                for (uint32_t r = 0; r < channels; ++r) {
+                    double dd = 0.0;
+                    for (uint32_t c = 0; c < hidden; ++c) {
+                        dd += double(fx.down_ref[(uint64_t(exp) * channels + r) * hidden + c]) *
+                              double(ref_h[uint64_t(rid) * hidden + c]);
+                    }
+                    ref_y[uint64_t(rid) * channels + r] = float(dd);
+                }
+            }
+            need(nmse_f32(got_h, ref_h) <= 1e-6, "q4k_planar_v3 gate_up NMSE exceeded 1e-6");
+            need(nmse_f32(got_y, ref_y) <= 1e-6, "q4k_planar_v3 down NMSE exceeded 1e-6");
+
+            {
+                const auto vh2 = a.zeros(uint64_t(m * selected) * hidden * 4u);
+                const auto vy2 = a.zeros(uint64_t(m * selected) * channels * 4u);
+                g.begin();
+                g.planar_moe_q4k_direct_m8(
+                    v_lo, v_hi, v_dn, vix,
+                    {vx, m, channels, uint64_t(channels) * 4u},
+                    {vh2, m * selected, hidden, uint64_t(hidden) * 4u},
+                    {vy2, m * selected, channels, uint64_t(channels) * 4u},
+                    experts, selected);
+                const auto batch2 = g.submit();
+                need(batch2.dispatches == 2u, "planar_moe_q4k_direct_m8 must execute in 2 dispatches");
+                std::vector<float> dir_h(got_h.size()), dir_y(got_y.size());
+                g.read(vh2, std::as_writable_bytes(std::span(dir_h)));
+                g.read(vy2, std::as_writable_bytes(std::span(dir_y)));
+                need(nmse_f32(dir_h, ref_h) <= 1e-6, "planar_moe_q4k_direct_m8 gate_up NMSE exceeded 1e-6");
+                need(nmse_f32(dir_y, ref_y) <= 1e-6, "planar_moe_q4k_direct_m8 down NMSE exceeded 1e-6");
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+                // Eight-row known-token prefill relies on the same FP32 accumulation in both layouts.
+                if (m <= 8u) {
+                    const auto raw_hidden = a.zeros(vh2.bytes), raw_output = a.zeros(vy2.bytes);
+                    g.begin();
+                    g.raw_moe_q4k_direct_m8(gate_raw, up_raw, down_raw, vix,
+                        {vx, m, channels, uint64_t(channels) * 4u},
+                        {raw_hidden, m * selected, hidden, uint64_t(hidden) * 4u},
+                        {raw_output, m * selected, channels, uint64_t(channels) * 4u}, experts, selected);
+                    need(g.submit().dispatches == 2u, "raw Q4_K known rows must use two dispatches");
+                    need(g.read(raw_hidden) == g.read(vh2), "raw and planar Q4_K gate/up outputs differ");
+                    need(g.read(raw_output) == g.read(vy2), "raw and planar Q4_K down outputs differ");
+                }
+#endif
+            }
+        }
+
+        // NAX grouped MoE parity across n = 1, 2 (column <= 2 fast path) and n = 4, 33, 64 (NAX staged tiles).
+        for (const uint32_t n : {1u, 2u, 4u, 33u, 64u}) {
+            std::vector<float> x(uint64_t(n) * channels);
+            uint32_t rng = 8888u + n * 29u + hidden;
+            for (auto& val : x) {
+                rng = rng * 1664525u + 1013904223u;
+                val = float(int(rng % 1993) - 996) / 997.0f;
+            }
+            std::vector<uint32_t> ids(n * selected);
+            for (uint32_t t = 0; t < n; ++t) {
+                for (uint32_t s = 0; s < selected; ++s) {
+                    ids[t * selected + s] = (n <= 2u) ? ((t * selected + s) % experts) : ((t * 5u + s * 3u) % experts);
+                }
+            }
+            const uint32_t max_tasks = (n * selected) / 32u + experts;
+            const auto vx = a.floats(x);
+            const auto vix = a.upload(std::as_bytes(std::span(ids)));
+            const auto vy = a.zeros(uint64_t(n * selected) * channels * 4u);
+            const auto vmap = a.zeros(uint64_t(experts) * n * 4u);
+            const auto vcnt = a.zeros(uint64_t(experts) * 4u);
+            const auto vtsk = a.zeros(uint64_t(2u + max_tasks * 2u) * 4u);
+
+            g.begin();
+            g.planar_nax_grouped_moe(
+                v_lo, v_hi, v_dn, vix,
+                {vx, n, channels, uint64_t(channels) * 4u},
+                {vy, n * selected, channels, uint64_t(channels) * 4u},
+                vmap, vcnt, vtsk, experts, selected);
+            const auto batch = g.submit();
+            need(batch.dispatches == 5u, "q4k_planar_v3 planar_nax_grouped_moe dispatch count mismatch");
+
+            std::vector<float> got_y(n * selected * channels), ref_y(n * selected * channels);
+            g.read(vy, std::as_writable_bytes(std::span(got_y)));
+            for (uint32_t rid = 0; rid < n * selected; ++rid) {
+                const uint32_t tok = rid / selected;
+                const uint32_t exp = ids[rid];
+                std::vector<float> h_row(hidden);
+                for (uint32_t r = 0; r < hidden; ++r) {
+                    double dg = 0.0, du = 0.0;
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        const double xv = x[uint64_t(tok) * channels + c];
+                        dg += double(fx.gate_ref[(uint64_t(exp) * hidden + r) * channels + c]) * xv;
+                        du += double(fx.up_ref[(uint64_t(exp) * hidden + r) * channels + c]) * xv;
+                    }
+                    h_row[r] = silu_f32(float(dg)) * float(du);
+                }
+                for (uint32_t r = 0; r < channels; ++r) {
+                    double dd = 0.0;
+                    for (uint32_t c = 0; c < hidden; ++c) {
+                        dd += double(fx.down_ref[(uint64_t(exp) * channels + r) * hidden + c]) * double(h_row[c]);
+                    }
+                    ref_y[uint64_t(rid) * channels + r] = float(dd);
+                }
+            }
+            need(nmse_f32(got_y, ref_y) <= 2e-3, "q4k_planar_v3 planar_nax_grouped_moe NMSE exceeded 2e-3");
+        }
+    }
+
+    // 3. Sticky finite-value contract for {12u, 12u} across m=1, 2, 4, 8 (both small-M and NAX grouped).
+    for (const uint32_t rows : {1u, 2u, 4u, 8u}) {
+        test_sticky_finite_contract(metallib, 12u, 12u, rows, false, 512u);
+    }
+    std::cout << "PASS Qwen4 q4k_planar_v3 builder, plain fused-projection invariant, small-M (m=1..16) and NAX grouped parity\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[2], "--qwen4-wide-direct") == 0) {
+        test_qwen4_q4k_down_parity_and_pack_v3(argv[1]);
+        std::cout << "PASS direct planar Q4_K expert parity through 16 rows\n";
+        return 0;
+    }
     if (argc == 4 && std::strcmp(argv[2], "--narrow-rows-control") == 0) {
         std::vector<float> reference, candidate; std::vector<uint64_t> reference_resources, candidate_resources;
         test_gpu_isolation_and_numerical_parity(argv[3], &reference, &reference_resources);
@@ -1495,6 +1758,7 @@ int main(int argc, char** argv) {
     test_sticky_finite_contract(argv[1]);
     test_route_discharge_and_shape_certification(argv[1]);
     static_cast<void>(test_nax_staging(argv[1]));
+    test_qwen4_q4k_down_parity_and_pack_v3(argv[1]);
     std::cout << "PASS test-planar_pack_v3 (" << total_checks << " checks)\n";
     return 0;
 }

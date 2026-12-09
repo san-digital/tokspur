@@ -1,4 +1,5 @@
 #include "tokspur/mtp_head.hpp"
+#include "tokspur/attention.hpp"
 #include "tokspur/operator_checkpoints.hpp"
 #ifdef TOKSPUR_PRIVATE_MTP_PRIMING_BATCH
 #include "tokspur/prefill_residual.hpp"
@@ -41,6 +42,13 @@ struct MtpHead::Impl {
     MtpHeadPolicy policy{};
     std::vector<GpuView> owned;
     std::shared_ptr<const ModelFiles> sidecar, target;
+    struct SparseIndex {
+        QsaShape shape;
+        GpuMatrix key, query;
+        GpuView key_gains, query_gains, sums, keys;
+        QsaScratch scratch;
+    };
+    std::optional<SparseIndex> index;
     GpuView hc_input{}, embedding_input{}, normalized_hc{}, normalized_embedding{}, concat{}, projected{},
         intermediate{}, final_hc{}, packed{}, raw_key{}, raw_value{}, query{}, gate{}, normalized_query{},
         normalized_key{}, rotary_query{}, rotary_key{}, keys{}, values{}, attention{}, gated{},
@@ -81,34 +89,52 @@ struct MtpHead::Impl {
     void import(const MtpSharedBinding& binding, GpuMatrix output, uint32_t capacity, const std::map<std::string, GpuView>* pack_views = nullptr) {
         sidecar = binding.sidecar_source(); target = binding.target_source();
         const auto& metadata = sidecar->shards().front();
-        shape = {{4, 2560, 320}, {2560, 640, 512, 10}, 24, 2, 256, 64, 248320, capacity, std::max(65536u, capacity)};
+        const auto& geometry = binding.layout().geometry;
+        const auto prefix = "blk." + std::to_string(geometry.layers) + ".";
+        shape = {{4, geometry.channels, geometry.residual_rank},
+            {geometry.channels, geometry.expert_width, geometry.experts, geometry.selected},
+            geometry.query_heads, 2, 256, 64, 248320, capacity, std::max(65536u, capacity)};
         policy.rms_epsilon = float(metadata.floating_value("qwen4exp.attention.layer_norm_rms_epsilon"));
         std::map<std::string, GpuView> adopted_views;
-        const bool use_pack = pack_views && pack_views->contains("blk.48.nextn.hnorm.weight");
+        const bool use_pack = pack_views && pack_views->contains(prefix + "nextn.hnorm.weight");
         if (!use_pack) {
             std::vector<TensorSlice> slices;
             std::map<std::string, size_t> indices;
-            for (const auto& requirement : mtp_shared_q8_requirements()) {
-                // This profile explicitly declares compression0. Indexer tensors
-                // are admitted/accounted metadata but no dense-head operation uses them.
-                if (requirement.name.starts_with("blk.48.indexer.")) continue;
-                indices.emplace(requirement.name, slices.size());
-                slices.push_back({requirement.name, 0, 0});
+            for (const auto& descriptor : metadata.tensors()) {
+                if (!descriptor.name.starts_with(prefix) || (!geometry.fused_projections && descriptor.name.starts_with(prefix + "indexer."))) continue;
+                indices.emplace(descriptor.name, slices.size());
+                slices.push_back({descriptor.name, 0, 0});
             }
-            require(slices.size() == 28, "MTP dense weight catalogue mismatch");
+            require(slices.size() == (geometry.fused_projections ? 30u : 28u), "MTP dense weight catalogue mismatch");
             const auto imports = graph.import_weights(sidecar, slices, 0, true);
             retain(imports.regions);
             for (const auto& [name, idx] : indices) adopted_views.emplace(name, imports.tensors.at(idx));
         }
         const auto tensor = [&](const std::string& suffix) {
-            const auto name = "blk.48." + suffix;
+            const auto name = prefix + suffix;
             const auto view = use_pack ? pack_views->at(name) : adopted_views.at(name);
             return GpuMatrix{view, sidecar->tensor(name).type};
         };
         const auto read = [&](const std::string& kind) {
+            if (geometry.fused_projections) {
+                const auto joined = tensor(kind + "_down_inject.weight");
+                const auto row_bytes = joined.view.bytes / (geometry.residual_rank + 4);
+                const auto cut = uint64_t(geometry.residual_rank) * row_bytes;
+                return ResidualWeights{tensor(kind + "_norm.weight").view,
+                    {graph.slice(joined.view, 0, cut), joined.encoding}, tensor(kind + "_up.weight"),
+                    {graph.slice(joined.view, cut, 4 * row_bytes), joined.encoding}};
+            }
             return ResidualWeights{tensor(kind + "_norm.weight").view, tensor(kind + "_down.weight"),
                 tensor(kind + "_up.weight"), tensor(kind + "_inject.weight")};
         };
+        if (geometry.fused_projections) {
+            index.emplace();
+            index->shape = {geometry.channels, geometry.query_heads, 2, 256, 4, 128, 64, 4, 2048, capacity};
+            index->key = tensor("indexer.k_proj.weight");
+            index->query = tensor("indexer.q_proj.weight");
+            index->key_gains = tensor("indexer.k_norm.weight").view;
+            index->query_gains = tensor("indexer.q_norm.weight").view;
+        }
         const auto frequencies = rotary_frequencies(shape.rotary_width, metadata.floating_value("qwen4exp.rope.freq_base"));
         const auto frequency_view = graph.upload(std::as_bytes(std::span(frequencies)), "MTP rotary frequencies");
         owned.push_back(frequency_view);
@@ -145,6 +171,15 @@ struct MtpHead::Impl {
         rotary_query = floats(q, "MTP rotary query"); rotary_key = floats(k, "MTP rotary key");
         keys = graph.zeros(checked_mul(uint64_t(shape.capacity) * k, 2), "MTP dense BF16 keys"); owned.push_back(keys);
         values = graph.zeros(keys.bytes, "MTP dense BF16 values"); owned.push_back(values);
+        if (index) {
+            const auto& s = index->shape;
+            // A speculative rewind restores the prefix sum by addressing its committed row.
+            index->sums = floats(uint64_t(s.capacity + 1) * s.index_width, "MTP index prefix sums");
+            index->keys = graph.zeros(uint64_t(qsa_block_capacity(s)) * s.index_width * 2, "MTP pooled index keys");
+            owned.push_back(index->keys);
+            index->scratch = allocate_qsa_scratch(graph, s);
+            retain(index->scratch.views());
+        }
         attention = floats(q, "MTP dense attention"); gated = floats(q, "MTP gated attention");
         if (tile_tokens) {
             const auto tiles = (uint64_t(shape.capacity) + tile_tokens - 1) / tile_tokens;
@@ -162,7 +197,7 @@ struct MtpHead::Impl {
 
     void encode_prefix(uint32_t absolute_position, GpuView hc_row, GpuView embedding_row, uint32_t cache_row) {
         const auto c = shape.residual.channels, branches = shape.residual.branches;
-        graph.rms(hc_row, weights.hidden_gains, normalized_hc, c, policy.rms_epsilon);
+        graph.rms(hc_row, weights.hidden_gains, normalized_hc, index ? branches * c : c, policy.rms_epsilon);
         graph.rms(embedding_row, weights.embedding_gains, normalized_embedding, c, policy.rms_epsilon);
         graph.mtp_concat(normalized_embedding, normalized_hc, concat, branches, c);
         if (fast_round && weights.embedding_hidden.encoding == 8 &&
@@ -184,6 +219,24 @@ struct MtpHead::Impl {
             absolute_position, policy.rotary_pairs);
         graph.store_bf16(rotary_key, graph.slice(keys, uint64_t(cache_row) * k * 2, uint64_t(k) * 2));
         graph.store_bf16(raw_value, graph.slice(values, uint64_t(cache_row) * k * 2, uint64_t(k) * 2));
+        if (index) encode_index_key(residual.input, absolute_position, cache_row);
+    }
+
+    void encode_index_key(GpuView input, uint32_t position, uint32_t row) {
+        auto& ix = *index;
+        const auto& s = ix.shape;
+        auto& scratch = ix.scratch;
+        const auto stride = uint64_t(s.index_width) * sizeof(float);
+        graph.gemv(ix.key.encoding, ix.key.view, input, scratch.raw_index_key, s.channels, s.index_width);
+        graph.index_accumulate(graph.slice(ix.sums, row * stride, stride), scratch.raw_index_key,
+            graph.slice(ix.sums, (row + 1) * stride, stride), scratch.pooled, row, s.compression);
+        if ((row + 1) % s.compression == 0) {
+            graph.rms(scratch.pooled, ix.key_gains, scratch.normalized_index_key, s.index_width, policy.rms_epsilon);
+            graph.rotary(scratch.normalized_index_key, weights.attention.frequencies, scratch.rotary_index_key,
+                1, s.index_width, position + 1 - s.compression, policy.rotary_pairs);
+            const auto offset = uint64_t(row / s.compression) * s.index_width * 2;
+            graph.store_bf16(scratch.rotary_index_key, graph.slice(ix.keys, offset, s.index_width * 2));
+        }
     }
 
     void encode_full_tail(uint32_t position, uint32_t active_kv_rows) {
@@ -195,7 +248,19 @@ struct MtpHead::Impl {
         graph.rotary(normalized_query, weights.attention.frequencies, rotary_query, shape.query_heads,
             shape.head_width, position, policy.rotary_pairs);
         const auto tile_tokens = mtp_draft_attention_tile_tokens(policy.draft_attention);
-        if (tile_tokens)
+        if (index && active_kv_rows / index->shape.compression > qsa_block_budget(index->shape)) {
+            auto& ix = *index;
+            const auto& s = ix.shape;
+            auto& scratch = ix.scratch;
+            const auto blocks = active_kv_rows / s.compression;
+            graph.gemv(ix.query.encoding, ix.query.view, residual.input, scratch.raw_index_query, s.channels, s.index_heads * s.index_width);
+            graph.rms(scratch.raw_index_query, ix.query_gains, scratch.normalized_index_query, s.index_width, policy.rms_epsilon);
+            graph.rotary(scratch.normalized_index_query, weights.attention.frequencies, scratch.rotary_index_query,
+                s.index_heads, s.index_width, position, policy.rotary_pairs);
+            graph.index_scores(scratch.rotary_index_query, ix.keys, scratch.scores, s.index_heads, s.index_width, blocks);
+            graph.select_blocks(scratch.scores, scratch.selected_ids, scratch.selection, blocks, qsa_block_budget(s));
+            graph.sparse_attention(rotary_query, keys, values, scratch.selected_ids, attention, active_kv_rows, s);
+        } else if (tile_tokens)
             graph.mtp_dense_attention_tiled(rotary_query, keys, values, attention, attention_partials, active_kv_rows,
                 shape.query_heads, shape.kv_heads, shape.head_width, tile_tokens);
         else
@@ -249,7 +314,7 @@ struct MtpHead::Impl {
                 const auto raw_v_slice = graph.slice(priming_raw_value, 0, uint64_t(chunk) * k * 4);
                 const auto norm_k_slice = graph.slice(priming_norm_key, 0, uint64_t(chunk) * k * 4);
                 graph.rms_rows({hc_slice, chunk, uint32_t(h), h * 4}, weights.hidden_gains,
-                    {norm_hc_slice, chunk, uint32_t(h), h * 4}, uint32_t(c), policy.rms_epsilon, false);
+                    {norm_hc_slice, chunk, uint32_t(h), h * 4}, uint32_t(index ? h : c), policy.rms_epsilon, false);
                 graph.rms_rows({emb_slice, chunk, uint32_t(c), c * 4}, weights.embedding_gains,
                     {norm_emb_slice, chunk, uint32_t(c), c * 4}, uint32_t(c), policy.rms_epsilon, true);
                 graph.mtp_concat_rows(norm_emb_slice, norm_hc_slice, concat_slice, branches, uint32_t(c), chunk);
@@ -272,6 +337,11 @@ struct MtpHead::Impl {
                     res_in, {raw_v_slice, chunk, k, uint64_t(k) * 4}, graph.can_reuse_nax_dense_bf16(res_in));
                 graph.rms_rows({raw_k_slice, chunk, k, uint64_t(k) * 4}, weights.attention.key_gains,
                     {norm_k_slice, chunk, k, uint64_t(k) * 4}, shape.head_width, policy.rms_epsilon, true);
+                if (index) {
+                    for (uint32_t t = 0; t < chunk; ++t)
+                        encode_index_key(graph.slice(res_in.view, uint64_t(t) * res_in.stride_bytes, c * 4),
+                            position + offset + t, base_row + offset + t);
+                }
                 graph.mtp_rope_store_kv_bf16(norm_k_slice, raw_v_slice, weights.attention.frequencies,
                     graph.slice(keys, uint64_t(base_row + offset) * k * 2, uint64_t(chunk) * k * 2),
                     graph.slice(values, uint64_t(base_row + offset) * k * 2, uint64_t(chunk) * k * 2),

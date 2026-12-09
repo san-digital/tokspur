@@ -146,10 +146,10 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             const std::array<uint32_t, 4> candidates{anchor, first.token, second->token, third->token};
             if (ple_async) {
                 PleAsyncScopeGuard ple_guard;
-                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(4 * 2560));
+                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(4 * channels));
                 for (uint32_t t = 0; t < 4; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                 }
                 static_cast<void>(ple_guard.finish());
             } else {
@@ -157,24 +157,24 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 std::array<uint64_t, 64> batch_ple_rows{};
                 for (uint32_t t = 0; t < 4; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                     std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
                 }
-                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * 2560));
+                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
             verified = stack.verify_sampled_depth3(candidates,
-                std::span(mtp_candidate_rows).first(4 * 2560),
-                std::span(mtp_candidate_memory).first(4 * 2560),
+                std::span(mtp_candidate_rows).first(4 * channels),
+                std::span(mtp_candidate_memory).first(4 * channels),
                 base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
         } else if (lookup_bypass_depth == 2) {
             const std::array<uint32_t, 3> candidates{anchor, first.token, second->token};
             if (ple_async) {
                 PleAsyncScopeGuard ple_guard;
-                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(3 * 2560));
+                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(3 * channels));
                 for (uint32_t t = 0; t < 3; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                 }
                 static_cast<void>(ple_guard.finish());
             } else {
@@ -182,24 +182,24 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 std::array<uint64_t, 48> batch_ple_rows{};
                 for (uint32_t t = 0; t < 3; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                     std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
                 }
-                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(3 * 2560));
+                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(3 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
             verified = stack.verify_sampled_depth2(candidates,
-                std::span(mtp_candidate_rows).first(3 * 2560),
-                std::span(mtp_candidate_memory).first(3 * 2560),
+                std::span(mtp_candidate_rows).first(3 * channels),
+                std::span(mtp_candidate_memory).first(3 * channels),
                 base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
         } else {
             const std::array<uint32_t, 2> candidates{anchor, first.token};
             if (ple_async) {
                 PleAsyncScopeGuard ple_guard;
-                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(2 * 2560));
+                ple_guard.start(*ple_async, stack.committed_history(), candidates, std::span(mtp_candidate_memory).first(2 * channels));
                 for (uint32_t t = 0; t < 2; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                 }
                 static_cast<void>(ple_guard.finish());
             } else {
@@ -207,15 +207,15 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 std::array<uint64_t, 32> batch_ple_rows{};
                 for (uint32_t t = 0; t < 2; ++t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                     std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
                 }
-                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * 2560));
+                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
             verified = stack.verify_sampled2(std::span(candidates),
-                std::span(mtp_candidate_rows).first(2 * 2560),
-                std::span(mtp_candidate_memory).first(2 * 2560),
+                std::span(mtp_candidate_rows).first(2 * channels),
+                std::span(mtp_candidate_memory).first(2 * channels),
                 base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
         }
         require(selector_storage->decision && selector_storage->publication && verified.committed == 1 + selector_storage->decision->accepted &&
@@ -235,15 +235,15 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         const uint32_t prime_rows = 1 + decision.accepted;
         if (decision.accepted > 0) {
             if (!verified.evaluated.final_hc_rows.empty()) {
-                std::copy_n(verified.evaluated.final_hc_rows.begin(), uint64_t(decision.accepted) * 10240,
-                    mtp_lookup_prime_hc.begin() + 10240);
+                std::copy_n(verified.evaluated.final_hc_rows.begin(), uint64_t(decision.accepted) * hc_width,
+                    mtp_lookup_prime_hc.begin() + hc_width);
             } else {
                 const auto* src = gpu.host_floats(verified.evaluated.final_hc_gpu_rows);
-                std::copy_n(src, uint64_t(decision.accepted) * 10240, mtp_lookup_prime_hc.begin() + 10240);
+                std::copy_n(src, uint64_t(decision.accepted) * hc_width, mtp_lookup_prime_hc.begin() + hc_width);
             }
         }
-        const auto prime_hc = std::span<const float>(mtp_lookup_prime_hc).first(uint64_t(prime_rows) * 10240);
-        const auto prime_emb = std::span<const float>(mtp_candidate_rows).first(uint64_t(prime_rows) * 2560);
+        const auto prime_hc = std::span<const float>(mtp_lookup_prime_hc).first(uint64_t(prime_rows) * hc_width);
+        const auto prime_emb = std::span<const float>(mtp_candidate_rows).first(uint64_t(prime_rows) * channels);
         if (mtp_fast_round) {
             const auto prime_started = Clock::now();
             mtp->defer_prime_batch_host(prime_hc, prime_emb, base);
@@ -261,7 +261,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
 #endif
         {
             for (uint32_t t = 0; t < prime_rows; ++t)
-                mtp_prime(prime_hc.subspan(uint64_t(t) * 10240, 10240), prime_emb.subspan(uint64_t(t) * 2560, 2560), base + t);
+                mtp_prime(prime_hc.subspan(uint64_t(t) * hc_width, hc_width), prime_emb.subspan(uint64_t(t) * channels, channels), base + t);
         }
         sampler.publish(std::move(decision.random_after));
         if (pending) ++mtp_carried_anchors;
@@ -296,12 +296,12 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         const auto cache_before = mtp->cache_rows();
         const bool allow_topk = current_allow_topk();
         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(anchor) * row_bytes, row_bytes),
-            std::span(mtp_candidate_rows).first(2560));
+            std::span(mtp_candidate_rows).first(channels));
         PleAsyncScopeGuard ple_guard;
         NgramHistory ple_hist{};
         if (ple_async) {
             ple_hist = stack.committed_history();
-            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(2560));
+            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(channels));
         }
         const auto head_started = Clock::now();
         double head1_gpu = 0, head2_gpu = 0, head3_gpu = 0;
@@ -359,8 +359,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         if (greedy_chain_depth >= 2) {
             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             greedy_chain.emplace(hc_gpu.owner
-                ? mtp->advance_fast_greedy_chain(hc_gpu, std::span(mtp_candidate_rows).first(2560), base, greedy_chain_depth)
-                : mtp->advance_fast_greedy_chain_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base, greedy_chain_depth));
+                ? mtp->advance_fast_greedy_chain(hc_gpu, std::span(mtp_candidate_rows).first(channels), base, greedy_chain_depth)
+                : mtp->advance_fast_greedy_chain_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base, greedy_chain_depth));
             head1_gpu = greedy_chain->batch.gpu_ms;
             first_opt.emplace(draw_mtp_depth1_topk(greedy_chain->topks[0], draft_policy, random, shape.vocabulary));
         } else if (sampled_chain_depth >= 2) {
@@ -372,22 +372,22 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             };
             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             sampled_chain.emplace(hc_gpu.owner
-                ? mtp->advance_fast_sampled_chain(hc_gpu, std::span(mtp_candidate_rows).first(2560), base, sampled_chain_depth, draft_policy, pre_tickets)
-                : mtp->advance_fast_sampled_chain_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base, sampled_chain_depth, draft_policy, pre_tickets));
+                ? mtp->advance_fast_sampled_chain(hc_gpu, std::span(mtp_candidate_rows).first(channels), base, sampled_chain_depth, draft_policy, pre_tickets)
+                : mtp->advance_fast_sampled_chain_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base, sampled_chain_depth, draft_policy, pre_tickets));
             head1_gpu = sampled_chain->batch.gpu_ms;
             first_opt.emplace(draw_sampled_chain_law(sampled_chain->laws[0], random));
         } else if (mtp_fast_round) {
             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             const auto head1 = hc_gpu.owner
-                ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(2560), base)
-                : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base);
+                ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(channels), base)
+                : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
             head1_gpu = head1.batch.gpu_ms;
             first_opt.emplace(draw_mtp_depth1_topk(head1.topk, draft_policy, random, shape.vocabulary));
         } else {
             const auto residual_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             const auto head1 = residual_gpu.owner
-                ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(2560), base)
-                : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base);
+                ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(channels), base)
+                : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
             head1_gpu = head1.batch.gpu_ms;
             first_opt.emplace(draw_mtp_depth1(head1.logits, draft_policy, random, shape.vocabulary));
         }
@@ -409,16 +409,16 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             } else {
                 if (ple_async) {
                     ple_guard.start(*ple_async, ple_hist, std::span(&first.token, 1),
-                        std::span(mtp_candidate_memory).subspan(2560, 2560));
+                        std::span(mtp_candidate_memory).subspan(channels, channels));
                 }
                 dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(first.token) * row_bytes, row_bytes),
-                    std::span(mtp_candidate_rows).subspan(2560, 2560));
+                    std::span(mtp_candidate_rows).subspan(channels, channels));
                 if (mtp_fast_round) {
-                    const auto head2 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(2560, 2560), base + 1);
+                    const auto head2 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                     head2_gpu = head2.batch.gpu_ms;
                     second = draw_mtp_depth1_topk(head2.topk, draft_policy, first.random_after, shape.vocabulary);
                 } else {
-                    const auto head2 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(2560, 2560), base + 1);
+                    const auto head2 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                     head2_gpu = head2.batch.gpu_ms;
                     second = draw_mtp_depth1(head2.logits, draft_policy, first.random_after, shape.vocabulary);
                 }
@@ -434,16 +434,16 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 } else {
                     if (ple_async) {
                         ple_guard.start(*ple_async, ple_hist, std::span(&second->token, 1),
-                            std::span(mtp_candidate_memory).subspan(5120, 2560));
+                            std::span(mtp_candidate_memory).subspan(2 * channels, channels));
                     }
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(second->token) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(5120, 2560));
+                        std::span(mtp_candidate_rows).subspan(2 * channels, channels));
                     if (mtp_fast_round) {
-                        const auto head3 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(5120, 2560), base + 2);
+                        const auto head3 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(2 * channels, channels), base + 2);
                         head3_gpu = head3.batch.gpu_ms;
                         third = draw_mtp_depth1_topk(head3.topk, draft_policy, second->random_after, shape.vocabulary);
                     } else {
-                        const auto head3 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(5120, 2560), base + 2);
+                        const auto head3 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(2 * channels, channels), base + 2);
                         head3_gpu = head3.batch.gpu_ms;
                         third = draw_mtp_depth1(head3.logits, draft_policy, second->random_after, shape.vocabulary);
                     }
@@ -457,17 +457,17 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 if (ple_async) {
                     if (fast_chained) {
                         ple_guard.start(*ple_async, ple_hist, std::span(candidates).subspan(1, 3),
-                            std::span(mtp_candidate_memory).subspan(2560, 3 * 2560));
+                            std::span(mtp_candidate_memory).subspan(channels, 3 * channels));
                         for (uint32_t t = 1; t < 4; ++t) {
                             dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                                std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                                std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                         }
                         static_cast<void>(ple_guard.finish());
                     } else {
                         ple_guard.start(*ple_async, ple_hist, std::span(&third->token, 1),
-                            std::span(mtp_candidate_memory).subspan(7680, 2560));
+                            std::span(mtp_candidate_memory).subspan(3 * channels, channels));
                         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(third->token) * row_bytes, row_bytes),
-                            std::span(mtp_candidate_rows).subspan(7680, 2560));
+                            std::span(mtp_candidate_rows).subspan(3 * channels, channels));
                         static_cast<void>(ple_guard.finish());
                     }
                 } else {
@@ -475,15 +475,15 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                     std::array<uint64_t, 64> batch_ple_rows{};
                     for (uint32_t t = 0; t < 4; ++t) {
                         if (t == 3 || (fast_chained && t >= 1)) dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                            std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                            std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                         std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
                     }
-                    cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * 2560));
+                    cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * channels));
                 }
-                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
                 const auto verified = stack.verify_sampled_depth3(candidates,
-                    std::span(mtp_candidate_rows).first(4 * 2560),
-                    std::span(mtp_candidate_memory).first(4 * 2560),
+                    std::span(mtp_candidate_rows).first(4 * channels),
+                    std::span(mtp_candidate_memory).first(4 * channels),
                     base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
                 require(selector_storage->decision && selector_storage->publication && verified.committed == 1 + selector_storage->decision->accepted &&
                     selector_storage->publication->prefix == stack.position(), "depth-three target/decision publication differs");
@@ -502,8 +502,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 if (mtp_fast_round) {
                     if (decision.accepted > 0) {
                         const auto prime_started = Clock::now();
-                        const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * 10240 * sizeof(float));
-                        const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                        const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * hc_width * sizeof(float));
+                        const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                         mtp->defer_prime_batch(prime_hc_gpu, prime_emb, base + 1);
                         mtp_prime_calls += decision.accepted;
                         mtp_prime_wall_ms += milliseconds(prime_started);
@@ -511,12 +511,12 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 } else
 #ifdef TOKSPUR_PRIVATE_MTP_PRIMING_BATCH
                 if (decision.accepted > 0 && mtp->priming_batch_capacity() >= decision.accepted) {
-                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                     const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_rows() : GpuView{};
                     const auto prime_started = Clock::now();
                     const auto batch = hc_gpu.owner
-                        ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * 10240 * sizeof(float)), prime_emb, base + 1)
-                        : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * 10240), prime_emb, base + 1);
+                        ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * hc_width * sizeof(float)), prime_emb, base + 1)
+                        : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * hc_width), prime_emb, base + 1);
                     mtp_prime_calls += decision.accepted;
                     mtp_prime_gpu_ms += batch.gpu_ms;
                     mtp_prime_wall_ms += milliseconds(prime_started);
@@ -524,8 +524,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
 #endif
                 {
                     for (uint32_t t = 0; t < decision.accepted; ++t)
-                        mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * 10240, 10240),
-                            std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * 2560, 2560), base + t + 1);
+                        mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * hc_width, hc_width),
+                            std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * channels, channels), base + t + 1);
                 }
                 sampler.publish(std::move(decision.random_after));
                 if (pending) ++mtp_carried_anchors;
@@ -563,31 +563,31 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 if (ple_async) {
                     if (fast_chained) {
                         ple_guard.start(*ple_async, ple_hist, std::span(candidates).subspan(1, 2),
-                            std::span(mtp_candidate_memory).subspan(2560, 2 * 2560));
+                            std::span(mtp_candidate_memory).subspan(channels, 2 * channels));
                         for (uint32_t t = 1; t < 3; ++t) {
                             dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                                std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                                std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                         }
                         static_cast<void>(ple_guard.finish());
                     } else {
                         ple_guard.start(*ple_async, ple_hist, std::span(&second->token, 1),
-                            std::span(mtp_candidate_memory).subspan(5120, 2560));
+                            std::span(mtp_candidate_memory).subspan(2 * channels, channels));
                         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(second->token) * row_bytes, row_bytes),
-                            std::span(mtp_candidate_rows).subspan(5120, 2560));
+                            std::span(mtp_candidate_rows).subspan(2 * channels, channels));
                         static_cast<void>(ple_guard.finish());
                     }
                 } else {
                     const auto staged = stack.sampled_verification_depth2_lookups(candidates);
                     for (uint32_t t = 0; t < 3; ++t) {
                         if (t == 2 || (fast_chained && t >= 1)) dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                            std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
-                        cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * 2560, 2560));
+                            std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
+                        cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * channels, channels));
                     }
                 }
-                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
                 const auto verified = stack.verify_sampled_depth2(candidates,
-                    std::span(mtp_candidate_rows).first(3 * 2560),
-                    std::span(mtp_candidate_memory).first(3 * 2560),
+                    std::span(mtp_candidate_rows).first(3 * channels),
+                    std::span(mtp_candidate_memory).first(3 * channels),
                     base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
                 require(selector_storage->decision && selector_storage->publication && verified.committed == 1 + selector_storage->decision->accepted &&
                     selector_storage->publication->prefix == stack.position(), "depth-two target/decision publication differs");
@@ -606,8 +606,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 if (mtp_fast_round) {
                     if (decision.accepted > 0) {
                         const auto prime_started = Clock::now();
-                        const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * 10240 * sizeof(float));
-                        const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                        const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * hc_width * sizeof(float));
+                        const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                         mtp->defer_prime_batch(prime_hc_gpu, prime_emb, base + 1);
                         mtp_prime_calls += decision.accepted;
                         mtp_prime_wall_ms += milliseconds(prime_started);
@@ -615,12 +615,12 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 } else
 #ifdef TOKSPUR_PRIVATE_MTP_PRIMING_BATCH
                 if (decision.accepted > 0 && mtp->priming_batch_capacity() >= decision.accepted) {
-                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                     const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_rows() : GpuView{};
                     const auto prime_started = Clock::now();
                     const auto batch = hc_gpu.owner
-                        ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * 10240 * sizeof(float)), prime_emb, base + 1)
-                        : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * 10240), prime_emb, base + 1);
+                        ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * hc_width * sizeof(float)), prime_emb, base + 1)
+                        : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * hc_width), prime_emb, base + 1);
                     mtp_prime_calls += decision.accepted;
                     mtp_prime_gpu_ms += batch.gpu_ms;
                     mtp_prime_wall_ms += milliseconds(prime_started);
@@ -628,8 +628,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
 #endif
                 {
                     for (uint32_t t = 0; t < decision.accepted; ++t)
-                        mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * 10240, 10240),
-                            std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * 2560, 2560), base + t + 1);
+                        mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * hc_width, hc_width),
+                            std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * channels, channels), base + t + 1);
                 }
                 sampler.publish(std::move(decision.random_after));
                 if (pending) ++mtp_carried_anchors;
@@ -666,24 +666,24 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             const std::array<uint32_t, 2> candidates{anchor, first.token};
             if (ple_async) {
                 ple_guard.start(*ple_async, ple_hist, std::span(&first.token, 1),
-                    std::span(mtp_candidate_memory).subspan(2560, 2560));
+                    std::span(mtp_candidate_memory).subspan(channels, channels));
                 dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[1]) * row_bytes, row_bytes),
-                    std::span(mtp_candidate_rows).subspan(2560, 2560));
+                    std::span(mtp_candidate_rows).subspan(channels, channels));
                 static_cast<void>(ple_guard.finish());
             } else {
                 const auto staged = stack.sampled_verification_lookups(std::span(candidates));
                 std::array<uint64_t, 32> batch_ple_rows{};
                 for (uint32_t t = 0; t < 2; ++t) {
                     if (t) dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                     std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
                 }
-                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * 2560));
+                cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
             const auto verified = stack.verify_sampled2(std::span(candidates),
-                std::span(mtp_candidate_rows).first(2 * 2560),
-                std::span(mtp_candidate_memory).first(2 * 2560),
+                std::span(mtp_candidate_rows).first(2 * channels),
+                std::span(mtp_candidate_memory).first(2 * channels),
                 base, {TargetMtpSelection2::choose, &*selector_storage, allow_topk});
             require(selector_storage->decision && selector_storage->publication && verified.committed == 1 + selector_storage->decision->accepted &&
                 selector_storage->publication->prefix == stack.position(), "depth-one target/decision publication differs");
@@ -702,8 +702,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             if (mtp_fast_round) {
                 if (decision.accepted > 0) {
                     const auto prime_started = Clock::now();
-                    const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * 10240 * sizeof(float));
-                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                    const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, uint64_t(decision.accepted) * hc_width * sizeof(float));
+                    const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                     mtp->defer_prime_batch(prime_hc_gpu, prime_emb, base + 1);
                     mtp_prime_calls += decision.accepted;
                     mtp_prime_wall_ms += milliseconds(prime_started);
@@ -711,12 +711,12 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             } else
 #ifdef TOKSPUR_PRIVATE_MTP_PRIMING_BATCH
             if (decision.accepted > 0 && mtp->priming_batch_capacity() >= decision.accepted) {
-                const auto prime_emb = std::span(mtp_candidate_rows).subspan(2560, uint64_t(decision.accepted) * 2560);
+                const auto prime_emb = std::span(mtp_candidate_rows).subspan(channels, uint64_t(decision.accepted) * channels);
                 const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_rows() : GpuView{};
                 const auto prime_started = Clock::now();
                 const auto batch = hc_gpu.owner
-                    ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * 10240 * sizeof(float)), prime_emb, base + 1)
-                    : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * 10240), prime_emb, base + 1);
+                    ? mtp->prime_batch(gpu.slice(hc_gpu, 0, uint64_t(decision.accepted) * hc_width * sizeof(float)), prime_emb, base + 1)
+                    : mtp->prime_batch(verified.evaluated.final_hc_rows.subspan(0, uint64_t(decision.accepted) * hc_width), prime_emb, base + 1);
                 mtp_prime_calls += decision.accepted;
                 mtp_prime_gpu_ms += batch.gpu_ms;
                 mtp_prime_wall_ms += milliseconds(prime_started);
@@ -724,8 +724,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
 #endif
             {
                 for (uint32_t t = 0; t < decision.accepted; ++t)
-                    mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * 10240, 10240),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * 2560, 2560), base + t + 1);
+                    mtp_prime(verified.evaluated.final_hc_rows.subspan(uint64_t(t) * hc_width, hc_width),
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t + 1) * channels, channels), base + t + 1);
             }
             sampler.publish(std::move(decision.random_after));
             if (pending) ++mtp_carried_anchors;

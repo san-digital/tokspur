@@ -21,10 +21,10 @@ struct DFlash2StreamMeanArgs {
 static_assert(sizeof(DFlash2StreamMeanArgs) == 32, "DFlash2 stream mean ABI");
 
 struct DFlash2ContextKvArgs {
-    uint rows, start_pos, window;
+    uint rows, start_pos, window, heads;
     float eps;
 };
-static_assert(sizeof(DFlash2ContextKvArgs) == 16, "DFlash2 context KV ABI");
+static_assert(sizeof(DFlash2ContextKvArgs) == 20, "DFlash2 context KV ABI");
 
 struct DFlash2ConvArgs {
     uint hidden, finish, rows, group_size;
@@ -33,7 +33,7 @@ static_assert(sizeof(DFlash2ConvArgs) == 16, "DFlash2 conv ABI");
 
 struct DFlash2QkvArgs {
     uint cache_len, rows;
-    float eps, reserved;
+    float eps; uint heads;
 };
 static_assert(sizeof(DFlash2QkvArgs) == 16, "DFlash2 QKV ABI");
 
@@ -202,7 +202,8 @@ kernel void dflash2_context_kv_write(device const float* context_kv [[buffer(0)]
     device atomic_uint* error [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint KVHeads = 8u, HeadDim = 128u, KWidth = KVHeads * HeadDim, RowWidth = 2u * KWidth;
+    constexpr uint HeadDim = 128u;
+    const uint KVHeads = a.heads, KWidth = KVHeads * HeadDim, RowWidth = 2u * KWidth;
     if (!a.rows || a.window != 2048u || !(a.eps > 0.0f)) {
         if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
@@ -233,7 +234,11 @@ kernel void dflash2_context_kv_write(device const float* context_kv [[buffer(0)]
         normalized[tid] = bfloat(el * inv_rms * k_norm[tid]);
         const bfloat vb = bfloat(v_el);
         bad |= dflash2_detail::nonfinite_bf16_bit(vb);
-        ring_v[(ulong(head) * HeadDim + tid) * a.window + slot] = vb;
+        if (KVHeads == 2u) {
+            ring_v[(ulong(head) * a.window + slot) * HeadDim + tid] = vb;
+        } else {
+            ring_v[(ulong(head) * HeadDim + tid) * a.window + slot] = vb;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -288,17 +293,19 @@ kernel void dflash2_conv_f32(device const float* input [[buffer(0)]], device con
     reinterpret_cast<device packed_float4*>(output)[idx] = val;
 }
 
-template <uint Rows>
+template <uint MaxRows>
 static inline void dflash2_qkv_prepare_impl(device const float* proposal_qkv,
     device const float* qk_norm_freq, device bfloat* queries,
     device bfloat* query_keys, device bfloat* query_values,
     constant dflash2_detail::DFlash2QkvArgs& a, device atomic_uint* error,
     uint group, ushort tid, ushort lane, ushort sg,
     threadgroup float (&reductions)[4], threadgroup bfloat (&head_buf)[128]) {
-    constexpr uint QHeads = 32u, KVHeads = 8u, HeadDim = 128u;
-    constexpr uint QWidth = QHeads * HeadDim, KWidth = KVHeads * HeadDim, PackedWidth = QWidth + 2u * KWidth;
-    constexpr uint QueryTasks = Rows * QHeads, TotalTasks = QueryTasks + Rows * KVHeads;
-    if (a.rows != Rows || !(a.eps > 0.0f)) {
+    constexpr uint HeadDim = 128u;
+    const uint KVHeads = a.heads, QHeads = KVHeads == 2u ? 16u : 32u;
+    const uint QWidth = QHeads * HeadDim, KWidth = KVHeads * HeadDim, PackedWidth = QWidth + 2u * KWidth;
+    const uint Rows = a.heads == 2u ? a.rows : MaxRows;
+    const uint QueryTasks = Rows * QHeads, TotalTasks = QueryTasks + Rows * KVHeads;
+    if (!Rows || Rows > MaxRows || a.rows != Rows || !(a.eps > 0.0f)) {
         if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
@@ -309,7 +316,11 @@ static inline void dflash2_qkv_prepare_impl(device const float* proposal_qkv,
         const uint head = rem / HeadDim;
         const uint dim = rem % HeadDim;
         const float v = proposal_qkv[ulong(row) * PackedWidth + QWidth + KWidth + rem];
-        query_values[(head * HeadDim + dim) * Rows + row] = bfloat(v);
+        if (KVHeads == 2u) {
+            query_values[(head * Rows + row) * HeadDim + dim] = bfloat(v);
+        } else {
+            query_values[(head * HeadDim + dim) * Rows + row] = bfloat(v);
+        }
     }
 
     if (group < TotalTasks) {
@@ -1716,13 +1727,13 @@ kernel void dflash2_conv_finish_rms_f32(
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    if (a.hidden != 2560u || !a.rows || a.rows > 16u || a.group_size != 16u || !(a.eps > 0.0f)) {
+    if ((a.hidden != 2560u && a.hidden != 2048u) || !a.rows || a.rows > 16u || a.group_size != 16u || !(a.eps > 0.0f)) {
         if (!row && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
     if (row >= a.rows) return;
-    constexpr uint Hidden = 2560u, GroupSize = 16u, ConvGroups = Hidden / GroupSize, DynWidth = 4u * ConvGroups;
-    alignas(16) threadgroup float row_buf[Hidden];
+    const uint Hidden = a.hidden, GroupSize = 16u, ConvGroups = Hidden / GroupSize, DynWidth = 4u * ConvGroups;
+    alignas(16) threadgroup float row_buf[2560];
     threadgroup float s_inv;
     const ulong row_off = ulong(row) * Hidden;
     device const packed_float4* in4_cur = reinterpret_cast<device const packed_float4*>(input + row_off);
@@ -1735,7 +1746,7 @@ kernel void dflash2_conv_finish_rms_f32(
 
     float4 rv[5];
     #pragma unroll
-    for (uint step = 0u; step < 5u; ++step) {
+    for (uint step = 0u; step < Hidden / 512u; ++step) {
         const uint q = step * 128u + uint(tid);
         const uint cg = q >> 2u;
         const float4 x0 = float4(in4_cur[q]);
@@ -1773,10 +1784,381 @@ kernel void dflash2_conv_finish_rms_f32(
         device const packed_float4* gains4 = reinterpret_cast<device const packed_float4*>(gains);
         device packed_float4* nout4 = reinterpret_cast<device packed_float4*>(norm_out + row_off);
         #pragma unroll
-        for (uint step = 0u; step < 5u; ++step) {
+        for (uint step = 0u; step < Hidden / 512u; ++step) {
             const uint q = step * 128u + uint(tid);
             const float4 g = float4(gains4[q]);
             nout4[q] = (rv[step] * inv) * g;
         }
     }
+}
+
+kernel void dflash2_mixed_tap(device const float* input [[buffer(0)]], device float* tap [[buffer(1)]],
+                              constant uint4& s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < s.x * s.y) tap[ulong(i / s.y) * s.z + i % s.y] = input[i];
+}
+
+// Qwen4's trained block attends to committed context and proposal rows through the current position.
+kernel void dflash2_causal_attention(device const bfloat* queries [[buffer(0)]], device const bfloat* keys [[buffer(1)]],
+    device const bfloat* values [[buffer(2)]], device const bfloat* block_keys [[buffer(3)]],
+    device const bfloat* block_values [[buffer(4)]], device float* output [[buffer(5)]],
+    constant uint4& s [[buffer(6)]], device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint dim = 128, num_sg = 4;
+    const uint head = group.x, kv = head / 8, row = group.y;
+    if (head >= s.w || row >= s.z) return;
+    const uint position = s.x + row, begin = position + 1 > s.y ? position + 1 - s.y : 0;
+    float q[4], accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) q[i] = float(queries[(head * s.z + row) * dim + i * 32 + lane]);
+    float maximum = -INFINITY, denominator = 0.0f;
+    bool has_tok = false;
+    const float scale = rsqrt(float(dim));
+    for (uint pos = begin + uint(sg); pos <= position; pos += num_sg) {
+        has_tok = true;
+        const bool committed = pos < s.x;
+        const uint slot = committed ? pos % s.y : pos - s.x, length = committed ? s.y : s.z;
+        device const bfloat* k = (committed ? keys : block_keys) + (kv * length + slot) * dim;
+        device const bfloat* v = (committed ? values : block_values) + (kv * length + slot) * dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) dot += q[i] * float(k[i * 32 + lane]);
+        const float score = simd_sum(dot) * scale;
+        const float next_max = isnan(score) ? NAN : max(maximum, score);
+        const float old_weight = (maximum == -INFINITY && !isnan(next_max)) ? 0.0f : exp(maximum - next_max);
+        const float weight = exp(score - next_max);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) accum[i] = accum[i] * old_weight + weight * float(v[i * 32 + lane]);
+        denominator = denominator * old_weight + weight;
+        maximum = next_max;
+    }
+    threadgroup float red_m[num_sg];
+    threadgroup float red_d[num_sg];
+    threadgroup float red_v[num_sg][dim];
+    if (!lane) {
+        red_m[sg] = has_tok ? maximum : -INFINITY;
+        red_d[sg] = has_tok ? denominator : 0.0f;
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) red_v[sg][i * 32 + lane] = has_tok ? accum[i] : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float g_max = -INFINITY;
+        #pragma unroll
+        for (uint w = 0; w < num_sg; ++w) {
+            g_max = isnan(red_m[w]) ? NAN : (isnan(g_max) ? NAN : max(g_max, red_m[w]));
+        }
+        float g_den = 0.0f;
+        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint w = 0; w < num_sg; ++w) {
+            if (red_d[w] == 0.0f && !isnan(red_m[w])) continue;
+            const float sw = exp(red_m[w] - g_max);
+            g_den += red_d[w] * sw;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) g_acc[i] += red_v[w][i * 32 + lane] * sw;
+        }
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            const float x = g_acc[i] / g_den;
+            if (!isfinite(x)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            output[(row * s.w + head) * dim + i * 32 + lane] = x;
+        }
+    }
+}
+
+kernel void dflash2_causal_attention_split(device bfloat* queries_all [[buffer(0)]],
+    device bfloat* keys_all [[buffer(1)]], device bfloat* values_all [[buffer(2)]],
+    device bfloat* query_keys_all [[buffer(3)]], device bfloat* query_values_all [[buffer(4)]],
+    device float* partials_all [[buffer(5)]], constant dflash2_detail::DFlash2AttnArgs& a [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr ushort M = 32, N = 128, D = 128, TileK = 64;
+    constexpr uint Rows = 8u, Window = 2048u, Splits = 16u;
+    constexpr ulong PartialFloats = ulong(M) * D + 2ul * M;
+    if (a.window != Window || a.splits != Splits || a.reserved != Rows) {
+        if (!group.x && !group.z && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint q_group = group.x, kv_head = q_group >> 1u, split = group.z;
+    if (q_group >= 4u || split >= Splits) return;
+
+    device bfloat* queries = queries_all + ulong(q_group) * M * D;
+    device bfloat* keys = keys_all + ulong(kv_head) * Window * D;
+    device bfloat* values = values_all + ulong(kv_head) * Window * D;
+    device bfloat* query_keys = query_keys_all + ulong(kv_head) * Rows * D;
+    device bfloat* query_values = query_values_all + ulong(kv_head) * Rows * D;
+    device float* partial = partials_all + (ulong(q_group) * Splits + split) * PartialFloats;
+
+    const uint cache_length = a.cache_len;
+    const uint common_start = cache_length >= (Window - 1u) ? (cache_length - (Window - 1u)) : 0u;
+    const uint old_count = cache_length - common_start;
+    const uint physical_start = common_start % Window;
+    const uint physical_end = physical_start + old_count;
+    const uint wrapped = physical_end > Window ? (physical_end - Window + N - 1u) / N : 0u;
+    const uint tail_end = (min(physical_end, Window) + N - 1u) / N;
+    const uint resume = max(physical_start / uint(N), wrapped);
+    const uint live_tiles = wrapped + tail_end - resume;
+
+    if (split >= live_tiles && split + 1u != Splits) {
+        if (tid < M) {
+            partial[M * D + tid] = -INFINITY;
+            partial[M * D + M + tid] = 0.0f;
+        }
+        return;
+    }
+
+    // 16,384 B exact (<= 16 KiB -> 2 TGs / 512 threads per M5 Max GPU core).
+    threadgroup float score_storage[uint(M) * uint(N)];
+    float my_row_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float my_row_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float inv_sqrt_d = rsqrt(float(D));
+
+    auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+    constexpr auto qk_desc = matmul2d_descriptor(M, N, TileK, false, true, false);
+    matmul2d<qk_desc, execution_simdgroups<8>> qk;
+    auto q0 = qt.slice<TileK, M>(0, 0);
+    auto pt = tensor(score_storage, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto p0 = pt.slice<TileK, M>(0, 0);
+    auto first_v = tensor(values, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    auto first_v0 = first_v.slice<D, TileK>(0, 0);
+    constexpr auto pv_desc = matmul2d_descriptor(M, D, TileK, false, false, false);
+    matmul2d<pv_desc, execution_simdgroups<8>> pv;
+    auto running = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(first_v0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) running[i] = 0.0f;
+
+    for (uint tile = split; tile < live_tiles; tile += Splits) {
+        const uint slot = (tile < wrapped ? tile : (resume + tile - wrapped)) * uint(N);
+        auto kt = tensor(keys + ulong(slot) * D, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+        auto k0 = kt.slice<TileK, N>(0, 0);
+        auto scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < scores.get_capacity(); ++i) scores[i] = 0.0f;
+        #pragma unroll
+        for (ushort chunk = 0; chunk < D / TileK; ++chunk) {
+            auto qs = qt.slice<TileK, M>(chunk * TileK, 0);
+            auto ks = kt.slice<TileK, N>(chunk * TileK, 0);
+            auto ps_acc = qk.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+            qk.run(qs, ks, ps_acc);
+            #pragma unroll
+            for (ushort i = 0; i < scores.get_capacity(); ++i) scores[i] += ps_acc[i];
+        }
+        scores.store(pt.slice<N, M>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float my_scale[4];
+        #pragma unroll
+        for (ushort b = 0; b < 4; ++b) {
+            const ushort matrix_row = b * 8u + sg;
+            const uint proposal_row = uint(matrix_row) % Rows;
+            const uint query_pos = cache_length + proposal_row;
+            const uint row_start = query_pos >= (Window - 1u) ? (query_pos - (Window - 1u)) : 0u;
+            const uint hidden_prefix = row_start - common_start;
+            float local_scores[4];
+            float tile_max = -INFINITY;
+            #pragma unroll
+            for (ushort i = 0; i < 4; ++i) {
+                const uint col = uint(lane) + uint(i) * 32u;
+                const uint key = slot + col;
+                const uint logical_key = key >= physical_start ? (key - physical_start) : (key + Window - physical_start);
+                const bool valid = logical_key < old_count && logical_key >= hidden_prefix;
+                const float sc = score_storage[uint(matrix_row) * N + col] * inv_sqrt_d;
+                local_scores[i] = valid ? sc : -INFINITY;
+                tile_max = dflash2_detail::max_nan(tile_max, local_scores[i]);
+            }
+            tile_max = dflash2_detail::simd_max_nan(tile_max);
+            const float prev_max = my_row_max[b];
+            const float next_max = dflash2_detail::max_nan(prev_max, tile_max);
+            const bool empty = (next_max == -INFINITY);
+            const float scale = empty ? 1.0f : (prev_max == -INFINITY ? 0.0f : exp(prev_max - next_max));
+            float tile_sum = 0.0f;
+            #pragma unroll
+            for (ushort i = 0; i < 4; ++i) {
+                local_scores[i] = (empty || local_scores[i] == -INFINITY) ? 0.0f : exp(local_scores[i] - next_max);
+                tile_sum += local_scores[i];
+            }
+            tile_sum = simd_sum(tile_sum);
+            my_scale[b] = scale;
+            my_row_sum[b] = my_row_sum[b] * scale + tile_sum;
+            my_row_max[b] = next_max;
+            #pragma unroll
+            for (ushort i = 0; i < 4; ++i) {
+                score_storage[uint(matrix_row) * N + uint(lane) + uint(i) * 32u] = local_scores[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto vt = tensor(values + ulong(slot) * D, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+        auto v0 = vt.slice<D, TileK>(0, 0);
+        auto partial_out = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(v0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < partial_out.get_capacity(); ++i) partial_out[i] = 0.0f;
+        #pragma unroll
+        for (ushort chunk = 0; chunk < N / TileK; ++chunk) {
+            auto ps = pt.slice<TileK, M>(chunk * TileK, 0);
+            auto vs = vt.slice<D, TileK>(0, chunk * TileK);
+            auto pv_acc = pv.template get_destination_cooperative_tensor<decltype(ps), decltype(vs), float>();
+            pv.run(ps, vs, pv_acc);
+            #pragma unroll
+            for (ushort i = 0; i < partial_out.get_capacity(); ++i) partial_out[i] += pv_acc[i];
+        }
+        if (tile == split) {
+            #pragma unroll
+            for (ushort i = 0; i < running.get_capacity(); ++i) {
+                running[i] = 0.0f + partial_out[i];
+            }
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!lane) {
+                #pragma unroll
+                for (ushort b = 0; b < 4; ++b) score_storage[b * 8u + sg] = my_scale[b];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (ushort i = 0; i < running.get_capacity(); ++i) {
+                const auto idx = running.get_multidimensional_index(i);
+                running[i] = running[i] * score_storage[idx[1]] + partial_out[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (split + 1u == Splits) {
+        constexpr ushort CurrentN = 8, CurrentValueTile = 16;
+        threadgroup float* current_raw_scores = score_storage + uint(M) * CurrentValueTile;
+        threadgroup bfloat* current_values = reinterpret_cast<threadgroup bfloat*>(score_storage + uint(M) * CurrentValueTile + uint(M) * CurrentN);
+        threadgroup float* cur_prev_scale = score_storage + (uint(M) * uint(N) - uint(M));
+        auto current_scores = tensor(current_raw_scores, dextents<int, 2>{CurrentN, M}, array<int, 2>{1, CurrentN});
+        constexpr auto cur_qk_desc = matmul2d_descriptor(M, CurrentN, TileK, false, true, false);
+        matmul2d<cur_qk_desc, execution_simdgroups<8>> cur_qk;
+        auto cur_kt = tensor(query_keys, dextents<int, 2>{D, CurrentN}, array<int, 2>{1, D});
+        auto cur_k0 = cur_kt.slice<TileK, CurrentN>(0, 0);
+        auto cur = cur_qk.template get_destination_cooperative_tensor<decltype(q0), decltype(cur_k0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < cur.get_capacity(); ++i) cur[i] = 0.0f;
+        #pragma unroll
+        for (ushort chunk = 0; chunk < D / TileK; ++chunk) {
+            auto qs = qt.slice<TileK, M>(chunk * TileK, 0);
+            auto ks = cur_kt.slice<TileK, CurrentN>(chunk * TileK, 0);
+            auto ps_acc = cur_qk.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+            cur_qk.run(qs, ks, ps_acc);
+            #pragma unroll
+            for (ushort i = 0; i < cur.get_capacity(); ++i) cur[i] += ps_acc[i];
+        }
+        cur.store(current_scores.slice<CurrentN, M>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (ushort b = 0; b < 4; ++b) {
+            const ushort matrix_row = b * 8u + sg;
+            const uint proposal_row = uint(matrix_row) % Rows;
+            const bool causal_valid = uint(lane) < CurrentN && uint(lane) <= proposal_row;
+            const float sc = causal_valid ? (current_raw_scores[uint(matrix_row) * CurrentN + lane] * inv_sqrt_d) : -INFINITY;
+            const float tile_max = dflash2_detail::simd_max_nan(sc);
+            const float prev_max = my_row_max[b];
+            const float next_max = dflash2_detail::max_nan(prev_max, tile_max);
+            const float scale = (prev_max == -INFINITY || next_max == -INFINITY) ? 0.0f : exp(prev_max - next_max);
+            const float prob = (causal_valid && next_max != -INFINITY) ? exp(sc - next_max) : 0.0f;
+            const float tile_sum = simd_sum(prob);
+            if (!lane) {
+                cur_prev_scale[matrix_row] = scale;
+            }
+            my_row_sum[b] = my_row_sum[b] * scale + tile_sum;
+            my_row_max[b] = next_max;
+            if (lane < CurrentValueTile) {
+                score_storage[uint(matrix_row) * CurrentValueTile + lane] = causal_valid ? prob : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < uint(CurrentValueTile) * uint(D); idx += 256u) {
+            const uint tok = idx / uint(D);
+            const uint d_col = idx % uint(D);
+            current_values[idx] = tok < CurrentN ? query_values[tok * uint(D) + d_col] : as_type<bfloat>(ushort(0));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cur_probs = tensor(score_storage, dextents<int, 2>{CurrentValueTile, M}, array<int, 2>{1, CurrentValueTile});
+        auto cur_p0 = cur_probs.slice<CurrentValueTile, M>(0, 0);
+        auto cur_vt = tensor(current_values, dextents<int, 2>{D, CurrentValueTile}, array<int, 2>{1, int(D)});
+        auto cur_v0 = cur_vt.slice<D, CurrentValueTile>(0, 0);
+        constexpr auto cur_pv_desc = matmul2d_descriptor(M, D, CurrentValueTile, false, false, false);
+        matmul2d<cur_pv_desc, execution_simdgroups<8>> cur_pv;
+        auto cur_out = cur_pv.template get_destination_cooperative_tensor<decltype(cur_p0), decltype(cur_v0), float>();
+        cur_pv.run(cur_p0, cur_v0, cur_out);
+        #pragma unroll
+        for (ushort i = 0; i < running.get_capacity(); ++i) {
+            const auto idx = running.get_multidimensional_index(i);
+            running[i] = running[i] * cur_prev_scale[idx[1]] + cur_out[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto acc_tensor = tensor(partial, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+    running.store(acc_tensor.slice<D, M>(0, 0));
+    if (!lane) {
+        #pragma unroll
+        for (ushort b = 0; b < 4; ++b) {
+            const uint matrix_row = uint(b) * 8u + uint(sg);
+            partial[M * D + matrix_row] = my_row_max[b];
+            partial[M * D + M + matrix_row] = my_row_sum[b];
+        }
+    }
+}
+
+kernel void dflash2_causal_attention_reduce(device const float* partials_all [[buffer(0)]],
+    device float* output [[buffer(1)]], constant dflash2_detail::DFlash2AttnArgs& a [[buffer(2)]],
+    device atomic_uint* error [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr uint M = 32u, D = 128u, Splits = 16u, Rows = 8u, QHeads = 16u, Chunk = 16u;
+    constexpr ulong Stride = ulong(M) * D + 2ul * M;
+    if (a.splits != Splits || group >= 4u) {
+        if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    device const float* partials = partials_all + ulong(group) * Splits * Stride;
+    const uint m_row = uint(tid) / 8u;
+    const uint dim = (uint(tid) % 8u) * Chunk;
+
+    float maximum = -INFINITY;
+    for (uint s = 0u; s < Splits; ++s) maximum = dflash2_detail::max_nan(maximum, partials[ulong(s) * Stride + M * D + m_row]);
+
+    float total = 0.0f;
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    if (isnan(maximum)) {
+        total = NAN;
+    } else if (maximum != -INFINITY) {
+        for (uint s = 0u; s < Splits; ++s) {
+            device const float* p = partials + ulong(s) * Stride;
+            const float split_max = p[M * D + m_row];
+            if (split_max == -INFINITY) continue;
+            const float scale = exp(split_max - maximum);
+            total += scale * p[M * D + M + m_row];
+            device const packed_float4* pv4 = reinterpret_cast<device const packed_float4*>(p + m_row * D + dim);
+            acc0 += scale * float4(pv4[0]);
+            acc1 += scale * float4(pv4[1]);
+            acc2 += scale * float4(pv4[2]);
+            acc3 += scale * float4(pv4[3]);
+        }
+    }
+
+    const uint local_q = m_row / Rows;
+    const uint prop_row = m_row % Rows;
+    const uint global_q = group * 4u + local_q;
+    device packed_float4* dst4 = reinterpret_cast<device packed_float4*>(output + (ulong(prop_row) * QHeads + global_q) * D + dim);
+    const uint inv_ok = isfinite(total) ? 1u : 0u;
+    const float inv_total = inv_ok ? (total > 0.0f ? (1.0f / total) : 0.0f) : NAN;
+    const float4 o0 = acc0 * inv_total;
+    const float4 o1 = acc1 * inv_total;
+    const float4 o2 = acc2 * inv_total;
+    const float4 o3 = acc3 * inv_total;
+    if (!all(isfinite(o0)) || !all(isfinite(o1)) || !all(isfinite(o2)) || !all(isfinite(o3))) {
+        atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    }
+    dst4[0] = o0;
+    dst4[1] = o1;
+    dst4[2] = o2;
+    dst4[3] = o3;
 }

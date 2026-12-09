@@ -8,36 +8,36 @@ use tokspur_json::{Json, JsonError, JsonLimits, parse_json_limited};
 
 use crate::error::CliError;
 
-// The config uses Transformers text field names; inspect_flash_next and
-// flash_next_requirements own the GGUF metadata and tensor checks at load time.
-const DIMENSIONS: &[(&str, u64)] = &[
-    ("num_hidden_layers", 48),
-    ("hidden_size", 2560),
-    ("vocab_size", 248320),
-    ("num_attention_heads", 24),
-    ("num_key_value_heads", 2),
-    ("head_dim", 256),
-    ("num_experts", 512),
-    ("num_experts_per_tok", 10),
-    ("moe_intermediate_size", 640),
-    ("shared_expert_intermediate_size", 640),
-    ("full_attention_interval", 4),
-    ("linear_conv_kernel_dim", 4),
-    ("linear_num_key_heads", 16),
-    ("linear_num_value_heads", 48),
-    ("linear_key_head_dim", 128),
-    ("linear_value_head_dim", 128),
-    ("hc_count", 4),
-    ("hc_lowrank", 320),
-    ("indexer_n_heads", 4),
-    ("indexer_kv_heads", 1),
-    ("indexer_head_dim", 128),
-    ("indexer_budget", 2048),
-    ("indexer_compress_ratio", 4),
-    ("ngram_size", 3),
-    ("heads_per_ngram", 8),
-    ("ple_conv_kernel_size", 4),
-    ("ple_embed_dim", 2560),
+// Transformers field names and expected values for Flash-Next and Qwen4-35B-A3B.
+// The native loader separately verifies the GGUF metadata and every tensor.
+const DIMENSIONS: &[(&str, u64, u64)] = &[
+    ("num_hidden_layers", 48, 40),
+    ("hidden_size", 2560, 2048),
+    ("vocab_size", 248320, 248320),
+    ("num_attention_heads", 24, 16),
+    ("num_key_value_heads", 2, 2),
+    ("head_dim", 256, 256),
+    ("num_experts", 512, 256),
+    ("num_experts_per_tok", 10, 8),
+    ("moe_intermediate_size", 640, 512),
+    ("shared_expert_intermediate_size", 640, 512),
+    ("full_attention_interval", 4, 4),
+    ("linear_conv_kernel_dim", 4, 4),
+    ("linear_num_key_heads", 16, 16),
+    ("linear_num_value_heads", 48, 32),
+    ("linear_key_head_dim", 128, 128),
+    ("linear_value_head_dim", 128, 128),
+    ("hc_count", 4, 4),
+    ("hc_lowrank", 320, 256),
+    ("indexer_n_heads", 4, 4),
+    ("indexer_kv_heads", 1, 1),
+    ("indexer_head_dim", 128, 128),
+    ("indexer_budget", 2048, 2048),
+    ("indexer_compress_ratio", 4, 4),
+    ("ngram_size", 3, 3),
+    ("heads_per_ngram", 8, 8),
+    ("ple_conv_kernel_size", 4, 4),
+    ("ple_embed_dim", 2560, 2048),
 ];
 
 const MAX_CONFIG_BYTES: usize = 4 << 20;
@@ -85,10 +85,15 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
     let text = config.find("text_config")?.unwrap_or(config);
     let mut mismatches = Vec::new();
     let mut unknown = Vec::new();
+    let kind = text.find("model_type")?.and_then(|v| v.string().ok());
+    let qwen4 = kind == Some(b"qwen4_moe_text");
+    let profile = if qwen4 { "Qwen4-35B-A3B" } else { "Flash-Next" };
+    let layer_count = if qwen4 { 40 } else { 48 };
     match text.find("model_type")? {
         Some(v)
-            if v.string()
-                .is_ok_and(|name| matches!(name, b"qwen4_exp" | b"qwen4_exp_text")) => {}
+            if v.string().is_ok_and(|name| {
+                matches!(name, b"qwen4_exp" | b"qwen4_exp_text" | b"qwen4_moe_text")
+            }) => {}
         Some(_) => unknown.push("model_type (unrecognized text architecture)"),
         None => unknown.push("model_type"),
     }
@@ -97,7 +102,7 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
         owners.push(("root".to_owned(), config));
         // Only compare overlapping text geometry. Wrappers can legitimately
         // have their own model_type, architecture names, and vision geometry.
-        for field in DIMENSIONS.iter().map(|(name, _)| *name).chain([
+        for field in DIMENSIONS.iter().map(|(name, _, _)| *name).chain([
             "max_position_embeddings",
             "ple_layer_ids",
             "layer_types",
@@ -109,7 +114,8 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
             }
         }
     }
-    for &(field, expected) in DIMENSIONS {
+    for &(field, flash_value, qwen4_value) in DIMENSIONS {
+        let expected = if qwen4 { qwen4_value } else { flash_value };
         if let Some(value) = text.find(field)? {
             match value.unsigned_integer() {
                 Ok(actual) if actual == expected => {}
@@ -147,7 +153,7 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
     match text.find("layer_types")? {
         Some(value) => {
             let matches_schedule = value.array().is_ok_and(|layers| {
-                layers.len() == 48
+                layers.len() == layer_count
                     && layers.iter().enumerate().all(|(index, layer)| {
                         let expected = if index % 4 == 3 {
                             b"full_attention".as_slice()
@@ -158,7 +164,7 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
                     })
             });
             if !matches_schedule {
-                mismatches.push("layer_types expected 48 layers with full attention every fourth layer and linear attention elsewhere".to_owned());
+                mismatches.push(format!("layer_types expected {layer_count} layers with full attention every fourth layer and linear attention elsewhere"));
             }
         }
         None => unknown.push("layer_types"),
@@ -175,11 +181,11 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
     check_rope(&owners, &mut mismatches, &mut unknown)?;
 
     let status = if !mismatches.is_empty() {
-        "incompatible with the current Flash-Next text layout"
+        format!("incompatible with the current {profile} text layout")
     } else if !unknown.is_empty() {
-        "insufficient evidence for a Flash-Next text layout match"
+        format!("insufficient evidence for a {profile} text layout match")
     } else {
-        "checked fields match the current Flash-Next text layout"
+        format!("checked fields match the current {profile} text layout")
     };
     let mut lines = vec![format!("Config preflight: {status}.")];
     let code = i32::from(!mismatches.is_empty() || !unknown.is_empty());
@@ -188,8 +194,7 @@ fn compare(config: &Json) -> Result<(i32, String), JsonError> {
         lines.push(format!("Unverified fields: {}", unknown.join(", ")));
     }
     lines.push(
-        "Serving requires the pinned target and draft assets to pass adoption and GGUF validation."
-            .to_owned(),
+        if qwen4 { "Serving requires the pinned target assets to pass adoption and GGUF validation." } else { "Serving requires the pinned target and draft assets to pass adoption and GGUF validation." }.to_owned(),
     );
     Ok((code, lines.join("\n") + "\n"))
 }

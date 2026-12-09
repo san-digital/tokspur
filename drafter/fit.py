@@ -3,6 +3,11 @@
 
   python -m drafter.fit --dumps DUMP [DUMP ...] --shard TARGET.gguf --out RUN_DIRECTORY
 
+Use --init-checkpoint to keep a Qwen4 checkpoint's geometry and causal attention.
+For a mixed-horizon distillation, supply --teacher-probabilities DIRECTORY and
+--short-block-size 4. Each conversation ID names an NPZ of aligned teacher
+probabilities in the format described by drafter.data.TeacherRows.
+
 A run directory holds the log, the latest training state and, at the end, the exported checkpoint. A run can be stopped and continued with --resume: the order of steps is fixed by the seed, so a continued run takes exactly the steps the interrupted one would have taken.
 """
 
@@ -22,7 +27,7 @@ import numpy as np
 from mlx import optimizers
 from mlx.utils import tree_flatten, tree_unflatten
 
-from drafter import export, gguf, train, vocab
+from drafter import contract, export, gguf, train, vocab
 from drafter.data import TraceSet
 from drafter.model import DraftConfig, DraftModel, TargetRows
 
@@ -38,6 +43,8 @@ class FitOptions:
     gamma: float = 4.0
     selector_alpha: float = 1.0
     eal_weight: float = 0.0
+    teacher_weight: float = 0.0
+    short_block_size: int = 0
     cjk_weight: float = 1.0
     think_boundary_weight: float = 1.0
     cjk_floor: int = 32_768
@@ -69,6 +76,7 @@ def objective(
         "gamma": options.gamma,
         "selector_alpha": options.selector_alpha,
         "eal_weight": options.eal_weight,
+        "teacher_weight": options.teacher_weight,
         "head_rows": options.head_rows if head_spec is None else head_spec,
     }
 
@@ -86,6 +94,7 @@ def evaluate(
         np.random.default_rng(options.seed + 10_000),
         options.anchors_per_sequence,
         options.anchors_per_step,
+        block=config.block,
     )
     sums: dict[str, float] = {}
     anchors_seen = 0
@@ -156,6 +165,12 @@ def fit(
 ) -> dict:
     """Train `model` in place. `pause` is called after every step; a long run uses it to give the machine to other jobs now and then."""
     config = model.config
+    if options.short_block_size and not (
+        config.causal and 2 <= options.short_block_size < config.block
+    ):
+        raise ValueError(
+            "mixed horizons require a causal drafter and a short block between 2 and the full block size"
+        )
     out.mkdir(parents=True, exist_ok=resume)
     optimizer = optimizers.AdamW(
         learning_rate=options.learning_rate, weight_decay=0.0, bias_correction=True
@@ -195,8 +210,13 @@ def fit(
             epoch, (index, anchors) = steps[step]
             optimizer.learning_rate = learning_rate_at(step, total, options)
             began = time.perf_counter()
+            rows = (
+                options.short_block_size
+                if options.short_block_size and step % 2 == 0
+                else config.block
+            )
             loss, metrics = step_once(
-                training.batch(index, anchors, config.block, config.window)
+                training.batch(index, anchors, rows, config.window)
             )
             mx.eval(model.parameters(), optimizer.state, loss, metrics)
             recent.append(
@@ -286,8 +306,8 @@ def build_initial_model(
             )
         return DraftModel(DraftConfig(selector_tables=False))
     model = DraftModel(
-        DraftConfig(
-            selector_tables=True,
+        DraftConfig.from_checkpoint(
+            contract.read_config(init_checkpoint),
             selector_delta_projections=selector_delta_projections,
         )
     )
@@ -395,9 +415,35 @@ def main(argv: list[str] | None = None) -> int:
             f"--{name.replace('_', '-')}", type=float, default=getattr(defaults, name)
         )
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--teacher-probabilities",
+        type=Path,
+        help="directory of per-conversation top token probabilities and remaining mass",
+    )
+    parser.add_argument(
+        "--teacher-weight",
+        type=float,
+        help="fraction of the token loss assigned to teacher KL, default 0.5 with teacher probabilities",
+    )
+    parser.add_argument(
+        "--short-block-size",
+        type=int,
+        default=0,
+        help="alternate this shorter causal training block with the checkpoint block size",
+    )
     args = parser.parse_args(argv)
     if args.head_rows and args.head_gather:
         raise ValueError("cannot combine --head-rows and --head-gather")
+    if args.teacher_weight is None:
+        args.teacher_weight = 0.5 if args.teacher_probabilities else 0.0
+    if not 0 <= args.teacher_weight <= 1 or bool(args.teacher_weight) != bool(
+        args.teacher_probabilities
+    ):
+        parser.error(
+            "a teacher directory requires a positive --teacher-weight up to one"
+        )
+    if args.teacher_probabilities and (args.head_rows or args.head_gather):
+        parser.error("teacher probabilities require the full vocabulary")
 
     if args.cpu:
         mx.set_default_device(mx.cpu)
@@ -422,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         freeze_selector_tables=bool(args.freeze_selector_tables),
     )
     mx.random.seed(options.seed)
-    training, validation = TraceSet.load(args.dumps).split(
+    training, validation = TraceSet.load(args.dumps, args.teacher_probabilities).split(
         args.validation_fraction, options.seed
     )
     _, tensors = gguf.header(args.shard)
@@ -456,6 +502,9 @@ def main(argv: list[str] | None = None) -> int:
         "vocab_source": str(args.vocab_source) if args.vocab_source else None,
         "dumps": [str(path) for path in args.dumps],
         "shard": str(args.shard),
+        "teacher_probabilities": str(args.teacher_probabilities)
+        if args.teacher_probabilities
+        else None,
         "training": {"conversations": len(training), "tokens": training.tokens()},
         "validation": {"conversations": len(validation), "tokens": validation.tokens()},
     }
@@ -486,7 +535,9 @@ def main(argv: list[str] | None = None) -> int:
         report = export.write_checkpoint(
             args.out / "checkpoint",
             export.model_tensors(model, target),
-            export.config_json(),
+            contract.read_config(args.init_checkpoint)
+            if args.init_checkpoint
+            else export.config_json(),
         )
         print(
             json.dumps(

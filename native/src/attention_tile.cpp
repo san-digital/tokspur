@@ -3,6 +3,7 @@
 #endif
 #ifdef TOKSPUR_PRIVATE_QSA_PREFILL
 #include "tokspur/qsa_prefill_ops.hpp"
+#include "tokspur/qsa_prefill_plan.hpp"
 #endif
 #include "tokspur/attention_tile.hpp"
 #include "tokspur/gguf.hpp"
@@ -76,7 +77,10 @@ AttentionLayerScratch assemble(const std::array<GpuView, 43>& v) {
 }
 GpuView row(MetalGraph& g, GpuView v, uint64_t width, uint32_t i) { return g.slice(v, uint64_t(i) * width * 4, width * 4); }
 void bytes(GpuView v, uint64_t n) { require(v.bytes == n, "attention tile buffer geometry mismatch"); }
-void workspace(const AttentionTileScratch& s, AttentionLayerShape shape, uint32_t capacity = 8) {
+uint32_t row_capacity(const AttentionTileScratch& scratch, AttentionLayerShape shape) {
+    return shape.attention.index_width && scratch.prefix_sums.bytes == 15ull * shape.attention.index_width * 4 ? 16u : 8u;
+}
+void workspace(const AttentionTileScratch& s, AttentionLayerShape shape, uint32_t capacity) {
     const auto n = counts(shape); const auto views = s.rows.views();
     for (size_t i = 0; i < n.size(); ++i) bytes(views[i], checked_mul(checked_mul(n[i], capacity), 4));
     bytes(s.prefix_sums, uint64_t(capacity - 1) * shape.attention.index_width * 4); bytes(s.core_scores, maximum_qsa_verify_rows_scores); bytes(s.core_factors, maximum_qsa_verify_rows_factors);
@@ -129,6 +133,57 @@ void project(MetalGraph& g, GpuMatrix w, GpuView input, GpuView output, uint32_t
     }
 }
 uint64_t extra(MetalGraph& g, GpuMatrix w, uint32_t columns, uint32_t rows) { return g.gemv_dispatches(w.encoding, columns, rows) - 1; }
+bool qwen4_attn_tile_batch(const MetalGraph& g, uint32_t steps, AttentionTileMode mode) {
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
+    return !g.verify_nax_active() && g.qwen4_known_batch_ready() &&
+        mode == AttentionTileMode::core_and_q8 &&
+        steps >= 2u && steps <= 8u &&
+        !(g.q8_three_rows_enabled() && steps == 3u);
+#else
+    static_cast<void>(g);
+    static_cast<void>(steps);
+    static_cast<void>(mode);
+    return false;
+#endif
+}
+bool qwen4_known_qsa_prep_fused(const MetalGraph& g, const AttentionLayerWeights& w, QsaShape a, uint32_t steps, AttentionTileMode mode) {
+    const uint32_t ik = a.index_width;
+    return qwen4_attn_tile_batch(g, steps, mode) &&
+        a.compression == 4u && ik >= 32u && ik <= 128u &&
+        w.attention.query_gains.bytes == uint64_t(a.head_width) * 4ull &&
+        w.attention.key_gains.bytes == uint64_t(a.head_width) * 4ull &&
+        w.attention.index_query_gains.bytes == uint64_t(ik) * 4ull &&
+        w.attention.index_key_gains.bytes == uint64_t(ik) * 4ull;
+}
+void project_hc(MetalGraph& g, GpuMatrix w, GpuView input, GpuView output, uint32_t columns, uint32_t rows, uint32_t steps) {
+    if (w.encoding == 8u) {
+        project(g, w, input, output, columns, rows, steps, AttentionTileMode::core_and_q8);
+    } else if (w.encoding == 30u) {
+        g.bf16_gemv_rows(w.view,
+            {g.slice(input, 0, uint64_t(steps) * columns * 4), steps, columns, uint64_t(columns) * 4},
+            {g.slice(output, 0, uint64_t(steps) * rows * 4), steps, rows, uint64_t(rows) * 4});
+    } else {
+        for (uint32_t t = 0; t < steps; ++t)
+            g.gemv(w.encoding, w.view, row(g, input, columns, t), row(g, output, rows, t), columns, rows);
+    }
+}
+void encode_qwen4_residual_rows_exact(MetalGraph& g, const ResidualWeights& w, const ResidualScratch& res,
+    GpuView input, ResidualShape shape, uint32_t steps, float epsilon) {
+    const uint32_t b = shape.branches, c = shape.channels, r = shape.rank, width = b * c;
+    const auto active_in = g.slice(input, 0, uint64_t(steps) * width * 4);
+    const auto active_norm = g.slice(res.normalized, 0, uint64_t(steps) * width * 4);
+    const auto active_bot = g.slice(res.bottleneck, 0, uint64_t(steps) * r * 4);
+    const auto active_scores = g.slice(res.scores, 0, uint64_t(steps) * width * 4);
+    const auto active_inj = g.slice(res.inject_logits, 0, uint64_t(steps) * b * 4);
+    const auto active_out = g.slice(res.input, 0, uint64_t(steps) * c * 4);
+    const auto active_scales = g.slice(res.scales, 0, uint64_t(steps) * b * 4);
+    g.rms_periodic(active_in, w.gains, active_norm, c, epsilon);
+    project_hc(g, w.down, res.normalized, res.bottleneck, width, r, steps);
+    g.activate(active_bot, active_bot, Activation::silu, 1.0f / b);
+    project_hc(g, w.up, res.bottleneck, res.scores, r, width, steps);
+    project_hc(g, w.inject, res.normalized, res.inject_logits, width, b, steps);
+    g.residual_read_rows(active_norm, active_scores, active_inj, active_out, active_scales, b, c, steps);
+}
 }
 std::array<GpuView, 46> AttentionTileScratch::views() const {
     std::array<GpuView, 46> out{}; const auto v = rows.views(); std::copy(v.begin(), v.end(), out.begin());
@@ -176,7 +231,8 @@ QsaScratch allocate_attention_tile_qsa_scratch(MetalGraph& g, AttentionLayerShap
 }
 void release_attention_tile_scratch(MetalGraph& g, const AttentionTileScratch& s) { for (auto v : s.views()) g.release(v); }
 AttentionLayerScratch attention_tile_token(MetalGraph& g, const AttentionTileScratch& s, AttentionLayerShape shape, uint32_t i) {
-    require(i < 8, "attention tile row outside capacity"); workspace(s, shape);
+    const uint32_t capacity = row_capacity(s, shape);
+    require(i < capacity, "attention tile row outside capacity"); workspace(s, shape, capacity);
     const auto n = counts(shape); const auto full = s.rows.views(); std::array<GpuView, 43> views{};
     for (size_t at = 0; at < views.size(); ++at) views[at] = row(g, full[at], n[at], i);
     return assemble(views);
@@ -195,7 +251,7 @@ uint64_t attention_tile_dispatches(MetalGraph& g, const AttentionLayerWeights& w
     // chronological attention calls by3 (or by1 when single-pass sparse QSA is enabled).
     uint64_t count =
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
-        g.qsa_sparse_enabled() ? 1 :
+        (g.qsa_sparse_enabled() || g.qwen4_dflash2_verify()) ? 1 :
 #endif
         3;
     const uint64_t planar_saved = is_planar_moe(g, w.ffn, shape.moe) ? (g.swiglu_fused_enabled() ? 2ull : 3ull) : 0ull;
@@ -205,6 +261,25 @@ uint64_t attention_tile_dispatches(MetalGraph& g, const AttentionLayerWeights& w
 #ifdef TOKSPUR_PRIVATE_Q8_THREE_ROWS
     if (g.q8_three_rows_enabled() && steps == 3) count -= moe_q8_three_rows_saved_dispatches(g,w.ffn,shape.moe);
 #endif
+    if (qwen4_attn_tile_batch(g, steps, mode)) {
+        for (const auto& r : {w.attention_read, w.ffn_read}) {
+            count -= (uint64_t(r.down.encoding == 8u) + uint64_t(r.up.encoding == 8u) + uint64_t(r.inject.encoding == 8u)) * (steps - chunks);
+            count -= (3ull + uint64_t(r.down.encoding == 30u) + uint64_t(r.up.encoding == 30u) + uint64_t(r.inject.encoding == 30u)) * (steps - 1u);
+        }
+        count -= 5ull * (steps - 1u); // index_query + index_key + multiply + 2 * residual_write_rows
+        if (qwen4_known_qsa_prep_fused(g, w, shape.attention, steps, mode)) {
+            const uint32_t pool_count = (base + steps) / shape.attention.compression - base / shape.attention.compression;
+            count -= (10ull * steps + 3ull * pool_count - 1ull);
+        }
+        if (qwen4_known_moe_batch_supported(g, w.ffn, shape.moe, steps)) {
+            const uint64_t moe_ex = extra(g, w.ffn.router, c, shape.moe.experts) + extra(g, w.ffn.shared_gate, c, h) +
+                extra(g, w.ffn.shared_up, c, h) + extra(g, w.ffn.shared_down, h, c) + extra(g, w.ffn.shared_router, c, 1);
+            const uint64_t direct_saved = (is_planar_moe(g, w.ffn, shape.moe) || qwen4_raw_direct_moe_supported(g, w.ffn, shape.moe, steps))
+                ? (g.swiglu_fused_enabled() ? 2ull : 3ull) : 0ull;
+            count -= uint64_t(steps) * ((g.swiglu_fused_enabled() ? 12ull : 14ull) - planar_saved + moe_ex);
+            count += (g.swiglu_fused_enabled() ? 7ull : 9ull) - direct_saved + 3ull * chunks;
+        }
+    }
     return count;
 }
 void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, const AttentionTileScratch& s,
@@ -216,14 +291,13 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
 #endif
     ) {
     try {
-        const uint32_t tile_capacity = (shape.attention.index_width && s.prefix_sums.bytes == 15ull * shape.attention.index_width * 4ull) ? 16u : 8u;
+        const uint32_t tile_capacity = row_capacity(s, shape);
         if (steps <= 8) {
             static_cast<void>(attention_tile_dispatches(g, w, base, steps, shape, mode, hc));
         } else {
 #if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_QSA_PREFILL) && defined(TOKSPUR_PRIVATE_GDN_CHUNK)
             require(tile_capacity == 16 && steps <= 16 && g.verify_nax_active() && verify_nax_moe &&
                 mode == AttentionTileMode::core_and_q8 && verify_nax_qsa_batch_supported(shape.attention) &&
-                g.verify_nax_qsa_attention_supported(shape.attention) &&
                 base < shape.attention.capacity && steps <= shape.attention.capacity - base,
                 "attention tile >8 rows requires capacity16 active verify NAX QSA batch mode");
             geometry(shape); graph_policy(g, hc); weight_shapes(g, w, shape);
@@ -256,17 +330,34 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             } else {
                 encode_verify_nax_residual_read(g, w.attention_read, s.rows.residual, input, shape.residual, steps, policy.rms_epsilon);
             }
-            encode_verify_nax_projection(g, w.attention.query_gate, s.rows.residual.input, s.rows.attention.packed, c, 2 * q, steps);
-            encode_verify_nax_projection(g, w.attention.key, s.rows.residual.input, s.rows.attention.raw_key, c, k, steps);
-            encode_verify_nax_projection(g, w.attention.value, s.rows.residual.input, s.rows.attention.raw_value, c, k, steps);
-            encode_verify_nax_projection(g, w.attention.index_query, s.rows.residual.input, s.rows.attention.raw_index_query, c, a.index_heads * a.index_width, steps);
-            encode_verify_nax_projection(g, w.attention.index_key, s.rows.residual.input, s.rows.attention.raw_index_key, c, a.index_width, steps);
+            if (verify_nax_dense_q8_seg3_supported(g, w.attention.query_gate, w.attention.key, w.attention.value, c, 2 * q, k, k, steps)) {
+                encode_verify_nax_dense_q8_seg3(g, w.attention.query_gate, w.attention.key, w.attention.value,
+                    s.rows.residual.input, s.rows.attention.packed, s.rows.attention.raw_key, s.rows.attention.raw_value,
+                    c, 2 * q, k, k, steps);
+            } else {
+                encode_verify_nax_projection(g, w.attention.query_gate, s.rows.residual.input, s.rows.attention.packed, c, 2 * q, steps);
+                encode_verify_nax_projection(g, w.attention.key, s.rows.residual.input, s.rows.attention.raw_key, c, k, steps);
+                encode_verify_nax_projection(g, w.attention.value, s.rows.residual.input, s.rows.attention.raw_value, c, k, steps);
+            }
+            if (verify_nax_bf16_seg2_supported(g, w.attention.index_query, w.attention.index_key, c, a.index_heads * a.index_width, a.index_width, steps)) {
+                encode_verify_nax_bf16_seg2(g, w.attention.index_query, w.attention.index_key,
+                    s.rows.residual.input, s.rows.attention.raw_index_query, s.rows.attention.raw_index_key,
+                    c, a.index_heads * a.index_width, a.index_width, steps);
+            } else {
+                encode_verify_nax_projection(g, w.attention.index_query, s.rows.residual.input, s.rows.attention.raw_index_query, c, a.index_heads * a.index_width, steps);
+                encode_verify_nax_projection(g, w.attention.index_key, s.rows.residual.input, s.rows.attention.raw_index_key, c, a.index_width, steps);
+            }
             TOKSPUR_OPERATOR_CHECKPOINT(g, "dense_q8", "verify_qsa_qkv", {steps, c, 2 * q + 2 * k, 8});
         } else
 #endif
         {
-            for (uint32_t t = 0; t < steps; ++t) encode_residual_read(g, w.attention_read, attention_tile_token(g, s, shape, t).residual,
-                row(g, input, width, t), shape.residual, policy.rms_epsilon);
+            const bool qwen4_batch = qwen4_attn_tile_batch(g, steps, mode);
+            if (qwen4_batch) {
+                encode_qwen4_residual_rows_exact(g, w.attention_read, s.rows.residual, input, shape.residual, steps, policy.rms_epsilon);
+            } else {
+                for (uint32_t t = 0; t < steps; ++t) encode_residual_read(g, w.attention_read, attention_tile_token(g, s, shape, t).residual,
+                    row(g, input, width, t), shape.residual, policy.rms_epsilon);
+            }
             project(g, w.attention.query_gate, s.rows.residual.input, s.rows.attention.packed, c, 2 * q, steps, mode);
             project(g, w.attention.key, s.rows.residual.input, s.rows.attention.raw_key, c, k, steps, mode);
             project(g, w.attention.value, s.rows.residual.input, s.rows.attention.raw_value, c, k, steps, mode);
@@ -284,24 +375,45 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             const uint32_t eps_bits = std::bit_cast<uint32_t>(policy.rms_epsilon);
             const uint64_t kv_off = uint64_t(base) * k * 2, kv_bytes = uint64_t(steps) * k * 2;
             const auto& ar = s.rows.attention;
-            qpf(QsaPrefillOp::prep_query, {ar.packed, w.attention.query_gains, w.attention.frequencies, ar.rotary_query, ar.gate},
-                {steps, a.query_heads, a.head_width, pairs, base, uint32_t(policy.packing), 2u * q, q, uint32_t(policy.rotary_pairs), eps_bits});
-            qpf(QsaPrefillOp::prep_kv, {ar.raw_key, ar.raw_value, w.attention.key_gains, w.attention.frequencies,
-                g.slice(cache.keys, kv_off, kv_bytes), g.slice(cache.values, kv_off, kv_bytes)},
-                {steps, a.kv_heads, a.head_width, pairs, base, k, k, k, uint32_t(policy.rotary_pairs), eps_bits});
-            qpf(QsaPrefillOp::prep_index_query, {ar.raw_index_query, w.attention.index_query_gains, w.attention.frequencies, ar.rotary_index_query},
-                {steps, a.index_heads, ik, pairs, base, iq, iq, uint32_t(policy.rotary_pairs), eps_bits});
-            qpf(QsaPrefillOp::verify_index_pool, {ar.raw_index_key, sum, ar.pooled, s.prefix_sums, next},
-                {steps, ik, base, ik, ik, pool_count, 4u});
-            if (pool_count) {
-                g.rms_rows({g.slice(ar.pooled, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
-                    w.attention.index_key_gains, {g.slice(ar.normalized_index_key, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
-                    ik, policy.rms_epsilon, true);
-                qpf(QsaPrefillOp::rope_rows, {ar.normalized_index_key, w.attention.frequencies, ar.rotary_index_key},
-                    {pool_count, 1u, ik, pairs, first_pool * 4u, 4u, ik, ik, uint32_t(policy.rotary_pairs)});
-                qpf(QsaPrefillOp::store_bf16,
-                    {ar.rotary_index_key, g.slice(cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)},
-                    {pool_count, ik, ik, ik});
+            const bool fuse_qsa_prep = g.qwen4_dflash2_verify() && g.verify_hc_gdn_fused_enabled() &&
+                steps >= 2u && steps <= 16u && a.compression == 4u && ik >= 32u && ik <= 128u &&
+                w.attention.query_gains.bytes == uint64_t(a.head_width) * 4ull &&
+                w.attention.key_gains.bytes == uint64_t(a.head_width) * 4ull &&
+                w.attention.index_query_gains.bytes == uint64_t(ik) * 4ull &&
+                w.attention.index_key_gains.bytes == uint64_t(ik) * 4ull;
+            if (fuse_qsa_prep) {
+                const auto ik_slice = pool_count
+                    ? g.slice(cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)
+                    : g.slice(cache.index_keys, 0, 2);
+                g.verify_fused_qsa_prep_qwen4(
+                    ar.packed, ar.raw_key, ar.raw_value, ar.raw_index_query, ar.raw_index_key,
+                    sum, w.attention.frequencies,
+                    w.attention.query_gains, w.attention.key_gains,
+                    w.attention.index_query_gains, w.attention.index_key_gains,
+                    ar.rotary_query, ar.gate,
+                    g.slice(cache.keys, kv_off, kv_bytes), g.slice(cache.values, kv_off, kv_bytes),
+                    ar.rotary_index_query, s.prefix_sums, next, ar.pooled, ik_slice,
+                    a, policy, base, steps);
+            } else {
+                qpf(QsaPrefillOp::prep_query, {ar.packed, w.attention.query_gains, w.attention.frequencies, ar.rotary_query, ar.gate},
+                    {steps, a.query_heads, a.head_width, pairs, base, uint32_t(policy.packing), 2u * q, q, uint32_t(policy.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::prep_kv, {ar.raw_key, ar.raw_value, w.attention.key_gains, w.attention.frequencies,
+                    g.slice(cache.keys, kv_off, kv_bytes), g.slice(cache.values, kv_off, kv_bytes)},
+                    {steps, a.kv_heads, a.head_width, pairs, base, k, k, k, uint32_t(policy.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::prep_index_query, {ar.raw_index_query, w.attention.index_query_gains, w.attention.frequencies, ar.rotary_index_query},
+                    {steps, a.index_heads, ik, pairs, base, iq, iq, uint32_t(policy.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::verify_index_pool, {ar.raw_index_key, sum, ar.pooled, s.prefix_sums, next},
+                    {steps, ik, base, ik, ik, pool_count, 4u});
+                if (pool_count) {
+                    g.rms_rows({g.slice(ar.pooled, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
+                        w.attention.index_key_gains, {g.slice(ar.normalized_index_key, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
+                        ik, policy.rms_epsilon, true);
+                    qpf(QsaPrefillOp::rope_rows, {ar.normalized_index_key, w.attention.frequencies, ar.rotary_index_key},
+                        {pool_count, 1u, ik, pairs, first_pool * 4u, 4u, ik, ik, uint32_t(policy.rotary_pairs)});
+                    qpf(QsaPrefillOp::store_bf16,
+                        {ar.rotary_index_key, g.slice(cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)},
+                        {pool_count, ik, ik, ik});
+                }
             }
             if (max_blocks > budget) {
                 qpf(QsaPrefillOp::index_scores, {ar.rotary_index_query, cache.index_keys, ar.scores},
@@ -322,50 +434,91 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
         } else
 #endif
         {
-            auto previous = sum;
-            for (uint32_t t = 0; t < steps; ++t) {
-                const auto token = attention_tile_token(g, s, shape, t); const auto& r = token.attention; const auto position = base + t;
-                const auto current = t + 1 == steps ? next : row(g, s.prefix_sums, a.index_width, t);
+            const bool qwen4_batch = qwen4_attn_tile_batch(g, steps, mode);
+            if (qwen4_batch) {
+                const uint32_t iq = a.index_heads * a.index_width, ik = a.index_width;
+                const GpuRowsF32 in_rows{g.slice(s.rows.residual.input, 0, uint64_t(steps) * c * 4), steps, c, uint64_t(c) * 4};
+                g.bf16_gemv_rows(w.attention.index_query.view, in_rows,
+                    {g.slice(s.rows.attention.raw_index_query, 0, uint64_t(steps) * iq * 4), steps, iq, uint64_t(iq) * 4});
+                g.bf16_gemv_rows(w.attention.index_key.view, in_rows,
+                    {g.slice(s.rows.attention.raw_index_key, 0, uint64_t(steps) * ik * 4), steps, ik, uint64_t(ik) * 4});
+            }
+            if (qwen4_known_qsa_prep_fused(g, w, a, steps, mode)) {
+                const uint32_t ik = a.index_width;
+                const uint32_t first_pool = base / 4u, pool_count = (base + steps) / 4u - first_pool;
+                const uint64_t kv_off = uint64_t(base) * k * 2, kv_bytes = uint64_t(steps) * k * 2;
+                const auto& ar = s.rows.attention;
+                const auto ik_slice = pool_count
+                    ? g.slice(cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)
+                    : g.slice(cache.index_keys, 0, 2);
+                g.verify_fused_qsa_prep_qwen4(
+                    ar.packed, ar.raw_key, ar.raw_value, ar.raw_index_query, ar.raw_index_key,
+                    sum, w.attention.frequencies,
+                    w.attention.query_gains, w.attention.key_gains,
+                    w.attention.index_query_gains, w.attention.index_key_gains,
+                    ar.rotary_query, ar.gate,
+                    g.slice(cache.keys, kv_off, kv_bytes), g.slice(cache.values, kv_off, kv_bytes),
+                    ar.rotary_index_query, s.prefix_sums, next, ar.pooled, ik_slice,
+                    a, policy, base, steps);
+                for (uint32_t t = 0; t < steps; ++t) {
+                    const auto blocks = (base + t + 1) / a.compression;
+                    if (blocks > qsa_block_budget(a)) {
+                        const auto& r = attention_tile_token(g, s, shape, t).attention;
+                        g.index_scores(r.rotary_index_query, cache.index_keys, r.scores, a.index_heads, a.index_width, blocks);
+                        g.select_blocks(r.scores, r.selected_ids, r.selection, blocks, qsa_block_budget(a));
+                    }
+                }
+            } else {
+                auto previous = sum;
+                for (uint32_t t = 0; t < steps; ++t) {
+                    const auto token = attention_tile_token(g, s, shape, t); const auto& r = token.attention; const auto position = base + t;
+                    const auto current = t + 1 == steps ? next : row(g, s.prefix_sums, a.index_width, t);
+                    if (!qwen4_batch
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-                if (!use_verify_nax)
+                        && !use_verify_nax
 #endif
-                {
-                    g.gemv(30, w.attention.index_query.view, token.residual.input, r.raw_index_query, c, a.index_heads * a.index_width);
-                    g.gemv(30, w.attention.index_key.view, token.residual.input, r.raw_index_key, c, a.index_width);
+                        ) {
+                        g.gemv(30, w.attention.index_query.view, token.residual.input, r.raw_index_query, c, a.index_heads * a.index_width);
+                        g.gemv(30, w.attention.index_key.view, token.residual.input, r.raw_index_key, c, a.index_width);
+                    }
+                    g.split_query_gate(r.packed, r.query, r.gate, a.query_heads, a.head_width, policy.packing);
+                    g.rms(r.query, w.attention.query_gains, r.normalized_query, a.head_width, policy.rms_epsilon);
+                    g.rms(r.raw_key, w.attention.key_gains, r.normalized_key, a.head_width, policy.rms_epsilon);
+                    g.rms(r.raw_index_query, w.attention.index_query_gains, r.normalized_index_query, a.index_width, policy.rms_epsilon);
+                    g.rotary(r.normalized_query, w.attention.frequencies, r.rotary_query, a.query_heads, a.head_width, position, policy.rotary_pairs);
+                    g.rotary(r.normalized_key, w.attention.frequencies, r.rotary_key, a.kv_heads, a.head_width, position, policy.rotary_pairs);
+                    g.rotary(r.normalized_index_query, w.attention.frequencies, r.rotary_index_query, a.index_heads, a.index_width, position, policy.rotary_pairs);
+                    g.store_bf16(r.rotary_key, g.slice(cache.keys, uint64_t(position) * k * 2, k * 2));
+                    g.store_bf16(r.raw_value, g.slice(cache.values, uint64_t(position) * k * 2, k * 2));
+                    g.index_accumulate(previous, r.raw_index_key, current, r.pooled, position, a.compression);
+                    const auto blocks = (position + 1) / a.compression;
+                    if ((position + 1) % a.compression == 0) {
+                        g.rms(r.pooled, w.attention.index_key_gains, r.normalized_index_key, a.index_width, policy.rms_epsilon);
+                        g.rotary(r.normalized_index_key, w.attention.frequencies, r.rotary_index_key, 1, a.index_width, position + 1 - a.compression, policy.rotary_pairs);
+                        g.store_bf16(r.rotary_index_key, g.slice(cache.index_keys, uint64_t(blocks - 1) * a.index_width * 2, a.index_width * 2));
+                    }
+                    if (blocks > qsa_block_budget(a)) {
+                        g.index_scores(r.rotary_index_query, cache.index_keys, r.scores, a.index_heads, a.index_width, blocks);
+                        g.select_blocks(r.scores, r.selected_ids, r.selection, blocks, qsa_block_budget(a));
+                    }
+                    previous = current;
                 }
-                g.split_query_gate(r.packed, r.query, r.gate, a.query_heads, a.head_width, policy.packing);
-                g.rms(r.query, w.attention.query_gains, r.normalized_query, a.head_width, policy.rms_epsilon);
-                g.rms(r.raw_key, w.attention.key_gains, r.normalized_key, a.head_width, policy.rms_epsilon);
-                g.rms(r.raw_index_query, w.attention.index_query_gains, r.normalized_index_query, a.index_width, policy.rms_epsilon);
-                g.rotary(r.normalized_query, w.attention.frequencies, r.rotary_query, a.query_heads, a.head_width, position, policy.rotary_pairs);
-                g.rotary(r.normalized_key, w.attention.frequencies, r.rotary_key, a.kv_heads, a.head_width, position, policy.rotary_pairs);
-                g.rotary(r.normalized_index_query, w.attention.frequencies, r.rotary_index_query, a.index_heads, a.index_width, position, policy.rotary_pairs);
-                g.store_bf16(r.rotary_key, g.slice(cache.keys, uint64_t(position) * k * 2, k * 2));
-                g.store_bf16(r.raw_value, g.slice(cache.values, uint64_t(position) * k * 2, k * 2));
-                g.index_accumulate(previous, r.raw_index_key, current, r.pooled, position, a.compression);
-                const auto blocks = (position + 1) / a.compression;
-                if ((position + 1) % a.compression == 0) {
-                    g.rms(r.pooled, w.attention.index_key_gains, r.normalized_index_key, a.index_width, policy.rms_epsilon);
-                    g.rotary(r.normalized_index_key, w.attention.frequencies, r.rotary_index_key, 1, a.index_width, position + 1 - a.compression, policy.rotary_pairs);
-                    g.store_bf16(r.rotary_index_key, g.slice(cache.index_keys, uint64_t(blocks - 1) * a.index_width * 2, a.index_width * 2));
-                }
-                if (blocks > qsa_block_budget(a)) {
-                    g.index_scores(r.rotary_index_query, cache.index_keys, r.scores, a.index_heads, a.index_width, blocks);
-                    g.select_blocks(r.scores, r.selected_ids, r.selection, blocks, qsa_block_budget(a));
-                }
-                previous = current;
             }
         }
+        bool qsa_gate_fused = false;
 #if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_QSA_PREFILL)
-        if (use_verify_nax && verify_nax_qsa_batch_supported(a) && g.verify_nax_qsa_attention_supported(a)) {
+        if (use_verify_nax && verify_nax_qsa_batch_supported(a) && g.verify_nax_qsa_attention_supported(a, base)) {
             const uint32_t budget = qsa_block_budget(a);
+            const uint64_t active_q_bytes = uint64_t(steps) * q * 4;
+            qsa_gate_fused = qsa_verify_attention_splits(base, a) > 1u;
             g.nax_qsa_attention(
-                g.slice(s.rows.attention.rotary_query, 0, uint64_t(steps) * q * 4),
+                g.slice(s.rows.attention.rotary_query, 0, active_q_bytes),
                 cache.keys,
                 cache.values,
                 g.slice(s.rows.attention.selected_ids, 0, uint64_t(steps) * budget * 4),
-                g.slice(s.rows.attention.attention, 0, uint64_t(steps) * q * 4),
-                base, steps, a, budget);
+                g.slice(qsa_gate_fused ? s.rows.attention.gated : s.rows.attention.attention, 0, active_q_bytes),
+                base, steps, a, budget,
+                qsa_gate_fused ? g.slice(s.rows.attention.gate, 0, active_q_bytes) : GpuView{});
         } else
 #endif
         {
@@ -375,15 +528,21 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         if (use_verify_nax) {
             const uint64_t active_q_bytes = uint64_t(steps) * q * 4;
-            g.multiply(g.slice(s.rows.attention.attention, 0, active_q_bytes),
-                g.slice(s.rows.attention.gate, 0, active_q_bytes),
-                g.slice(s.rows.attention.gated, 0, active_q_bytes), true);
+            if (!qsa_gate_fused) {
+                g.multiply(g.slice(s.rows.attention.attention, 0, active_q_bytes),
+                    g.slice(s.rows.attention.gate, 0, active_q_bytes),
+                    g.slice(s.rows.attention.gated, 0, active_q_bytes), true);
+            }
             TOKSPUR_OPERATOR_CHECKPOINT(g, "qsa", "verify_core_and_indexers", {steps, base, a.query_heads, a.head_width});
             encode_verify_nax_projection(g, w.attention.output, s.rows.attention.gated, s.rows.attention_output, q, c, steps);
             TOKSPUR_OPERATOR_CHECKPOINT(g, "dense_q8", "verify_qsa_output", {steps, q, c, 8});
             encode_verify_nax_residual_write_read(g, w.ffn_read, s.rows.residual, input, s.rows.attention_output, s.rows.residual.scales, s.rows.intermediate_streams, shape.residual, steps, policy.rms_epsilon);
-            encode_verify_nax_moe(g, w.ffn, s.rows.moe, *verify_nax_moe, s.rows.residual.input, s.rows.ffn_output, shape.moe, router, normalize, steps);
-            if (next_rms_gains.owner != 0) {
+            const bool fuse_mix_write = verify_nax_fused_mixture_hc_write_rms_supported(g, w.ffn, shape.moe, next_rms_gains, shape.residual, steps);
+            encode_verify_nax_moe(g, w.ffn, s.rows.moe, *verify_nax_moe, s.rows.residual.input, s.rows.ffn_output, shape.moe, router, normalize, steps, fuse_mix_write);
+            if (fuse_mix_write) {
+                encode_verify_nax_mixture_residual_write_rms(g, s.rows.moe, s.rows.intermediate_streams, s.rows.ffn_output, s.rows.residual.scales,
+                    next_rms_gains, output, s.rows.residual.normalized, shape.moe, shape.residual, steps, next_rms_epsilon);
+            } else if (next_rms_gains.owner != 0) {
                 encode_verify_nax_residual_write_rms(g, s.rows.intermediate_streams, s.rows.ffn_output, s.rows.residual.scales,
                     next_rms_gains, output, s.rows.residual.normalized, shape.residual, steps, next_rms_epsilon);
             } else {
@@ -392,8 +551,15 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             return;
         }
 #endif
-        for (uint32_t t = 0; t < steps; ++t) {
-            const auto r = attention_tile_token(g, s, shape, t).attention; g.multiply(r.attention, r.gate, r.gated, true);
+        if (qwen4_attn_tile_batch(g, steps, mode)) {
+            const uint64_t active_q_bytes = uint64_t(steps) * q * 4;
+            g.multiply(g.slice(s.rows.attention.attention, 0, active_q_bytes),
+                g.slice(s.rows.attention.gate, 0, active_q_bytes),
+                g.slice(s.rows.attention.gated, 0, active_q_bytes), true);
+        } else {
+            for (uint32_t t = 0; t < steps; ++t) {
+                const auto r = attention_tile_token(g, s, shape, t).attention; g.multiply(r.attention, r.gate, r.gated, true);
+            }
         }
         TOKSPUR_OPERATOR_CHECKPOINT(g, "qsa", "verify_core_and_indexers", {steps, base, a.query_heads, a.head_width});
         project(g, w.attention.output, s.rows.attention.gated, s.rows.attention_output, q, c, steps, mode);
@@ -413,6 +579,35 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             return;
         }
 #endif
+        if (qwen4_attn_tile_batch(g, steps, mode)) {
+            const uint32_t b = shape.residual.branches;
+            g.residual_write_rows(
+                g.slice(input, 0, uint64_t(steps) * width * 4),
+                g.slice(s.rows.attention_output, 0, uint64_t(steps) * c * 4),
+                g.slice(s.rows.residual.scales, 0, uint64_t(steps) * b * 4),
+                g.slice(s.rows.intermediate_streams, 0, uint64_t(steps) * width * 4),
+                b, c, steps);
+            encode_qwen4_residual_rows_exact(g, w.ffn_read, s.rows.residual, s.rows.intermediate_streams, shape.residual, steps, policy.rms_epsilon);
+            if (qwen4_known_moe_batch_supported(g, w.ffn, shape.moe, steps)) {
+                encode_qwen4_known_moe_rows(g, w.ffn, s.rows.moe, s.rows.residual.input, s.rows.ffn_output, shape.moe, router, normalize, steps);
+            } else {
+                for (uint32_t t = 0; t < steps; ++t) {
+                    const auto token = attention_tile_token(g, s, shape, t);
+                    encode_moe(g, w.ffn, token.moe, token.residual.input, token.ffn_output, shape.moe, router, normalize
+#ifdef TOKSPUR_PRIVATE_ROUTE_LOCK
+                        , t
+#endif
+                        );
+                }
+            }
+            g.residual_write_rows(
+                g.slice(s.rows.intermediate_streams, 0, uint64_t(steps) * width * 4),
+                g.slice(s.rows.ffn_output, 0, uint64_t(steps) * c * 4),
+                g.slice(s.rows.residual.scales, 0, uint64_t(steps) * b * 4),
+                g.slice(output, 0, uint64_t(steps) * width * 4),
+                b, c, steps);
+            return;
+        }
         for (uint32_t t = 0; t < steps; ++t) {
             const auto token = attention_tile_token(g, s, shape, t);
             g.residual_write(row(g, input, width, t), token.attention_output, token.residual.scales, token.intermediate_streams);

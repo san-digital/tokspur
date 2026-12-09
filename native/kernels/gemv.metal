@@ -125,9 +125,18 @@ uint dword(device const uchar* data, uint offset) {
 }
 
 float element(device const uchar* row, uint column) {
-    if (weight_encoding == 0) return as_type<float>(dword(row, column * 4));
-    if (weight_encoding == 1) return half_value(row, column * 2);
-    if (weight_encoding == 30) return as_type<float>(word(row, column * 2) << 16);
+    if (weight_encoding == 0) {
+        if ((ulong(row) & 3ul) == 0ul) return reinterpret_cast<device const float*>(row)[column];
+        return as_type<float>(dword(row, column * 4));
+    }
+    if (weight_encoding == 1) {
+        if ((ulong(row) & 1ul) == 0ul) return float(reinterpret_cast<device const half*>(row)[column]);
+        return half_value(row, column * 2);
+    }
+    if (weight_encoding == 30) {
+        if ((ulong(row) & 1ul) == 0ul) return as_type<float>(uint(reinterpret_cast<device const ushort*>(row)[column]) << 16);
+        return as_type<float>(word(row, column * 2) << 16);
+    }
     if (weight_encoding == 7) {
         device const uchar* block = row + (column / 32) * 24;
         const uint i = column % 32;
@@ -202,9 +211,13 @@ kernel void graph_routed_gemv(device const uchar* weights [[buffer(0)]],
                               device const uint* indices [[buffer(4)]],
                               constant uint2& routing [[buffer(5)]],
                               device atomic_uint* error [[buffer(7)]],
-                              uint2 group [[threadgroup_position_in_grid]],
+                              uint3 group [[threadgroup_position_in_grid]],
                               ushort subgroup [[simdgroup_index_in_threadgroup]],
                               ushort lane [[thread_index_in_simdgroup]]) {
+    const ulong first_route = ulong(group.z) * routing.x;
+    indices += first_route;
+    input += (routing.y ? ulong(group.z) : first_route) * shape.x;
+    output += first_route * shape.y;
     const uint row = group.x * 4 + subgroup;
     if (row >= shape.y || group.y >= routing.x) return;
     const uint expert = indices[group.y];
@@ -411,9 +424,13 @@ kernel void graph_block_routed_gemv(device const uchar* weights [[buffer(0)]],
                                     device const uint* indices [[buffer(4)]],
                                     constant uint2& routing [[buffer(5)]],
                                     device atomic_uint* error [[buffer(7)]],
-                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint3 group [[threadgroup_position_in_grid]],
                                     ushort subgroup [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
+    const ulong first_route = ulong(group.z) * routing.x;
+    indices += first_route;
+    input += (routing.y ? ulong(group.z) : first_route) * shape.x;
+    output += first_route * shape.y;
     const uint row = group.x * 4 + subgroup;
     if (row >= shape.y || group.y >= routing.x) return;
     const uint expert = indices[group.y];
@@ -430,5 +447,97 @@ kernel void graph_block_routed_gemv(device const uchar* weights [[buffer(0)]],
     if (!lane) {
         if (!isfinite(total)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         output[group.y * shape.y + row] = total;
+    }
+}
+
+struct Bf16GemvRowsArgs {
+    uint columns;
+    uint rows;
+    uint row_bytes;
+    uint tokens;
+    ulong input_stride_bytes;
+    ulong output_stride_bytes;
+};
+
+template <uint T>
+inline void bf16_gemv_rows_body(device const uchar* weights,
+                                device const uchar* input,
+                                device uchar* output,
+                                constant Bf16GemvRowsArgs& args,
+                                device atomic_uint* error,
+                                uint row,
+                                ushort lane) {
+    device const uchar* data = weights + ulong(row) * args.row_bytes;
+    const bool aligned = (ulong(data) & 1ul) == 0ul;
+    device const ushort* words = reinterpret_cast<device const ushort*>(data);
+    device const float* x_ptrs[T];
+    float acc[T];
+    #pragma unroll
+    for (uint m = 0; m < T; ++m) {
+        x_ptrs[m] = reinterpret_cast<device const float*>(input + ulong(m) * args.input_stride_bytes);
+        acc[m] = 0.0f;
+    }
+    uint column = lane;
+    if (aligned) {
+        for (; column + 96u < args.columns; column += 128u) {
+            const float w0 = as_type<float>(uint(words[column]) << 16);
+            const float w1 = as_type<float>(uint(words[column + 32u]) << 16);
+            const float w2 = as_type<float>(uint(words[column + 64u]) << 16);
+            const float w3 = as_type<float>(uint(words[column + 96u]) << 16);
+            #pragma unroll
+            for (uint m = 0; m < T; ++m) {
+                device const float* xm = x_ptrs[m];
+                acc[m] += w0 * xm[column];
+                acc[m] += w1 * xm[column + 32u];
+                acc[m] += w2 * xm[column + 64u];
+                acc[m] += w3 * xm[column + 96u];
+            }
+        }
+        for (; column < args.columns; column += 32u) {
+            const float w = as_type<float>(uint(words[column]) << 16);
+            #pragma unroll
+            for (uint m = 0; m < T; ++m) {
+                acc[m] += w * x_ptrs[m][column];
+            }
+        }
+    } else {
+        for (; column < args.columns; column += 32u) {
+            const float w = as_type<float>(word(data, column * 2u) << 16);
+            #pragma unroll
+            for (uint m = 0; m < T; ++m) {
+                acc[m] += w * x_ptrs[m][column];
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0; m < T; ++m) {
+        const float total = simd_sum(acc[m]);
+        if (lane == 0) {
+            if (!isfinite(total)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            device float* y = reinterpret_cast<device float*>(output + ulong(m) * args.output_stride_bytes);
+            y[row] = total;
+        }
+    }
+}
+
+kernel void graph_bf16_gemv_rows(device const uchar* weights [[buffer(0)]],
+                                 device const uchar* input [[buffer(1)]],
+                                 device uchar* output [[buffer(2)]],
+                                 constant Bf16GemvRowsArgs& args [[buffer(3)]],
+                                 device atomic_uint* error [[buffer(7)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 ushort subgroup [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 4 + subgroup;
+    if (row >= args.rows || !args.tokens || args.tokens > 8) return;
+    switch (args.tokens) {
+        case 1: bf16_gemv_rows_body<1>(weights, input, output, args, error, row, lane); break;
+        case 2: bf16_gemv_rows_body<2>(weights, input, output, args, error, row, lane); break;
+        case 3: bf16_gemv_rows_body<3>(weights, input, output, args, error, row, lane); break;
+        case 4: bf16_gemv_rows_body<4>(weights, input, output, args, error, row, lane); break;
+        case 5: bf16_gemv_rows_body<5>(weights, input, output, args, error, row, lane); break;
+        case 6: bf16_gemv_rows_body<6>(weights, input, output, args, error, row, lane); break;
+        case 7: bf16_gemv_rows_body<7>(weights, input, output, args, error, row, lane); break;
+        default: bf16_gemv_rows_body<8>(weights, input, output, args, error, row, lane); break;
     }
 }

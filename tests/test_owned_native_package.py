@@ -665,10 +665,19 @@ def rust_case(tmp_path, package):
 
     policy = root / package.POLICY
     hw = root / package.HARDWARE_PROFILE
+    qwen4_hw = root / package.QWEN4_HARDWARE_PROFILE
+    qwen4_extra_hw = [root / rel for rel in package.QWEN4_EXTRA_HARDWARE_PROFILES]
     assets = root / package.ASSETS_PROFILE
+    qwen4_assets = root / package.QWEN4_ASSETS
+    qwen4_policy = root / package.QWEN4_POLICY
     write(policy, b'{"schema":1}\n')
     write(hw, b'{"schema":1,"port":18081}\n')
+    write(qwen4_hw, b'{"schema":1,"port":18081}\n')
+    for extra in qwen4_extra_hw:
+        write(extra, b'{"schema":1,"port":18081}\n')
     write(assets, b'{"schema":1,"target":{},"draft":{}}\n')
+    write(qwen4_policy, b'{"schema":1}\n')
+    write(qwen4_assets, b'{"schema":1,"target_only":true,"target":{},"draft":{}}\n')
 
     macho_prefix = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
     write(rust_build / "tokspur", macho_prefix + b"fake-cli", 0o700)
@@ -726,7 +735,14 @@ def rust_case(tmp_path, package):
         "profile_digests": {
             package.POLICY: digest(policy.read_bytes()),
             package.HARDWARE_PROFILE: digest(hw.read_bytes()),
+            package.QWEN4_HARDWARE_PROFILE: digest(qwen4_hw.read_bytes()),
+            **{
+                rel: digest((root / rel).read_bytes())
+                for rel in package.QWEN4_EXTRA_HARDWARE_PROFILES
+            },
             package.ASSETS_PROFILE: digest(assets.read_bytes()),
+            package.QWEN4_ASSETS: digest(qwen4_assets.read_bytes()),
+            package.QWEN4_POLICY: digest(qwen4_policy.read_bytes()),
         },
         "artifacts": {
             "build/rust-fast-math/release/tokspur": artifact_rec(
@@ -785,7 +801,13 @@ def test_schema2_rust_control_plane_stages_self_contained_layout(package, rust_c
         "tokspur-owned.metallib",
         "owned-target-experimental.json",
         "m5-max-128.json",
+        "m5-max-64.json",
+        "qwen4-48gb.json",
+        "qwen4-36gb.json",
+        "qwen4-32gb.json",
         "flash-next-assets.json",
+        "qwen4-35b-assets.json",
+        "qwen4-35b-target.json",
     }
     assert set(p.name for p in output.iterdir()) == expected | {package.MANIFEST}
     prov = json.loads((output / package.MANIFEST).read_bytes())

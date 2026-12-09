@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "target_only": true,
+  "target": {
+    "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "revision": "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+    "source_repo": "Qwen/Qwen4-35B-A3B",
+    "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "variant": "Q4_K",
+    "files": [
+      {
+        "name": "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+        "size": 10948032,
+        "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+      },
+      {
+        "name": "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+        "size": 27989660224,
+        "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+      },
+      {
+        "name": "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+        "size": 4897230240,
+        "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+      }
+    ]
+  },
+  "draft": {
+    "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "revision": "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+    "source_repo": "Qwen/Qwen4-35B-A3B",
+    "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "files": [
+      {
+        "name": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "size": 2006806176,
+        "sha256": "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"
+      }
+    ]
+  },
+  "dflash2_draft": {
+    "repo": "san-digital/Qwen4-35B-A3B-tokspur-DFlash2",
+    "revision": "84fb99ec6b85c4a41d8007d53a6d41d835ae1d00",
+    "files": [
+      {
+        "name": "config.json",
+        "size": 2072,
+        "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+      },
+      {
+        "name": "model.safetensors",
+        "size": 790326320,
+        "sha256": "4e93d283fbfb702637ba32ad0461fafc34c51957245129fe4e2ac9d49640fee2"
+      }
+    ],
+    "variants": [
+      {
+        "name": "radixark-stage1",
+        "files": [
+          {
+            "name": "config.json",
+            "size": 2072,
+            "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+          },
+          {
+            "name": "model.safetensors",
+            "size": 790326352,
+            "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -14,7 +14,8 @@ struct QsaPrefillPlan {
 };
 QsaPrefillPlan qsa_prefill_plan(uint32_t base, uint32_t rows, uint32_t capacity, QsaShape shape, bool allow_nax_2k = false);
 uint32_t qsa_nax_indexer_stripe(uint32_t base, uint32_t rows, uint32_t block_budget);
-uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape);
+uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape);
+uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying = false);
 // Projected core includes all normalisation, rotation, cache append, pooling, selection, attention and sigmoid-gate dispatches. It excludes projections, HC/residual/FFN, submissions and host copies.
 uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool nax_qsa = false, bool fused_prep = false);
 // Complete QSA adds two owned BF16 indexer dispatches and four caller-owned dense Q8 dispatches (query/gate, key, value and output), each admitted as one fixed operator call.

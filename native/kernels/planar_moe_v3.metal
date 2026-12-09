@@ -1004,9 +1004,10 @@ static inline void planar_moe_down_union_impl(
     ushort lane,
     ushort tid
 ) {
-    if ((planar_encoding != 7u && planar_encoding != 8u) ||
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    if ((planar_encoding != 7u && planar_encoding != 8u && planar_encoding != 12u && planar_encoding != 13u) ||
         !a.tokens || a.tokens > MaxTokens || !a.selected || a.selected > 16u || !a.experts || a.experts > 512u ||
-        !a.columns || a.columns % 32u != 0u || !a.rows || a.rows % 4u != 0u ||
+        !a.columns || a.columns % block_cols != 0u || !a.rows || a.rows % 4u != 0u ||
         a.use_union != 1u || a.input_stride_bytes % 4u != 0u || a.output_stride_bytes % 4u != 0u) {
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
@@ -1035,7 +1036,7 @@ static inline void planar_moe_down_union_impl(
     const uint active_rows = sg_live ? uint(kRows) : 0u;
 
     device const uchar* down_exp = down_weights + ulong(expert) * a.planar_expert_bytes;
-    const uint blocks_per_row = a.columns / 32u;
+    const uint blocks_per_row = a.columns / block_cols;
     const ulong in_stride_f32 = a.input_stride_bytes / sizeof(float);
 
     if (MCap == 1u || n == 1u) {
@@ -1044,7 +1045,52 @@ static inline void planar_moe_down_union_impl(
         if (sg_live) {
             device const float* x_src = expert_hidden + ulong(flat0) * in_stride_f32;
             uint k_blk = 0u;
-            if (planar_encoding == 7u) {
+            if (planar_encoding == 12u || planar_encoding == 13u) {
+                const ushort ix = lane >> 4u;
+                const ushort sub16 = lane & 15u;
+                const ushort pair = sub16 >> 2u;
+                const ushort ir = sub16 & 3u;
+                const uint grp0 = uint(pair) * 2u;
+                const uint grp1 = grp0 + 1u;
+
+                for (uint sb0 = 0u; sb0 < blocks_per_row; sb0 += 2u) {
+                    const uint sblocks = min(2u, blocks_per_row - sb0);
+                    if (ix < sblocks) {
+                        const uint col_base0 = (sb0 + uint(ix)) * 256u + uint(pair) * 64u + uint(ir) * 8u;
+                        const float4 x0_lo = float4(*reinterpret_cast<device const packed_float4*>(x_src + col_base0));
+                        const float4 x0_hi = float4(*reinterpret_cast<device const packed_float4*>(x_src + col_base0 + 4u));
+                        const float4 x1_lo = float4(*reinterpret_cast<device const packed_float4*>(x_src + col_base0 + 32u));
+                        const float4 x1_hi = float4(*reinterpret_cast<device const packed_float4*>(x_src + col_base0 + 36u));
+                        const float sum_x0 = (x0_lo.x + x0_lo.y + x0_lo.z + x0_lo.w) + (x0_hi.x + x0_hi.y + x0_hi.z + x0_hi.w);
+                        const float sum_x1 = (x1_lo.x + x1_lo.y + x1_lo.z + x1_lo.w) + (x1_hi.x + x1_hi.y + x1_hi.z + x1_hi.w);
+
+                        #pragma unroll
+                        for (ushort r = 0; r < kRows; ++r) {
+                            if (r < active_rows) {
+                                const uint prow = first_row + uint(r);
+                                const ulong blk_base = ulong(prow) * blocks_per_row + sb0;
+                                const ulong blk = blk_base + uint(ix);
+
+                                const half2 dm = reinterpret_cast<device const half2*>(down_exp + a.dm_offset)[blk];
+                                const float d_f = float(dm.x), m_f = float(dm.y);
+                                const ushort sc01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul)[pair];
+                                const ushort mn01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul + 8ul)[pair];
+
+                                const uint2 q_u2 = reinterpret_cast<device const uint2*>(down_exp + a.qs_offset + blk_base * 128ul)[lane];
+                                const uint2 qh_u2 = (planar_encoding == 13u)
+                                    ? reinterpret_cast<device const uint2*>(down_exp + a.qh_offset + blk * 32ul)[ir]
+                                    : uint2(0u);
+                                uchar4 q0_lo, q0_hi, q1_lo, q1_hi;
+                                unpack_q4k_u8_pair_v3(q_u2, qh_u2, grp0, grp1, q0_lo, q0_hi, q1_lo, q1_hi);
+                                const float dot0 = dot8_u8_f32_v3(q0_lo, q0_hi, x0_lo, x0_hi);
+                                const float dot1 = dot8_u8_f32_v3(q1_lo, q1_hi, x1_lo, x1_hi);
+                                sums0[r] += (d_f * float(sc01 & 0xffu) * dot0 - m_f * float(mn01 & 0xffu) * sum_x0) +
+                                            (d_f * float(sc01 >> 8u) * dot1 - m_f * float(mn01 >> 8u) * sum_x1);
+                            }
+                        }
+                    }
+                }
+            } else if (planar_encoding == 7u) {
                 const ushort ib8 = lane >> 2u;
                 const ushort l4 = lane & 3u;
                 const ushort j_base = l4 * 4u;
@@ -1181,7 +1227,67 @@ static inline void planar_moe_down_union_impl(
         if (sg_live) {
             float sums[MCap][kRows] = {{0.0f}};
             uint k_blk = 0u;
-            if (planar_encoding == 7u) {
+            if (planar_encoding == 12u || planar_encoding == 13u) {
+                const ushort ix = lane >> 4u;
+                const ushort sub16 = lane & 15u;
+                const ushort pair = sub16 >> 2u;
+                const ushort ir = sub16 & 3u;
+                const uint grp0 = uint(pair) * 2u;
+                const uint grp1 = grp0 + 1u;
+
+                for (uint sb0 = 0u; sb0 < blocks_per_row; sb0 += 2u) {
+                    const uint sblocks = min(2u, blocks_per_row - sb0);
+                    if (ix < sblocks) {
+                        float dl0[kRows], dl1[kRows], ml0[kRows], ml1[kRows];
+                        uchar4 q0_lo[kRows], q0_hi[kRows], q1_lo[kRows], q1_hi[kRows];
+
+                        #pragma unroll
+                        for (ushort r = 0; r < kRows; ++r) {
+                            const uint prow = first_row + uint(r);
+                            const ulong blk_base = ulong(prow) * blocks_per_row + sb0;
+                            const ulong blk = blk_base + uint(ix);
+
+                            const half2 dm = reinterpret_cast<device const half2*>(down_exp + a.dm_offset)[blk];
+                            const float d_f = float(dm.x), m_f = float(dm.y);
+                            const ushort sc01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul)[pair];
+                            const ushort mn01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul + 8ul)[pair];
+
+                            dl0[r] = d_f * float(sc01 & 0xffu);
+                            dl1[r] = d_f * float(sc01 >> 8u);
+                            ml0[r] = m_f * float(mn01 & 0xffu);
+                            ml1[r] = m_f * float(mn01 >> 8u);
+
+                            const uint2 q_u2 = reinterpret_cast<device const uint2*>(down_exp + a.qs_offset + blk_base * 128ul)[lane];
+                            const uint2 qh_u2 = (planar_encoding == 13u)
+                                ? reinterpret_cast<device const uint2*>(down_exp + a.qh_offset + blk * 32ul)[ir]
+                                : uint2(0u);
+                            unpack_q4k_u8_pair_v3(q_u2, qh_u2, grp0, grp1, q0_lo[r], q0_hi[r], q1_lo[r], q1_hi[r]);
+                        }
+
+                        const uint col_base0 = (sb0 + uint(ix)) * 256u + uint(pair) * 64u + uint(ir) * 8u;
+                        #pragma unroll
+                        for (ushort m = 0; m < MCap; ++m) {
+                            if (m < m_cnt) {
+                                device const float* x_src = expert_hidden + ulong(f_idx[m]) * in_stride_f32 + col_base0;
+                                const float4 x0_lo = float4(*reinterpret_cast<device const packed_float4*>(x_src));
+                                const float4 x0_hi = float4(*reinterpret_cast<device const packed_float4*>(x_src + 4u));
+                                const float4 x1_lo = float4(*reinterpret_cast<device const packed_float4*>(x_src + 32u));
+                                const float4 x1_hi = float4(*reinterpret_cast<device const packed_float4*>(x_src + 36u));
+                                const float sum_x0 = (x0_lo.x + x0_lo.y + x0_lo.z + x0_lo.w) + (x0_hi.x + x0_hi.y + x0_hi.z + x0_hi.w);
+                                const float sum_x1 = (x1_lo.x + x1_lo.y + x1_lo.z + x1_lo.w) + (x1_hi.x + x1_hi.y + x1_hi.z + x1_hi.w);
+                                #pragma unroll
+                                for (ushort r = 0; r < kRows; ++r) {
+                                    if (r < active_rows) {
+                                        const float dot0 = dot8_u8_f32_v3(q0_lo[r], q0_hi[r], x0_lo, x0_hi);
+                                        const float dot1 = dot8_u8_f32_v3(q1_lo[r], q1_hi[r], x1_lo, x1_hi);
+                                        sums[m][r] += (dl0[r] * dot0 - ml0[r] * sum_x0) + (dl1[r] * dot1 - ml1[r] * sum_x1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (planar_encoding == 7u) {
                 const ushort ib8 = lane >> 2u;
                 const ushort l4 = lane & 3u;
                 const ushort j_base = l4 * 4u;
@@ -1494,9 +1600,10 @@ kernel void planar_moe_down_m1(device const uchar* down_weights [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort tid [[thread_index_in_threadgroup]]) {
-    if ((planar_encoding != 7u && planar_encoding != 8u) ||
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    if ((planar_encoding != 7u && planar_encoding != 8u && planar_encoding != 12u && planar_encoding != 13u) ||
         a.tokens != 1u || a.use_union != 0u || !a.selected || a.selected > 16u || !a.experts || a.experts > 512u ||
-        !a.columns || a.columns % 32u != 0u || !a.rows || a.rows % 4u != 0u ||
+        !a.columns || a.columns % block_cols != 0u || !a.rows || a.rows % 4u != 0u ||
         a.input_stride_bytes % 4u != 0u || a.output_stride_bytes % 4u != 0u) {
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
@@ -1520,12 +1627,56 @@ kernel void planar_moe_down_m1(device const uchar* down_weights [[buffer(0)]],
 
     device const uchar* down_exp = down_weights + ulong(expert) * a.planar_expert_bytes;
     device const float* x = expert_hidden + ulong(group.y) * (a.input_stride_bytes / sizeof(float));
-    const uint blocks_per_row = a.columns / 32u;
+    const uint blocks_per_row = a.columns / block_cols;
 
     float sums[kRows] = {0.0f};
     uint k_blk = 0u;
 
-    if (planar_encoding == 7u) {
+    if (planar_encoding == 12u || planar_encoding == 13u) {
+        const ushort ix = lane >> 4u;
+        const ushort sub16 = lane & 15u;
+        const ushort pair = sub16 >> 2u;
+        const ushort ir = sub16 & 3u;
+        const uint grp0 = uint(pair) * 2u;
+        const uint grp1 = grp0 + 1u;
+
+        for (uint sb0 = 0u; sb0 < blocks_per_row; sb0 += 2u) {
+            const uint sblocks = min(2u, blocks_per_row - sb0);
+            if (ix < sblocks) {
+                const uint col_base0 = (sb0 + uint(ix)) * 256u + uint(pair) * 64u + uint(ir) * 8u;
+                const float4 x0_lo = float4(*reinterpret_cast<device const packed_float4*>(x + col_base0));
+                const float4 x0_hi = float4(*reinterpret_cast<device const packed_float4*>(x + col_base0 + 4u));
+                const float4 x1_lo = float4(*reinterpret_cast<device const packed_float4*>(x + col_base0 + 32u));
+                const float4 x1_hi = float4(*reinterpret_cast<device const packed_float4*>(x + col_base0 + 36u));
+                const float sum_x0 = (x0_lo.x + x0_lo.y + x0_lo.z + x0_lo.w) + (x0_hi.x + x0_hi.y + x0_hi.z + x0_hi.w);
+                const float sum_x1 = (x1_lo.x + x1_lo.y + x1_lo.z + x1_lo.w) + (x1_hi.x + x1_hi.y + x1_hi.z + x1_hi.w);
+
+                #pragma unroll
+                for (ushort r = 0; r < kRows; ++r) {
+                    if (r < active_rows) {
+                        const ulong blk_base = ulong(first_row + uint(r)) * blocks_per_row + sb0;
+                        const ulong blk = blk_base + uint(ix);
+
+                        const half2 dm = reinterpret_cast<device const half2*>(down_exp + a.dm_offset)[blk];
+                        const float d_f = float(dm.x), m_f = float(dm.y);
+                        const ushort sc01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul)[pair];
+                        const ushort mn01 = reinterpret_cast<device const ushort*>(down_exp + a.sm_offset + blk * 16ul + 8ul)[pair];
+
+                        const uint2 q_u2 = reinterpret_cast<device const uint2*>(down_exp + a.qs_offset + blk_base * 128ul)[lane];
+                        const uint2 qh_u2 = (planar_encoding == 13u)
+                            ? reinterpret_cast<device const uint2*>(down_exp + a.qh_offset + blk * 32ul)[ir]
+                            : uint2(0u);
+                        uchar4 q0_lo, q0_hi, q1_lo, q1_hi;
+                        planar_v3_detail::unpack_q4k_u8_pair_v3(q_u2, qh_u2, grp0, grp1, q0_lo, q0_hi, q1_lo, q1_hi);
+                        const float dot0 = planar_v3_detail::dot8_u8_f32_v3(q0_lo, q0_hi, x0_lo, x0_hi);
+                        const float dot1 = planar_v3_detail::dot8_u8_f32_v3(q1_lo, q1_hi, x1_lo, x1_hi);
+                        sums[r] += (d_f * float(sc01 & 0xffu) * dot0 - m_f * float(mn01 & 0xffu) * sum_x0) +
+                                   (d_f * float(sc01 >> 8u) * dot1 - m_f * float(mn01 >> 8u) * sum_x1);
+                    }
+                }
+            }
+        }
+    } else if (planar_encoding == 7u) {
         const ushort ib8 = lane >> 2u;
         const ushort l4 = lane & 3u;
         const ushort j_base = l4 * 4u;
@@ -1707,6 +1858,202 @@ kernel void planar_moe_down_m16(device const uchar* down_weights [[buffer(0)]],
     } else {
         planar_v3_detail::planar_moe_down_union_impl<4, 16, 256u>(
             down_weights, expert_hidden, expert_down, meta, a, error, group, sg, lane, tid);
+    }
+}
+
+namespace planar_v3_detail {
+
+template<ushort Lanes>
+static inline float planar_q4k_sum_v3(float value, ushort lane) {
+    if (Lanes == 16u) {
+        const float2 sums = simd_sum(lane < 16u ? float2(value, 0.0f) : float2(0.0f, value));
+        return lane < 16u ? sums.x : sums.y;
+    }
+    return simd_sum(value);
+}
+
+// Direct two-dispatch 64-thread (NSG=2) planar Q4_K batch projection:
+// - 8 lanes per 256-column superblock (4 superblocks = 1,024 cols/step for Lanes=32;
+//   2 superblocks = 512 cols in a single step per half-SIMD-group for Lanes=16).
+// - Aligned 64-bit uint2 loads from contiguous 128-byte qs plane (zero header cache-line pollution).
+// - Pre-expanded 16-byte sm plane read via aligned ushort loads (zero scale bit-unpacking ALU).
+// - Shift-free masked nibble accumulation with uniform SIMD reduction across partial tail rows.
+template<bool GateUp, ushort Lanes = 32, ushort Outputs = 2>
+static inline void planar_q4k_direct_batch_impl(
+    device const uchar* lo_or_down,
+    device const uchar* hi_weights,
+    device const float* input,
+    device float* output,
+    constant PlanarSmallMoeArgs& a,
+    device const uint* indices,
+    device atomic_uint* error,
+    uint3 group,
+    ushort sg,
+    ushort lane
+) {
+    if (planar_encoding != 12u || !a.tokens || a.tokens > 16u || !a.selected || a.selected > 16u ||
+        !a.experts || a.experts > 512u || (GateUp && (a.experts % 2u != 0u)) ||
+        !a.columns || (a.columns % 256u) != 0u || !a.rows || (a.rows % 4u) != 0u ||
+        (a.input_stride_bytes % 4u) != 0u || (a.output_stride_bytes % 4u) != 0u) {
+        if (!lane && !sg && !group.x && !group.y && !group.z)
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    if (group.z >= a.tokens || group.y >= a.selected) return;
+
+    constexpr uint SubgroupsPerSimd = 32u / uint(Lanes);
+    const uint sg_first_row = (group.x * 2u + uint(sg)) * SubgroupsPerSimd * uint(Outputs);
+    if (sg_first_row >= a.rows) return;
+
+    const ushort dot_lane = lane % Lanes;
+    const uint first_row = sg_first_row + uint(lane / Lanes) * uint(Outputs);
+    const bool half_live = first_row < a.rows;
+
+    const ulong route = ulong(group.z) * ulong(a.selected) + ulong(group.y);
+    device float* out = reinterpret_cast<device float*>(
+        reinterpret_cast<device uchar*>(output) + route * a.output_stride_bytes);
+    const uint expert = indices[route];
+    if (expert >= a.experts) {
+        if (half_live && !dot_lane) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            for (uint row = 0u; row < uint(Outputs) && first_row + row < a.rows; ++row)
+                out[first_row + row] = 0.0f;
+        }
+        return;
+    }
+
+    device const uchar* gate_or_down_exp = nullptr;
+    device const uchar* up_exp = nullptr;
+    if (GateUp) {
+        const uint half_e = a.experts >> 1u;
+        device const uchar* half_base = (expert < half_e) ? lo_or_down : hi_weights;
+        const uint local_e = (expert < half_e) ? expert : (expert - half_e);
+        gate_or_down_exp = half_base + ulong(2u * local_e) * a.planar_expert_bytes;
+        up_exp = gate_or_down_exp + a.planar_expert_bytes;
+    } else {
+        gate_or_down_exp = lo_or_down + ulong(expert) * a.planar_expert_bytes;
+    }
+
+    const ulong in_row = GateUp ? ulong(group.z) : route;
+    device const float* y = reinterpret_cast<device const float*>(
+        reinterpret_cast<device const uchar*>(input) + in_row * a.input_stride_bytes);
+
+    const ushort ix = dot_lane >> 3u;
+    const ushort iq = (dot_lane >> 2u) & 1u;
+    const ushort ir = dot_lane & 3u;
+    const uint nb = a.columns >> 8u;
+    constexpr ushort TotalRows = Outputs * (GateUp ? 2u : 1u);
+    float sumf[TotalRows] = {0.0f};
+
+    device const half2* g_dm = reinterpret_cast<device const half2*>(gate_or_down_exp + a.dm_offset);
+    device const ushort* g_sm = reinterpret_cast<device const ushort*>(gate_or_down_exp + a.sm_offset);
+    device const uchar* g_qs = gate_or_down_exp + a.qs_offset + 32ul * ulong(iq) + 8ul * ulong(ir);
+    device const half2* u_dm = GateUp ? reinterpret_cast<device const half2*>(up_exp + a.dm_offset) : nullptr;
+    device const ushort* u_sm = GateUp ? reinterpret_cast<device const ushort*>(up_exp + a.sm_offset) : nullptr;
+    device const uchar* u_qs = GateUp ? (up_exp + a.qs_offset + 32ul * ulong(iq) + 8ul * ulong(ir)) : nullptr;
+
+    if (half_live) {
+        for (uint ib = uint(ix); ib < nb; ib += uint(Lanes >> 3u)) {
+            device const float* y4 = y + ib * 256u + 64u * uint(iq) + 8u * uint(ir);
+            const float4 yl0 = float4(*reinterpret_cast<device const packed_float4*>(y4));
+            const float4 yl1 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 4u));
+            const float4 yl2 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 32u));
+            const float4 yl3 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 36u));
+            const float4 yh0 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 128u));
+            const float4 yh1 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 132u));
+            const float4 yh2 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 160u));
+            const float4 yh3 = float4(*reinterpret_cast<device const packed_float4*>(y4 + 164u));
+
+            const float sumy0 = ((((((0.0f + yl0.x) + yl0.y) + yl0.z) + yl0.w) + yl1.x) + yl1.y) + yl1.z + yl1.w;
+            const float sumy1 = ((((((0.0f + yl2.x) + yl2.y) + yl2.z) + yl2.w) + yl3.x) + yl3.y) + yl3.z + yl3.w;
+            const float sumy2 = ((((((0.0f + yh0.x) + yh0.y) + yh0.z) + yh0.w) + yh1.x) + yh1.y) + yh1.z + yh1.w;
+            const float sumy3 = ((((((0.0f + yh2.x) + yh2.y) + yh2.z) + yh2.w) + yh3.x) + yh3.y) + yh3.z + yh3.w;
+
+            #pragma unroll
+            for (ushort row = 0; row < TotalRows; ++row) {
+                const uint prow = min(first_row + uint(row % Outputs), a.rows - 1u);
+                const ulong blk = ulong(prow) * ulong(nb) + ulong(ib);
+                const bool is_up = GateUp && (row >= Outputs);
+                const half2 dm = (is_up ? u_dm : g_dm)[blk];
+                device const ushort* sm16 = (is_up ? u_sm : g_sm) + blk * 8ul;
+                const ushort sc01 = sm16[iq];
+                const ushort sc45 = sm16[2u + iq];
+                const ushort mn01 = sm16[4u + iq];
+                const ushort mn45 = sm16[6u + iq];
+                device const uchar* qs_blk = (is_up ? u_qs : g_qs) + blk * 128ul;
+                const ushort4 q1 = as_type<ushort4>(*reinterpret_cast<device const uint2*>(qs_blk));
+                const ushort4 q2 = as_type<ushort4>(*reinterpret_cast<device const uint2*>(qs_blk + 64ul));
+
+                float4 acc1, acc2;
+                acc1.x = fma(yl1.z, float(q1.w & 0x000fu), fma(yl1.x, float(q1.z & 0x000fu), fma(yl0.z, float(q1.y & 0x000fu), yl0.x * float(q1.x & 0x000fu))));
+                acc1.y = fma(yl1.w, float(q1.w & 0x0f00u), fma(yl1.y, float(q1.z & 0x0f00u), fma(yl0.w, float(q1.y & 0x0f00u), yl0.y * float(q1.x & 0x0f00u))));
+                acc1.z = fma(yl3.z, float(q1.w & 0x00f0u), fma(yl3.x, float(q1.z & 0x00f0u), fma(yl2.z, float(q1.y & 0x00f0u), yl2.x * float(q1.x & 0x00f0u))));
+                acc1.w = fma(yl3.w, float(q1.w & 0xf000u), fma(yl3.y, float(q1.z & 0xf000u), fma(yl2.w, float(q1.y & 0xf000u), yl2.y * float(q1.x & 0xf000u))));
+
+                acc2.x = fma(yh1.z, float(q2.w & 0x000fu), fma(yh1.x, float(q2.z & 0x000fu), fma(yh0.z, float(q2.y & 0x000fu), yh0.x * float(q2.x & 0x000fu))));
+                acc2.y = fma(yh1.w, float(q2.w & 0x0f00u), fma(yh1.y, float(q2.z & 0x0f00u), fma(yh0.w, float(q2.y & 0x0f00u), yh0.y * float(q2.x & 0x0f00u))));
+                acc2.z = fma(yh3.z, float(q2.w & 0x00f0u), fma(yh3.x, float(q2.z & 0x00f0u), fma(yh2.z, float(q2.y & 0x00f0u), yh2.x * float(q2.x & 0x00f0u))));
+                acc2.w = fma(yh3.w, float(q2.w & 0xf000u), fma(yh3.y, float(q2.z & 0xf000u), fma(yh2.w, float(q2.y & 0xf000u), yh2.y * float(q2.x & 0xf000u))));
+
+                const float term1 = fma(fma(1.0f / 256.0f, acc1.y, acc1.x), float(sc01 & 0xffu),
+                                        fma(1.0f / 256.0f, acc1.w, acc1.z) * float(sc01 >> 8u) * (1.0f / 16.0f));
+                const float term2 = fma(fma(1.0f / 256.0f, acc2.y, acc2.x), float(sc45 & 0xffu),
+                                        fma(1.0f / 256.0f, acc2.w, acc2.z) * float(sc45 >> 8u) * (1.0f / 16.0f));
+                const float min_term = fma(sumy3, float(mn45 >> 8u),
+                                           fma(sumy2, float(mn45 & 0xffu),
+                                               fma(sumy1, float(mn01 >> 8u), sumy0 * float(mn01 & 0xffu))));
+                sumf[row] = fma(float(dm.x), term1 + term2, sumf[row] - float(dm.y) * min_term);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (ushort row = 0; row < Outputs; ++row) {
+        float value = planar_q4k_sum_v3<Lanes>(sumf[row], lane);
+        if (GateUp) {
+            const float up = planar_q4k_sum_v3<Lanes>(sumf[row + Outputs], lane);
+            const float gate = value;
+            const float e = exp(-abs(gate));
+            value = up * (gate * (gate >= 0.0f ? 1.0f : e) / (1.0f + e));
+        }
+        if (half_live && first_row + uint(row) < a.rows && !dot_lane) {
+            if (!isfinite(value)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            out[first_row + uint(row)] = value;
+        }
+    }
+}
+
+} // namespace planar_v3_detail
+
+kernel void planar_q4k_gate_up_swiglu_rows(device const uchar* pair_lo [[buffer(0)]],
+                                           device const uchar* pair_hi [[buffer(1)]],
+                                           device const float* input [[buffer(2)]],
+                                           device float* expert_hidden [[buffer(3)]],
+                                           device const uint* indices [[buffer(4)]],
+                                           constant planar_v3_detail::PlanarSmallMoeArgs& a [[buffer(5)]],
+                                           device atomic_uint* error [[buffer(7)]],
+                                           uint3 group [[threadgroup_position_in_grid]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+    planar_v3_detail::planar_q4k_direct_batch_impl<true, 32, 2>(
+        pair_lo, pair_hi, input, expert_hidden, a, indices, error, group, sg, lane);
+}
+
+kernel void planar_q4k_down_rows(device const uchar* down_weights [[buffer(0)]],
+                                 device const float* expert_hidden [[buffer(1)]],
+                                 device float* expert_down [[buffer(2)]],
+                                 device const uint* indices [[buffer(3)]],
+                                 constant planar_v3_detail::PlanarSmallMoeArgs& a [[buffer(4)]],
+                                 device atomic_uint* error [[buffer(7)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.columns == 512u) {
+        planar_v3_detail::planar_q4k_direct_batch_impl<false, 16, 4>(
+            down_weights, down_weights, expert_hidden, expert_down, a, indices, error, group, sg, lane);
+    } else {
+        planar_v3_detail::planar_q4k_direct_batch_impl<false, 32, 2>(
+            down_weights, down_weights, expert_hidden, expert_down, a, indices, error, group, sg, lane);
     }
 }
 
@@ -2165,6 +2512,98 @@ static void run_col_grouped_moe_down_q51_v3(
     }
 }
 
+__attribute__((noinline))
+static void run_col_grouped_moe_down_q4k_v3(
+    device const uchar* exp_base,
+    device const bfloat* task_input,
+    device float* output,
+    constant PlanarNaxMoeArgs& a,
+    uint first_col,
+    uint n,
+    uint rid0,
+    uint rid1,
+    ushort tid
+) {
+    const ushort quad_id = tid >> 2u;
+    const ushort qlane = tid & 3u;
+    const uint blocks_per_row = a.columns / 256u;
+    const uint grp0 = uint(qlane) * 2u;
+    const uint grp1 = grp0 + 1u;
+
+    for (ushort pass = 0; pass < 4; ++pass) {
+        const uint col_out = first_col + uint(pass) * 16u + uint(quad_id);
+        const bool col_valid = col_out < a.rows;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        if (col_valid) {
+            for (uint sb = 0u; sb < blocks_per_row; ++sb) {
+                const ulong blk = ulong(col_out) * blocks_per_row + sb;
+                const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                const float d_f = float(dm.x), m_f = float(dm.y);
+
+                const ushort sc01 = reinterpret_cast<device const ushort*>(exp_base + a.sm_offset + blk * 16ul)[qlane];
+                const ushort mn01 = reinterpret_cast<device const ushort*>(exp_base + a.sm_offset + blk * 16ul + 8ul)[qlane];
+                const float dl0 = d_f * float(sc01 & 0xffu), dl1 = d_f * float(sc01 >> 8u);
+                const float ml0 = m_f * float(mn01 & 0xffu), ml1 = m_f * float(mn01 >> 8u);
+
+                device const uint2* q_ptr = reinterpret_cast<device const uint2*>(
+                    exp_base + a.qs_offset + blk * 128ul + ulong(qlane) * 32ul);
+                device const uint2* qh_ptr = reinterpret_cast<device const uint2*>(exp_base + a.qh_offset + blk * 32ul);
+
+                const uint x_off = sb * 256u + uint(qlane) * 64u;
+                device const bfloat* x_r0 = task_input + x_off;
+                device const bfloat* x_r1 = task_input + a.columns + x_off;
+
+                float d0_0 = 0.0f, d1_0 = 0.0f, sx0_0 = 0.0f, sx1_0 = 0.0f;
+                float d0_1 = 0.0f, d1_1 = 0.0f, sx0_1 = 0.0f, sx1_1 = 0.0f;
+
+                #pragma unroll
+                for (ushort ir = 0; ir < 4; ++ir) {
+                    uchar4 q0_lo, q0_hi, q1_lo, q1_hi;
+                    const uint2 qh_u2 = (planar_encoding == 13u) ? qh_ptr[ir] : uint2(0u);
+                    unpack_q4k_u8_pair_v3(q_ptr[ir], qh_u2, grp0, grp1, q0_lo, q0_hi, q1_lo, q1_hi);
+
+                    const uint sub_off = uint(ir) * 8u;
+                    const float4 x00_lo = float4(*reinterpret_cast<device const bfloat4*>(x_r0 + sub_off));
+                    const float4 x00_hi = float4(*reinterpret_cast<device const bfloat4*>(x_r0 + sub_off + 4u));
+                    const float4 x01_lo = float4(*reinterpret_cast<device const bfloat4*>(x_r0 + 32u + sub_off));
+                    const float4 x01_hi = float4(*reinterpret_cast<device const bfloat4*>(x_r0 + 36u + sub_off));
+                    sx0_0 += (x00_lo.x + x00_lo.y + x00_lo.z + x00_lo.w) + (x00_hi.x + x00_hi.y + x00_hi.z + x00_hi.w);
+                    sx1_0 += (x01_lo.x + x01_lo.y + x01_lo.z + x01_lo.w) + (x01_hi.x + x01_hi.y + x01_hi.z + x01_hi.w);
+                    d0_0 += dot8_u8_f32_v3(q0_lo, q0_hi, x00_lo, x00_hi);
+                    d1_0 += dot8_u8_f32_v3(q1_lo, q1_hi, x01_lo, x01_hi);
+
+                    if (n == 2u) {
+                        const float4 x10_lo = float4(*reinterpret_cast<device const bfloat4*>(x_r1 + sub_off));
+                        const float4 x10_hi = float4(*reinterpret_cast<device const bfloat4*>(x_r1 + sub_off + 4u));
+                        const float4 x11_lo = float4(*reinterpret_cast<device const bfloat4*>(x_r1 + 32u + sub_off));
+                        const float4 x11_hi = float4(*reinterpret_cast<device const bfloat4*>(x_r1 + 36u + sub_off));
+                        sx0_1 += (x10_lo.x + x10_lo.y + x10_lo.z + x10_lo.w) + (x10_hi.x + x10_hi.y + x10_hi.z + x10_hi.w);
+                        sx1_1 += (x11_lo.x + x11_lo.y + x11_lo.z + x11_lo.w) + (x11_hi.x + x11_hi.y + x11_hi.z + x11_hi.w);
+                        d0_1 += dot8_u8_f32_v3(q0_lo, q0_hi, x10_lo, x10_hi);
+                        d1_1 += dot8_u8_f32_v3(q1_lo, q1_hi, x11_lo, x11_hi);
+                    }
+                }
+
+                sum0 += (dl0 * d0_0 - ml0 * sx0_0) + (dl1 * d1_0 - ml1 * sx1_0);
+                if (n == 2u) {
+                    sum1 += (dl0 * d0_1 - ml0 * sx0_1) + (dl1 * d1_1 - ml1 * sx1_1);
+                }
+            }
+        }
+
+        sum0 += simd_shuffle_xor(sum0, 1u); sum0 += simd_shuffle_xor(sum0, 2u);
+        if (n == 2u) { sum1 += simd_shuffle_xor(sum1, 1u); sum1 += simd_shuffle_xor(sum1, 2u); }
+        if (qlane == 0u && col_valid) {
+            if (rid0 != UINT_MAX) {
+                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid0) * a.output_stride_bytes)[col_out] = sum0;
+            }
+            if (n == 2u && rid1 != UINT_MAX) {
+                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid1) * a.output_stride_bytes)[col_out] = sum1;
+            }
+        }
+    }
+}
+
 template <ushort MTile>
 static inline void run_nax_grouped_moe_down_v3(
     threadgroup PlanarNaxSgSmemV3& smem_sg,
@@ -2191,7 +2630,8 @@ static inline void run_nax_grouped_moe_down_v3(
     const bool live1 = out_row1 < a.rows;
 #endif
     const bool live0 = out_row0 < a.rows;
-    const uint blocks_per_row = a.columns / 32u;
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    const uint blocks_per_row = a.columns / block_cols;
 
     auto a_tensor = tensor(task_input, dextents<int, 2>{int(a.columns), MTile}, array<int, 2>{1, int(a.columns)});
     constexpr auto descriptor = matmul2d_descriptor(
@@ -2434,9 +2874,10 @@ kernel void nax_grouped_moe_down_v3(device const uchar* down_weights [[buffer(0)
     threadgroup planar_v3_detail::PlanarNaxSgSmemV3 smem[2];
     static_assert(sizeof(smem) <= 8192, "nax_grouped_moe_down_v3 8 KiB 4-TG/core occupancy budget");
 
-    if ((planar_encoding != 7u && planar_encoding != 8u) ||
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    if ((planar_encoding != 7u && planar_encoding != 8u && planar_encoding != 12u && planar_encoding != 13u) ||
         !a.tokens || !a.selected || !a.experts ||
-        !a.columns || a.columns % 32u != 0u || !a.rows || a.rows % 4u != 0u ||
+        !a.columns || a.columns % block_cols != 0u || !a.rows || a.rows % 4u != 0u ||
         tasks[0] > a.maximum_tasks || tasks[1] != a.tokens * a.selected) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
@@ -2460,7 +2901,12 @@ kernel void nax_grouped_moe_down_v3(device const uchar* down_weights [[buffer(0)
     device const uchar* exp_base = down_weights + ulong(expert) * a.planar_expert_bytes;
     device bfloat* task_input = gathered_h + (ulong(group.y) * 32ul) * a.columns;
 
-    if (planar_encoding == 7u && n <= 2u) {
+    if ((planar_encoding == 12u || planar_encoding == 13u) && n <= 2u) {
+        const uint rid0 = simd_broadcast(my_rid, 0u);
+        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid, 1u) : UINT_MAX;
+        planar_v3_detail::run_col_grouped_moe_down_q4k_v3(
+            exp_base, task_input, output, a, first_col, n, rid0, rid1, tid);
+    } else if (planar_encoding == 7u && n <= 2u) {
         const uint rid0 = simd_broadcast(my_rid, 0u);
         const uint rid1 = (n == 2u) ? simd_broadcast(my_rid, 1u) : UINT_MAX;
         planar_v3_detail::run_col_grouped_moe_down_q51_v3(

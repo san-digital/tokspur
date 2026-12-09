@@ -180,7 +180,7 @@ uint32_t ready_context_limit(const Json& v) {
     if (v.kind() != Json::Kind::object) return 65536;
     if (const auto* field = v.find("context_length")) {
         const auto ctx = field->unsigned_integer();
-        need(ctx == 65536 || ctx == 131072, "private V8 capability");
+        need(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "private V8 capability");
         if (const auto* hist = v.find("lookup_history_tokens")) {
             const auto h = hist->unsigned_integer();
             need(!h || h == ctx, "private V8 capability");
@@ -190,7 +190,7 @@ uint32_t ready_context_limit(const Json& v) {
     if (const auto* hist = v.find("lookup_history_tokens")) {
         const auto h = hist->unsigned_integer();
         if (h) {
-            need(h == 65536 || h == 131072, "private V8 capability");
+            need(h == 8192 || h == 32768 || h == 65536 || h == 131072, "private V8 capability");
             return uint32_t(h);
         }
     }
@@ -235,7 +235,8 @@ void ready(const Json& v, bool branch8) {
         need(!get(v, name).boolean(), "private V8 request-time experiment");
     const auto history_tokens = integer(v, "lookup_history_tokens");
     const auto context_limit = uint64_t(ready_context_limit(v));
-    need(integer(v, "lookup_match_tokens") == 16 && (history_tokens == 65536 || history_tokens == 131072) &&
+    need(integer(v, "lookup_match_tokens") == 16 &&
+        (history_tokens == 8192 || history_tokens == 32768 || history_tokens == 65536 || history_tokens == 131072) &&
         history_tokens == context_limit &&
         integer(v, "lookup_proposal_tokens") == 7 && integer(v, "lookup_verification_budget_bytes") == (128ull << 20), "private V8 capability");
     uint64_t total = 0;

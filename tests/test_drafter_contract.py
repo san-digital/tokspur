@@ -55,9 +55,9 @@ def valid_config(contract) -> dict:
     }
 
 
-def valid_header(contract) -> tuple[dict, int]:
+def valid_header(contract, profile=None) -> tuple[dict, int]:
     header, offset = {}, 0
-    for name, shape in contract.tensors().items():
+    for name, shape in contract.tensors(profile or contract.FLASH).items():
         size = 2 * math.prod(shape)
         header[name] = {
             "dtype": "BF16",
@@ -104,6 +104,28 @@ def test_valid_checkpoint_is_accepted(contract, tmp_path):
     report = contract.check_directory(tmp_path)
     assert report["accepted"], report["problems"]
     assert report["extra_tensors"] == []
+
+
+@pytest.mark.parametrize("block", [8, 16])
+def test_qwen4_checkpoint_uses_its_own_tensor_geometry(contract, tmp_path, block):
+    config = valid_config(contract)
+    config.update(
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        is_causal=True,
+    )
+    config["dflash_config"]["target_layer_ids"] = [19, 23, 27, 31, 35]
+    config["dflash_config"]["block_size"] = block
+    header, payload = valid_header(contract, contract.QWEN4)
+    write_checkpoint(tmp_path, config, header, payload)
+    report = contract.check_directory(tmp_path)
+    assert report["accepted"], report["problems"]
+    assert header["layers.0.self_attn.k_proj.weight"]["shape"] == [256, 2048]
+    assert contract.check_header(header, payload, contract.FLASH)
+    config["dflash_config"]["block_size"] = 12
+    assert contract.check_config(config)
 
 
 def test_valid_block16_checkpoint_is_accepted(contract, tmp_path):

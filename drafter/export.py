@@ -75,7 +75,7 @@ def write_checkpoint(
     directory: Path, tensors: dict[str, np.ndarray], config: dict
 ) -> dict:
     """Write config.json and model.safetensors into a new directory and return the contract report. Nothing existing is overwritten."""
-    wanted = contract.tensors()
+    wanted = contract.tensors(contract.checkpoint_geometry(config))
     problems = [f"{name}: missing" for name in wanted if name not in tensors]
     problems += [
         f"{name}: not part of the checkpoint" for name in tensors if name not in wanted
@@ -129,7 +129,8 @@ def read_checkpoint(directory: Path) -> dict[str, np.ndarray]:
         path, dtype=np.uint16, mode="r", offset=path.stat().st_size - payload_bytes
     )
     tensors = {}
-    for name, shape in contract.tensors().items():
+    profile = contract.checkpoint_geometry(contract.read_config(directory))
+    for name, shape in contract.tensors(profile).items():
         begin, end = header[name]["data_offsets"]
         tensors[name] = from_bf16(np.asarray(payload[begin // 2 : end // 2])).reshape(
             shape
@@ -143,9 +144,10 @@ def model_tensors(model, target=None) -> dict[str, np.ndarray]:
     from mlx.utils import tree_flatten
 
     flat = dict(tree_flatten(model.parameters()))
+    profile = contract.checkpoint_geometry({"hidden_size": model.config.hidden})
     tensors = {
         name: np.array(flat[name].astype(mx.float32))
-        for name in contract.tensors()
+        for name in contract.tensors(profile)
         if name in flat
     }
     if not model.config.selector_tables:

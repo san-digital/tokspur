@@ -84,6 +84,7 @@ pub struct ServeOptions {
     pub model_dir: Option<PathBuf>,
     pub port: Option<u32>,
     pub raw_gguf: bool,
+    pub raw_gguf_explicit: bool,
     pub pack_v3: bool,
     pub derived_pack: Option<PathBuf>,
     pub gdn_prefill_only: bool,
@@ -95,6 +96,8 @@ pub struct ServeOptions {
     pub prefill_grouped: String,
     pub known_token_capacity: u32,
     pub context_length: u32,
+    pub native_memory_gib: Option<u32>,
+    pub q8_tile64_cache: Option<bool>,
     pub mtp_draft_slice: bool,
     pub mtp_draft_slice_selection: Option<bool>,
     pub host_logit_views: Option<bool>,
@@ -116,6 +119,7 @@ pub struct ServeOptions {
     pub verify_nax_m8_selection: Option<bool>,
     pub verify_m8_splits: Option<PathBuf>,
     pub verify_hc_gdn_fused: Option<bool>,
+    pub verify_early_commit: Option<u32>,
     pub speed_preset: bool,
     pub mtp_depth: Option<u32>,
     pub dflash2_precision: Option<String>,
@@ -141,6 +145,7 @@ pub struct ServeOptions {
     pub tool_enum_validation: String,
     pub tool_arg_validation: String,
     pub private_prefix_trace: bool,
+    pub prompt_lookup: bool,
     pub telemetry_stdout: bool,
     pub request_timeout_seconds: u32,
     pub checkpoint_dir: Option<PathBuf>,
@@ -159,6 +164,7 @@ impl Default for ServeOptions {
             model_dir: None,
             port: None,
             raw_gguf: false,
+            raw_gguf_explicit: false,
             pack_v3: false,
             derived_pack: None,
             gdn_prefill_only: false,
@@ -170,6 +176,8 @@ impl Default for ServeOptions {
             prefill_grouped: "f32".to_owned(),
             known_token_capacity: 2048,
             context_length: 65_536,
+            native_memory_gib: None,
+            q8_tile64_cache: None,
             mtp_draft_slice: false,
             mtp_draft_slice_selection: None,
             host_logit_views: None,
@@ -191,6 +199,7 @@ impl Default for ServeOptions {
             verify_nax_m8_selection: None,
             verify_m8_splits: None,
             verify_hc_gdn_fused: None,
+            verify_early_commit: None,
             speed_preset: false,
             mtp_depth: None,
             dflash2_precision: None,
@@ -216,6 +225,7 @@ impl Default for ServeOptions {
             tool_enum_validation: "strict".to_owned(),
             tool_arg_validation: "strict".to_owned(),
             private_prefix_trace: false,
+            prompt_lookup: false,
             telemetry_stdout: false,
             request_timeout_seconds: 3600,
             checkpoint_dir: None,
@@ -235,6 +245,7 @@ impl fmt::Debug for ServeOptions {
             .field("model_dir", &self.model_dir.as_ref().map(|_| "[redacted]"))
             .field("port", &self.port)
             .field("raw_gguf", &self.raw_gguf)
+            .field("raw_gguf_explicit", &self.raw_gguf_explicit)
             .field("pack_v3", &self.pack_v3)
             .field(
                 "derived_pack",
@@ -249,6 +260,8 @@ impl fmt::Debug for ServeOptions {
             .field("prefill_grouped", &self.prefill_grouped)
             .field("known_token_capacity", &self.known_token_capacity)
             .field("context_length", &self.context_length)
+            .field("native_memory_gib", &self.native_memory_gib)
+            .field("q8_tile64_cache", &self.q8_tile64_cache)
             .field("mtp_draft_slice", &self.mtp_draft_slice)
             .field("mtp_draft_slice_selection", &self.mtp_draft_slice_selection)
             .field("host_logit_views", &self.host_logit_views)
@@ -276,6 +289,7 @@ impl fmt::Debug for ServeOptions {
                 &self.verify_m8_splits.as_ref().map(|_| "[redacted]"),
             )
             .field("verify_hc_gdn_fused", &self.verify_hc_gdn_fused)
+            .field("verify_early_commit", &self.verify_early_commit)
             .field("speed_preset", &self.speed_preset)
             .field("mtp_depth", &self.mtp_depth)
             .field("dflash2_precision", &self.dflash2_precision)
@@ -304,6 +318,7 @@ impl fmt::Debug for ServeOptions {
             .field("tool_enum_validation", &self.tool_enum_validation)
             .field("tool_arg_validation", &self.tool_arg_validation)
             .field("private_prefix_trace", &self.private_prefix_trace)
+            .field("prompt_lookup", &self.prompt_lookup)
             .field("telemetry_stdout", &self.telemetry_stdout)
             .field(
                 "checkpoint_dir",
@@ -321,15 +336,23 @@ impl fmt::Debug for ServeOptions {
 /// Resolved speculative drafter asset forwarded to `tokspur-server`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeAsset<'a> {
+    Off,
     MtpSidecar(&'a Path),
+    Qwen4Mtp(&'a Path),
+    Qwen4DFlash2(&'a Path),
     DFlash2Dir(&'a Path),
 }
 
 impl fmt::Debug for SpeculativeAsset<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MtpSidecar(_) => formatter.write_str("MtpSidecar([redacted])"),
-            Self::DFlash2Dir(_) => formatter.write_str("DFlash2Dir([redacted])"),
+            Self::Off => formatter.write_str("Off"),
+            Self::MtpSidecar(_) | Self::Qwen4Mtp(_) => {
+                formatter.write_str("MtpSidecar([redacted])")
+            }
+            Self::DFlash2Dir(_) | Self::Qwen4DFlash2(_) => {
+                formatter.write_str("DFlash2Dir([redacted])")
+            }
         }
     }
 }
@@ -388,8 +411,23 @@ pub fn is_valid_dflash2_vocab_gather(value: &str, vocabulary: u32) -> bool {
     count >= 256 && count < u64::from(vocabulary) && count.is_multiple_of(32)
 }
 
+fn model_cli_prefix(model: crate::layout::ModelProfile) -> &'static str {
+    match model {
+        crate::layout::ModelProfile::Qwen4 => "tokspur --model qwen4",
+        crate::layout::ModelProfile::FlashNext => "tokspur",
+    }
+}
+
 /// Validates individual option bounds and cross-flag compatibility before launching `tokspur-server`.
 pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
+    validate_serve_options_for_model(opts, crate::layout::ModelProfile::FlashNext)
+}
+
+/// Validates individual option bounds and cross-flag compatibility for the selected model profile.
+pub fn validate_serve_options_for_model(
+    opts: &ServeOptions,
+    model: crate::layout::ModelProfile,
+) -> Result<(), CliError> {
     if opts.gdn_prefill_only {
         return Err(CliError::Validation(
             "--gdn-prefill-only was removed because its source could not be verified".to_owned(),
@@ -411,6 +449,11 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
     {
         return Err(CliError::Validation(
             "Use an unprivileged local port".to_owned(),
+        ));
+    }
+    if opts.prompt_lookup && opts.drafter != "off" {
+        return Err(CliError::Validation(
+            "--prompt-lookup requires --drafter off. Use --mtp-lookup hybrid with MTP.".to_owned(),
         ));
     }
     if opts.raw_gguf && (opts.pack_v3 || opts.derived_pack.is_some()) {
@@ -478,13 +521,20 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
             opts.known_token_capacity
         )));
     }
-    if !matches!(opts.context_length, 65_536 | 131_072) {
+    if !matches!(opts.context_length, 8_192 | 32_768 | 65_536 | 131_072) {
         return Err(CliError::Validation(format!(
-            "Unsupported context_length: {} (expected 65536 or 131072)",
+            "Unsupported context_length: {} (expected 8192, 32768, 65536 or 131072)",
             opts.context_length
         )));
     }
-    if !matches!(opts.drafter.as_str(), "mtp" | "dflash2") {
+    if let Some(early_commit) = opts.verify_early_commit
+        && !matches!(early_commit, 0 | 2 | 4 | 8)
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported verify_early_commit: {early_commit} (expected 0, 2, 4 or 8)"
+        )));
+    }
+    if !matches!(opts.drafter.as_str(), "off" | "mtp" | "dflash2") {
         return Err(CliError::Validation(format!(
             "Unsupported drafter mode: {}",
             opts.drafter
@@ -645,10 +695,10 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
 
     if opts.drafter == "dflash2" {
         if opts.dflash2_dir.is_none() {
-            return Err(CliError::Validation(
-                "--drafter dflash2 requires --dflash2-dir (or run 'tokspur pull --dflash2')"
-                    .to_owned(),
-            ));
+            return Err(CliError::Validation(format!(
+                "--drafter dflash2 requires --dflash2-dir (or run '{} pull --dflash2')",
+                model_cli_prefix(model)
+            )));
         }
         if opts.mtp_depth.is_some() {
             return Err(CliError::Validation(
@@ -780,6 +830,13 @@ pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
                 .to_owned(),
         ));
     }
+    if let Some(mem_gib) = opts.native_memory_gib
+        && !(24..=96).contains(&mem_gib)
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported native_memory_gib: {mem_gib} (expected 24..96)"
+        )));
+    }
     Ok(())
 }
 
@@ -821,6 +878,193 @@ pub fn build_carrier_flags(
     state_dir: &Path,
 ) -> Result<Vec<String>, CliError> {
     validate_serve_options(opts)?;
+    if opts.drafter == "off" && speculative_asset == SpeculativeAsset::Off {
+        let mut flags = vec![
+            "--context-length".to_owned(),
+            opts.context_length.to_string(),
+            "--tool-enum-validation".to_owned(),
+            opts.tool_enum_validation.clone(),
+            "--tool-arg-validation".to_owned(),
+            opts.tool_arg_validation.clone(),
+        ];
+        if let Some(enabled) = opts.q8_tile64_cache {
+            flags.extend([
+                "--native-q8-tile64-cache".to_owned(),
+                if enabled { "on" } else { "off" }.to_owned(),
+            ]);
+        }
+        if let Some(mem_gib) = opts.native_memory_gib {
+            flags.extend(["--native-memory-gib".to_owned(), mem_gib.to_string()]);
+        }
+        if let Some(early_commit) = opts.verify_early_commit {
+            flags.extend([
+                "--native-verify-early-commit".to_owned(),
+                early_commit.to_string(),
+            ]);
+        }
+        if opts.prompt_lookup {
+            flags.extend(["--native-prompt-lookup".to_owned(), "on".to_owned()]);
+        }
+        if opts.telemetry_stdout {
+            flags.extend(["--telemetry-stdout".to_owned(), "on".to_owned()]);
+        }
+        return Ok(flags);
+    }
+    if matches!(
+        speculative_asset,
+        SpeculativeAsset::Qwen4Mtp(_) | SpeculativeAsset::Qwen4DFlash2(_)
+    ) {
+        let mut flags: Vec<String> = [
+            "--native-scalar-channel",
+            "on",
+            "--native-fast-math",
+            "channel",
+            "--native-qsa-stage-v8",
+            "on",
+            "--native-mtp-request-carry",
+            "on",
+            "--native-mtp-output-packet",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        flags.push(opts.output_packet.to_string());
+        if let Some(first_pkt) = opts.first_output_packet {
+            flags.extend([
+                "--native-mtp-first-output-packet".to_owned(),
+                first_pkt.to_string(),
+            ]);
+        }
+        if opts.concurrent_dispatch {
+            flags.extend(["--native-concurrent-dispatch".to_owned(), "on".to_owned()]);
+        }
+        let (asset_flag, path, depth, attention, verify_nax) =
+            match (opts.drafter.as_str(), speculative_asset) {
+                ("mtp", SpeculativeAsset::Qwen4Mtp(path)) => (
+                    "--native-mtp-sidecar",
+                    path,
+                    opts.mtp_depth.unwrap_or(2),
+                    "tiled128",
+                    "on",
+                ),
+                ("dflash2", SpeculativeAsset::Qwen4DFlash2(path)) => {
+                    flags.extend([
+                        "--native-drafter".to_owned(),
+                        "dflash2".to_owned(),
+                        "--native-dflash2-max-drafts".to_owned(),
+                        opts.dflash2_max_drafts.unwrap_or(7).to_string(),
+                        "--native-dflash2-proposal-schedule".to_owned(),
+                        opts.dflash2_proposal_schedule
+                            .clone()
+                            .unwrap_or_else(|| "horizon".to_owned()),
+                    ]);
+                    if let Some(ref gather) = opts.dflash2_vocab_gather {
+                        flags.extend(["--native-dflash2-vocab-gather".to_owned(), gather.clone()]);
+                    } else {
+                        flags.extend([
+                            "--native-dflash2-vocab-slice".to_owned(),
+                            opts.dflash2_vocab_slice.unwrap_or(0).to_string(),
+                        ]);
+                    }
+                    if let Some(ref rows_mode) = opts.dflash2_verify_rows {
+                        flags
+                            .extend(["--native-dflash2-verify-rows".to_owned(), rows_mode.clone()]);
+                    }
+                    for flag in [
+                        "--native-verify-nax-m8",
+                        "--native-verify-hc-gdn-fused",
+                        "--native-logit-topk",
+                        "--native-host-logit-views",
+                        "--native-ple-async-gather",
+                        "--native-ple-ram-resident",
+                        "--native-prepared-validation",
+                    ] {
+                        flags.extend([flag.to_owned(), "on".to_owned()]);
+                    }
+                    if let Some(defer) = opts.dflash2_defer_context {
+                        flags.extend([
+                            "--native-dflash2-defer-context".to_owned(),
+                            if defer { "on" } else { "off" }.to_owned(),
+                        ]);
+                    } else {
+                        flags
+                            .extend(["--native-dflash2-defer-context".to_owned(), "on".to_owned()]);
+                    }
+                    ("--native-dflash2-dir", path, 7, "split16", "on")
+                }
+                _ => {
+                    return Err(CliError::Validation(
+                        "drafter and verified Qwen4 asset disagree".to_owned(),
+                    ));
+                }
+            };
+        for (name, value) in [
+            (
+                asset_flag,
+                path.to_str()
+                    .ok_or_else(|| CliError::Validation("drafter path must be UTF-8".to_owned()))?
+                    .to_owned(),
+            ),
+            ("--native-mtp-depth", depth.to_string()),
+            ("--native-mtp-draft-attention", attention.to_owned()),
+            ("--native-verify-nax", verify_nax.to_owned()),
+            ("--context-length", opts.context_length.to_string()),
+            ("--tool-enum-validation", opts.tool_enum_validation.clone()),
+            ("--tool-arg-validation", opts.tool_arg_validation.clone()),
+        ] {
+            flags.extend([name.to_owned(), value]);
+        }
+        let effective_shared_prefix = opts.shared_prefix_cache.unwrap_or(true);
+        flags.extend([
+            "--shared-prefix-cache".to_owned(),
+            if effective_shared_prefix { "on" } else { "off" }.to_owned(),
+        ]);
+        if opts.parked_lanes_mib > 0 && !effective_shared_prefix {
+            return Err(CliError::Validation(
+                "--parked-lanes-mib requires the shared prefix cache".to_owned(),
+            ));
+        }
+        flags.extend([
+            "--native-parked-lanes-mib".to_owned(),
+            opts.parked_lanes_mib.to_string(),
+        ]);
+        if opts.drafter == "mtp" {
+            flags.extend(["--native-mtp-lookup".to_owned(), opts.mtp_lookup.clone()]);
+            if let Some(length) = opts.mtp_lookup_match {
+                flags.extend(["--native-mtp-lookup-match".to_owned(), length.to_string()]);
+            }
+        } else if opts.drafter == "dflash2" {
+            flags.extend([
+                "--native-dflash2-lookup".to_owned(),
+                opts.dflash2_lookup.clone(),
+            ]);
+            if let Some(length) = opts.dflash2_lookup_match {
+                flags.extend([
+                    "--native-dflash2-lookup-match".to_owned(),
+                    length.to_string(),
+                ]);
+            }
+        }
+        if let Some(enabled) = opts.q8_tile64_cache {
+            flags.extend([
+                "--native-q8-tile64-cache".to_owned(),
+                if enabled { "on" } else { "off" }.to_owned(),
+            ]);
+        }
+        if let Some(mem_gib) = opts.native_memory_gib {
+            flags.extend(["--native-memory-gib".to_owned(), mem_gib.to_string()]);
+        }
+        if let Some(early_commit) = opts.verify_early_commit {
+            flags.extend([
+                "--native-verify-early-commit".to_owned(),
+                early_commit.to_string(),
+            ]);
+        }
+        if opts.telemetry_stdout {
+            flags.extend(["--telemetry-stdout".to_owned(), "on".to_owned()]);
+        }
+        return Ok(flags);
+    }
     let speculative_flags: Vec<String> = match (opts.drafter.as_str(), speculative_asset) {
         ("mtp", SpeculativeAsset::MtpSidecar(mtp_sidecar)) => {
             let mtp_sidecar_str = mtp_sidecar.to_str().ok_or_else(|| {
@@ -928,11 +1172,16 @@ pub fn build_carrier_flags(
         flags.push("--context-length".to_owned());
         flags.push(opts.context_length.to_string());
     }
+    if let Some(mem_gib) = opts.native_memory_gib {
+        flags.push("--native-memory-gib".to_owned());
+        flags.push(mem_gib.to_string());
+    }
     if opts.raw_gguf {
         flags.push("--native-raw-decode".to_owned());
         flags.push("on".to_owned());
     }
     for (flag, enabled) in [
+        ("--native-q8-tile64-cache", opts.q8_tile64_cache),
         ("--native-host-logit-views", opts.host_logit_views),
         ("--native-logit-topk", opts.logit_topk),
         ("--native-ple-async-gather", opts.ple_async_gather),
@@ -948,6 +1197,12 @@ pub fn build_carrier_flags(
                 if enabled { "on" } else { "off" }.to_owned(),
             ]);
         }
+    }
+    if let Some(early_commit) = opts.verify_early_commit {
+        flags.extend([
+            "--native-verify-early-commit".to_owned(),
+            early_commit.to_string(),
+        ]);
     }
     if let Some(ref path) = opts.verify_m8_splits {
         flags.extend([
@@ -1493,7 +1748,7 @@ fn adoption_matches_dirs(
         .flatten()
         .and_then(|g| json_str(g, "directory").ok())
         == Some(resolved_str);
-    if !target_ok || !draft_ok {
+    if !target_ok || (!crate::state::target_only(assets_profile) && !draft_ok) {
         return false;
     }
     if let Some(raw_df) = explicit_dflash2
@@ -1554,7 +1809,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         if flag_probe.drafter == "dflash2" && flag_probe.dflash2_dir.is_none() {
             flag_probe.dflash2_dir = Some(PathBuf::from("/__deferred_dflash2__"));
         }
-        validate_serve_options(&flag_probe)?;
+        validate_serve_options_for_model(&flag_probe, layout.model())?;
     }
 
     let tokspur_base = layout.tokspur_base()?;
@@ -1632,7 +1887,8 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         let managed_target = managed_root.join(repo_leaf_name(target_repo)?);
         let managed_draft = managed_root.join(repo_leaf_name(draft_repo)?);
         if directory_has_candidate_assets(&assets_profile, "target", &managed_target)?
-            && directory_has_candidate_assets(&assets_profile, "draft", &managed_draft)?
+            && (crate::state::target_only(&assets_profile)
+                || directory_has_candidate_assets(&assets_profile, "draft", &managed_draft)?)
         {
             let managed_df = if opts.dflash2_dir.is_some() {
                 opts.dflash2_dir.clone()
@@ -1662,8 +1918,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             )?
         } else {
             return Err(CliError::Validation(
-                "No adopted model weights found. Run 'tokspur pull' or 'tokspur serve /path/to/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF'."
-                    .to_owned(),
+                if crate::state::target_only(&assets_profile) { "Run 'tokspur --model qwen4 pull' to adopt the Qwen4 weights." } else { "No adopted model weights found. Run 'tokspur pull' or 'tokspur serve /path/to/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF'." }.to_owned(),
             ));
         }
     };
@@ -1712,8 +1967,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             }
         }
     }
-    validate_serve_options(&effective_opts)?;
-    let opts = &effective_opts;
+    validate_serve_options_for_model(&effective_opts, layout.model())?;
 
     let port = configured
         .find("port")
@@ -1735,7 +1989,11 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         )));
     }
 
-    let hw_profile = read_json_file(&layout.hardware_profile_path())?;
+    let total_mem = hw_memsize().map_err(|source| CliError::Io {
+        context: "cannot query hw.memsize".to_owned(),
+        source,
+    })?;
+    let hw_profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
     let required_gib = hw_profile
         .find("hardware")
         .ok()
@@ -1743,15 +2001,37 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         .and_then(|h| h.find("unified_memory_gib").ok().flatten())
         .and_then(|v| v.unsigned_integer().ok())
         .unwrap_or(128);
-    let total_mem = hw_memsize().map_err(|source| CliError::Io {
-        context: "cannot query hw.memsize".to_owned(),
-        source,
-    })?;
     if total_mem < required_gib.saturating_mul(1024 * 1024 * 1024) {
         return Err(CliError::Validation(format!(
             "The selected profile requires {required_gib} GiB unified memory"
         )));
     }
+    if effective_opts.native_memory_gib.is_none()
+        && layout.model() == crate::layout::ModelProfile::Qwen4
+        && let Some(profile_native_gib) = hw_profile
+            .find("native_memory_gib")
+            .ok()
+            .flatten()
+            .and_then(|v| v.unsigned_integer().ok())
+            .and_then(|g| u32::try_from(g).ok())
+    {
+        effective_opts.native_memory_gib = Some(profile_native_gib);
+    }
+    if effective_opts.q8_tile64_cache.is_none()
+        && layout.model() == crate::layout::ModelProfile::Qwen4
+    {
+        let profile_tile64 = hw_profile
+            .find("q8_tile64_cache")
+            .ok()
+            .flatten()
+            .and_then(|v| v.boolean().ok());
+        if profile_tile64 == Some(false)
+            || effective_opts.native_memory_gib.is_some_and(|g| g <= 26)
+        {
+            effective_opts.q8_tile64_cache = Some(false);
+        }
+    }
+    let opts = &effective_opts;
 
     // Verify source/build/package provenance and exact launch targets before touching weights.
     let targets = verify_build(layout)?;
@@ -1800,6 +2080,23 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             shards.push(p.to_owned());
         }
     }
+    let mut effective_opts;
+    let opts = if layout.model() == crate::layout::ModelProfile::Qwen4
+        && opts.raw_gguf
+        && !opts.raw_gguf_explicit
+        && adopted_pack.is_some()
+    {
+        effective_opts = opts.clone();
+        effective_opts.raw_gguf = false;
+        effective_opts.pack_v3 = true;
+        if effective_opts.derived_pack_trust_mode == "full" {
+            effective_opts.derived_pack_trust_mode = "local-seal".to_owned();
+        }
+        &effective_opts
+    } else {
+        opts
+    };
+
     if adopted_pack.is_some() && opts.raw_gguf {
         return Err(CliError::Validation(
             "--raw-gguf is unavailable for pack-only adopted weights (no raw GPU GGUF shards)"
@@ -1829,12 +2126,14 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
     let derived_pack_flags = build_derived_pack_flags(opts, &pack_file);
 
     let speculative_path: PathBuf;
-    let speculative_asset = if opts.drafter == "dflash2" {
+    let speculative_asset = if opts.drafter == "off" {
+        SpeculativeAsset::Off
+    } else if opts.drafter == "dflash2" {
+        let cli_prefix = model_cli_prefix(layout.model());
         let raw_dflash2 = opts.dflash2_dir.as_deref().ok_or_else(|| {
-            CliError::Validation(
-                "--drafter dflash2 requires --dflash2-dir (or run 'tokspur pull --dflash2')"
-                    .to_owned(),
-            )
+            CliError::Validation(format!(
+                "--drafter dflash2 requires --dflash2-dir (or run '{cli_prefix} pull --dflash2')"
+            ))
         })?;
         speculative_path = fs::canonicalize(raw_dflash2).map_err(|source| CliError::Io {
             context: format!(
@@ -1851,20 +2150,33 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         }
         // The native drafter hashes only config.json, so the weights are pinned here: the worker is given a directory only if the checked adoption records it.
         if !adoption_records_dflash2_dir(&adoption, &speculative_path) {
-            return Err(CliError::Validation(
-                "DFlash2 checkpoint directory is not the verified adoption; re-run 'tokspur adopt' with --dflash2-dir"
-                    .to_owned(),
-            ));
+            return Err(CliError::Validation(format!(
+                "DFlash2 checkpoint directory is not the verified adoption; re-run '{cli_prefix} adopt' with --dflash2-dir"
+            )));
         }
-        SpeculativeAsset::DFlash2Dir(&speculative_path)
+        if layout.model() == crate::layout::ModelProfile::Qwen4 {
+            SpeculativeAsset::Qwen4DFlash2(&speculative_path)
+        } else {
+            SpeculativeAsset::DFlash2Dir(&speculative_path)
+        }
     } else {
+        let missing_mtp_hint = || {
+            if layout.model() == crate::layout::ModelProfile::Qwen4 {
+                CliError::Validation(
+                    "Adopted draft assets do not contain a verified MTP sidecar. Run 'tokspur --model qwen4 pull --mtp'."
+                        .to_owned(),
+                )
+            } else {
+                CliError::Validation("adoption.json missing draft assets".to_owned())
+            }
+        };
         let draft_assets = adoption
             .find("draft")
             .ok()
             .flatten()
             .and_then(|d| d.find("assets").ok().flatten())
             .and_then(|a| a.array().ok())
-            .ok_or_else(|| CliError::Validation("adoption.json missing draft assets".to_owned()))?;
+            .ok_or_else(missing_mtp_hint)?;
         let mut mtp_path: Option<PathBuf> = None;
         for asset in draft_assets {
             if asset
@@ -1897,7 +2209,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         }
         speculative_path = mtp_path.ok_or_else(|| {
             CliError::Validation(
-                "Adopted draft assets do not contain verified MTP sidecar (blk.48); re-run tokspur adopt"
+                "Adopted draft assets do not contain a verified MTP sidecar. Run pull --mtp with the selected model."
                     .to_owned(),
             )
         })?;
@@ -1907,7 +2219,11 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
                 speculative_path.display()
             )));
         }
-        SpeculativeAsset::MtpSidecar(&speculative_path)
+        if layout.model() == crate::layout::ModelProfile::Qwen4 {
+            SpeculativeAsset::Qwen4Mtp(&speculative_path)
+        } else {
+            SpeculativeAsset::MtpSidecar(&speculative_path)
+        }
     };
 
     let model_alias = configured

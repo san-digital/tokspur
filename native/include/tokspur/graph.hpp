@@ -73,6 +73,33 @@
 #endif
 
 namespace tokspur {
+// Explicit three-bit capability mask for QSA sparse-attention tile widths (BN8, BN16, BN32).
+// Avoids `1u << bn` undefined behaviour on 32-bit masks when `bn == 32`.
+inline constexpr uint32_t kQsaSparseBn8Bit = 1u << 0;
+inline constexpr uint32_t kQsaSparseBn16Bit = 1u << 1;
+inline constexpr uint32_t kQsaSparseBn32Bit = 1u << 2;
+
+[[nodiscard]] constexpr uint32_t qsa_sparse_bn_capability_bit(uint32_t bn) noexcept {
+    switch (bn) {
+        case 8u: return kQsaSparseBn8Bit;
+        case 16u: return kQsaSparseBn16Bit;
+        case 32u: return kQsaSparseBn32Bit;
+        default: return 0u;
+    }
+}
+
+[[nodiscard]] constexpr uint32_t select_qsa_sparse_bn(uint32_t supported_mask, uint32_t desired_bn) {
+    for (uint32_t bn : {32u, 16u, 8u}) {
+        const uint32_t bit = qsa_sparse_bn_capability_bit(bn);
+        if (bn <= desired_bn && (supported_mask & bit) != 0u) return bn;
+    }
+    for (uint32_t bn : {8u, 16u, 32u}) {
+        const uint32_t bit = qsa_sparse_bn_capability_bit(bn);
+        if ((supported_mask & bit) != 0u) return bn;
+    }
+    throw FormatError("unsupported Metal graph execution geometry");
+}
+
 #ifdef TOKSPUR_PRIVATE_VERIFY_NAX_BATCH_TOP10_MIXTURE
 static_assert(TOKSPUR_PRIVATE_VERIFY_NAX_BATCH_TOP10_MIXTURE == 0 || TOKSPUR_PRIVATE_VERIFY_NAX_BATCH_TOP10_MIXTURE == 1,
     "verify NAX top10/mixture batch policy must be 0 or 1");
@@ -485,6 +512,9 @@ public:
     void planar_moe_routed_m8(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                               GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down,
                               uint32_t experts, uint32_t selected);
+    void planar_moe_q4k_direct_m8(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
+                                  GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down,
+                                  uint32_t experts, uint32_t selected);
     void planar_nax_grouped_moe(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                                 GpuRowsF32 input, GpuRowsF32 expert_down,
                                 GpuView token_map, GpuView counts, GpuView tasks,
@@ -504,6 +534,8 @@ public:
     void copy(std::span<const GraphCopy> copies);
     void release(GpuView full_buffer);
     [[nodiscard]] GraphMemory memory() const;
+    void configure_q8_tile64_cache(bool enabled);
+    [[nodiscard]] bool q8_tile64_cache() const;
     // Allocates a telemetry snapshot only; never called on encoding paths.
     [[nodiscard]] Q8Tile64CacheStats q8_tile64_cache_stats() const;
     [[nodiscard]] std::string device_name() const;
@@ -620,10 +652,19 @@ public:
 #endif
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
     void configure_qsa_sparse(bool enabled);
+    void configure_qsa_sparse_bn(uint32_t decode_bn, uint32_t verify_bn);
+    void configure_qsa_sparse_max_bn(uint32_t max_bn);
+    void configure_qsa_sparse_fail_build_mask_for_test(uint32_t fail_mask);
     [[nodiscard]] bool qsa_sparse_enabled() const;
     [[nodiscard]] bool qsa_sparse_rollback_enabled() const;
+    [[nodiscard]] uint32_t qsa_sparse_decode_bn() const;
+    [[nodiscard]] uint32_t qsa_sparse_verify_bn() const;
+    [[nodiscard]] uint32_t qsa_sparse_max_bn() const;
+    [[nodiscard]] uint32_t qsa_sparse_supported_mask() const;
+    [[nodiscard]] bool qsa_sparse_bn_supported(uint32_t bn) const;
     [[nodiscard]] uint64_t qsa_sparse_decode_calls() const;
     [[nodiscard]] uint64_t qsa_sparse_verify_calls() const;
+    [[nodiscard]] uint64_t qsa_sparse_bn_calls(uint32_t bn) const;
     void prepare_qsa_sparse_variants();
     void sparse_attention_bn(GpuView query, GpuView bf16_keys, GpuView bf16_values,
         GpuView selected_ids, GpuView output, uint32_t prefix, QsaShape shape, uint32_t bn);
@@ -779,8 +820,9 @@ public:
     [[nodiscard]] uint32_t dense_mm_q8_dispatches(uint32_t columns) const;
     [[nodiscard]] bool can_reuse_nax_dense_bf16(GpuRowsF32 input) const;
     void set_mtp_priming_scope(bool active);
-    void configure_verify_nax(bool enabled);
+    void configure_verify_nax(bool enabled, bool qwen4_dflash2 = false);
     [[nodiscard]] bool verify_nax() const;
+    [[nodiscard]] bool qwen4_dflash2_verify() const;
     void configure_verify_nax_m8(bool enabled);
     void configure_target_m8_splits(NaxSplitOverrides overrides);
     [[nodiscard]] const std::string& target_m8_split_digest() const;
@@ -791,17 +833,38 @@ public:
     void prepare_verify_nax(std::span<const std::pair<uint32_t, PrefillWeightLayout>> moe_layouts);
     void verify_nax_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu = false, float silu_scale = 0.0f);
     void verify_nax_dense_q8_swiglu(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output);
+    [[nodiscard]] bool has_q8_tile64_entry(GpuView matrix, uint32_t columns, uint32_t rows) const;
+    void verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, GpuRowsF32 input, GpuRowsF32 out0, GpuRowsF32 out1, GpuRowsF32 out2);
     void verify_nax_gate_up_swiglu_q8(GpuView gate_matrix, GpuView up_matrix, GpuRowsF32 input, GpuRowsF32 output);
     void nax_m8_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool swiglu = false, float silu_scale = 0.0f);
     void nax_m8_dense_q8_bf16in(GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output, bool swiglu = false, float silu_scale = 0.0f);
-    void verify_nax_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
+    void verify_nax_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, float silu_scale = 0.0f);
+    void verify_nax_bf16_seg2(GpuView w0, GpuView w1, GpuRowsF32 input, GpuRowsF32 out0, GpuRowsF32 out1);
     void verify_nax_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
+    void verify_nax_hc_down_inject_split(GpuView down_inject, GpuRowsF32 normalized,
+        GpuView bottleneck, GpuView inject_logits, GpuView scales, uint32_t rank, uint32_t branches);
+    void verify_nax_hc_down_inject_split_bf16(GpuView down_inject, GpuRowsF32 normalized,
+        GpuView bottleneck, GpuView inject_logits, GpuView scales, uint32_t rank, uint32_t branches);
+    void verify_nax_hc_up_gated_mix_bf16(GpuView up_matrix, GpuRowsF32 bottleneck,
+        GpuView normalized, GpuRowsF32 output, uint32_t branches);
+    void verify_nax_hc_up_gated_mix_q8(GpuView up_matrix, GpuRowsF32 bottleneck,
+        GpuView normalized, GpuRowsF32 output, uint32_t branches);
     void verify_nax_gdn_gates_f32(GpuView alpha_w, GpuView beta_w, GpuView input, GpuView alpha_out, GpuView beta_out,
+        uint32_t columns, uint32_t heads, uint32_t steps, bool bf16_weights = false);
+    void verify_nax_gdn_gates_decay_bf16(GpuView alpha_w, GpuView beta_w, GpuView input,
+        GpuView rates, GpuView bias, GpuView decay, GpuView write_gate,
         uint32_t columns, uint32_t heads, uint32_t steps);
     void verify_nax_gated_mix_rows(GpuView normalized, GpuView scores, GpuView output,
         uint32_t branches, uint32_t channels, uint32_t steps);
     void verify_nax_moe_routed(uint32_t encoding, PrefillWeightLayout layout, GpuView matrices, GpuView indices,
         GpuRowsF32 input, GpuRowsF32 output, uint32_t experts, uint32_t selected, bool broadcast, bool swiglu = false);
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+    [[nodiscard]] bool use_raw_q4_k_moe(uint32_t up_type, PrefillWeightLayout up_layout, uint32_t down_type,
+        PrefillWeightLayout down_layout, uint32_t channels, uint32_t hidden, uint32_t experts, uint64_t activation_bytes) const;
+    [[nodiscard]] bool raw_q4k_moe_direct_ready() const;
+    void raw_moe_q4k_direct_m8(GpuView gate_matrices, GpuView up_matrices, GpuView down_matrices, GpuView indices,
+        GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected);
+#endif
     void verify_nax_moe_union(uint32_t up_encoding, PrefillWeightLayout up_layout, GpuView gate_matrices, GpuView up_matrices,
         uint32_t down_encoding, PrefillWeightLayout down_layout, GpuView down_matrices, GpuView indices,
         GpuRowsF32 input, GpuRowsF32 gate_scratch, GpuRowsF32 down_output, uint32_t experts, uint32_t selected);
@@ -937,11 +1000,11 @@ public:
     void qsa_prefill_dispatch(QsaPrefillOp op, std::span<const GpuView> buffers,
         const std::array<uint32_t, 16>& parameters);
     [[nodiscard]] bool nax_qsa_attention_supported(QsaShape shape) const;
-    [[nodiscard]] bool verify_nax_qsa_attention_supported(QsaShape shape) const;
+    [[nodiscard]] bool verify_nax_qsa_attention_supported(QsaShape shape, uint32_t base = 0) const;
     void nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_index_keys, GpuView selected_ids,
         uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget);
     void nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf16_values, GpuView selected_ids,
-        GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget);
+        GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, GpuView gate = {});
 #endif
 #ifdef TOKSPUR_PRIVATE_Q8_MPP
     // Experimental O-tier TensorOps, no target routing or capture support.
@@ -992,14 +1055,22 @@ public:
         GpuView value, GdnShape shape, GdnPolicy policy, StateTile tile);
     void gdn_silu_prepare_verify_rows(GpuView input, GpuView query, GpuView key,
         GpuView value, GdnShape shape, GdnPolicy policy, StateTile tile);
+    void gdn_conv_silu_prepare_qwen4(GpuView accepted_history, GpuView projected, GpuView weights,
+        GpuView candidate_history, GpuView query, GpuView key, GpuView value,
+        GdnShape shape, GdnPolicy policy, StateTile tile);
     void gdn_gates_verify_rows(GpuView alpha, GpuView beta_logits, GpuView rates,
         GpuView bias, GpuView decay, GpuView beta, uint32_t heads, StateTile tile);
     void gdn_convolution_tile(GpuView accepted_history, GpuView projected, GpuView weights,
                               GpuView candidate_history, GpuView output,
                               uint32_t channels, StateTile tile);
+    void gdn_convolution_history_only(GpuView accepted_history, GpuView projected, GpuView weights,
+                                      GpuView candidate_history, uint32_t channels, StateTile tile);
     void gdn_delta_tile(GpuView accepted_state, GpuView query, GpuView key, GpuView value,
                         GpuView decay, GpuView beta, GpuView candidate_state,
                         GpuView output, uint32_t heads, uint32_t value_width, StateTile tile);
+    void gdn_delta_state_only(GpuView accepted_state, GpuView query, GpuView key, GpuView value,
+                              GpuView decay, GpuView beta, GpuView candidate_state,
+                              uint32_t heads, uint32_t value_width, StateTile tile);
     void rms(GpuView input, GpuView effective_gains, GpuView output, uint32_t group_width, float epsilon);
     void rms_sigmoid_gate(GpuView input, GpuView effective_gains, GpuView gate, GpuView output, uint32_t group_width, float epsilon);
     void activate(GpuView input, GpuView output, Activation kind, float scale = 1);
@@ -1061,6 +1132,8 @@ public:
     void verify_fused_hc_inject_read_rows(GpuView weights, GpuView normalized, GpuView scores,
                                           GpuView inject_logits, GpuView output, GpuView scales,
                                           uint32_t branches, uint32_t channels, uint32_t tokens);
+    void verify_fused_hc_split(GpuView combined, GpuView bottleneck, GpuView inject_logits,
+                               GpuView scales, uint32_t rank, uint32_t branches, uint32_t tokens);
     void verify_fused_hc_read_rows(GpuView normalized, GpuView scores, GpuView output,
                                    uint32_t branches, uint32_t channels, uint32_t tokens);
     void verify_fused_hc_write_rows(GpuView streams, GpuView input, GpuView scales, GpuView destination,
@@ -1069,10 +1142,34 @@ public:
                                         GpuView destination, GpuView normalized,
                                         uint32_t branches, uint32_t channels, uint32_t tokens,
                                         float epsilon, bool shared_gains);
+    void verify_fused_mixture_hc_write_rms_rows_qwen4(GpuView experts, GpuView weights, GpuView shared,
+                                                      GpuView shared_logit, GpuView streams, GpuView scales,
+                                                      GpuView gains, GpuView ffn_output, GpuView destination,
+                                                      GpuView normalized, uint32_t branches, uint32_t channels,
+                                                      uint32_t selected, uint32_t tokens, float epsilon,
+                                                      bool shared_gains);
     void verify_fused_gdn_alpha_beta_f32(GpuView w_alpha, GpuView w_beta, GpuRowsF32 input,
                                          GpuRowsF32 out_alpha, GpuRowsF32 out_beta);
     void verify_fused_expert_gate_f32(GpuView weights, GpuRowsF32 input, GpuRowsF32 output);
     void verify_fused_shared_logit_f32(GpuView weights, GpuRowsF32 input, GpuRowsF32 output);
+    void verify_fused_expert_and_shared_gate_f32(GpuView router_weights, GpuView shared_weights,
+        GpuRowsF32 input, GpuRowsF32 router_output, GpuRowsF32 shared_output);
+    void verify_fused_router_topk_shared_qwen4_f32(GpuView router_weights, GpuView shared_weights,
+        GpuRowsF32 input, GpuRowsF32 router_output, GpuRowsF32 shared_output,
+        GpuView indices, GpuView weights, uint32_t selected, RouterMode mode, bool normalise);
+    void verify_fused_qsa_prep_qwen4(GpuView packed, GpuView raw_key, GpuView raw_value,
+        GpuView raw_index_query, GpuView raw_index_key, GpuView accepted_sum, GpuView frequencies,
+        GpuView q_gains, GpuView k_gains, GpuView iq_gains, GpuView ik_gains,
+        GpuView rotary_query, GpuView gate, GpuView cache_keys_slice, GpuView cache_values_slice,
+        GpuView rotary_index_query, GpuView prefix_sums, GpuView next_sum, GpuView pooled,
+        GpuView cache_index_keys_slice, QsaShape shape, QsaPolicy policy, uint32_t base, uint32_t steps);
+    [[nodiscard]] bool qwen4_known_batch_ready() const;
+    void bf16_gemv_rows(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
+    void rms_periodic(GpuView input, GpuView gains, GpuView output, uint32_t group_width, float epsilon);
+    void residual_read_rows(GpuView normalized, GpuView scores, GpuView inject_logits, GpuView output,
+                            GpuView scales, uint32_t branches, uint32_t channels, uint32_t tokens);
+    void residual_write_rows(GpuView streams, GpuView output, GpuView scales, GpuView destination,
+                             uint32_t branches, uint32_t channels, uint32_t tokens);
     void residual_read(GpuView normalized, GpuView scores, GpuView inject_logits, GpuView output,
                        GpuView scales, uint32_t branches, uint32_t channels);
     void residual_write(GpuView streams, GpuView output, GpuView scales, GpuView destination);
@@ -1112,7 +1209,7 @@ public:
                RouterMode mode, bool normalize_selected);
     void routed_gemv(uint32_t encoding, GpuView matrices, GpuView indices, GpuView input,
                      GpuView output, uint32_t columns, uint32_t rows, uint32_t experts,
-                     bool broadcast_input);
+                     bool broadcast_input, uint32_t tokens = 1);
     // Explicit raw routed Q4_K/Q5_1 only, fixed before the first batch. No dense, grouped, packed or indirect route is selected.
     void configure_raw_decode(bool enabled);
     [[nodiscard]] bool raw_decode_enabled() const;
@@ -1160,17 +1257,18 @@ public:
                                            float inv_temp, float min_p, float top_p);
     void prepare_dflash2();
     void set_dflash2_scope(bool active);
+    void dflash2_mixed_tap(GpuView input, GpuRowsF32 output);
     void dflash2_stream_mean(GpuView streams, GpuView captured, uint32_t rows, uint32_t width, uint32_t slot_index,
                              uint32_t total_slots, uint64_t input_stride_bytes, uint64_t output_stride_bytes,
                              bool bf16_output = false);
     void dflash2_context_kv_write(GpuView context_kv, GpuView qk_norm_freq, GpuView ring_k, GpuView ring_v,
-                                  uint32_t rows, uint32_t start_pos, uint32_t window = 2048, float eps = 1e-6f);
+                                  uint32_t rows, uint32_t start_pos, uint32_t window = 2048, float eps = 1e-6f, uint32_t kv_heads = 8);
     void dflash2_conv_f32(GpuView input, GpuView dynamic, GpuView base, GpuView residual, GpuView output,
                           uint32_t hidden, bool finish, uint32_t rows = 8, uint32_t group_size = 16);
     void dflash2_qkv_prepare(GpuView proposal_qkv, GpuView qk_norm_freq, GpuView queries, GpuView query_keys,
-                             GpuView query_values, uint32_t cache_len, uint32_t rows = 8, float eps = 1e-6f);
+                             GpuView query_values, uint32_t cache_len, uint32_t rows = 8, float eps = 1e-6f, uint32_t kv_heads = 8);
     void dflash2_attention(GpuView queries, GpuView ring_k, GpuView ring_v, GpuView query_keys, GpuView query_values,
-                           GpuView partials, GpuView output, uint32_t cache_len, uint32_t window = 2048, uint32_t rows = 8);
+                           GpuView partials, GpuView output, uint32_t cache_len, uint32_t window = 2048, uint32_t rows = 8, uint32_t kv_heads = 8);
     void dflash2_select(GpuView logits, GpuView partial_ids, GpuView partial_values, GpuView selector_out,
                         GpuView selector_hidden, GpuView predecessor_codebook, GpuView successor_codebook,
                         uint32_t positions, uint32_t vocabulary, uint32_t anchor,

@@ -27,6 +27,10 @@ PRELUDE = r"""
 #include <system_error>
 #include <thread>
 #include <utility>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
 namespace tokspur { namespace {
 void require(bool ok, const char* message) { if (!ok) throw FormatError(message); }
 thread_local size_t fixture_worker_id = 8;
@@ -98,10 +102,10 @@ public:
         std::lock_guard state(state_mutex_);
         return calls_[0];
     }
-    void await_idle(size_t worker_zero_calls) {
+    void await_idle(size_t worker_zero_calls, uint32_t expected_mask = 255) {
         std::unique_lock state(state_mutex_);
         if (!changed_.wait_for(state, std::chrono::seconds(5), [&] {
-            return waiting_ == 255 && calls_[0] >= worker_zero_calls;
+            return waiting_ == expected_mask && calls_[0] >= worker_zero_calls;
         })) {
             std::cerr << "eligible worker 0 did not complete the PLE job\n";
             std::_Exit(2);
@@ -111,9 +115,11 @@ public:
 """
 
 PREFILL_PRELUDE = r"""
+template<uint32_t ple_width>
 void run_prefill_policy() {
     constexpr uint64_t rows = 16 * 128;
-    constexpr size_t width = 160;
+    constexpr size_t width = ple_width;
+    constexpr uint32_t channels = 16 * ple_width;
     NgramSpec spec{3, 8, width, 128, 127, 126, {3, 5, 7}, {}, {}};
     for (size_t i = 0; i < 16; ++i) { spec.offsets.push_back(i * 128); spec.vocabularies.push_back(128); }
     struct { NgramPolicy ngram; } effective_policy{{HashOrder::newest_first, NgramBoundary::literal, false}};
@@ -129,7 +135,7 @@ void run_prefill_policy() {
         for (const size_t count : {2u, 63u, 64u, 129u, 2048u, 2051u}) {
             std::vector<uint32_t> tokens(count);
             for (size_t i = 0; i < count; ++i) tokens[i] = (i * 19) % 125;
-            std::vector<float> alternate_embeddings(count * 2560);
+            std::vector<float> alternate_embeddings(count * channels);
             std::exception_ptr worker_error;
             size_t candidate_calls = 0;
             const auto traced_dedup = [&](auto bytes, auto type, auto row_width, auto stored, auto logical,
@@ -150,14 +156,14 @@ PREFILL_CHECKS = r"""
                 const auto step = ngram_step(spec, effective_policy.ngram, history, tokens[token]);
                 history = step.next;
                 for (size_t row = 0; row < 16; ++row) {
-                    const auto begin = alternate_embeddings.begin() + token * 2560 + row * width;
+                    const auto begin = alternate_embeddings.begin() + token * channels + row * width;
                     require(std::equal(begin, begin + width, data.begin() + step.rows[row] * width),
                         "prefill row output differs from the serial reference");
                 }
             }
         }
     }
-    std::cout << "12 default/candidate prefill cases passed\n";
+    std::cout << "12 default/candidate prefill cases passed at width " << ple_width << "\n";
 }
 """
 
@@ -173,7 +179,7 @@ void run() {
     for (size_t i = 0; i < data.size(); ++i) data[i] = float(i) / 256;
     const auto bytes = std::as_bytes(std::span(data));
     EmbeddingRows cache(bytes, 0, width, rows, rows, 2ull << 20);
-    PleAsyncGatherer gatherer(cache, spec, policy, bytes, 0, rows, rows);
+    PleAsyncGatherer gatherer(cache, spec, policy, bytes, 0, rows, rows, {}, PleAsyncGatherer::kWorkers);
     requests->await_idle(1);
     std::array<float, 2560> output{};
     std::array<float, width> warm{};
@@ -231,7 +237,7 @@ void run_creation_failures() {
         ControlledThread::fail_after = successful_threads;
         const auto joined_before = ControlledThread::joined;
         bool rejected = false;
-        try { PleAsyncGatherer failed(cache, spec, policy, bytes, 0, 2048, 2048); }
+        try { PleAsyncGatherer failed(cache, spec, policy, bytes, 0, 2048, 2048, {}, PleAsyncGatherer::kWorkers); }
         catch (const std::system_error& error) {
             require(error.code() == std::errc::resource_unavailable_try_again, "constructor replaced the creation failure");
             rejected = true;
@@ -243,15 +249,59 @@ void run_creation_failures() {
     ControlledThread::fail_after = -1;
     std::cout << "4 partial thread-creation failures drained and rethrown\n";
 }
+void run_worker_bounding() {
+    static_assert(PleAsyncGatherer::bounded_worker_count(0) == 1);
+    static_assert(PleAsyncGatherer::bounded_worker_count(1) == 1);
+    static_assert(PleAsyncGatherer::bounded_worker_count(2) == 1);
+    static_assert(PleAsyncGatherer::bounded_worker_count(4, 8) == 3);
+    static_assert(PleAsyncGatherer::bounded_worker_count(4, 10) == 3);
+    static_assert(PleAsyncGatherer::bounded_worker_count(6, 18) == 8);
+    static_assert(PleAsyncGatherer::bounded_worker_count(9, 10) == 8);
+    static_assert(PleAsyncGatherer::bounded_worker_count(16, 16) == 8);
+    const size_t def_workers = PleAsyncGatherer::default_worker_count();
+    require(def_workers >= 1 && def_workers <= PleAsyncGatherer::kWorkers, "default PLE worker count out of bounds");
+    constexpr uint64_t rows = 16 * 128;
+    constexpr size_t width = 160;
+    NgramSpec spec{3, 8, width, 128, 127, 126, {3, 5, 7}, {}, {}};
+    for (size_t i = 0; i < 16; ++i) { spec.offsets.push_back(i * 128); spec.vocabularies.push_back(128); }
+    const NgramPolicy policy{HashOrder::newest_first, NgramBoundary::literal, false};
+    const auto entry = empty_ngram_history(spec);
+    std::vector<float> data(rows * width);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = float(i) / 128;
+    const auto bytes = std::as_bytes(std::span(data));
+    EmbeddingRows cache(bytes, 0, width, rows, rows, 2ull << 20);
+    const auto joined_before = ControlledThread::joined;
+    {
+        PleAsyncGatherer bounded(cache, spec, policy, bytes, 0, rows, rows, {}, 3);
+        requests->await_idle(1, 7u);
+        std::array<float, 2560> output{};
+        const uint32_t token = 7;
+        const auto expected = ngram_step(spec, policy, entry, token);
+        bounded.start_tokens(entry, std::span(&token, 1), output);
+        requests->await_idle(2, 7u);
+        require(bounded.finish() == expected.next, "bounded multi-worker gather changed history");
+        for (size_t row = 0; row < 16; ++row) {
+            require(std::equal(output.begin() + row * width, output.begin() + (row + 1) * width,
+                data.begin() + expected.rows[row] * width), "bounded multi-worker gather returned the wrong row");
+        }
+    }
+    require(ControlledThread::live == 0 && ControlledThread::joined - joined_before == 3,
+        "bounded worker count did not spawn and join 3 workers");
+    std::cout << "bounded PLE worker count checks passed (host default=" << def_workers << ")\n";
+}
 } }
 int main() {
-    try { tokspur::run(); tokspur::run_creation_failures(); tokspur::run_prefill_policy(); }
+    try { tokspur::run(); tokspur::run_creation_failures(); tokspur::run_worker_bounding(); tokspur::run_prefill_policy<160>(); tokspur::run_prefill_policy<128>(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
 """
 
 
 def extracted_unit(source: str) -> str:
+    cpu_probe = source.split(
+        "// PLE worker count probe (extracted by tests/test_owned_ple_async_gather.py).\n",
+        1,
+    )[1].split("\n// End PLE worker count probe.", 1)[0]
     gatherer = source.split("class PleAsyncGatherer {", 1)[1].split(
         "\nstruct PleAsyncScopeGuard {", 1
     )[0]
@@ -264,7 +314,7 @@ def extracted_unit(source: str) -> str:
         declaration,
         "ControlledConditionVariable cv_req_; std::condition_variable cv_done_;",
     ).replace(worker, worker + "\n        fixture_worker_id = worker_id;")
-    gatherer = gatherer.replace("std::thread", "ControlledThread")
+    gatherer = cpu_probe + "\n" + gatherer.replace("std::thread", "ControlledThread")
     worker_task = (
         source.split("const auto advance_known =", 1)[1]
         .split("            auto worker_task = [&]() {", 1)[1]

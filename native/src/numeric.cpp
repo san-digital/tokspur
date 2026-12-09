@@ -38,6 +38,10 @@ double value(uint32_t type, std::span<const std::byte> block, size_t index) {
         case 0: return std::bit_cast<float>(dword(block, 0));
         case 1: return binary16(word(block, 0));
         case 30: return std::bit_cast<float>(uint32_t(word(block, 0)) << 16);
+        case 2: {
+            const int code = (byte(block, 2 + index % 16) >> (4 * (index / 16))) & 15;
+            return double(binary16(word(block, 0))) * (code - 8);
+        }
         case 7: {
             const uint32_t low = (byte(block, 8 + index % 16) >> (4 * (index / 16))) & 15;
             const uint32_t high = (dword(block, 4) >> index) & 1;
@@ -105,11 +109,95 @@ float binary16(uint16_t bits) {
 }
 
 bool can_decode(uint32_t type) {
-    return type == 0 || type == 1 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 || type == 20 || type == 30;
+    return type == 0 || type == 1 || type == 2 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 || type == 20 || type == 30;
 }
 
 void dequantize(uint32_t type, std::span<const std::byte> bytes, std::span<float> output) {
     validate(type, bytes.size(), output.size());
+    if (type == 2) {
+        // Exact 0-ULP proof: FP16 scale has <= 11 significand bits and (code - 8) in [-8, 7]
+        // has <= 4 magnitude bits, so their product uses <= 15 <= 24 FP32 significand bits.
+        const size_t blocks = output.size() / 32;
+        const auto* src = reinterpret_cast<const uint8_t*>(bytes.data());
+        float* dst = output.data();
+#if defined(__aarch64__)
+        const uint8x16_t mask_lo = vdupq_n_u8(0x0fu);
+        const int8x16_t offset8 = vdupq_n_s8(8);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* bp = src + b * 18;
+            const uint16_t d_bits = uint16_t(bp[0]) | (uint16_t(bp[1]) << 8);
+            if ((d_bits & 0x7c00u) == 0x7c00u) throw FormatError("nonfinite model weight");
+            const float32x4_t vscale = vdupq_n_f32(binary16(d_bits));
+            const uint8x16_t packed = vld1q_u8(bp + 2);
+            float* out_b = dst + b * 32;
+            store_scaled_s8x16(vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask_lo)), offset8), vscale, out_b);
+            store_scaled_s8x16(vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), offset8), vscale, out_b + 16);
+        }
+#else
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* bp = src + b * 18;
+            const uint16_t d_bits = uint16_t(bp[0]) | (uint16_t(bp[1]) << 8);
+            if ((d_bits & 0x7c00u) == 0x7c00u) throw FormatError("nonfinite model weight");
+            const float scale = binary16(d_bits);
+            const uint8_t* qs = bp + 2;
+            float* out_b = dst + b * 32;
+            for (size_t i = 0; i < 16; ++i) {
+                const uint8_t packed = qs[i];
+                out_b[i] = scale * float(int(packed & 15u) - 8);
+                out_b[i + 16] = scale * float(int(packed >> 4u) - 8);
+            }
+        }
+#endif
+        return;
+    }
+#if defined(__aarch64__)
+    if (type == 14) {
+        // Exact 0-ULP proof: FP16 d (<= 11 bits) * int8 scale (<= 7 bits) uses <= 18 bits,
+        // and * (code - 32) in [-32, 31] (<= 6 bits) uses <= 24 <= 24 FP32 significand bits.
+        const size_t blocks = output.size() / 256;
+        const auto* src = reinterpret_cast<const uint8_t*>(bytes.data());
+        float* dst = output.data();
+        const uint8x16_t mask_lo4 = vdupq_n_u8(0x0fu);
+        const uint8x16_t mask_lo2 = vdupq_n_u8(0x03u);
+        const int8x16_t offset32 = vdupq_n_s8(32);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* bp = src + b * 210;
+            const uint16_t d_bits = uint16_t(bp[208]) | (uint16_t(bp[209]) << 8);
+            if ((d_bits & 0x7c00u) == 0x7c00u) throw FormatError("nonfinite model weight");
+            const float d = binary16(d_bits);
+            const auto* sc = reinterpret_cast<const int8_t*>(bp + 192);
+            for (size_t sec = 0; sec < 2; ++sec) {
+                const uint8_t* ql = bp + sec * 64;
+                const uint8_t* qh = bp + 128 + sec * 32;
+                const int8_t* sc_s = sc + sec * 8;
+                float* out_s = dst + b * 256 + sec * 128;
+
+                const uint8x16_t ql0_lo = vld1q_u8(ql + 0);
+                const uint8x16_t ql0_hi = vld1q_u8(ql + 16);
+                const uint8x16_t ql1_lo = vld1q_u8(ql + 32);
+                const uint8x16_t ql1_hi = vld1q_u8(ql + 48);
+                const uint8x16_t qh_lo  = vld1q_u8(qh + 0);
+                const uint8x16_t qh_hi  = vld1q_u8(qh + 16);
+
+                auto unpack_store = [&](uint8x16_t lo_nib, uint8x16_t hi_2b, int8_t s, float* out_p) {
+                    const uint8x16_t u6 = vorrq_u8(lo_nib, vshlq_n_u8(hi_2b, 4));
+                    const int8x16_t q = vsubq_s8(vreinterpretq_s8_u8(u6), offset32);
+                    store_scaled_s8x16(q, vdupq_n_f32(d * float(s)), out_p);
+                };
+
+                unpack_store(vandq_u8(ql0_lo, mask_lo4), vandq_u8(qh_lo, mask_lo2), sc_s[0], out_s + 0);
+                unpack_store(vandq_u8(ql0_hi, mask_lo4), vandq_u8(qh_hi, mask_lo2), sc_s[1], out_s + 16);
+                unpack_store(vandq_u8(ql1_lo, mask_lo4), vandq_u8(vshrq_n_u8(qh_lo, 2), mask_lo2), sc_s[2], out_s + 32);
+                unpack_store(vandq_u8(ql1_hi, mask_lo4), vandq_u8(vshrq_n_u8(qh_hi, 2), mask_lo2), sc_s[3], out_s + 48);
+                unpack_store(vshrq_n_u8(ql0_lo, 4), vandq_u8(vshrq_n_u8(qh_lo, 4), mask_lo2), sc_s[4], out_s + 64);
+                unpack_store(vshrq_n_u8(ql0_hi, 4), vandq_u8(vshrq_n_u8(qh_hi, 4), mask_lo2), sc_s[5], out_s + 80);
+                unpack_store(vshrq_n_u8(ql1_lo, 4), vshrq_n_u8(qh_lo, 6), sc_s[6], out_s + 96);
+                unpack_store(vshrq_n_u8(ql1_hi, 4), vshrq_n_u8(qh_hi, 6), sc_s[7], out_s + 112);
+            }
+        }
+        return;
+    }
+#endif
     if (type == 8) {
         // Exact 0-ULP proof: FP16 scale has 11 significand bits (exp >= -24) and int8 has <= 7
         // magnitude bits, so their exact product uses <= 18 <= 24 FP32 significand bits with zero rounding.

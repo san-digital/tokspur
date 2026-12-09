@@ -31,9 +31,67 @@ impl fmt::Debug for RuntimeLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelProfile {
+    #[default]
+    FlashNext,
+    Qwen4,
+}
+
+impl ModelProfile {
+    pub(crate) fn assets(self) -> &'static str {
+        match self {
+            Self::FlashNext => "flash-next-assets.json",
+            Self::Qwen4 => "qwen4-35b-assets.json",
+        }
+    }
+    pub(crate) fn policy(self) -> &'static str {
+        match self {
+            Self::FlashNext => "owned-target-experimental.json",
+            Self::Qwen4 => "qwen4-35b-target.json",
+        }
+    }
+    pub(crate) fn hardware_profile(self) -> &'static str {
+        match self {
+            Self::FlashNext => "m5-max-128.json",
+            Self::Qwen4 => "m5-max-64.json",
+        }
+    }
+    pub(crate) fn hardware_profile_for_ram(self, total_bytes: u64) -> &'static str {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        match self {
+            Self::FlashNext => "m5-max-128.json",
+            Self::Qwen4 => {
+                if total_bytes >= 64 * GIB {
+                    "m5-max-64.json"
+                } else if total_bytes >= 48 * GIB {
+                    "qwen4-48gb.json"
+                } else if total_bytes >= 36 * GIB {
+                    "qwen4-36gb.json"
+                } else {
+                    "qwen4-32gb.json"
+                }
+            }
+        }
+    }
+    pub(crate) fn active_hardware_profile(self) -> &'static str {
+        match tokspur_sys::host::hw_memsize() {
+            Ok(total_bytes) => self.hardware_profile_for_ram(total_bytes),
+            Err(_) => self.hardware_profile(),
+        }
+    }
+    fn state_directory(self) -> &'static str {
+        match self {
+            Self::FlashNext => ".tokspur",
+            Self::Qwen4 => ".tokspur-qwen4-35b",
+        }
+    }
+}
+
 /// Paths inside a repository checkout.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckoutLayout {
+    pub model: ModelProfile,
     pub root: PathBuf,
     pub state_root: PathBuf,
     pub state_root_overridden: bool,
@@ -51,6 +109,7 @@ impl fmt::Debug for CheckoutLayout {
 /// Paths for a self-contained staged package directory plus optional external mutable state root.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StagedLayout {
+    pub model: ModelProfile,
     pub package_dir: PathBuf,
     pub state_root: Option<PathBuf>,
 }
@@ -144,6 +203,12 @@ fn is_checkout_root(candidate: &Path) -> bool {
 impl RuntimeLayout {
     /// Resolves `StagedLayout` or `CheckoutLayout` from `current_exe()` and explicit overrides without consulting `current_dir()`.
     pub fn detect(explicit_state_root: Option<&Path>) -> Result<Self, CliError> {
+        Self::for_model(explicit_state_root, ModelProfile::FlashNext)
+    }
+    pub fn for_model(
+        explicit_state_root: Option<&Path>,
+        model: ModelProfile,
+    ) -> Result<Self, CliError> {
         let current_exe = std::env::current_exe().map_err(|source| CliError::Io {
             context: "cannot resolve current executable path".to_owned(),
             source,
@@ -167,6 +232,7 @@ impl RuntimeLayout {
             let package_dir = validate_clean_absolute_path(&pkg_env, "TOKSPUR_PACKAGE_DIR")?;
             let state_root = validate_staged_state_root(&package_dir, state_override)?;
             return Ok(Self::Staged(StagedLayout {
+                model,
                 package_dir,
                 state_root,
             }));
@@ -175,6 +241,7 @@ impl RuntimeLayout {
         if std::fs::symlink_metadata(exe_dir.join("provenance.json")).is_ok() {
             let state_root = validate_staged_state_root(&exe_dir, state_override)?;
             return Ok(Self::Staged(StagedLayout {
+                model,
                 package_dir: exe_dir,
                 state_root,
             }));
@@ -210,6 +277,7 @@ impl RuntimeLayout {
         };
 
         Ok(Self::Checkout(CheckoutLayout {
+            model,
             root,
             state_root,
             state_root_overridden,
@@ -226,14 +294,14 @@ impl RuntimeLayout {
     /// Returns `<state_root>/.tokspur` for commands that read or mutate local state.
     pub fn tokspur_base(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Checkout(c) => Ok(c.state_root.join(".tokspur")),
+            Self::Checkout(c) => Ok(c.state_root.join(c.model.state_directory())),
             Self::Staged(s) => {
                 let root = s.state_root.as_ref().ok_or_else(|| {
                     CliError::Validation(
                         "Staged tokspur package requires --state-root <abs-path> or TOKSPUR_STATE_ROOT outside the package directory".to_owned(),
                     )
                 })?;
-                Ok(root.join(".tokspur"))
+                Ok(root.join(s.model.state_directory()))
             }
         }
     }
@@ -269,31 +337,53 @@ impl RuntimeLayout {
         }
     }
 
+    pub fn model(&self) -> ModelProfile {
+        match self {
+            Self::Checkout(c) => c.model,
+            Self::Staged(s) => s.model,
+        }
+    }
+
     pub fn assets_profile_path(&self) -> PathBuf {
         match self {
-            Self::Checkout(c) => c.root.join("profiles/flash-next-assets.json"),
-            Self::Staged(s) => s.package_dir.join("flash-next-assets.json"),
+            Self::Checkout(c) => c.root.join("profiles").join(c.model.assets()),
+            Self::Staged(s) => s.package_dir.join(s.model.assets()),
         }
     }
 
     pub fn hardware_profile_path(&self) -> PathBuf {
         match self {
-            Self::Checkout(c) => c.root.join("profiles/m5-max-128.json"),
-            Self::Staged(s) => s.package_dir.join("m5-max-128.json"),
+            Self::Checkout(c) => c
+                .root
+                .join("profiles")
+                .join(c.model.active_hardware_profile()),
+            Self::Staged(s) => s.package_dir.join(s.model.active_hardware_profile()),
+        }
+    }
+
+    pub fn hardware_profile_path_for_ram(&self, total_bytes: u64) -> PathBuf {
+        match self {
+            Self::Checkout(c) => c
+                .root
+                .join("profiles")
+                .join(c.model.hardware_profile_for_ram(total_bytes)),
+            Self::Staged(s) => s
+                .package_dir
+                .join(s.model.hardware_profile_for_ram(total_bytes)),
         }
     }
 
     pub fn experimental_policy_path(&self) -> PathBuf {
         match self {
             Self::Checkout(c) => {
-                let exp = c.root.join("profiles/owned-target-experimental.json");
-                if exp.is_file() {
+                let exp = c.root.join("profiles").join(c.model.policy());
+                if c.model == ModelProfile::Qwen4 || exp.is_file() {
                     exp
                 } else {
                     c.root.join("profiles/m5-max-128.json")
                 }
             }
-            Self::Staged(s) => s.package_dir.join("owned-target-experimental.json"),
+            Self::Staged(s) => s.package_dir.join(s.model.policy()),
         }
     }
 
@@ -374,7 +464,7 @@ impl RuntimeLayout {
                     server_bin: s.package_dir.join("tokspur-server"),
                     worker_bin: s.package_dir.join(worker_name),
                     metallib: s.package_dir.join("tokspur-owned.metallib"),
-                    policy: s.package_dir.join("owned-target-experimental.json"),
+                    policy: s.package_dir.join(s.model.policy()),
                 })
             }
         }

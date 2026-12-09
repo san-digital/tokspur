@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -133,6 +134,8 @@ def reference_block(p, c, taps, context_positions, anchor, block):
                         scores.append(query @ key * dim**-0.5)
                         values.append(context_v[index, span])
                 for other in range(rows):
+                    if c.causal and (other > row or row - other >= c.window):
+                        continue
                     key = rotate(
                         rms(k[other, span], k_norm, c.rms_eps),
                         anchor + other,
@@ -188,13 +191,15 @@ def test_context_mask_follows_the_window():
     assert not mask[1, 5].any()
 
 
-def test_forward_matches_the_row_by_row_reference():
-    model, values = randomised(TINY)
+@pytest.mark.parametrize(("causal", "block_size"), [(False, 8), (True, 8), (True, 16)])
+def test_forward_matches_the_row_by_row_reference(causal, block_size):
+    config = replace(TINY, causal=causal, block=block_size)
+    model, values = randomised(config)
     rng = np.random.default_rng(11)
     context_positions = np.arange(100, 110)
     taps = rng.standard_normal((10, TINY.taps * TINY.hidden)).astype(np.float32)
     anchors = np.array([103, 110, 100])
-    blocks = rng.standard_normal((3, TINY.block, TINY.hidden)).astype(np.float32)
+    blocks = rng.standard_normal((3, config.block, config.hidden)).astype(np.float32)
 
     context = model.context(mx.array(taps), mx.array(context_positions))
     found = np.array(
@@ -204,9 +209,30 @@ def test_forward_matches_the_row_by_row_reference():
     )
     for index, anchor in enumerate(anchors):
         wanted = reference_block(
-            values, TINY, taps, context_positions, int(anchor), blocks[index]
+            values, config, taps, context_positions, int(anchor), blocks[index]
         )
         assert np.abs(found[index] - wanted).max() < 2e-4, f"anchor {anchor}"
+
+
+def test_qwen4_warm_start_keeps_checkpoint_dimensions_and_rotary_settings():
+    config = export.config_json(rope_theta=10_000_000)
+    config.update(
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        is_causal=True,
+    )
+    config["dflash_config"]["target_layer_ids"] = list(contract.QWEN4.taps)
+    trained = DraftConfig.from_checkpoint(config)
+    assert (
+        trained.hidden,
+        trained.intermediate,
+        trained.query_heads,
+        trained.key_value_heads,
+        trained.taps,
+    ) == (2048, 6144, 16, 2, 5)
+    assert (trained.causal, trained.rope_theta, trained.block) == (True, 10_000_000, 8)
 
 
 def test_selector_edges_match_the_kernel_formula():

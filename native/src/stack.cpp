@@ -3,6 +3,7 @@
 #include "tokspur/moe_q8_three_rows.hpp"
 #endif
 #include "tokspur/stack.hpp"
+#include "tokspur/model.hpp"
 #include "tokspur/carrier_phase.hpp"
 #if defined(TOKSPUR_PRIVATE_KNOWN_QSA_ROWS) && (!defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) || !defined(TOKSPUR_PRIVATE_VERIFY_EIGHT))
 #error "known QSA row spike requires the isolated verifier-row build lineage"
@@ -303,13 +304,20 @@ struct TextStack::Impl {
     bool q8_matrices_registered = false;
     bool verify_hc_gdn_fused = false;
 #endif
+    uint32_t verify_early_commit =
+#ifdef TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT
+        uint32_t(TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT);
+#else
+        0u;
+#endif
     const std::thread::id thread = std::this_thread::get_id();
     std::vector<LayerState> states;
     std::vector<GpuView> owned;
     std::vector<RecurrentRun> runs;
     std::vector<GraphCapture> captures;
-    RecurrentScratch r{};
-    AttentionLayerScratch a{};
+    RecurrentScratch r{}, single_recurrent{};
+    AttentionLayerScratch a{}, single_attention{};
+    std::vector<uint32_t> joined_projection_savings;
     PleScratch p{};
     MixerScratch m{};
     GpuView current_memory{}, next_memory{}, token_streams{}, second_streams{}, memory_streams{}, embedding{}, logits{};
@@ -504,6 +512,43 @@ struct TextStack::Impl {
         try {
             r = allocate_recurrent_scratch(g, {s.residual, s.recurrent, s.experts}); keep(r.views());
             a = allocate_attention_layer_scratch(g, {s.residual, s.attention, s.experts}); keep(a.views());
+            single_recurrent = r;
+            single_attention = a;
+            if (mode == StackExecution::direct && std::visit([](const auto& layer) {
+                    return layer.attention_read.down_inject.view.owner != 0;
+                }, weights.layers.front())) {
+                const auto pair = [&](GpuView& first, GpuView& second, const char* label) {
+                    const auto first_bytes = first.bytes, second_bytes = second.bytes;
+                    const auto full = zeros((first_bytes + second_bytes) / sizeof(float), label);
+                    first = g.slice(full, 0, first_bytes);
+                    second = g.slice(full, first_bytes, second_bytes);
+                    return full;
+                };
+                auto& hc = single_recurrent.residual;
+                hc.down_inject = pair(hc.bottleneck, hc.inject_logits, "combined HC projection");
+                single_attention.residual.down_inject = hc.down_inject;
+                single_attention.residual.bottleneck = hc.bottleneck;
+                single_attention.residual.inject_logits = hc.inject_logits;
+                auto& gdn = single_recurrent.gdn;
+                gdn.qkv_gate = pair(gdn.projected, gdn.gate, "combined GDN QKV and gate");
+                gdn.beta_alpha = pair(gdn.beta, gdn.alpha, "combined GDN beta and alpha");
+                for (const auto& layer : weights.layers) {
+                    const auto saved = [&](const GpuMatrix& joined, uint32_t cols, uint32_t first, uint32_t second) {
+                        require(joined.view.owner, "missing combined projection in decoder layer");
+                        return g.gemv_dispatches(joined.encoding, cols, first) + g.gemv_dispatches(joined.encoding, cols, second)
+                             - g.gemv_dispatches(joined.encoding, cols, first + second);
+                    };
+                    const auto hc_saved = [&](const ResidualWeights& read) {
+                        return saved(read.down_inject, s.residual.branches * s.residual.channels, s.residual.rank, s.residual.branches);
+                    };
+                    auto n = std::visit([&](const auto& block) { return hc_saved(block.attention_read) + hc_saved(block.ffn_read); }, layer);
+                    if (const auto* block = std::get_if<RecurrentWeights>(&layer)) {
+                        n += saved(block->attention.qkv_gate, s.recurrent.channels, uint32_t(gdn_qkv_count(s.recurrent)), s.recurrent.value_heads * s.recurrent.value_width);
+                        n += saved(block->attention.beta_alpha, s.recurrent.channels, s.recurrent.value_heads, s.recurrent.value_heads);
+                    }
+                    joined_projection_savings.push_back(n);
+                }
+            }
             p = allocate_ple_scratch(g, s.memory); keep(p.views());
             m = allocate_mixer_scratch(g, s.residual); keep(m.views());
             current_memory = zeros(memory_count, "accepted PLE history"); next_memory = zeros(memory_count, "candidate PLE history");
@@ -562,6 +607,7 @@ struct TextStack::Impl {
         const auto reg_res = [&](const ResidualWeights& rw_res) {
             reg_q8(rw_res.down, hc_width);
             reg_q8(rw_res.up, shape.residual.rank);
+            reg_q8(rw_res.down_inject, hc_width);
         };
         const auto reg_moe = [&](const MoeWeights& mw) {
             reg_q8(mw.shared_gate, shape.residual.channels);
@@ -708,8 +754,8 @@ struct TextStack::Impl {
         for (const auto& layer : weights.layers) if (const auto* w = std::get_if<RecurrentWeights>(&layer)) {
             const auto& a = w->attention;
             require(a.qkv.encoding == 8 && a.gate.encoding == 8 && a.output.encoding == 8 &&
-                a.alpha.encoding == 0 && a.beta.encoding == 0,
-                "known-token recurrent prefill requires Q8/F32 core projections");
+                (a.alpha.encoding == 0 || a.alpha.encoding == 30) && a.beta.encoding == a.alpha.encoding,
+                "known-token recurrent prefill requires Q8 projections and F32 or BF16 gates");
             recurrent = true;
         }
         if (known_capacity < 512 && recurrent) prepare_known_tile_scratch();
@@ -849,11 +895,26 @@ struct TextStack::Impl {
         return 0;
 #endif
     }
+    GpuRowsF32 mixed_attention_tap(size_t layer, uint32_t rows, bool known) {
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (dflash_tap && shape.residual.channels == qwen4_geometry.channels) {
+            const int slot = dflash_tap->slot_for_layer[layer];
+            if (slot < 0) return {};
+            const auto dest = known ? dflash_tap->known_gpu : dflash_tap->verify_gpu;
+            const auto width = shape.residual.channels;
+            const auto offset = uint64_t(slot) * width * sizeof(float);
+            return {g.slice(dest, offset, dest.bytes - offset), rows, width, uint64_t(dflash_tap->slot_count) * width * sizeof(float)};
+        }
+#else
+        static_cast<void>(layer); static_cast<void>(rows); static_cast<void>(known);
+#endif
+        return {};
+    }
     void encode_dflash_tap_layer(size_t i, GpuView layer_out, GpuView dest, uint32_t rows) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (!dflash_tap || i >= dflash_tap->slot_for_layer.size()) return;
         const int32_t slot = dflash_tap->slot_for_layer[i];
-        if (slot < 0) return;
+        if (slot < 0 || shape.residual.channels == qwen4_geometry.channels) return;
         const uint64_t width = uint64_t(shape.residual.branches) * shape.residual.channels;
         const uint64_t elem_bytes = dflash2_tap_element_bytes(dflash_tap->tap_dtype);
         const uint64_t out_stride = uint64_t(dflash_tap->slot_count) * dflash_tap->slot_width * elem_bytes;
@@ -920,7 +981,7 @@ struct TextStack::Impl {
 #ifdef TOKSPUR_PRIVATE_QSA_CHANNEL_CHRONOLOGICAL
             + uint64_t(qsa_channel.enabled)
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
-            - (qsa_sparse ? 2ull : 0ull)
+            - ((qsa_sparse || g.qwen4_dflash2_verify()) ? 2ull : 0ull)
 #endif
 #endif
             + residual_extra(aw.attention_read) + residual_extra(aw.ffn_read) + moe_extra(aw.ffn) +
@@ -948,7 +1009,7 @@ struct TextStack::Impl {
         // never bless the observed dispatch delta as its own expected result.
         uint64_t count = ple_dispatches() + final_dispatches();
         for (size_t i = 0; i < weights.layers.size(); ++i) {
-            const auto dispatches = layer_dispatches(i, prefix);
+            const auto dispatches = layer_dispatches(i, prefix) - (joined_projection_savings.empty() ? 0 : joined_projection_savings[i]);
             count += dispatches;
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
             if (g.qsa_route_attribution_enabled() && std::holds_alternative<AttentionLayerWeights>(weights.layers[i]))
@@ -995,7 +1056,6 @@ struct TextStack::Impl {
         return legacy_known_dispatches(steps);
     }
     uint64_t recurrent_known_layer_dispatches(size_t i, uint32_t steps, bool verification_rows, bool ported) const {
-        static_cast<void>(verification_rows);
         [[maybe_unused]] const uint32_t chunks = g.q8_many_chunks(steps);
         const auto& w = std::get<RecurrentWeights>(weights.layers[i]);
         const uint64_t saved = ported ? (steps ? uint64_t(steps - 1) * 3 : 0) : gdn_core_elementwise_saved_dispatches(steps);
@@ -1011,6 +1071,42 @@ struct TextStack::Impl {
 #endif
             ) for (const auto& read : {w.attention_read, w.ffn_read})
             count -= (uint64_t(read.down.encoding == 8) + uint64_t(read.up.encoding == 8)) * (steps - chunks);
+        [[maybe_unused]] const uint32_t eff_cap = verification_rows
+            ? (
+#ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+                verification8 ? verification8->capacity :
+#endif
+                2u)
+            : known_capacity;
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
+        if (!g.verify_nax_active() && g.qwen4_known_batch_ready() &&
+            eff_cap <= 16u && steps >= 2u && steps <= 8u &&
+            !(g.q8_three_rows_enabled() && steps == 3u)) {
+            if (w.attention.alpha.encoding == 30u && w.attention.beta.encoding == 30u) {
+                count -= 2ull * (steps - 1u);
+            }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            if (!ported && verify_gdn_row_batch && gdn_core_batch_elementwise) {
+                count -= 2ull * steps;
+            }
+#endif
+            if (residual_reuse) {
+                for (const auto& read : {w.attention_read, w.ffn_read}) {
+                    count -= uint64_t(read.inject.encoding == 8u) * (steps - chunks);
+                    count -= (3ull + uint64_t(read.down.encoding == 30u) +
+                        uint64_t(read.up.encoding == 30u) + uint64_t(read.inject.encoding == 30u)) * (steps - 1u);
+                }
+                count -= 2ull * (steps - 1u);
+                if (qwen4_known_moe_batch_supported(g, w.ffn, shape.experts, steps)) {
+                    const uint64_t planar_saved = is_planar_moe(g, w.ffn, shape.experts) ? (swiglu_fused ? 2ull : 3ull) : 0ull;
+                    const uint64_t direct_saved = (is_planar_moe(g, w.ffn, shape.experts) || qwen4_raw_direct_moe_supported(g, w.ffn, shape.experts, steps))
+                        ? (swiglu_fused ? 2ull : 3ull) : 0ull;
+                    count -= uint64_t(steps) * ((swiglu_fused ? 12ull : 14ull) - planar_saved + moe_extra(w.ffn));
+                    count += (swiglu_fused ? 7ull : 9ull) - direct_saved + 3ull * chunks;
+                }
+            }
+        }
+#endif
         return count;
     }
     uint64_t legacy_known_dispatches(uint32_t steps, bool verification_rows = false) const {
@@ -1158,6 +1254,7 @@ struct TextStack::Impl {
             ? verify_nax_ple_dispatches(g, weights.memory, v.recurrent, shape.memory, steps)
             : uint64_t(steps) * ple_dispatches();
         for (size_t i = 0; i < weights.layers.size(); ++i) {
+            const auto bf = verify8_boundary_fusion(i, steps);
             if (const auto* rw = std::get_if<RecurrentWeights>(&weights.layers[i])) {
                 const bool ported =
 #ifdef TOKSPUR_PRIVATE_GDN_PORTED
@@ -1170,6 +1267,8 @@ struct TextStack::Impl {
                 if (g.gdn_route_attribution_enabled())
                     count += verify_nax_recurrent_layer_dispatches(g, *rw, {shape.residual, shape.recurrent, shape.experts}, steps, true);
 #endif
+                if (i + 1 < weights.layers.size() && bf.enabled) --count;
+                if (bf.enabled && verify_nax_fused_mixture_hc_write_rms_supported(g, rw->ffn, shape.experts, bf.next_gains, shape.residual, steps)) --count;
             } else {
                 const auto& aw = std::get<AttentionLayerWeights>(weights.layers[i]);
 #ifdef TOKSPUR_PRIVATE_VERIFY_QSA_ROWS
@@ -1183,13 +1282,15 @@ struct TextStack::Impl {
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
                     if (g.qsa_route_attribution_enabled()) count += tile_count - 2;
 #endif
-                    if (i + 1 < weights.layers.size() && verify8_boundary_fusion(i, steps).enabled) --count;
+                    if (i + 1 < weights.layers.size() && bf.enabled) --count;
+                    if (bf.enabled && mode == QsaVerifyRowsMode::core_and_q8 &&
+                        verify_nax_fused_mixture_hc_write_rms_supported(g, aw.ffn, shape.experts, bf.next_gains, shape.residual, steps)) --count;
                     continue;
                 }
 #endif
                 for (uint32_t t = 0; t < steps; ++t) count += layer_dispatches(i, prefix + t);
+                if (i + 1 < weights.layers.size() && bf.enabled) --count;
             }
-            if (i + 1 < weights.layers.size() && verify8_boundary_fusion(i, steps).enabled) --count;
         }
         if (verify_nax_final_supported(g, weights.mixer, weights.output, v.recurrent.residual, shape.residual, shape.vocabulary)) {
             const bool final_prenorm = !weights.layers.empty() && verify8_boundary_fusion(weights.layers.size() - 1, steps).enabled;
@@ -1272,7 +1373,7 @@ struct TextStack::Impl {
                 encode_gdn_prefill_layer(g, *w, chunked->layer, chunked->gdn, chunked->moe, state.current, state.next, in, out,
                     {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router, policy.normalize_selected,
                     chunked->mode, std::get<GdnPrefillLayouts>(chunked->layouts[i]), chunked->legacy_order,
-                    chunked->gdn_work.matrix.owner ? &chunked->gdn_work : nullptr);
+                    chunked->gdn_work.matrix.owner ? &chunked->gdn_work : nullptr, mixed_attention_tap(i, steps, true));
             } else {
                 const auto& state = std::get<AttentionPair>(states[i]);
                 encode_attention_prefill(g, std::get<AttentionLayerWeights>(weights.layers[i]), chunked->layer, chunked->qsa,
@@ -1319,6 +1420,7 @@ struct TextStack::Impl {
 #endif
         if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
             const auto& state = std::get<RecurrentPair>(states[i]);
+            known_recurrent.mixed_tap = mixed_attention_tap(i, steps, true);
             encode_recurrent_layer_tile(g, *w, known_recurrent, state.current, state.next, input, output,
                 {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router,
                 policy.normalize_selected, {known_capacity, steps}, residual_reuse
@@ -1519,6 +1621,7 @@ struct TextStack::Impl {
         if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
             const auto& state = std::get<RecurrentPair>(states[i]);
             auto scratch = v.recurrent; scratch.gdn = bind_gdn_core_tape(scratch.gdn, v.tapes[i]);
+            scratch.mixed_tap = mixed_attention_tap(i, steps, false);
             const auto encode_tile = [&] {
                 encode_recurrent_layer_tile(g, *w, scratch, state.current, state.next, input, output,
                     {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router,
@@ -1611,7 +1714,8 @@ struct TextStack::Impl {
         if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
             const auto& state = std::get<RecurrentPair>(states[i]);
             const auto encode_single = [&] {
-                encode_recurrent_layer(g, *w, r, reverse ? state.next : state.current, reverse ? state.current : state.next,
+                single_recurrent.mixed_tap = mixed_attention_tap(i, 1, false);
+                encode_recurrent_layer(g, *w, single_recurrent, reverse ? state.next : state.current, reverse ? state.current : state.next,
                     input, output, {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router, policy.normalize_selected);
             };
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_GDN_PORTED)
@@ -1626,7 +1730,7 @@ struct TextStack::Impl {
             require(!reverse, "sparse attention cannot use static reversed bindings");
             const auto& state = std::get<AttentionPair>(states[i]);
             const auto encode_single = [&] {
-                encode_attention_layer(g, std::get<AttentionLayerWeights>(weights.layers[i]), a, state.cache, state.current, state.next,
+                encode_attention_layer(g, std::get<AttentionLayerWeights>(weights.layers[i]), single_attention, state.cache, state.current, state.next,
                     input, output, prefix, {shape.residual, shape.attention, shape.experts}, policy.attention, policy.router, policy.normalize_selected);
             };
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
@@ -2409,7 +2513,7 @@ void TextStack::prepare_transient_verification(uint64_t budget) {
     for (const auto& layer : p.weights.layers) if (const auto* w = std::get_if<RecurrentWeights>(&layer)) {
         const auto& a = w->attention;
         require(a.qkv.encoding == 8 && a.gate.encoding == 8 && a.output.encoding == 8 &&
-            a.alpha.encoding == 0 && a.beta.encoding == 0, "verification requires Q8/F32 recurrent projections");
+            (a.alpha.encoding == 0 || a.alpha.encoding == 30) && a.beta.encoding == a.alpha.encoding, "verification requires Q8 recurrent projections and F32 or BF16 gates");
     }
     const auto width = uint64_t(p.shape.residual.branches) * p.shape.residual.channels;
     const auto host_minimum = checked_add(sizeof(VerificationStore), checked_mul(3ull * p.shape.vocabulary + 2 * width, 4));
@@ -2856,11 +2960,13 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (p.dflash_tap) p.encode_dflash_tap_layer(i, i % 2 ? v.streams : v.second, p.dflash_tap->verify_gpu, steps);
 #endif
-#ifdef TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT
                 // The GPU starts on these layers while the host encodes the remaining ones. Same dispatches, in the same order; only the physical command boundary moves.
-                if (use_verify_nax && i + 1 == size_t(TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT) && i + 1 < p.weights.layers.size())
+                const bool qwen4_verify_splits = (channels == qwen4_geometry.channels) && (i + 1 == 8u || i + 1 == 20u);
+                if ((use_verify_nax || channels == qwen4_geometry.channels) &&
+                    p.verify_early_commit > 0 &&
+                    (i + 1 == size_t(p.verify_early_commit) || qwen4_verify_splits) &&
+                    i + 1 < p.weights.layers.size())
                     static_cast<void>(p.g.commit_partial());
-#endif
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
                 // Wide correctness captures are not timing evidence. Keep each
                 // recorded batch bounded without changing the serving schedule.
@@ -2996,9 +3102,13 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
                 p.g.set_mtp_profile_phase(MtpProfilePhase::recovery);
 #endif
                 p.g.begin();
-                for (size_t i = 0; i < p.states.size(); ++i) if (const auto* r = std::get_if<RecurrentPair>(&p.states[i]))
+                uint64_t rec_encoded = 0;
+                for (size_t i = 0; i < p.states.size(); ++i) if (const auto* r = std::get_if<RecurrentPair>(&p.states[i])) {
                     encode_gdn_core_tape_prefix(p.g, std::get<RecurrentWeights>(p.weights.layers[i]).attention.convolution,
                         v.tapes[i], r->current, r->next, v.replay, p.shape.recurrent, {v.capacity, result.committed});
+                    if (channels == qwen4_geometry.channels && ++rec_encoded == 6u && rec_encoded < recurrent_layers)
+                        static_cast<void>(p.g.commit_partial());
+                }
                 result.recovery = p.g.submit();
                 require(result.recovery.dispatches == 2 * recurrent_layers && !result.recovery.capture_executes &&
                     p.g.memory().allocations == allocations, "sampled verification prefix recovery invariant failed");
@@ -3760,4 +3870,16 @@ std::string TextStack::accepted_state_sha256() const {
     return out;
 }
 #endif
+void TextStack::configure_verify_early_commit(uint32_t layers) {
+    auto& p = *impl_;
+    p.check_thread();
+    require(p.prefix == 0 && (layers == 0u || layers == 2u || layers == 4u || layers == 8u),
+        "verify early commit must be 0, 2, 4 or 8 at an empty prefix");
+    p.verify_early_commit = layers;
+}
+uint32_t TextStack::verify_early_commit() const {
+    const auto& p = *impl_;
+    p.check_thread();
+    return p.verify_early_commit;
+}
 } // namespace tokspur

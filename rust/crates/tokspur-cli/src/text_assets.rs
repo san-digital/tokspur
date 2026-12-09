@@ -30,6 +30,8 @@ fn refuse(error: impl std::fmt::Display) -> CliError {
 }
 
 fn tokenizer_json(gguf: &Gguf<'_>) -> Result<Vec<u8>, CliError> {
+    let qwen4 = gguf.find("tokenizer.ggml.pre").is_some()
+        && gguf.string_value("tokenizer.ggml.pre").map_err(refuse)? == b"qwen4";
     let tokens = gguf.string_array("tokenizer.ggml.tokens").map_err(refuse)?;
     let kinds = gguf
         .unsigned_array("tokenizer.ggml.token_type")
@@ -78,7 +80,11 @@ fn tokenizer_json(gguf: &Gguf<'_>) -> Result<Vec<u8>, CliError> {
         ("added_tokens", Json::Array(added)),
         (
             "normalizer",
-            Json::new_object([("type", Json::from("NFC"))]),
+            if qwen4 {
+                Json::Null
+            } else {
+                Json::new_object([("type", Json::from("NFC"))])
+            },
         ),
         (
             "pre_tokenizer",
@@ -106,11 +112,17 @@ fn tokenizer_json(gguf: &Gguf<'_>) -> Result<Vec<u8>, CliError> {
                 ("type", Json::from("BPE")),
                 ("dropout", Json::Null),
                 ("unk_token", Json::Null),
-                ("continuing_subword_prefix", Json::Null),
-                ("end_of_word_suffix", Json::Null),
+                (
+                    "continuing_subword_prefix",
+                    if qwen4 { Json::from("") } else { Json::Null },
+                ),
+                (
+                    "end_of_word_suffix",
+                    if qwen4 { Json::from("") } else { Json::Null },
+                ),
                 ("fuse_unk", Json::from(false)),
                 ("byte_fallback", Json::from(false)),
-                ("ignore_merges", Json::from(false)),
+                ("ignore_merges", Json::from(qwen4)),
                 ("vocab", Json::Object(vocabulary)),
                 ("merges", Json::Array(rows)),
             ]),
@@ -120,8 +132,8 @@ fn tokenizer_json(gguf: &Gguf<'_>) -> Result<Vec<u8>, CliError> {
     .map_err(refuse)
 }
 
-/// Returns true when `shard` is a valid GGUF header carrying Flash-Next vocabulary and chat template metadata.
-pub(crate) fn has_flash_next_text_metadata(shard: &Path) -> bool {
+/// Returns true when `shard` is a valid GGUF header carrying the supported vocabulary and chat template metadata.
+pub(crate) fn has_text_metadata(shard: &Path) -> bool {
     let Ok(gguf) = Gguf::from_path(shard) else {
         return false;
     };
@@ -139,7 +151,17 @@ pub(crate) fn derive(tokspur_base: &Path, shard: &Path) -> Result<PathBuf, CliEr
     let template = gguf
         .string_value("tokenizer.chat_template")
         .map_err(refuse)?;
-    if hex(&sha256(&tokenizer)) != TOKENIZER_PIN || hex(&sha256(template)) != TEMPLATE_PIN {
+    let (tokenizer_pin, template_pin) = if gguf.find("tokenizer.ggml.pre").is_some()
+        && gguf.string_value("tokenizer.ggml.pre").map_err(refuse)? == b"qwen4"
+    {
+        (
+            tokspur_text::chat::qwen4::TOKENIZER_PIN,
+            tokspur_text::chat::qwen4::TEMPLATE_PIN,
+        )
+    } else {
+        (TOKENIZER_PIN, TEMPLATE_PIN)
+    };
+    if hex(&sha256(&tokenizer)) != tokenizer_pin || hex(&sha256(template)) != template_pin {
         return Err(refuse("derived bytes differ from the pins"));
     }
     private_dir(tokspur_base, Path::new("state/gguf"))?;

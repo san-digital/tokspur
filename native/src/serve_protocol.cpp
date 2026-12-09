@@ -1009,8 +1009,9 @@ size_t short_escape_savings(const Json& value) {
 AdmittedChat admit_chat(const Json& request, std::string_view alias, ToolEnumValidation tool_enums, ToolArgValidation tool_args, uint32_t context_length) {
     static_cast<void>(tool_enum_validation_name(tool_enums));
     static_cast<void>(tool_arg_validation_name(tool_args));
-    require(context_length == 65536 || context_length == 131072, "unsupported serving context length");
-    const size_t max_request_bytes = context_length > 65536 ? 4 * 1024 * 1024 : 1024 * 1024;
+    const auto limits = context_request_limits(context_length);
+    require(limits.has_value(), "unsupported serving context length");
+    const size_t max_request_bytes = limits->max_request_bytes;
     const auto dumped = request.dump(dump_growth * max_request_bytes);
     require(dumped.size() - short_escape_savings(request) <= max_request_bytes, "chat request exceeds byte limit");
     keys(request, {"model", "messages", "n", "parallel_tool_calls", "stream", "stream_options", "keep_alive", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "tools", "tool_choice", "enable_thinking", "preserve_thinking", "reasoning_effort", "thinking_budget", "chat_template_kwargs", "presence_penalty", "repetition_penalty"});
@@ -1191,7 +1192,7 @@ ServeSession::ServeSession(ServeCodec codec, std::string alias, std::string stac
     for (const auto id : codec_.nonordinary_ids) require(id < codec_.admission.vocabulary, "nonordinary token outside vocabulary");
     std::sort(codec_.nonordinary_ids.begin(), codec_.nonordinary_ids.end());
     codec_.nonordinary_ids.erase(std::unique(codec_.nonordinary_ids.begin(), codec_.nonordinary_ids.end()), codec_.nonordinary_ids.end());
-    require(context_length_ == 65536 || context_length_ == 131072, "unsupported serving context length");
+    require(context_request_limits(context_length_).has_value(), "unsupported serving context length");
     require(stack_execution_ == "direct" || stack_execution_ == "recurrent-replay", "unsupported serving startup execution mode");
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
     if (!weight_lanes_ready.is_null()) {
@@ -1459,7 +1460,10 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         }
     }
     require(!prompt.empty() && prompt.size() < context_length_,
-        context_length_ == 131072 ? "request leaves no generation space in the 128K context" : "request leaves no generation space in the 64K context");
+        context_length_ == 131072 ? "request leaves no generation space in the 128K context" :
+        context_length_ == 32768 ? "request leaves no generation space in the 32K context" :
+        context_length_ == 8192 ? "request leaves no generation space in the 8K context" :
+        "request leaves no generation space in the 64K context");
     const auto maximum_tokens = std::min(request.maximum_tokens, context_length_ - uint32_t(prompt.size()));
     for (const auto id : prompt) require(id < codec_.admission.vocabulary, "rendered token outside vocabulary");
     const auto created_signed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();

@@ -507,7 +507,10 @@ fn ready_context_limit(v: &Json) -> Result<u32> {
     }
     if let Some(field) = v.find("context_length")? {
         let ctx = field.unsigned_integer()?;
-        need(ctx == 65536 || ctx == 131072, "private V8 capability")?;
+        need(
+            matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
+            "private V8 capability",
+        )?;
         if let Some(hist) = v.find("lookup_history_tokens")? {
             let h = hist.unsigned_integer()?;
             need(h == 0 || h == ctx, "private V8 capability")?;
@@ -517,7 +520,10 @@ fn ready_context_limit(v: &Json) -> Result<u32> {
     if let Some(hist) = v.find("lookup_history_tokens")? {
         let h = hist.unsigned_integer()?;
         if h != 0 {
-            need(h == 65536 || h == 131072, "private V8 capability")?;
+            need(
+                matches!(h, 8_192 | 32_768 | 65_536 | 131_072),
+                "private V8 capability",
+            )?;
             return Ok(h as u32);
         }
     }
@@ -592,7 +598,7 @@ fn ready(v: &Json, branch8: bool) -> Result<()> {
     let context_limit = u64::from(ready_context_limit(v)?);
     need(
         integer(v, "lookup_match_tokens")? == 16
-            && (history_tokens == 65536 || history_tokens == 131072)
+            && matches!(history_tokens, 8_192 | 32_768 | 65_536 | 131_072)
             && history_tokens == context_limit
             && integer(v, "lookup_proposal_tokens")? == 7
             && integer(v, "lookup_verification_budget_bytes")? == (128 << 20),

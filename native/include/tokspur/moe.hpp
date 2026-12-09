@@ -26,13 +26,18 @@ void release_moe_scratch(MetalGraph& graph, const MoeScratch& scratch);
     if (!lo || !hi || !dn) return false;
     return (lo->kind == 2u || lo->kind == 4u || lo->kind == 6u) &&
            (hi->kind == 3u || hi->kind == 5u || hi->kind == 7u) &&
-           (dn->kind == 8u || dn->kind == 9u) &&
+           (dn->kind == 8u || dn->kind == 9u || dn->kind == 10u) &&
            lo->source_type == w.gate.encoding && hi->source_type == w.up.encoding &&
            dn->source_type == w.down.encoding && lo->source_type == hi->source_type &&
            lo->columns == s.channels && lo->rows == s.hidden && lo->experts == s.experts &&
            hi->columns == s.channels && hi->rows == s.hidden && hi->experts == s.experts &&
            dn->columns == s.hidden && dn->rows == s.channels && dn->experts == s.experts;
 }
+
+[[nodiscard]] bool qwen4_known_moe_batch_supported(const MetalGraph& g, const MoeWeights& w, MoeShape s, uint32_t steps);
+[[nodiscard]] bool qwen4_raw_direct_moe_supported(const MetalGraph& g, const MoeWeights& w, MoeShape s, uint32_t steps);
+void encode_qwen4_known_moe_rows(MetalGraph& g, const MoeWeights& w, const MoeScratch& moe,
+    GpuView input, GpuView output, MoeShape shape, RouterMode mode, bool normalise, uint32_t steps);
 
 // Composes 14 owned dispatches in the caller's current batch. It neither
 // allocates/reads/commits nor selects any expert on the CPU. No normalization or

@@ -18,7 +18,7 @@ try:
     from mlx.utils import tree_flatten
 
     from drafter import fit, taps
-    from drafter.data import TraceSet
+    from drafter.data import TeacherRows, TraceSet
     from drafter.model import DraftConfig, DraftModel, TargetRows
 finally:
     sys.path.remove(str(ROOT))
@@ -40,6 +40,25 @@ TINY = DraftConfig(
     mask_token_id=39,
 )
 PROMPT, GENERATED, CONVERSATIONS = 10, 50, 6
+
+
+def test_sparse_teacher_rows_match_tokens_and_positions(tmp_path):
+    tokens = np.array([9, 7, 8, 6])
+    path = tmp_path / "passage.npz"
+    fields = dict(
+        positions=np.arange(1, 4),
+        tokens=tokens[1:],
+        top_ids=np.array([[1, 4], [2, 3], [7, 8]]),
+        top_probs=np.array([[0.7, 0.2], [0.5, 0.3], [0.5, 0.1]]),
+        tail_prob=np.array([0.1, 0.2, 0.4]),
+    )
+    np.savez(path, **fields)
+    assert TeacherRows.load(path, 1, tokens).ids.shape == (3, 2)
+    with pytest.raises(ValueError, match="token IDs"):
+        TeacherRows.load(path, 1, np.array([9, 8, 7, 6]))
+    np.savez(path, **(fields | {"tail_prob": np.array([0.0, 0.2, 0.4])}))
+    with pytest.raises(ValueError, match="distribution"):
+        TeacherRows.load(path, 1, tokens)
 
 
 def write_dump(path: Path, codes: np.ndarray) -> None:
@@ -102,6 +121,24 @@ def test_traces_take_anchors_from_generated_tokens_only(setting):
     assert positions[0] == max(0, anchors.min() - (TINY.window - 1))
     assert np.array(batch.anchors).tolist() == anchors.tolist()
     assert anchors.min() >= PROMPT
+
+
+def test_teacher_rows_follow_the_next_token_and_mask_padding(setting):
+    dump, _, _ = setting
+    traces = TraceSet.load([dump])
+    trace = traces.traces[0]
+    labels = trace.tokens[PROMPT:, None].astype(np.int32)
+    trace.teacher = TeacherRows(
+        labels,
+        np.ones_like(labels, dtype=np.float32),
+        np.zeros(len(labels), dtype=np.float32),
+    )
+    anchors = np.array([PROMPT, len(trace) - 2])
+    batch = traces.batch(0, anchors, 4, TINY.window)
+    np.testing.assert_array_equal(
+        np.array(batch.teacher.ids)[..., 0], np.array(batch.labels)
+    )
+    np.testing.assert_array_equal(np.array(batch.valid)[1], [True, False, False])
 
 
 def test_sidecar_sets_the_prompt_length(setting):

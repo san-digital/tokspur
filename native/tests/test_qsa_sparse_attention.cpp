@@ -84,7 +84,7 @@ void prepare_base_policy(MetalGraph& g, bool sparse_enabled, bool concurrent = f
     g.configure_qsa_channel_chronological(true);
     g.configure_qsa_sparse(sparse_enabled);
     g.prepare_qsa_verify_rows();
-    g.prepare_qsa_sparse_variants();
+    if (sparse_enabled) g.prepare_qsa_sparse_variants();
 }
 
 struct Arena {
@@ -226,6 +226,7 @@ void run_decode_case(MetalGraph& sparse_g, MetalGraph& base_g, QsaShape s, uint3
     require(nmse <= nmse_bound, "sparse QSA decode exceeded 1e-7 FP64 reference NMSE bound");
 
     for (uint32_t bn : {8u, 16u, 32u}) {
+        if (!sparse_g.qsa_sparse_bn_supported(bn)) continue;
         const auto out_bn = a_sparse.floats(q_width, sentinel);
         sparse_g.begin();
         sparse_g.sparse_attention_bn(q_s, k_s, v_s, id_s, out_bn, prefix, s, bn);
@@ -236,7 +237,7 @@ void run_decode_case(MetalGraph& sparse_g, MetalGraph& base_g, QsaShape s, uint3
         const double bn_nmse = compute_nmse(got_bn, ref);
         worst_decode_nmse = std::max(worst_decode_nmse, bn_nmse);
         require(bn_nmse <= nmse_bound, "sparse QSA BN variant exceeded 1e-7 FP64 reference NMSE bound");
-        if (bn == TOKSPUR_QSA_SPARSE_DECODE_BN) {
+        if (bn == sparse_g.qsa_sparse_decode_bn()) {
             require(sparse_g.read(out_bn) == sparse_g.read(out_s),
                 "routed sparse QSA decode differs from selected BN variant");
         }
@@ -364,6 +365,7 @@ void run_verify_case(MetalGraph& sparse_g, MetalGraph& conc_g, MetalGraph& base_
     }
 
     for (uint32_t bn : {8u, 16u, 32u}) {
+        if (!sparse_g.qsa_sparse_bn_supported(bn)) continue;
         const auto out_bn = a_sparse.floats(8ull * q_width, sentinel);
         sparse_g.begin();
         sparse_g.sparse_attention_rows_bn(q_s, k_s, v_s, id_s, out_bn, base, rows, s, bn);
@@ -381,7 +383,7 @@ void run_verify_case(MetalGraph& sparse_g, MetalGraph& conc_g, MetalGraph& base_
                 for (float v : span) require(same_bits(v, sentinel), "sparse QSA verify BN variant wrote inactive row");
             }
         }
-        if (bn == TOKSPUR_QSA_SPARSE_VERIFY_BN) {
+        if (bn == sparse_g.qsa_sparse_verify_bn()) {
             require(sparse_g.read(out_bn) == sparse_g.read(out_s),
                 "routed sparse QSA verify differs from selected BN variant");
         }
@@ -551,6 +553,260 @@ void test_refusals_and_rollback(const char* library) {
             "failed sparse QSA ID check published route counters");
     }
     arena.guards();
+
+    // Explicit routed numerical, abort-rollback and device-refusal checks for portable BN8 and BN16 variants.
+    for (uint32_t portable_bn : {8u, 16u}) {
+        MetalGraph pg(library, 256ull << 20);
+        pg.configure_small_gemv(16);
+        pg.configure_block_gemv(3);
+        pg.configure_hc_exact(HcExactMode::combined);
+        pg.configure_qsa_stage_v8(true);
+        pg.configure_qsa_channel_chronological(true);
+        reject([&] { pg.configure_qsa_sparse_bn(portable_bn, 12u); });
+        pg.configure_qsa_sparse_bn(portable_bn, portable_bn);
+        pg.configure_qsa_sparse(true);
+        pg.prepare_qsa_verify_rows();
+        require(pg.qsa_sparse_decode_bn() == portable_bn && pg.qsa_sparse_verify_bn() == portable_bn,
+            "portable sparse QSA BN override did not bind");
+        reject([&] { pg.configure_qsa_sparse_bn(8u, 8u); });
+
+        Arena pa{pg, {}};
+        const auto pq = pa.array<float>(std::span<const float>(q_host).first(q_width));
+        const auto pq8 = pa.array<float>(q_host);
+        const auto pk = pa.array<uint16_t>(k_host);
+        const auto pv = pa.array<uint16_t>(v_host);
+        const auto pid = pa.array<uint32_t>(std::span<const uint32_t>(id_host).first(budget));
+        const auto pid8 = pa.array<uint32_t>(id_host);
+        const auto pout = pa.floats(q_width, sentinel);
+        const auto pout8 = pa.floats(8ull * q_width, sentinel);
+        const auto pscores8 = pa.floats(maximum_qsa_verify_rows_scores / 4, sentinel);
+        const auto pfstore8 = pa.floats(maximum_qsa_verify_rows_factors / 4 + 2, sentinel);
+        const auto pfactors8 = pg.slice(pfstore8, 4, maximum_qsa_verify_rows_factors);
+
+        pg.begin();
+        pg.sparse_attention(pq, pk, pv, pid, pout, prefix, small);
+        pg.sparse_attention_rows_chronological(pq8, pk, pv, pid8, pout8, pscores8, pfactors8, prefix, 3, small);
+        pg.abort();
+        require(pg.qsa_sparse_decode_calls() == 0 && pg.qsa_sparse_verify_calls() == 0 &&
+            pg.qsa_verify_rows_routes() == QsaVerifyRowsRoutes{},
+            "aborted portable BN sparse QSA batch published counters");
+
+        auto bad_ids = std::array<uint32_t, 4>{0u, 2u, 2u, 3u};
+        const auto pbad_id = pa.array<uint32_t>(bad_ids);
+        pg.begin();
+        pg.sparse_attention(pq, pk, pv, pbad_id, pout, prefix, small);
+        reject([&] { static_cast<void>(pg.submit()); });
+        for (float v_out : read_vec<float>(pg, pout)) {
+            require(same_bits(v_out, sentinel), "failed portable BN sparse QSA decode modified output");
+        }
+        auto bad_ids8 = id_host;
+        std::copy(bad_ids.begin(), bad_ids.end(), bad_ids8.begin() + 2ull * budget);
+        const auto pbad_id8 = pa.array<uint32_t>(bad_ids8);
+        pg.begin();
+        pg.sparse_attention_rows_chronological(pq8, pk, pv, pbad_id8, pout8, pscores8, pfactors8, prefix, 3, small);
+        reject([&] { static_cast<void>(pg.submit()); });
+        const auto rejected_rows = read_vec<float>(pg, pout8);
+        for (size_t idx = 2ull * q_width; idx < 8ull * q_width; ++idx) {
+            require(same_bits(rejected_rows[idx], sentinel), "failed portable BN sparse QSA verify modified rejected/inactive rows");
+        }
+        require(pg.qsa_sparse_decode_calls() == 0 && pg.qsa_sparse_verify_calls() == 0,
+            "failed portable BN sparse QSA published counters");
+
+        pg.begin();
+        pg.sparse_attention(pq, pk, pv, pid, pout, prefix, small);
+        pg.sparse_attention_rows_chronological(pq8, pk, pv, pid8, pout8, pscores8, pfactors8, prefix, 3, small);
+        const auto ok_reply = pg.submit();
+        require(ok_reply.dispatches == 2 && pg.qsa_sparse_decode_calls() == 1 && pg.qsa_sparse_verify_calls() == 1 &&
+            pg.qsa_sparse_bn_calls(portable_bn) == 2,
+            "portable BN sparse QSA routed dispatch counters differ");
+        pa.guards();
+    }
+}
+
+void test_bn_capability_mask_and_qwen4_fallback(const char* library) {
+    // 1. Explicit three-bit capability mask and selector checks (no 1u << 32 shift UB).
+    static_assert(kQsaSparseBn8Bit == 1u && kQsaSparseBn16Bit == 2u && kQsaSparseBn32Bit == 4u);
+    require(qsa_sparse_bn_capability_bit(8u) == kQsaSparseBn8Bit &&
+        qsa_sparse_bn_capability_bit(16u) == kQsaSparseBn16Bit &&
+        qsa_sparse_bn_capability_bit(32u) == kQsaSparseBn32Bit &&
+        qsa_sparse_bn_capability_bit(0u) == 0u &&
+        qsa_sparse_bn_capability_bit(12u) == 0u &&
+        qsa_sparse_bn_capability_bit(64u) == 0u,
+        "unexpected QSA sparse BN capability bit mapping");
+
+    constexpr uint32_t kAllMask = kQsaSparseBn8Bit | kQsaSparseBn16Bit | kQsaSparseBn32Bit;
+    constexpr uint32_t kNoBn32Mask = kQsaSparseBn8Bit | kQsaSparseBn16Bit;
+    constexpr uint32_t kBn8OnlyMask = kQsaSparseBn8Bit;
+    constexpr uint32_t kGappedMask = kQsaSparseBn8Bit | kQsaSparseBn32Bit;
+
+    require(select_qsa_sparse_bn(kAllMask, 8u) == 8u &&
+        select_qsa_sparse_bn(kAllMask, 16u) == 16u &&
+        select_qsa_sparse_bn(kAllMask, 32u) == 32u,
+        "select_qsa_sparse_bn failed with BN32 available");
+    require(select_qsa_sparse_bn(kNoBn32Mask, 8u) == 8u &&
+        select_qsa_sparse_bn(kNoBn32Mask, 16u) == 16u &&
+        select_qsa_sparse_bn(kNoBn32Mask, 32u) == 16u,
+        "select_qsa_sparse_bn failed to fall back from BN32 to BN16");
+    require(select_qsa_sparse_bn(kBn8OnlyMask, 8u) == 8u &&
+        select_qsa_sparse_bn(kBn8OnlyMask, 16u) == 8u &&
+        select_qsa_sparse_bn(kBn8OnlyMask, 32u) == 8u,
+        "select_qsa_sparse_bn failed to fall back to BN8");
+    require(select_qsa_sparse_bn(kGappedMask, 16u) == 8u &&
+        select_qsa_sparse_bn(kGappedMask, 32u) == 32u,
+        "select_qsa_sparse_bn failed on gapped capability mask");
+    reject([] { static_cast<void>(select_qsa_sparse_bn(0u, 32u)); });
+
+    // 2. Pipeline-build failure fallback: simulated BN32 PSO failure must fall back to BN16 (and BN32+BN16 to BN8).
+    {
+        MetalGraph g16(library, 256ull << 20);
+        g16.configure_small_gemv(16);
+        g16.configure_block_gemv(3);
+        g16.configure_hc_exact(HcExactMode::combined);
+        g16.configure_qsa_stage_v8(true);
+        g16.configure_qsa_channel_chronological(true);
+        reject([&] { g16.configure_qsa_sparse_max_bn(12u); });
+        reject([&] { g16.configure_qsa_sparse_fail_build_mask_for_test(0x8u); });
+        g16.configure_qsa_sparse_fail_build_mask_for_test(kQsaSparseBn32Bit);
+        g16.configure_qsa_sparse(true);
+        g16.prepare_qsa_verify_rows();
+        g16.prepare_qsa_sparse_variants();
+        require(g16.qsa_sparse_decode_bn() == 16u && g16.qsa_sparse_verify_bn() == 16u,
+            "BN32 pipeline build failure did not fall back to BN16");
+        require(g16.qsa_sparse_supported_mask() == kNoBn32Mask &&
+            g16.qsa_sparse_bn_supported(8u) && g16.qsa_sparse_bn_supported(16u) && !g16.qsa_sparse_bn_supported(32u),
+            "BN32 pipeline build failure recorded unexpected supported mask");
+        reject([&] { g16.configure_qsa_sparse_max_bn(8u); });
+    }
+    {
+        MetalGraph g8(library, 256ull << 20);
+        g8.configure_small_gemv(16);
+        g8.configure_block_gemv(3);
+        g8.configure_hc_exact(HcExactMode::combined);
+        g8.configure_qsa_stage_v8(true);
+        g8.configure_qsa_channel_chronological(true);
+        g8.configure_qsa_sparse_fail_build_mask_for_test(kQsaSparseBn32Bit | kQsaSparseBn16Bit);
+        g8.configure_qsa_sparse(true);
+        g8.prepare_qsa_verify_rows();
+        g8.prepare_qsa_sparse_variants();
+        require(g8.qsa_sparse_decode_bn() == 8u && g8.qsa_sparse_verify_bn() == 8u &&
+            g8.qsa_sparse_supported_mask() == kBn8OnlyMask &&
+            g8.qsa_sparse_bn_supported(8u) && !g8.qsa_sparse_bn_supported(16u) && !g8.qsa_sparse_bn_supported(32u),
+            "BN32+BN16 pipeline build failures did not fall back to BN8");
+    }
+    {
+        MetalGraph g_none(library, 256ull << 20);
+        g_none.configure_small_gemv(16);
+        g_none.configure_block_gemv(3);
+        g_none.configure_hc_exact(HcExactMode::combined);
+        g_none.configure_qsa_stage_v8(true);
+        g_none.configure_qsa_channel_chronological(true);
+        g_none.configure_qsa_sparse_fail_build_mask_for_test(kAllMask);
+        const auto reject_metal = [](const std::function<void()>& action) {
+            ++checks;
+            try {
+                action();
+            } catch (const std::runtime_error& err) {
+                require(std::string(err.what()).find("building owned graph pipeline") != std::string::npos,
+                    "unexpected all-widths failure message");
+                return;
+            }
+            throw std::runtime_error("all-widths sparse QSA build failure did not throw metal_error");
+        };
+        reject_metal([&] { g_none.configure_qsa_sparse(true); });
+        reject_metal([&] { g_none.prepare_qsa_sparse_variants(); });
+    }
+
+    // 3. Qwen4 dynamic selector (`qwen4_dflash2_verify`) across <=256 (BN8), <=768 (BN16), and >768 (BN32 vs BN16 fallback).
+    for (int mode = 0; mode < 3; ++mode) {
+        // mode 0: BN32 available (default); mode 1: BN32 capped off via max_bn=16; mode 2: BN32 PSO build failure.
+        MetalGraph qg(library, 512ull << 20);
+        qg.configure_small_gemv(16);
+        qg.configure_block_gemv(3);
+        qg.configure_hc_exact(HcExactMode::combined);
+        qg.configure_qsa_stage_v8(true);
+        qg.configure_qsa_channel_chronological(true);
+        if (mode == 1) qg.configure_qsa_sparse_max_bn(16u);
+        if (mode == 2) qg.configure_qsa_sparse_fail_build_mask_for_test(kQsaSparseBn32Bit);
+        bool metal4_available = true;
+        try {
+            qg.configure_verify_nax(true, true);
+        } catch (const FormatError&) {
+            metal4_available = false;
+        }
+        if (!metal4_available) break;
+        qg.prepare_qsa_verify_rows();
+
+        const bool host_has_bn32 = (mode == 0) && qg.qsa_sparse_bn_supported(32u);
+        if (mode != 0) {
+            require(!qg.qsa_sparse_bn_supported(32u) && qg.qsa_sparse_bn_supported(16u) && qg.qsa_sparse_bn_supported(8u),
+                "BN32 should be unavailable in Qwen4 fallback test mode");
+        }
+
+        const uint32_t q_width = actual.query_heads * actual.head_width;
+        const uint32_t kv_width = actual.kv_heads * actual.head_width;
+        const uint32_t budget = qsa_block_budget(actual);
+        const uint32_t cache_rows = 2064u;
+
+        std::vector<float> q_host(8ull * q_width);
+        std::vector<uint16_t> k_host(uint64_t(cache_rows) * kv_width, uint16_t(0x7fc1));
+        std::vector<uint16_t> v_host = k_host;
+        fill_pattern(q_host, k_host, v_host, actual, 8, cache_rows, 0);
+
+        Arena aq{qg, {}};
+        const auto q1_v = aq.array<float>(std::span<const float>(q_host).first(q_width), true);
+        const auto q8_v = aq.array<float>(q_host, true);
+        const auto k_v = aq.array<uint16_t>(k_host, true);
+        const auto v_v = aq.array<uint16_t>(v_host, true);
+        const auto out1_v = aq.floats(q_width, sentinel);
+        const auto out8_v = aq.floats(8ull * q_width, sentinel);
+        const auto scores8_v = aq.floats(maximum_qsa_verify_rows_scores / 4, sentinel);
+        const auto fstore8_v = aq.floats(maximum_qsa_verify_rows_factors / 4 + 2, sentinel);
+        const auto factors8_v = qg.slice(fstore8_v, 4, maximum_qsa_verify_rows_factors);
+
+        for (uint32_t prefix : {128u, 512u, 2048u}) {
+            const uint32_t expected_bn = prefix <= 256u ? 8u : (prefix <= 768u ? 16u : (host_has_bn32 ? 32u : 16u));
+            const uint64_t before_expected = qg.qsa_sparse_bn_calls(expected_bn);
+            const uint64_t before_bn32 = qg.qsa_sparse_bn_calls(32u);
+
+            const auto sel1 = canonical_selected_ids(prefix, actual, 0);
+            std::vector<uint32_t> id1_host(budget, 0xffffffffu);
+            if (prefix / actual.compression > budget) {
+                std::copy(sel1.begin(), sel1.end(), id1_host.begin());
+            }
+            std::vector<uint32_t> id8_host(8ull * budget, 0xffffffffu);
+            for (uint32_t r = 0; r < 8u; ++r) {
+                const auto sel_r = canonical_selected_ids(prefix + r + 1u, actual, r);
+                if ((prefix + r + 1u) / actual.compression > budget) {
+                    std::copy(sel_r.begin(), sel_r.end(), id8_host.begin() + uint64_t(r) * budget);
+                }
+            }
+            const auto id1_v = aq.array<uint32_t>(id1_host, true);
+            const auto id8_v = aq.array<uint32_t>(id8_host, true);
+            const auto scratch1_v = aq.floats(qsa_stage_v8_bytes(prefix, actual).scores / 4, sentinel);
+
+            qg.begin();
+            qg.sparse_attention_stage_v8(q1_v, k_v, v_v, id1_v, out1_v, scratch1_v, prefix, actual);
+            qg.sparse_attention_rows_chronological(q8_v, k_v, v_v, id8_v, out8_v, scores8_v, factors8_v, prefix, 8u, actual);
+            const auto rep = qg.submit();
+            require(rep.dispatches == 2, "Qwen4 sparse QSA decode+verify physical dispatch count mismatch");
+            require(qg.qsa_sparse_bn_calls(expected_bn) == before_expected + 2,
+                "Qwen4 sparse QSA selector did not dispatch expected BN width");
+            if (!host_has_bn32) {
+                require(qg.qsa_sparse_bn_calls(32u) == before_bn32,
+                    "Qwen4 sparse QSA dispatched BN32 while BN32 was unavailable");
+            }
+
+            std::vector<double> q1_f64(q_host.begin(), q_host.begin() + q_width);
+            const auto ref1 = sparse_attention_reference(
+                q1_f64,
+                std::span<const uint16_t>(k_host).first(uint64_t(prefix) * kv_width),
+                std::span<const uint16_t>(v_host).first(uint64_t(prefix) * kv_width),
+                sel1, prefix, actual);
+            require(compute_nmse(read_vec<float>(qg, out1_v), ref1) <= 1e-7,
+                "Qwen4 sparse QSA decode NMSE exceeded bound");
+        }
+        aq.guards();
+    }
 }
 
 int screen_bn(const char* library) {
@@ -613,6 +869,7 @@ int screen_bn(const char* library) {
         const std::array<uint32_t, 3> bns{8u, 16u, 32u};
         for (size_t i = 0; i < bns.size(); ++i) {
             const uint32_t bn = bns[i];
+            if (!sparse_g.qsa_sparse_bn_supported(bn)) { bn_decode[i] = std::numeric_limits<double>::quiet_NaN(); continue; }
             bn_decode[i] = median_ms([&] {
                 sparse_g.begin();
                 for (int l = 0; l < layers; ++l) sparse_g.sparse_attention_bn(q1_s, k_s, v_s, id1_s, out1_s, prefix, actual, bn);
@@ -643,6 +900,7 @@ int screen_bn(const char* library) {
             std::array<double, 3> bn_verify{};
             for (size_t i = 0; i < bns.size(); ++i) {
                 const uint32_t bn = bns[i];
+                if (!sparse_g.qsa_sparse_bn_supported(bn)) { bn_verify[i] = std::numeric_limits<double>::quiet_NaN(); continue; }
                 bn_verify[i] = median_ms([&] {
                     sparse_g.begin();
                     for (int l = 0; l < layers; ++l) {
@@ -674,6 +932,7 @@ int main(int argc, char** argv) {
         }
 
         test_refusals_and_rollback(argv[1]);
+        test_bn_capability_mask_and_qwen4_fallback(argv[1]);
 
         MetalGraph sparse_g(argv[1], 1536ull << 20);
         MetalGraph conc_g(argv[1], 1536ull << 20);
@@ -712,7 +971,7 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "PASS sparse QSA component Step 1 checks=" << checks << " batches=" << batches
-                  << " decode_bn=" << TOKSPUR_QSA_SPARSE_DECODE_BN << " verify_bn=" << TOKSPUR_QSA_SPARSE_VERIFY_BN
+                  << " decode_bn=" << sparse_g.qsa_sparse_decode_bn() << " verify_bn=" << sparse_g.qsa_sparse_verify_bn()
                   << " worst_decode_nmse=" << std::scientific << worst_decode_nmse
                   << " worst_verify_nmse=" << worst_verify_nmse << " bound=1e-7\n";
         return 0;
