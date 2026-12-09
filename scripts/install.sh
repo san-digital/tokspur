@@ -69,10 +69,13 @@ report_release_check() {
     case "$check_target" in
         *'"'* | *'$'* | *'`'* | *'\'*) return 0 ;;
     esac
+    # The current file is read before it is checked, so anything but a release tag stays on this Mac.
+    [ "$2" = none ] || valid_version "$2" || return 0
+    # The count runs beside the installer and is never waited for, so a slow or unreachable tokspur.com holds nothing up.
     curl -fsSI --connect-timeout 2 --max-time 4 \
         -H "X-Tokspur-Mode: $1" \
-        -H "X-Tokspur-Version: ${2:-none}" \
-        -o /dev/null "$check_target" >/dev/null 2>&1 || true
+        -H "X-Tokspur-Version: $2" \
+        -o /dev/null "$check_target" >/dev/null 2>&1 </dev/null &
 }
 
 ensure_no_local_server() {
