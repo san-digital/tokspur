@@ -3890,6 +3890,66 @@ fn key_status_stop_and_pull_host_guard_lifecycle() {
     assert!(String::from_utf8_lossy(&stop_stale.stdout).contains("Removed stale process record"));
     assert!(!process_receipt.exists());
 
+    // 5b. A receipt written by 0.7.0 records no start times. A process that started after such a receipt was written has taken over a reused PID, so it is never signalled, even when it is a tokspur-server.
+    let legacy_server_bin = fixture
+        .root
+        .join("build/rust-fast-math/release/tokspur-server");
+    // The stand-in is a tokspur-server by name, so it must not outlive a failed assertion here.
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ignored = self.0.kill();
+            let _ignored = self.0.wait();
+        }
+    }
+    let mut later = KillOnDrop(Command::new(&legacy_server_bin).spawn().unwrap());
+    let later_pid = later.0.id();
+    fs::write(
+        &process_receipt,
+        format!("{{\"pid\":{later_pid},\"supervisor\":{later_pid}}}\n"),
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&process_receipt)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    let st_reused = Command::new(fixture.cli_bin())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_reused.status.success());
+    assert!(String::from_utf8_lossy(&st_reused.stdout).contains("flash-next: stale"));
+    let stop_reused = Command::new(fixture.cli_bin())
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(stop_reused.status.success());
+    assert!(String::from_utf8_lossy(&stop_reused.stdout).contains("Removed stale process record"));
+    assert!(!process_receipt.exists());
+    assert!(
+        later.0.try_wait().unwrap().is_none(),
+        "a process on a reused PID was signalled"
+    );
+
+    // 5c. The same receipt written after the process started still identifies it, so a server left running by 0.7.0 can be stopped.
+    fs::write(&process_receipt, format!("{{\"pid\":{later_pid}}}\n")).unwrap();
+    let stop_legacy = Command::new(fixture.cli_bin())
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(
+        stop_legacy.status.success(),
+        "legacy stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_legacy.stdout),
+        String::from_utf8_lossy(&stop_legacy.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop_legacy.stdout).contains("Stopped tokspur (flash-next"));
+    let legacy_status = wait_with_deadline(&mut later.0, Duration::from_secs(5), "legacy server");
+    assert_eq!(legacy_status.code(), Some(0));
+    assert!(!process_receipt.exists());
+
     // 6. `tokspur pull` refuses upfront when unified_memory_gib exceeds host RAM, unless `--allow-unsupported-host` is passed.
     let target = PinnedFile::of("target.gguf", b"synthetic-pull-target\n");
     let draft = PinnedFile::of("draft.gguf", b"synthetic-pull-draft\n");

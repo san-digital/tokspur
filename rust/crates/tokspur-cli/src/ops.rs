@@ -126,6 +126,8 @@ struct ProcessRecord {
     start_tvusec: Option<u64>,
     supervisor_start_tvsec: Option<u64>,
     supervisor_start_tvusec: Option<u64>,
+    /// When the receipt was last written, in whole seconds. It bounds the start time of the processes a receipt without start times can name.
+    written_sec: Option<u64>,
 }
 
 fn read_process_record(
@@ -195,13 +197,29 @@ fn read_process_record(
         start_tvusec: u64_opt("start_tvusec"),
         supervisor_start_tvsec: u64_opt("supervisor_start_tvsec"),
         supervisor_start_tvusec: u64_opt("supervisor_start_tvusec"),
+        written_sec: u64::try_from(meta.mtime()).ok(),
     }))
+}
+
+/// Identity rule for a receipt without start times, as 0.7.0 wrote them. The supervisor writes the receipt after it has started the server, so both processes are at least as old as the receipt. Whatever runs under a reused PID started later, and is refused whatever it is called.
+fn legacy_identity_matches(
+    start_tvsec: u64,
+    written_sec: Option<u64>,
+    executable_name: &str,
+    allowed_names: &[&str],
+) -> bool {
+    written_sec.is_some_and(|written| start_tvsec <= written)
+        && allowed_names.iter().any(|allowed| {
+            executable_name == *allowed
+                || (*allowed == "python" && executable_name.starts_with("python"))
+        })
 }
 
 fn pid_matches_owned(
     pid: i32,
     expected_sec: Option<u64>,
     expected_usec: Option<u64>,
+    written_sec: Option<u64>,
     allowed_names: &[&str],
 ) -> bool {
     let Ok(Some(bsd)) = process_bsd_identity(pid) else {
@@ -219,9 +237,7 @@ fn pid_matches_owned(
     let Some(name) = exec_path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    allowed_names
-        .iter()
-        .any(|allowed| name == *allowed || name.starts_with(allowed))
+    legacy_identity_matches(bsd.start_tvsec, written_sec, name, allowed_names)
 }
 
 fn probe_loopback_health(port: u16) -> bool {
@@ -286,6 +302,7 @@ fn inspect_model_status(
         rec.pid,
         rec.start_tvsec,
         rec.start_tvusec,
+        rec.written_sec,
         &["tokspur-server"],
     );
     if !server_alive {
@@ -455,6 +472,7 @@ pub fn stop_servers(
                 sup_pid,
                 rec.supervisor_start_tvsec,
                 rec.supervisor_start_tvusec,
+                rec.written_sec,
                 &["tokspur", "python"],
             )
         });
@@ -462,6 +480,7 @@ pub fn stop_servers(
             rec.pid,
             rec.start_tvsec,
             rec.start_tvusec,
+            rec.written_sec,
             &["tokspur-server"],
         );
 
@@ -516,6 +535,7 @@ pub fn stop_servers(
                     sup_pid,
                     rec.supervisor_start_tvsec,
                     rec.supervisor_start_tvusec,
+                    rec.written_sec,
                     &["tokspur", "python"],
                 )
             });
@@ -523,6 +543,7 @@ pub fn stop_servers(
                 rec.pid,
                 rec.start_tvsec,
                 rec.start_tvusec,
+                rec.written_sec,
                 &["tokspur-server"],
             );
             if !sup_now && !srv_now {
@@ -563,4 +584,40 @@ pub fn stop_servers(
         })?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_identity_matches;
+
+    #[test]
+    fn a_receipt_without_start_times_never_names_a_younger_process() {
+        const SERVER: &[&str] = &["tokspur-server"];
+        const SUPERVISOR: &[&str] = &["tokspur", "python"];
+        // Each case is the process start, the receipt write time, the executable name, the allowed names and the expected answer.
+        let cases = [
+            // The recorded processes started no later than the receipt was written.
+            (100, Some(100), "tokspur-server", SERVER, true),
+            (90, Some(100), "tokspur", SUPERVISOR, true),
+            (90, Some(100), "python3.12", SUPERVISOR, true),
+            // A reused PID belongs to a process that started after the receipt was written.
+            (101, Some(100), "tokspur-server", SERVER, false),
+            (101, Some(100), "python3.12", SUPERVISOR, false),
+            (101, Some(100), "tokspur", SUPERVISOR, false),
+            // Without the receipt time nothing can be established.
+            (90, None, "tokspur-server", SERVER, false),
+            // Only the executables tokspur starts count, by their whole name.
+            (90, Some(100), "tokspur-server", SUPERVISOR, false),
+            (90, Some(100), "tokspur-native", SUPERVISOR, false),
+            (90, Some(100), "tokspur-server-old", SERVER, false),
+            (90, Some(100), "sleep", SUPERVISOR, false),
+        ];
+        for (start, written, name, allowed, expected) in cases {
+            assert_eq!(
+                legacy_identity_matches(start, written, name, allowed),
+                expected,
+                "start {start}, written {written:?}, executable {name}"
+            );
+        }
+    }
 }
