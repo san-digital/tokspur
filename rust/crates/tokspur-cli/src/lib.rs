@@ -255,7 +255,7 @@ packaged install commands (via ~/.local/bin/tokspur):
 ";
 
 const PULL_HELP_TEXT: &str = "\
-usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>] [--allow-unsupported-host]
+usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>] [--allow-unsupported-host] [--skip-disk-check]
 
 Download and verify pinned weights from Hugging Face over HTTPS without sending tokens, then configure local state.
 
@@ -267,6 +267,7 @@ options:
   --dflash2-dir <dir>         Custom DFlash2 checkpoint destination directory (implies --dflash2)
   --port <port>               Unprivileged local TCP port to record in configured.json (1024..65535)
   --allow-unsupported-host    Download and stage weights even if this Mac has less RAM than required to serve
+  --skip-disk-check           Download even if the destination volume reports too little free space
   -h, --help                  Show this help message and exit
 ";
 
@@ -749,6 +750,14 @@ where
                             ));
                         }
                         opts.allow_unsupported_host = true;
+                    }
+                    "--skip-disk-check" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage(
+                                "--skip-disk-check does not take a value".to_owned(),
+                            ));
+                        }
+                        opts.skip_disk_check = true;
                     }
                     "--help" | "-h" => {
                         if inline_val.is_some() {
@@ -4160,6 +4169,7 @@ mod tests {
                 dflash2_dir: None,
                 port: None,
                 allow_unsupported_host: false,
+                skip_disk_check: false,
             })
         );
 
@@ -4171,6 +4181,7 @@ mod tests {
             "--port",
             "18999",
             "--allow-unsupported-host",
+            "--skip-disk-check",
         ])
         .unwrap();
         assert!(
@@ -4186,9 +4197,11 @@ mod tests {
                 dflash2_dir: Some(PathBuf::from("/Users/secret/dflash2-dir")),
                 port: Some(18999),
                 allow_unsupported_host: true,
+                skip_disk_check: true,
             })
         );
         assert!(parse_args(["pull", "/tmp/a", "--dir", "/tmp/b"]).is_err());
+        assert!(parse_args(["pull", "--skip-disk-check=1"]).is_err());
 
         let pull_help = parse_args(["pull", "--help"]).unwrap();
         assert_eq!(pull_help.command, Command::PrintHelp(HelpTopic::Pull));

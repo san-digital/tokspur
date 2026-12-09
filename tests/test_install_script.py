@@ -98,6 +98,8 @@ class Releases(http.server.BaseHTTPRequestHandler):
     latest = ""
     latest_checks = 0
     release_check_pings: list[tuple[str, str]] = []
+    stalled_requests = 0
+    stall = threading.Event()
 
     def do_HEAD(self):
         self.respond(head=True)
@@ -116,6 +118,16 @@ class Releases(http.server.BaseHTTPRequestHandler):
             self.send_response(307)
             self.send_header("Location", f"/releases/tag/{self.latest}")
             self.end_headers()
+            return
+        if self.path == "/stalled/releases/latest":
+            # Holds the release count open without an answer until the test lets go.
+            type(self).stalled_requests += 1
+            type(self).stall.wait(timeout=10)
+            try:
+                self.send_response(204)
+                self.end_headers()
+            except OSError:
+                pass
             return
         if self.path == "/releases/latest":
             type(self).latest_checks += 1
@@ -158,7 +170,9 @@ def server():
         Releases.latest,
         Releases.latest_checks,
         Releases.release_check_pings,
-    ) = {}, "", 0, []
+        Releases.stalled_requests,
+        Releases.stall,
+    ) = {}, "", 0, [], 0, threading.Event()
     publish("v0.1.0")
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -244,6 +258,16 @@ class Host:
 @pytest.fixture(params=SHELLS)
 def host(request, tmp_path, server):
     return Host(tmp_path, server, request.param)
+
+
+def eventually(check, timeout=10):
+    """Polls for something that lands after a command returns, such as the release count, which is never waited for."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return check()
 
 
 def test_installs_the_latest_release_and_a_working_command(host):
@@ -530,19 +554,31 @@ def test_release_check_reporting_and_opt_out_and_offline_fallback(host):
     assert host.install("--uninstall", "--purge-data").returncode == 0
     publish("v0.1.0")
     assert host.install(TOKSPUR_CHECK_URL=check_url).returncode == 0
-    assert Releases.release_check_pings == [("install", "none")]
+    sent = [("install", "none")]
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
 
     assert host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0").returncode == 0
-    assert Releases.release_check_pings[-1] == ("check", "v0.1.0")
+    sent.append(("check", "v0.1.0"))
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
 
     publish("v0.2.0")
     assert host.tokspur("update", TOKSPUR_AUTO_UPDATE="0").returncode == 0
-    assert Releases.release_check_pings[-1] == ("update", "v0.1.0")
+    sent.append(("update", "v0.1.0"))
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
 
     publish("v0.3.0")
     assert host.tokspur("doctor").returncode == 0
     assert host.wait_for_current("v0.3.0")
-    assert Releases.release_check_pings[-1] == ("auto", "v0.2.0")
+    sent.append(("auto", "v0.2.0"))
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
 
     # Unreachable check endpoint falls through silently without failing install/update.
     publish("v0.4.0")
@@ -551,6 +587,47 @@ def test_release_check_reporting_and_opt_out_and_offline_fallback(host):
     )
     assert unreachable.returncode == 0, unreachable.stderr
     assert host.current() == "v0.4.0"
+
+
+def test_release_check_sends_nothing_from_a_damaged_current_file(host):
+    base_origin = host.env["TOKSPUR_RELEASES_URL"].removesuffix("/releases")
+    check_url = f"{base_origin}/check/releases/latest"
+    assert host.install(TOKSPUR_CHECK_URL=check_url).returncode == 0
+
+    current = host.base / "current"
+    current.write_text("v0.1.0 and the rest of the file\n")
+    damaged = host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0")
+    assert damaged.returncode == 0, damaged.stderr
+
+    current.write_text("v0.1.0\n")
+    assert host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+    sent = [("install", "none"), ("check", "v0.1.0")]
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
+
+
+def test_update_check_does_not_wait_for_the_release_count(host):
+    base_origin = host.env["TOKSPUR_RELEASES_URL"].removesuffix("/releases")
+    assert host.install().returncode == 0
+
+    started = time.monotonic()
+    try:
+        status = host.tokspur(
+            "update",
+            "--check",
+            TOKSPUR_AUTO_UPDATE="0",
+            TOKSPUR_CHECK_URL=f"{base_origin}/stalled/releases/latest",
+        )
+        elapsed = time.monotonic() - started
+        # The count was still sent: its request is open on the server.
+        assert eventually(lambda: Releases.stalled_requests == 1)
+    finally:
+        Releases.stall.set()
+    assert status.returncode == 0, status.stderr
+    assert status.stdout.splitlines()[:2] == ["installed: v0.1.0", "latest:    v0.1.0"]
+    # A command that waited for the count would have taken its full four seconds.
+    assert elapsed < 3, elapsed
 
 
 def test_ram_aware_post_install_guidance(host):
