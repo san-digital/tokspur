@@ -39,6 +39,7 @@ pub struct PullOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub port: Option<u32>,
     pub allow_unsupported_host: bool,
+    pub skip_disk_check: bool,
 }
 
 impl fmt::Debug for PullOptions {
@@ -54,6 +55,7 @@ impl fmt::Debug for PullOptions {
             )
             .field("port", &self.port)
             .field("allow_unsupported_host", &self.allow_unsupported_host)
+            .field("skip_disk_check", &self.skip_disk_check)
             .finish()
     }
 }
@@ -605,13 +607,37 @@ pub(crate) fn check_pull_disk_budget(
         let avail_gib = (available_bytes as f64) / (PULL_GIB as f64);
         let req_gib = (required_bytes as f64) / (PULL_GIB as f64);
         return Err(CliError::Validation(format!(
-            "Insufficient free disk space: {avail_gib:.2} GiB available, {req_gib:.2} GiB required"
+            "Insufficient free disk space: {avail_gib:.2} GiB available, {req_gib:.2} GiB required. Pass --skip-disk-check to download anyway."
         )));
     }
     Ok(())
 }
 
-fn query_available_disk_bytes(dest_dir: &Path) -> Result<u64, CliError> {
+/// What one destination directory still needs, with the volume that holds it and that volume's free space.
+struct PullDestination {
+    volume: u64,
+    available_bytes: u64,
+    remaining_bytes: u64,
+}
+
+/// Checks free space once per volume. Directories on one volume share its free space, so what each still needs is added up first.
+fn check_pull_disk_budgets(destinations: &[PullDestination]) -> Result<(), CliError> {
+    let mut volumes: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for destination in destinations {
+        let (available, remaining) = volumes
+            .entry(destination.volume)
+            .or_insert((destination.available_bytes, 0));
+        *available = (*available).min(destination.available_bytes);
+        *remaining = remaining.saturating_add(destination.remaining_bytes);
+    }
+    for (available, remaining) in volumes.into_values() {
+        check_pull_disk_budget(available, remaining)?;
+    }
+    Ok(())
+}
+
+/// The device that holds `dest_dir` and its free bytes, read from the nearest ancestor that exists.
+fn query_destination_volume(dest_dir: &Path) -> Result<(u64, u64), CliError> {
     let mut probe = dest_dir;
     while !probe.exists() {
         probe = probe.parent().ok_or_else(|| {
@@ -622,11 +648,18 @@ fn query_available_disk_bytes(dest_dir: &Path) -> Result<u64, CliError> {
         context: "cannot open destination ancestor for disk space check".to_owned(),
         source,
     })?;
+    let volume = dir_file
+        .metadata()
+        .map_err(|source| CliError::Io {
+            context: "cannot identify the destination volume for disk space check".to_owned(),
+            source,
+        })?
+        .dev();
     let space = filesystem_space(dir_file.as_fd()).map_err(|source| CliError::Io {
         context: "cannot query free disk space (fstatvfs)".to_owned(),
         source,
     })?;
-    Ok(space.available_bytes)
+    Ok((volume, space.available_bytes))
 }
 
 fn group_remaining_bytes(specs: &Json, group_key: &str, dest_dir: &Path) -> Result<u64, CliError> {
@@ -770,11 +803,19 @@ pub fn pull_weights(
         let cur = per_dir_needed.entry(df_dir.clone()).or_insert(0);
         *cur = cur.saturating_add(add);
     }
-    for (dir, needed) in &per_dir_needed {
-        if *needed > 0 {
-            let avail = query_available_disk_bytes(dir)?;
-            check_pull_disk_budget(avail, *needed)?;
+    if !opts.skip_disk_check {
+        let mut destinations = Vec::with_capacity(per_dir_needed.len());
+        for (dir, needed) in &per_dir_needed {
+            if *needed > 0 {
+                let (volume, available_bytes) = query_destination_volume(dir)?;
+                destinations.push(PullDestination {
+                    volume,
+                    available_bytes,
+                    remaining_bytes: *needed,
+                });
+            }
         }
+        check_pull_disk_budgets(&destinations)?;
     }
 
     let licence = match layout.model() {
@@ -976,5 +1017,25 @@ mod tests {
         assert!(check_pull_disk_budget(1024, 2048).is_err());
         assert!(check_pull_disk_budget(33 * GIB, 33 * GIB).is_err());
         assert!(check_pull_disk_budget(34 * GIB, 33 * GIB).is_ok());
+        let err_disk = check_pull_disk_budget(GIB, 2 * GIB).unwrap_err();
+        assert!(err_disk.to_string().contains("--skip-disk-check"));
+    }
+
+    #[test]
+    fn pull_disk_guard_adds_up_directories_on_one_volume() {
+        const GIB: u64 = 1 << 30;
+        let on = |volume: u64, remaining_gib: u64| PullDestination {
+            volume,
+            available_bytes: 30 * GIB,
+            remaining_bytes: remaining_gib * GIB,
+        };
+        // Each directory fits alone, and both fit when they are on different volumes.
+        assert!(check_pull_disk_budgets(&[on(1, 20)]).is_ok());
+        assert!(check_pull_disk_budgets(&[on(1, 20), on(2, 20)]).is_ok());
+        // On one volume the two share its 30 GiB.
+        assert!(check_pull_disk_budgets(&[on(1, 20), on(1, 20)]).is_err());
+        assert!(check_pull_disk_budgets(&[on(1, 20), on(1, 9)]).is_ok());
+        assert!(check_pull_disk_budgets(&[on(1, 20), on(2, 5), on(1, 10)]).is_err());
+        assert!(check_pull_disk_budgets(&[]).is_ok());
     }
 }
