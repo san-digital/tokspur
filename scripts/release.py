@@ -386,6 +386,7 @@ def release_body(tag: str, repository: str, digest: str) -> str:
         "tokspur --model qwen4 pull --dflash2\n"
         "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
         "```\n\n"
+        "Use `tokspur --model qwen4 serve --speed-preset` for the 98K English and code draft vocabulary, or add `--dflash2-vocab-gather cjk80k` for Japanese, Chinese and Korean prompts.\n\n"
         "Flash-Next is the default model. It needs a 40-core M5 Max with 128 GB of unified memory.\n\n"
         "```sh\n"
         "tokspur pull\n"

@@ -370,10 +370,11 @@ options:
   --worker-burst-pacing {off,on}            Opt-in pacing between worker packets (default: off)
   --native-verify-cost-profile PATH         Qualified measured controller costs (default: absent)
   --native-dflash2-draft-policy {always,auto} Opt-in DFlash2 drafting decisions (default: always)
-  --native-dflash2-verify-rows {all,auto}     Opt-in DFlash2 verify row budget (default: all)
+  --dflash2-verify-rows, --native-dflash2-verify-rows {all,auto,budget}
+                                              Opt-in DFlash2 verify row budget (default: all; auto or budget without anchor gate)
   --dflash2-max-drafts <1..15>                Opt-in DFlash2 maximum drafted proposals per round
   --dflash2-vocab-slice <n>                   Opt-in DFlash2 draft vocabulary slice (0 or multiple of 32)
-  --dflash2-vocab-gather <spec>               Opt-in DFlash2 gathered draft vocabulary (control32k, cjk48k, cjk64k, cjk80k, or ID ranges)
+  --dflash2-vocab-gather <spec>               Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)
   --mtp-draft-slice, --no-mtp-draft-slice     Opt-in top-32K MTP draft vocabulary slice (default: off)
   --native-mtp-draft-slice {off,on}           Explicit native top-32K MTP draft vocabulary slice (default: off)
   --verify-nax, --no-verify-nax               Opt-in Metal 4 NAX batched speculative verification (default: off)
@@ -466,7 +467,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-98k|<spec>] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter; --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache.\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter; --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
@@ -998,6 +999,7 @@ where
                             | "--dflash2-vocab-gather"
                             | "--dflash2-lookup"
                             | "--dflash2-lookup-match"
+                            | "--dflash2-verify-rows"
                             | "--native-dflash2-verify-rows"
                             | "--shared-prefix-cache"
                             | "--no-shared-prefix-cache"
@@ -1283,11 +1285,12 @@ where
                         }
                         opts.request_timeout_seconds = seconds;
                     }
-                    "--native-dflash2-verify-rows" => {
-                        let val = take_val(flag, inline_val, &mut i, "requires all or auto")?;
-                        if val != "all" && val != "auto" {
+                    "--dflash2-verify-rows" | "--native-dflash2-verify-rows" => {
+                        let val =
+                            take_val(flag, inline_val, &mut i, "requires all, auto or budget")?;
+                        if !matches!(val.as_str(), "all" | "auto" | "budget") {
                             return Err(CliError::Usage(format!(
-                                "invalid --native-dflash2-verify-rows '{val}' (expected all or auto)"
+                                "invalid {flag} '{val}' (expected all, auto or budget)"
                             )));
                         }
                         opts.dflash2_verify_rows = Some(val);
@@ -3348,32 +3351,34 @@ mod tests {
 
     #[test]
     fn dflash2_verify_rows_are_forwarded_and_refused_for_mtp() {
-        for mode in ["all", "auto"] {
-            let Command::Serve(opts) = parse_args([
-                "serve",
-                "--drafter",
-                "dflash2",
-                "--dflash2-dir",
-                "/tmp/dflash2",
-                "--native-dflash2-verify-rows",
-                mode,
-            ])
-            .unwrap()
-            .command
-            else {
-                panic!("expected Serve");
-            };
-            let flags = build_carrier_flags(
-                &opts,
-                SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
-                Path::new("/tmp/state"),
-            )
-            .unwrap();
-            assert!(
-                flags
-                    .windows(2)
-                    .any(|pair| pair == ["--native-dflash2-verify-rows", mode])
-            );
+        for mode in ["all", "auto", "budget"] {
+            for flag in ["--native-dflash2-verify-rows", "--dflash2-verify-rows"] {
+                let Command::Serve(opts) = parse_args([
+                    "serve",
+                    "--drafter",
+                    "dflash2",
+                    "--dflash2-dir",
+                    "/tmp/dflash2",
+                    flag,
+                    mode,
+                ])
+                .unwrap()
+                .command
+                else {
+                    panic!("expected Serve");
+                };
+                let flags = build_carrier_flags(
+                    &opts,
+                    SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+                    Path::new("/tmp/state"),
+                )
+                .unwrap();
+                assert!(
+                    flags
+                        .windows(2)
+                        .any(|pair| pair == ["--native-dflash2-verify-rows", mode])
+                );
+            }
 
             let Command::Serve(mtp_opts) =
                 parse_args(["serve", "--native-dflash2-verify-rows", mode])

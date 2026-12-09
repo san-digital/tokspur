@@ -690,9 +690,17 @@ fn ensure_hash_not_interrupted(spec_name: &str) -> Result<(), CliError> {
 }
 
 pub(crate) fn verify_asset(path: &Path, spec: &Json) -> Result<Json, CliError> {
+    let expected_sha256 = json_str(spec, "sha256")?;
+    verify_asset_with_digests(path, spec, &[expected_sha256])
+}
+
+fn verify_asset_with_digests(
+    path: &Path,
+    spec: &Json,
+    allowed_sha256: &[&str],
+) -> Result<Json, CliError> {
     let spec_name = json_str(spec, "name")?;
     let expected_size = json_u64(spec, "size")?;
-    let expected_sha256 = json_str(spec, "sha256")?;
     let role = optional_asset_role(spec)?;
     let is_derived_pack = role == Some("derived_pack");
 
@@ -776,7 +784,7 @@ pub(crate) fn verify_asset(path: &Path, spec: &Json) -> Result<Json, CliError> {
         ));
     }
     let digest = hex(&hasher.finalize());
-    if digest != expected_sha256 {
+    if !allowed_sha256.contains(&digest.as_str()) {
         let short = resolved
             .file_name()
             .and_then(|s| s.to_str())
@@ -1224,8 +1232,8 @@ pub(crate) fn verify_group_directory(
         .to_str()
         .ok_or_else(|| CliError::Validation("directory path is not valid UTF-8".to_owned()))?;
     let candidates = group_candidate_file_specs(specs, profile_group, false)?;
-    let spec_files = if candidates.len() == 1 {
-        candidates[0]
+    let mut active: Vec<&Vec<Json>> = if candidates.len() == 1 {
+        vec![candidates[0]]
     } else {
         let mut present = Vec::new();
         for cand in &candidates {
@@ -1233,8 +1241,8 @@ pub(crate) fn verify_group_directory(
             for spec in *cand {
                 let name = json_str(spec, "name")?;
                 let expected_size = json_u64(spec, "size")?;
-                // Local DFlash2 variants use the same filenames. The size selects
-                // a candidate here; verify_asset checks its complete SHA-256 below.
+                // Local DFlash2 variants use the same filenames. Size narrows candidates
+                // first; same-filename, same-size variants disambiguate by SHA-256 below.
                 if !fs::metadata(directory.join(name)).is_ok_and(|file| file.len() == expected_size)
                 {
                     all_exist = false;
@@ -1246,16 +1254,48 @@ pub(crate) fn verify_group_directory(
             }
         }
         if present.len() > 1 {
-            return Err(CliError::Validation(format!(
-                "Ambiguous {label} asset variants present in {}",
-                directory.display()
-            )));
+            let first = present[0];
+            let mut same_layout = true;
+            for other in &present[1..] {
+                if other.len() != first.len() {
+                    same_layout = false;
+                    break;
+                }
+                for (a, b) in first.iter().zip(other.iter()) {
+                    if json_str(a, "name")? != json_str(b, "name")?
+                        || json_u64(a, "size")? != json_u64(b, "size")?
+                        || optional_asset_role(a)? != optional_asset_role(b)?
+                    {
+                        same_layout = false;
+                        break;
+                    }
+                }
+                if !same_layout {
+                    break;
+                }
+            }
+            if !same_layout {
+                return Err(CliError::Validation(format!(
+                    "Ambiguous {label} asset variants present in {}",
+                    directory.display()
+                )));
+            }
         }
-        present.first().copied().unwrap_or(candidates[0])
+        if present.is_empty() {
+            vec![candidates[0]]
+        } else {
+            present
+        }
     };
-    let mut verified = Vec::with_capacity(spec_files.len());
-    for spec in spec_files {
-        let name = json_str(spec, "name")?;
+    let slot_count = active[0].len();
+    let mut verified = Vec::with_capacity(slot_count);
+    for idx in 0..slot_count {
+        let primary_spec = &active[0][idx];
+        let name = json_str(primary_spec, "name")?;
+        let mut allowed = Vec::with_capacity(active.len());
+        for cand in &active {
+            allowed.push(json_str(&cand[idx], "sha256")?);
+        }
         writeln!(out, "Verifying {label}: {name}").map_err(|source| CliError::Io {
             context: "stdout write failed".to_owned(),
             source,
@@ -1264,7 +1304,10 @@ pub(crate) fn verify_group_directory(
             context: "stdout flush failed".to_owned(),
             source,
         })?;
-        verified.push(verify_asset(&directory.join(name), spec)?);
+        let record = verify_asset_with_digests(&directory.join(name), primary_spec, &allowed)?;
+        let actual_sha = json_str(&record, "sha256")?;
+        active.retain(|cand| json_str(&cand[idx], "sha256").ok() == Some(actual_sha));
+        verified.push(record);
     }
     Ok(Json::new_object([
         ("directory", Json::from(dir_str)),
@@ -1759,6 +1802,134 @@ mod tests {
         assert_eq!(sizes("draft", false), [1]);
         // The MTP sidecar, then the DFlash2 checkpoint a receipt may name instead.
         assert_eq!(sizes("draft", true), [1, 2]);
+        // Primary f951d24 plus the v0.5.0 (1ddcc67) and v0.4.0 (dd826e3) variants.
+        assert_eq!(sizes("dflash2_draft", false), [2, 2, 2]);
+    }
+
+    #[test]
+    fn verify_group_directory_disambiguates_same_size_variants_by_digest_and_refuses_distinct_layouts()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "tokspur-same-size-variants-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_bytes = b"{\"block_size\":16}\n";
+        let v1_bytes = b"safetensors-v060-f951d24!";
+        let v2_bytes = b"safetensors-v050-1ddcc67!";
+        let v3_cfg = b"{\"block_size\":8}\n";
+        assert_eq!(v1_bytes.len(), v2_bytes.len());
+        let sha = |data: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(data);
+            hex(&h.finalize())
+        };
+
+        let specs = parse_json_limited(
+            format!(
+                r#"{{
+                    "dflash2_draft": {{
+                        "files": [
+                            {{"name": "config.json", "size": {}, "sha256": "{}"}},
+                            {{"name": "model.safetensors", "size": {}, "sha256": "{}"}}
+                        ],
+                        "variants": [
+                            {{
+                                "name": "v0.5.0-block16",
+                                "files": [
+                                    {{"name": "config.json", "size": {}, "sha256": "{}"}},
+                                    {{"name": "model.safetensors", "size": {}, "sha256": "{}"}}
+                                ]
+                            }},
+                            {{
+                                "name": "v0.4.0-block8",
+                                "files": [
+                                    {{"name": "config.json", "size": {}, "sha256": "{}"}},
+                                    {{"name": "model.safetensors", "size": {}, "sha256": "{}"}}
+                                ]
+                            }},
+                            {{
+                                "name": "distinct-layout",
+                                "files": [
+                                    {{"name": "alt.gguf", "size": {}, "sha256": "{}"}}
+                                ]
+                            }}
+                        ]
+                    }}
+                }}"#,
+                cfg_bytes.len(),
+                sha(cfg_bytes),
+                v1_bytes.len(),
+                sha(v1_bytes),
+                cfg_bytes.len(),
+                sha(cfg_bytes),
+                v2_bytes.len(),
+                sha(v2_bytes),
+                v3_cfg.len(),
+                sha(v3_cfg),
+                v1_bytes.len(),
+                sha(v1_bytes),
+                v1_bytes.len(),
+                sha(v1_bytes),
+            )
+            .as_bytes(),
+            JsonLimits::new(MAX_JSON_FILE, 500_000, 64),
+        )
+        .unwrap();
+
+        let mut sink = Vec::new();
+        // Variant 2 (same size as primary, different model.safetensors SHA-256) verifies cleanly.
+        fs::write(tmp.join("config.json"), cfg_bytes).unwrap();
+        fs::write(tmp.join("model.safetensors"), v2_bytes).unwrap();
+        let adopted_v2 =
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).unwrap();
+        assert!(
+            check_adoption_group(
+                &Json::new_object([("dflash2_draft", adopted_v2)]),
+                &specs,
+                "dflash2_draft",
+                "dflash2_draft",
+                false,
+            )
+            .is_ok()
+        );
+
+        // Variant 3 (block-8 config size) verifies cleanly.
+        fs::write(tmp.join("config.json"), v3_cfg).unwrap();
+        fs::write(tmp.join("model.safetensors"), v1_bytes).unwrap();
+        let adopted_v3 =
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).unwrap();
+        assert!(
+            check_adoption_group(
+                &Json::new_object([("dflash2_draft", adopted_v3)]),
+                &specs,
+                "dflash2_draft",
+                "dflash2_draft",
+                false,
+            )
+            .is_ok()
+        );
+
+        // Distinct-layout variant coexisting in the same directory is rejected as ambiguous.
+        fs::write(tmp.join("alt.gguf"), v1_bytes).unwrap();
+        let ambig_err = verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink)
+            .unwrap_err()
+            .to_string();
+        assert!(ambig_err.contains("Ambiguous dflash2 asset variants"));
+        fs::remove_file(tmp.join("alt.gguf")).unwrap();
+
+        // Cross-variant mismatch (config from v1, model from tampered bytes) fails checksum.
+        fs::write(tmp.join("config.json"), cfg_bytes).unwrap();
+        fs::write(tmp.join("model.safetensors"), b"safetensors-tampered-bad!").unwrap();
+        assert!(
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).is_err()
+        );
+
+        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

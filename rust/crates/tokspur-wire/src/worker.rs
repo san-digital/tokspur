@@ -518,8 +518,11 @@ pub fn validate_dflash2_vocab_gather(
     value: &str,
     vocabulary: u32,
 ) -> std::result::Result<(), &'static str> {
-    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
-    if matches!(value, "control32k" | "cjk48k" | "cjk64k" | "cjk80k") {
+    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
+    if matches!(
+        value,
+        "control32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+    ) {
         return if vocabulary > 248_076 {
             Ok(())
         } else {
@@ -3704,6 +3707,18 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&out),
             "VERIFY_PROFILE sampled_ms=1.0 gpu_ms=0.5 dispatches=10\nDRAFT_PROFILE sampled_ms=0.2 gpu_ms=0.1 dispatches=3\n"
+        );
+    }
+
+    #[test]
+    fn validate_dflash2_vocab_gather_admits_qwen4_98k_and_guards_vocabulary() {
+        for preset in ["control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"] {
+            assert_eq!(validate_dflash2_vocab_gather(preset, 248_320), Ok(()));
+            assert!(validate_dflash2_vocab_gather(preset, 98_304).is_err());
+        }
+        assert_eq!(
+            validate_dflash2_vocab_gather("0-98270,248044-248076", 248_320),
+            Ok(())
         );
     }
 }

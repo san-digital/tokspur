@@ -1514,6 +1514,7 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
         MetalGraph g(metallib, 512ull << 20);
         Arena a{g, {}};
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
+        g.configure_block_gemv(3);
         g.configure_verify_nax(true, true);
         const std::array layouts{std::pair{12u, PrefillWeightLayout::gguf}};
         g.prepare_verify_nax(layouts);
@@ -1602,7 +1603,7 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
                 need(nmse_f32(dir_h, ref_h) <= 1e-6, "planar_moe_q4k_direct_m8 gate_up NMSE exceeded 1e-6");
                 need(nmse_f32(dir_y, ref_y) <= 1e-6, "planar_moe_q4k_direct_m8 down NMSE exceeded 1e-6");
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
-                // Eight-row known-token prefill relies on the same FP32 accumulation in both layouts.
+                // Compare every raw expert value with the ordinary target on the same inputs.
                 if (m <= 8u) {
                     const auto raw_hidden = a.zeros(vh2.bytes), raw_output = a.zeros(vy2.bytes);
                     g.begin();
@@ -1613,6 +1614,34 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
                     need(g.submit().dispatches == 2u, "raw Q4_K known rows must use two dispatches");
                     need(g.read(raw_hidden) == g.read(vh2), "raw and planar Q4_K gate/up outputs differ");
                     need(g.read(raw_output) == g.read(vy2), "raw and planar Q4_K down outputs differ");
+                    g.begin();
+                    g.raw_moe_q4k_direct_m8(gate_raw, up_raw, down_raw, vix,
+                        {vx, m, channels, uint64_t(channels) * 4u},
+                        {raw_hidden, m * selected, hidden, uint64_t(hidden) * 4u},
+                        {raw_output, m * selected, channels, uint64_t(channels) * 4u}, experts, selected,
+                        MetalGraph::RawQ4kReduction::scalar_gemv);
+                    need(g.submit().dispatches == 2u, "scalar-order Q4_K known rows must use two dispatches");
+                    const auto ordinary_hidden = a.zeros(vh2.bytes), ordinary_up = a.zeros(vh2.bytes);
+                    const auto ordinary_down = a.zeros(vy2.bytes);
+                    const auto rows_for_token = [&](GpuView all, uint32_t token, uint32_t width) {
+                        const uint64_t bytes = uint64_t(width) * 4u;
+                        return g.slice(all, token * bytes, bytes);
+                    };
+                    g.begin();
+                    for (uint32_t t = 0; t < m; ++t) {
+                        const auto ids_t = rows_for_token(vix, t, selected);
+                        const auto x_t = rows_for_token(vx, t, channels);
+                        const auto h_t = rows_for_token(ordinary_hidden, t, selected * hidden);
+                        const auto up_t = rows_for_token(ordinary_up, t, selected * hidden);
+                        const auto down_t = rows_for_token(ordinary_down, t, selected * channels);
+                        g.routed_gemv(12u, gate_raw, ids_t, x_t, h_t, channels, hidden, experts, true);
+                        g.routed_gemv(12u, up_raw, ids_t, x_t, up_t, channels, hidden, experts, true);
+                        g.swiglu(h_t, up_t, h_t);
+                        g.routed_gemv(12u, down_raw, ids_t, h_t, down_t, hidden, channels, experts, false);
+                    }
+                    static_cast<void>(g.submit());
+                    need(g.read(raw_hidden) == g.read(ordinary_hidden), "raw Q4_K gate/up differs from direct greedy");
+                    need(g.read(raw_output) == g.read(ordinary_down), "raw Q4_K down differs from direct greedy");
                 }
 #endif
             }

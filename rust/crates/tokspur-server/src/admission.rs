@@ -1619,7 +1619,7 @@ pub(crate) fn admit_chat_for_model(
                 out.thinking_budget = None;
             } else {
                 require(
-                    out.thinking && matches!(effort, b"low" | b"high" | b"xhigh"),
+                    out.thinking && matches!(effort, b"low" | b"medium" | b"high" | b"xhigh"),
                     "unsupported Qwen4 reasoning effort",
                 )?;
             }
@@ -1833,7 +1833,14 @@ pub(crate) fn admit_chat_for_model(
     ];
     for name in ["preserve_thinking", "reasoning_effort"] {
         if let Some(p) = options.find(name)? {
-            render.push((name.as_bytes().to_vec(), p.clone()));
+            let value = if qwen4 && name == "reasoning_effort" && p.string()? == b"medium" {
+                // Qwen4's pinned chat template defines off/low/high/xhigh with 'high' as its
+                // default thinking tier; normalise OpenAI's standard 'medium' default to 'high'.
+                Json::from("high")
+            } else {
+                p.clone()
+            };
+            render.push((name.as_bytes().to_vec(), value));
         }
     }
     out.render = Json::Object(render);
@@ -2889,5 +2896,112 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn qwen4_admission_normalises_openai_medium_reasoning_effort_and_guards_conflicts() {
+        let admit_qwen4 = |body: &str| {
+            admit_chat_for_model(
+                &lexeme(body),
+                b"tokspur",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                65_536,
+                true,
+            )
+        };
+
+        // Issue #14 / OpenAI standard payload: reasoning_effort="medium" + thinking_budget=2048.
+        let med = admit_qwen4(
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"契約書をレビューしてください"}],"reasoning_effort":"medium","thinking_budget":2048}"#,
+        )
+        .unwrap();
+        assert!(med.thinking);
+        assert_eq!(med.thinking_budget, Some(2048));
+        assert_eq!(
+            med.render
+                .find("reasoning_effort")
+                .unwrap()
+                .unwrap()
+                .string()
+                .unwrap(),
+            b"high"
+        );
+        let rendered = tokspur_text::chat::qwen4::render(&med.render).unwrap();
+        assert!(
+            rendered
+                .prompt
+                .starts_with(b"<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+        );
+
+        // chat_template_kwargs-only form and matching top-level + kwargs form.
+        let med_kw_only = admit_qwen4(
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"reasoning_effort":"medium","thinking_budget":512}}"#,
+        )
+        .unwrap();
+        assert!(med_kw_only.thinking);
+        assert_eq!(med_kw_only.thinking_budget, Some(512));
+        assert_eq!(
+            med_kw_only
+                .render
+                .find("reasoning_effort")
+                .unwrap()
+                .unwrap()
+                .string()
+                .unwrap(),
+            b"high"
+        );
+        let med_kw = admit_qwen4(
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"medium","thinking_budget":512}}"#,
+        )
+        .unwrap();
+        assert!(med_kw.thinking);
+        assert_eq!(med_kw.thinking_budget, Some(512));
+        assert_eq!(
+            med_kw
+                .render
+                .find("reasoning_effort")
+                .unwrap()
+                .unwrap()
+                .string()
+                .unwrap(),
+            b"high"
+        );
+
+        // Other Qwen4 tiers remain preserved verbatim.
+        for (input, expected_thinking, expected_render) in [
+            ("low", true, b"low".as_slice()),
+            ("high", true, b"high".as_slice()),
+            ("xhigh", true, b"xhigh".as_slice()),
+            ("off", false, b"off".as_slice()),
+            ("none", false, b"none".as_slice()),
+        ] {
+            let body = format!(
+                r#"{{"model":"tokspur","messages":[{{"role":"user","content":"x"}}],"reasoning_effort":"{input}"}}"#
+            );
+            let out = admit_qwen4(&body).unwrap();
+            assert_eq!(out.thinking, expected_thinking);
+            assert_eq!(
+                out.render
+                    .find("reasoning_effort")
+                    .unwrap()
+                    .unwrap()
+                    .string()
+                    .unwrap(),
+                expected_render
+            );
+            assert!(tokspur_text::chat::qwen4::render(&out.render).is_ok());
+        }
+
+        // Conflicts with disabled thinking, mismatched kwargs or unknown effort strings are refused.
+        for bad in [
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"enable_thinking":false,"reasoning_effort":"medium"}"#,
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"thinking_budget":0,"reasoning_effort":"medium"}"#,
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"high"}}"#,
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"enable_thinking":true,"reasoning_effort":"off"}"#,
+            r#"{"model":"tokspur","messages":[{"role":"user","content":"x"}],"reasoning_effort":"minimal"}"#,
+        ] {
+            assert!(admit_qwen4(bad).is_err(), "expected refusal for {bad}");
+        }
     }
 }

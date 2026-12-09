@@ -986,8 +986,8 @@ fn options(args: &[OsString]) -> Result<Options> {
             }
             "--native-dflash2-verify-rows" | "--dflash2-verify-rows" => {
                 require(
-                    value == "all" || value == "auto",
-                    "native DFlash2 verify rows must be all or auto",
+                    matches!(value, "all" | "auto" | "budget"),
+                    "native DFlash2 verify rows must be all, auto or budget",
                 )?;
                 out.worker.dflash2_verify_rows = Some(value.to_owned());
             }
@@ -2984,16 +2984,35 @@ mod tests {
                 "--dflash2-dir",
                 "/tmp/dflash2",
             ],
+            vec![
+                "--model",
+                "qwen4",
+                "serve",
+                "--speed-preset",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
+            vec![
+                "--model",
+                "qwen4",
+                "serve",
+                "--speed-preset",
+                "--dflash2-vocab-gather",
+                "cjk80k",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
         ] {
-            let tokspur_cli::Command::Serve(cli) =
-                tokspur_cli::parse_args(cli_args.clone()).unwrap().command
-            else {
+            let parsed_cli = tokspur_cli::parse_args(cli_args.clone()).unwrap();
+            let is_qwen4 = parsed_cli.model == tokspur_cli::layout::ModelProfile::Qwen4;
+            let tokspur_cli::Command::Serve(cli) = parsed_cli.command else {
                 panic!("expected serve options");
             };
-            let asset = if cli.drafter == "mtp" {
-                SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf"))
-            } else {
-                SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2"))
+            let asset = match (is_qwen4, cli.drafter.as_str()) {
+                (false, "mtp") => SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
+                (false, _) => SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+                (true, "mtp") => SpeculativeAsset::Qwen4Mtp(Path::new("/tmp/mtp.gguf")),
+                (true, _) => SpeculativeAsset::Qwen4DFlash2(Path::new("/tmp/dflash2")),
             };
             let flags = build_carrier_flags(&cli, asset, Path::new("/tmp/state")).unwrap();
             let mut args: Vec<OsString> = [

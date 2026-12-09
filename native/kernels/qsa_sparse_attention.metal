@@ -53,6 +53,38 @@ inline void qsa_sparse_core(
     const ulong row_width = ulong(s.y) * ulong(s.z);
     const float scale = rsqrt(float(s.z));
 
+    // Qwen4's ordinary target accumulates these short, dense prefixes in
+    // token order. Use that same reduction for each causal row of a tile.
+    if (BN == 8u && s.x == 16u && s.y == 2u && s.z == 256u &&
+        s.w == 4u && prefix < 32u && blocks <= block_budget) {
+        if (subgroup != 0u) return;
+        float maximum = -INFINITY, denominator = 0.0f;
+        float sum[8] = {};
+        for (uint token = 0; token < prefix; ++token) {
+            const ulong base = ulong(token) * row_width;
+            float dot = 0.0f;
+            for (uint d = lane; d < s.z; d += 32u)
+                dot += query_head[d] * qsa_sparse_bf16(keys[base + d]);
+            const float score = simd_sum(dot) * scale;
+            if (!isfinite(score)) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            const float next = max(maximum, score);
+            const float old_weight = exp(maximum - next), weight = exp(score - next);
+            denominator = denominator * old_weight + weight;
+            for (uint c = 0, d = lane; d < s.z; ++c, d += 32u)
+                sum[c] = sum[c] * old_weight + weight * qsa_sparse_bf16(values[base + d]);
+            maximum = next;
+        }
+        for (uint c = 0, d = lane; d < s.z; ++c, d += 32u) {
+            const float value = sum[c] / denominator;
+            if (!isfinite(value)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            output_head[d] = value;
+        }
+        return;
+    }
+
     float q[8];
     float o[8];
     uint local_err = 0u;

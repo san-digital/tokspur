@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "raw_decode_args.h"
 
 // Each pipeline is specialized for one on-disk type. No external kernel is loaded.
 constant uint weight_encoding [[function_constant(0)]];
@@ -448,6 +449,85 @@ kernel void graph_block_routed_gemv(device const uchar* weights [[buffer(0)]],
         if (!isfinite(total)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         output[group.y * shape.y + row] = total;
     }
+}
+
+// Two output rows share their eight activation loads per superblock. Each
+// accumulator visits lane, lane+32, ... in precisely the order of block_dot.
+template <bool GateUp>
+static inline void ordered_q4k_rows(device const uchar* weights, device const uchar* up,
+    device const float* input, device float* output, constant DecodeArgs& a,
+    device const uint* indices, constant uint& tokens, device atomic_uint* error,
+    uint3 group, ushort subgroup, ushort lane) {
+    constexpr uint Outputs = 2u, Dots = GateUp ? 2u * Outputs : Outputs;
+    const uint first = (group.x * 4u + subgroup) * Outputs;
+    if (first >= a.rows || group.y >= a.selected || group.z >= tokens) return;
+    const ulong route = ulong(group.z) * a.selected + group.y;
+    const uint expert = indices[route];
+    device float* dest = output + route * (a.output_stride / sizeof(float)) + first;
+    if (expert >= a.experts) {
+        if (!lane) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            for (uint row = 0; row < Outputs && first + row < a.rows; ++row) dest[row] = 0;
+        }
+        return;
+    }
+    device const float* x = input + (GateUp ? ulong(group.z) : route) * (a.input_stride / sizeof(float));
+    const ulong offset = (ulong(expert) * a.rows + first) * a.row_bytes;
+    float acc[Dots] = {};
+    for (uint block = 0; block < a.columns / 256u; ++block) {
+        float y[8];
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) y[i] = x[block * 256u + i * 32u + lane];
+        #pragma unroll
+        for (uint j = 0; j < Dots; ++j) {
+            const uint row = min(j % Outputs, a.rows - first - 1u);
+            device const uchar* matrix = GateUp && j >= Outputs ? up : weights;
+            device const uchar* data = matrix + offset + ulong(row) * a.row_bytes + block * 144u;
+            const float d = float(*reinterpret_cast<device const half*>(data));
+            const float dm = float(*reinterpret_cast<device const half*>(data + 2));
+            const uchar4 sc = *reinterpret_cast<device const uchar4*>(data + 4);
+            const uchar4 mn = *reinterpret_cast<device const uchar4*>(data + 8);
+            const uchar4 ex = *reinterpret_cast<device const uchar4*>(data + 12);
+            const uchar4 s_lo = sc & 63u, m_lo = mn & 63u;
+            const uchar4 s_hi = (ex & 15u) | ((sc >> 6u) << 4u);
+            const uchar4 m_hi = (ex >> 4u) | ((mn >> 6u) << 4u);
+            #pragma unroll
+            for (uint pair = 0; pair < 4; ++pair) {
+                const uint slot = (2u * pair) % 4u;
+                const uint bits = data[16u + pair * 32u + lane];
+                const uchar4 scales = pair < 2u ? s_lo : s_hi;
+                const uchar4 minima = pair < 2u ? m_lo : m_hi;
+                const float w0 = (d * float(scales[slot])) * float(bits & 15u) - dm * float(minima[slot]);
+                const float w1 = (d * float(scales[slot + 1u])) * float(bits >> 4u) - dm * float(minima[slot + 1u]);
+                acc[j] += w0 * y[2u * pair];
+                acc[j] += w1 * y[2u * pair + 1u];
+            }
+        }
+    }
+    #pragma unroll
+    for (uint row = 0; row < Outputs; ++row) {
+        float value = simd_sum(acc[row]);
+        if (GateUp) {
+            const float u = simd_sum(acc[row + Outputs]);
+            const float e = exp(-abs(value));
+            const float sigmoid = (value >= 0.0f ? 1.0f : e) / (1.0f + e);
+            value = (value * sigmoid) * u;
+        }
+        if (!lane && first + row < a.rows) {
+            if (!isfinite(value)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            dest[row] = value;
+        }
+    }
+}
+
+kernel void graph_ordered_q4k_experts(device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]], device float* output [[buffer(2)]],
+    constant DecodeArgs& a [[buffer(3)]], device const uint* indices [[buffer(4)]],
+    constant uint& tokens [[buffer(5)]], device const uchar* up [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]],
+    ushort subgroup [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.broadcast) ordered_q4k_rows<true>(weights, up, input, output, a, indices, tokens, error, group, subgroup, lane);
+    else ordered_q4k_rows<false>(weights, up, input, output, a, indices, tokens, error, group, subgroup, lane);
 }
 
 struct Bf16GemvRowsArgs {

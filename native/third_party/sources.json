@@ -370,7 +370,7 @@
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "34745c70bbbcee7bd2626d2cfe3ee6e2300ffbf4505791bf333781db54be30fc",
+      "sha256": "3fc0c3863e0d2af46c9c10230167b1a2bc07eed49815d1a9dfd604394719c9dc",
       "sources": [
         "llama.cpp"
       ],
@@ -379,7 +379,7 @@
         "row-batched Q4_K expert gate, up and down projections"
       ],
       "status": "recorded-adaptation",
-      "lines": 229
+      "lines": 224
     },
     {
       "path": "native/src/raw_decode_component.cpp",
@@ -419,7 +419,7 @@
     },
     {
       "path": "native/kernels/qsa_sparse_attention.metal",
-      "sha256": "8f37ba7b16f1fce2e9362e24c3fa60dc4382b3c3af2281bd0e947f74c6f914a9",
+      "sha256": "2ed46efd83cc74a421fcb1657c13b0fad043353a65160db5289e88569f418db4",
       "sources": [
         "mlx-vlm"
       ],
@@ -427,7 +427,7 @@
         "qsa_attention, qsa_sparse and verification variants"
       ],
       "status": "recorded-adaptation",
-      "lines": 441
+      "lines": 473
     },
     {
       "path": "native/kernels/dflash2.metal",
@@ -467,13 +467,13 @@
     },
     {
       "path": "native/kernels/gemv.metal",
-      "sha256": "e2f845c9cf30e95911e35e2d37a5f08cb0982a3fcb71baa02db6e668d52a0e71",
+      "sha256": "3e10eadb1a60ba9dd5734de65bf72d2ace6037f8f329a29e71e8c82d2b8e2e4d",
       "sources": [],
       "routines": [
         "Matrix-vector kernels"
       ],
       "status": "reviewed-baseline",
-      "lines": 543
+      "lines": 623
     },
     {
       "path": "native/kernels/expert_lanes.metal",
@@ -616,7 +616,7 @@
     "file": "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
     "sha256": "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08",
     "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/raw/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE",
-    "asset_manifest_sha256": "346a4295e422e20fd39b0bfc99a5093f47b5d1bee76db2d415187d9ff9f90732",
+    "asset_manifest_sha256": "d65097b8874e0d30f3cad6e32afb9c493ec109e06327ac25b934ab5fdc269a92",
     "review_status": "runtime-only",
     "distribution_scope": {
       "weights": false,

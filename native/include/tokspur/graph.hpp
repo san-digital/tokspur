@@ -861,9 +861,11 @@ public:
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     [[nodiscard]] bool use_raw_q4_k_moe(uint32_t up_type, PrefillWeightLayout up_layout, uint32_t down_type,
         PrefillWeightLayout down_layout, uint32_t channels, uint32_t hidden, uint32_t experts, uint64_t activation_bytes) const;
+    enum class RawQ4kReduction { superblock, scalar_gemv };
     [[nodiscard]] bool raw_q4k_moe_direct_ready() const;
     void raw_moe_q4k_direct_m8(GpuView gate_matrices, GpuView up_matrices, GpuView down_matrices, GpuView indices,
-        GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected);
+        GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected,
+        RawQ4kReduction reduction = RawQ4kReduction::superblock);
 #endif
     void verify_nax_moe_union(uint32_t up_encoding, PrefillWeightLayout up_layout, GpuView gate_matrices, GpuView up_matrices,
         uint32_t down_encoding, PrefillWeightLayout down_layout, GpuView down_matrices, GpuView indices,
