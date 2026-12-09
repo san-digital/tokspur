@@ -11,7 +11,7 @@ tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Conn
 
 ## Install
 
-The signed installer needs macOS 27 or later. Check the version after installing. Flash-Next is available in 0.6.0. Qwen4 needs 0.7.0 or later. If your installer gives you an earlier version, use the [source build below](#build-from-source) for Qwen4.
+Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.0 includes both Qwen4 and Flash-Next.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -75,7 +75,7 @@ git clone https://github.com/san-digital/tokspur.git
 cd tokspur
 ```
 
-For Qwen4 before the signed 0.7.0 release, run `git fetch origin refs/pull/17/head` and `git switch --detach FETCH_HEAD` in the checkout to select the [release candidate](https://github.com/san-digital/tokspur/pull/17). Build the CLI and run its local checks.
+Build the CLI and check the installation.
 
 ```sh
 python3.12 scripts/bootstrap.py --python python3.12
