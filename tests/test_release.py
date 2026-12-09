@@ -401,6 +401,14 @@ def test_release_notes_install_from_the_publishing_repository(release):
         notes = release.release_body(TAG, upstream, "0" * 64)
         assert "```sh\ncurl -fsSL https://tokspur.com/install.sh | sh\n" in notes
         assert "TOKSPUR_REPOSITORY" not in notes
+        assert "tokspur --model qwen4 pull --dflash2\n" in notes
+        assert (
+            "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
+            in notes
+        )
+        qwen4, marker, flash_next = notes.partition("Flash-Next is the default model.")
+        assert marker and "128 GB" not in qwen4
+        assert "40-core M5 Max with 128 GB" in flash_next
 
 
 def test_publish_refuses_an_archive_that_does_not_match_its_checksum(release, tmp_path):
