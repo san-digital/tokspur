@@ -51,6 +51,40 @@
         "size": 1206139992,
         "sha256": "d16351ab2ac9e2b1f3f10903e525994a7f9e48dd1a65d08a103b57528c87d769"
       }
+    ],
+    "variants": [
+      {
+        "name": "v0.5.0-block16",
+        "revision": "1ddcc67fa6916f58136a6ea3e99d2e816da90a0a",
+        "files": [
+          {
+            "name": "config.json",
+            "size": 1016,
+            "sha256": "7c51fc53fe84afb0c657e12eae767ec6c0158553fbb4aac2c121d0d2d5a8f8c6"
+          },
+          {
+            "name": "model.safetensors",
+            "size": 1206139992,
+            "sha256": "deb8523c250055a502b758233f5ea527fb981ec19942c76d9454fd13ac01b161"
+          }
+        ]
+      },
+      {
+        "name": "v0.4.0-block8",
+        "revision": "dd826e37c887c4b6f360023d0ae855683f51068d",
+        "files": [
+          {
+            "name": "config.json",
+            "size": 1015,
+            "sha256": "74b388fb752a0b55515b8cc1d47fdf8211e686a38da1086e6b9b0679eeb460e7"
+          },
+          {
+            "name": "model.safetensors",
+            "size": 1206139992,
+            "sha256": "a75fee73e46545c71e40808d3de14f8b45d4237763e768aaf4aa78db914f433c"
+          }
+        ]
+      }
     ]
   }
 }

@@ -130,20 +130,37 @@ def _verify_group_directory(
     directory = directory.resolve(strict=True)
     candidates = candidate_file_specs(specs, profile_group)
     if len(candidates) == 1:
-        selected_specs = candidates[0]
+        active = [candidates[0]]
     else:
         present = [
             cand
             for cand in candidates
-            if all((directory / spec["name"]).exists() for spec in cand)
+            if all(
+                (directory / spec["name"]).exists()
+                and (directory / spec["name"]).stat().st_size == spec["size"]
+                for spec in cand
+            )
         ]
         if len(present) > 1:
-            raise ValueError(f"Ambiguous {label} asset variants present in {directory}")
-        selected_specs = present[0] if present else candidates[0]
+            first_layout = [(s["name"], s["size"], s.get("role")) for s in present[0]]
+            if any(
+                [(s["name"], s["size"], s.get("role")) for s in other] != first_layout
+                for other in present[1:]
+            ):
+                raise ValueError(
+                    f"Ambiguous {label} asset variants present in {directory}"
+                )
+        active = present if present else [candidates[0]]
     assets = []
-    for spec in selected_specs:
-        print(f"Verifying {label}: {spec['name']}", file=stream, flush=True)
-        assets.append(verify_asset(directory / spec["name"], spec))
+    for idx in range(len(active[0])):
+        primary_spec = active[0][idx]
+        allowed = tuple(cand[idx]["sha256"] for cand in active)
+        print(f"Verifying {label}: {primary_spec['name']}", file=stream, flush=True)
+        record = verify_asset(
+            directory / primary_spec["name"], primary_spec, allowed_sha256=allowed
+        )
+        active = [cand for cand in active if cand[idx]["sha256"] == record["sha256"]]
+        assets.append(record)
     return {"directory": str(directory), "assets": assets}
 
 
@@ -474,7 +491,7 @@ def default_derived_pack_path(
 
 
 def _is_valid_dflash2_vocab_gather(value: str, vocabulary: int = 248320) -> bool:
-    if value in ("control32k", "cjk48k", "cjk64k", "cjk80k"):
+    if value in ("control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"):
         return vocabulary > 248076
     if not value or len(value) > 65536 or vocabulary <= 0:
         return False
@@ -699,9 +716,9 @@ def serve(
         raise ValueError(
             "--native-verify-hc-gdn-fused on requires --verify-nax or --drafter dflash2"
         )
-    if native_dflash2_verify_rows not in (None, "all", "auto"):
+    if native_dflash2_verify_rows not in (None, "all", "auto", "budget"):
         raise ValueError(
-            f"Unsupported native_dflash2_verify_rows: {native_dflash2_verify_rows} (expected all or auto)"
+            f"Unsupported native_dflash2_verify_rows: {native_dflash2_verify_rows} (expected all, auto or budget)"
         )
     if native_dflash2_verify_rows is not None and drafter != "dflash2":
         raise ValueError("--native-dflash2-verify-rows requires --drafter dflash2")
@@ -733,7 +750,7 @@ def serve(
             dflash2_vocab_gather, str
         ) or not _is_valid_dflash2_vocab_gather(dflash2_vocab_gather):
             raise ValueError(
-                f"Unsupported dflash2_vocab_gather: {dflash2_vocab_gather} (expected control32k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                f"Unsupported dflash2_vocab_gather: {dflash2_vocab_gather} (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
             )
     if mtp_depth not in (None, 2, 3):
         raise ValueError(f"Unsupported mtp_depth: {mtp_depth} (expected 2 or 3)")
@@ -1811,7 +1828,7 @@ def main() -> None:
         "--native-dflash2-vocab-gather",
         dest="dflash2_vocab_gather",
         default=None,
-        help="Opt-in DFlash2 gathered draft vocabulary (control32k, cjk48k, cjk64k, cjk80k, or ID ranges)",
+        help="Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)",
     )
     s.add_argument(
         "--native-host-logit-views",
@@ -1872,10 +1889,12 @@ def main() -> None:
         help="Deferred DFlash2 context mode (default: on for dflash2)",
     )
     s.add_argument(
+        "--dflash2-verify-rows",
         "--native-dflash2-verify-rows",
-        choices=["all", "auto"],
+        dest="native_dflash2_verify_rows",
+        choices=["all", "auto", "budget"],
         default=None,
-        help="Opt-in DFlash2 adaptive verify row budget (default: all)",
+        help="Opt-in DFlash2 verify row budget (default: all; auto or budget without anchor gate)",
     )
     s.add_argument(
         "--drafter",

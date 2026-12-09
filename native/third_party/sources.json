@@ -616,7 +616,7 @@
     "file": "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
     "sha256": "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08",
     "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/raw/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE",
-    "asset_manifest_sha256": "346a4295e422e20fd39b0bfc99a5093f47b5d1bee76db2d415187d9ff9f90732",
+    "asset_manifest_sha256": "d65097b8874e0d30f3cad6e32afb9c493ec109e06327ac25b934ab5fdc269a92",
     "review_status": "runtime-only",
     "distribution_scope": {
       "weights": false,

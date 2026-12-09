@@ -859,7 +859,7 @@ def test_verify_nax_m8_enables_fused_verification_without_separate_nax_flag(
         assert command[command.index(flag) + 1] == "on"
 
 
-@pytest.mark.parametrize("mode", ["all", "auto"])
+@pytest.mark.parametrize("mode", ["all", "auto", "budget"])
 def test_dflash2_verify_rows_are_forwarded_and_refused_for_mtp(harness, tmp_path, mode):
     with pytest.raises(ValueError, match="requires --drafter dflash2"):
         cli.serve(native_dflash2_verify_rows=mode)
@@ -879,7 +879,7 @@ def test_dflash2_verify_rows_are_forwarded_and_refused_for_mtp(harness, tmp_path
 
 
 def test_dflash2_verify_rows_refuses_invalid_mode_before_launch(harness):
-    with pytest.raises(ValueError, match="expected all or auto"):
+    with pytest.raises(ValueError, match="expected all, auto or budget"):
         cli.serve(native_dflash2_verify_rows="off")
     assert harness.launched == 0
 
@@ -1184,6 +1184,8 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
     gather_cmd = harness.last_command
     assert "--native-dflash2-vocab-slice" not in gather_cmd
     assert gather_cmd[gather_cmd.index("--native-dflash2-vocab-gather") + 1] == "cjk64k"
+    assert cli._is_valid_dflash2_vocab_gather("qwen4-98k", 248_320)
+    assert not cli._is_valid_dflash2_vocab_gather("qwen4-98k", 98_304)
 
     with pytest.raises(ValueError, match="mutually exclusive"):
         cli.serve(

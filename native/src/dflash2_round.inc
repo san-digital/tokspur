@@ -78,7 +78,8 @@ if (dflash2 && mtp_depth == 7) {
         continue;
     }
 
-    const uint32_t gated_cap_k = (width_gate.max_dflash2_verify_rows <= 8u || !dflash2_verify16)
+    const bool apply_anchor_gate = dflash2_anchor_gate && dflash2->adaptive_budget();
+    const uint32_t gated_cap_k = ((apply_anchor_gate && width_gate.max_dflash2_verify_rows <= 8u) || !dflash2_verify16)
         ? std::min(7u, burst_cap_k)
         : std::min(15u, burst_cap_k);
     const uint32_t max_k = std::min({gated_cap_k, compute_remaining - 1u, max_context_steps - 1u});
@@ -91,8 +92,8 @@ if (dflash2 && mtp_depth == 7) {
     if (mtp_lookup && mtp_lookup_valid) {
         require(mtp_lookup->committed_length() == base, "DFlash2 lookup prefix differs from target frontier");
         mtp_lookup->append(mtp_lookup->epoch(), base, std::span(&anchor, 1));
-        const bool allow_lkp = !dflash2->adaptive_budget() || (width_gate.allow_lookup && width_gate.max_lookup_width >= 1);
-        const uint32_t max_lkp_w = !dflash2->adaptive_budget() ? lookup_max_k : width_gate.max_lookup_width;
+        const bool allow_lkp = !apply_anchor_gate || (width_gate.allow_lookup && width_gate.max_lookup_width >= 1);
+        const uint32_t max_lkp_w = !apply_anchor_gate ? lookup_max_k : width_gate.max_lookup_width;
         if (max_k <= 7u && allow_lkp && lookup_max_k >= 1) {
             const auto prop = mtp_lookup->propose(mtp_lookup->epoch(), base + 1);
             if (prop.outcome == LookupOutcome::proposed && prop.count >= 1) {
@@ -149,7 +150,7 @@ if (dflash2 && mtp_depth == 7) {
         }
         const auto head_started = Clock::now();
         measured_observer.drafted_rows = max_k + 1;
-        const uint32_t cap_verify_rows = dflash2->adaptive_budget() ? width_gate.max_dflash2_verify_rows : (1u + max_k);
+        const uint32_t cap_verify_rows = apply_anchor_gate ? width_gate.max_dflash2_verify_rows : (1u + max_k);
         draft = dflash2->draft_block(max_k, base, anchor, std::span(mtp_candidate_rows).first(channels),
             sampler.options().policy, random, dflash2->adaptive_budget(), cap_verify_rows);
         if (measured_controller) {

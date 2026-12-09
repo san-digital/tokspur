@@ -360,8 +360,8 @@ Options options(int argc, char** argv) {
             if (option == "--native-dflash2-defer-context") out.worker.dflash2_defer_context = value == "on";
             else out.worker.verify_nax_m8 = value == "on";
         }
-        else if (option == "--native-dflash2-verify-rows") {
-            require(value == "all" || value == "auto", "native DFlash2 verify rows must be all or auto"); out.worker.dflash2_verify_rows = std::string(value);
+        else if (option == "--native-dflash2-verify-rows" || option == "--dflash2-verify-rows") {
+            require(value == "all" || value == "auto" || value == "budget", "native DFlash2 verify rows must be all, auto or budget"); out.worker.dflash2_verify_rows = std::string(value);
         }
         else if (option == "--logit-topk" || option == "--native-logit-topk") {
             require(value == "on" || value == "off", "native logit top-k must be off or on");

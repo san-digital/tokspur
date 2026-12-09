@@ -357,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--head-gather",
-        help="restrict the logits to a named vocab_gather preset (control32k, cjk48k, cjk64k, cjk80k) or ascending range list",
+        help="restrict the logits to a named vocab_gather preset (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k) or ascending range list",
     )
     parser.add_argument(
         "--vocab-source",
@@ -481,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         tok_list = (
             vocab.read_vocabulary_tokens(args.vocab_source or args.shard)
             if options.head_gather in vocab.PRESETS
-            and options.head_gather != "control32k"
+            and options.head_gather not in ("control32k", "qwen4-98k")
             else ()
         )
         gather_ids = vocab.resolve_vocab_gather(

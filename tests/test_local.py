@@ -519,5 +519,8 @@ def test_shipped_profile_has_every_file_set_check_adoption_reads():
     ]
     # The MTP sidecar, then the DFlash2 checkpoint a receipt may name instead.
     assert sizes == [1, 2]
+    assert [
+        len(files) for files in local.candidate_file_specs(expected, "dflash2_draft")
+    ] == [2, 2, 2]
     target = local.candidate_file_specs(expected, "target")
     assert [len(files) for files in target] == [2]

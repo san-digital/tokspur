@@ -163,9 +163,12 @@ def candidate_file_specs(
     return specs
 
 
-def verify_asset(path: Path, expected: dict) -> dict:
+def verify_asset(
+    path: Path, expected: dict, *, allowed_sha256: tuple[str, ...] | None = None
+) -> dict:
     role = _optional_role(expected)
     is_derived_pack = role == "derived_pack"
+    allowed = (expected["sha256"],) if allowed_sha256 is None else allowed_sha256
     path = path.resolve(strict=True)
     before = identity(path)
     if before["size"] != expected["size"]:
@@ -189,7 +192,7 @@ def verify_asset(path: Path, expected: dict) -> dict:
             raise ValueError("Asset changed while opening")
         if identity(path) != before:
             raise ValueError("Asset changed during verification")
-        if digest.hexdigest() != expected["sha256"]:
+        if digest.hexdigest() not in allowed:
             raise ValueError(f"Checksum mismatch: {path.name}")
         if is_derived_pack:
             if opened.st_mode & 0o222:

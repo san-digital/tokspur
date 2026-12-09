@@ -643,6 +643,15 @@ def test_vocab_gather_parser_and_tokenizer_json_reader(tmp_path):
     assert len(ids) == 288 and ids[0] == 0 and ids[255] == 255 and ids[-1] == 531
     ctrl = vocab.resolve_vocab_gather("control32k", 248_320)
     assert len(ctrl) == 32_768 and 248_068 in ctrl and 248_069 in ctrl
+    q98k = vocab.resolve_vocab_gather("qwen4-98k", 248_320)
+    assert (
+        len(q98k) == 98_304
+        and q98k[98_270] == 98_270
+        and q98k[98_271] == 248_044
+        and q98k[-1] == 248_076
+    )
+    with pytest.raises(ValueError):
+        vocab.resolve_vocab_gather("qwen4-98k", 98_304)
     with pytest.raises(ValueError):
         vocab.parse_vocab_gather("0-254", 1024)
 

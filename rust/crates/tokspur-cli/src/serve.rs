@@ -813,7 +813,7 @@ pub fn validate_serve_options_for_model(
         ));
     }
     if let Some(ref rows_mode) = opts.dflash2_verify_rows {
-        if !matches!(rows_mode.as_str(), "all" | "auto") {
+        if !matches!(rows_mode.as_str(), "all" | "auto" | "budget") {
             return Err(CliError::Validation(format!(
                 "Unsupported dflash2_verify_rows mode: {rows_mode}"
             )));

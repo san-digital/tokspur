@@ -11,7 +11,7 @@ tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Conn
 
 ## Install
 
-Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.1 includes both Qwen4 and Flash-Next.
+Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.2 includes both Qwen4 and Flash-Next.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -47,6 +47,8 @@ tokspur pull --dflash2
 tokspur serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
+For Japanese, Chinese or Korean prompts with DFlash2, add `--dflash2-vocab-gather cjk64k` (or `cjk80k`).
+
 [Flash-Next weights](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF) | [Flash-Next drafter](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2)
 
 ## Connect a client
@@ -64,7 +66,7 @@ These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of 
 | Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.2 tokens/s. The server reused a 2,059-token prompt. The first payload arrived in 75 ms. |
 | Flash-Next, four scored Rust completions | **230.5 tokens/s** | Complete HTTP time with the default DFlash2 speed preset. Each request reused all 2,048 prompt tokens. All four completions passed. |
 
-To use the 98K Qwen4 setting, run `tokspur --model qwen4 serve --speed-preset` or pass `--dflash2-vocab-gather qwen4-98k`. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
+To use the 98K Qwen4 setting for English and code, run `tokspur --model qwen4 serve --speed-preset` or pass `--dflash2-vocab-gather qwen4-98k`. For Japanese, Chinese or Korean prompts with `--speed-preset`, add `--dflash2-vocab-gather cjk80k` (or `--dflash2-vocab-slice 0` for the full draft vocabulary) and keep parked lanes enabled so multi-packet prompts reuse shared prefixes. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
 
 ## Build from source
 

@@ -2691,6 +2691,7 @@ int target_cli(int argc, char** argv) {
     std::optional<DFlash2ProposalSchedule> dflash2_proposal_schedule;
     bool dflash2_defer_context = false;
     bool dflash2_adaptive_budget = false;
+    bool dflash2_anchor_gate = false;
     std::optional<std::filesystem::path> verify_cost_profile_path;
     std::optional<MeasuredCostProfile> verify_cost_profile;
     std::unique_ptr<MeasuredController> measured_controller;
@@ -2810,8 +2811,9 @@ int target_cli(int argc, char** argv) {
         }
 #endif
         else if (option == "--dflash2-verify-rows" || option == "--native-dflash2-verify-rows") {
-            require(value == "all" || value == "auto", "native DFlash2 verify rows must be all or auto");
-            dflash2_adaptive_budget = value == "auto";
+            require(value == "all" || value == "auto" || value == "budget", "native DFlash2 verify rows must be all, auto or budget");
+            dflash2_adaptive_budget = (value == "auto" || value == "budget");
+            dflash2_anchor_gate = value == "auto";
         }
         else if (option == "--dflash2-max-drafts" || option == "--native-dflash2-max-drafts") {
             dflash2_max_drafts = parse_dflash2_max_drafts(value);
@@ -3964,14 +3966,14 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST
     require(mtp_depth == 1 || !sampled_cost_manifest, "depth-two MTP does not admit the target-only COST probe");
 #endif
-    require(!dflash2_auto_draft || (verify_cost_profile_path && dflash2_dir && dflash2_adaptive_budget),
+    require(!dflash2_auto_draft || (verify_cost_profile_path && dflash2_dir && dflash2_adaptive_budget && dflash2_anchor_gate),
         "automatic DFlash2 drafting requires a compatible profile and automatic row selection");
     if (verify_cost_profile_path) {
         require(mtp_request_carry && (mtp_depth == 2 || mtp_depth == 3 || mtp_depth == 7) &&
             !native_verify_nax.value_or(false) && !native_verify_nax_m8.value_or(false) &&
             !native_verify_hc_gdn_fused.value_or(false) && !native_mtp_fast_round.value_or(false) &&
             mtp_lookup_mode == MtpLookupMode::off && dflash2_lookup_mode == MtpLookupMode::off &&
-            !dflash2_lookup_match.has_value() && (!dflash2_dir || dflash2_adaptive_budget),
+            !dflash2_lookup_match.has_value() && (!dflash2_dir || (dflash2_adaptive_budget && dflash2_anchor_gate)),
             "measured controllers require exact target verification, scoped v2 carry, fast round off and no lookup");
         MappedFile profile_file(*verify_cost_profile_path);
         require(profile_file.size() <= 1024 * 1024, "measured profile exceeds its byte bound");
@@ -5356,6 +5358,10 @@ int target_cli(int argc, char** argv) {
         feed_pod(host_logit_views);
         feed_pod(dflash2_defer_context);
         if (dflash2_adaptive_budget) feed_pod(dflash2_adaptive_budget);
+        if (dflash2_adaptive_budget && !dflash2_anchor_gate) {
+            const bool budget_without_anchor_gate = true;
+            feed_pod(budget_without_anchor_gate);
+        }
         if (native_logit_topk.has_value()) feed_opt_bool(native_logit_topk);
         if (native_ple_async_gather.has_value()) feed_opt_bool(native_ple_async_gather);
         if (native_ple_ram_resident.has_value()) feed_opt_bool(native_ple_ram_resident);
@@ -5922,7 +5928,7 @@ int target_cli(int argc, char** argv) {
                 fields.emplace_back("native_dflash2_defer_context", Json(dflash2 && dflash2->deferred_context()));
                 if (dflash2) {
                     fields.emplace_back("native_dflash2_precision", Json(dflash2->precision() == DFlash2Precision::bf16 ? "bf16" : "q8_0"));
-                    fields.emplace_back("native_dflash2_verify_rows", Json(dflash2->adaptive_budget() ? "auto" : "all"));
+                    fields.emplace_back("native_dflash2_verify_rows", Json(!dflash2->adaptive_budget() ? "all" : (dflash2_anchor_gate ? "auto" : "budget")));
                     if (dflash2_max_drafts.has_value()) fields.emplace_back("native_dflash2_max_drafts", Json::integer(dflash2->max_drafts()));
                     if (!verify_cost_profile && dflash2->burst_max_drafts() > 7u) {
                         fields.emplace_back("native_dflash2_burst_max_drafts", Json::integer(dflash2->burst_max_drafts()));

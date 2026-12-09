@@ -14,7 +14,7 @@ from drafter import gguf
 
 QWEN_ORDINARY_VOCAB = 248_044
 QWEN_CONTROL_END = 248_076
-PRESETS = frozenset({"control32k", "cjk48k", "cjk64k", "cjk80k"})
+PRESETS = frozenset({"control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"})
 
 
 def _reverse_byte_alphabet() -> list[int]:
@@ -169,6 +169,8 @@ def resolve_vocab_gather(
             )
         if value == "control32k":
             return parse_vocab_gather("0-32734,248044-248076", vocabulary)
+        if value == "qwen4-98k":
+            return parse_vocab_gather("0-98270,248044-248076", vocabulary)
     else:
         return parse_vocab_gather(value, vocabulary)
 
