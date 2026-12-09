@@ -62,7 +62,7 @@ These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of 
 | Qwen4, six prompts, optional 98K draft vocabulary | **405 tokens/s** | Native decode. The two passes reached 405.21 and 404.73. Both matched all 484 reference tokens across the full 11 traces. |
 | Qwen4, six prompts, full draft vocabulary | **9.1×** | 392.42 tokens/s with DFlash2 against 43.30 in direct mode, on the same native timer. |
 | Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.2 tokens/s. The server reused a 2,059-token prompt. The first payload arrived in 75 ms. |
-| Flash-Next, four scored Rust completions | **230.5 tokens/s** | Total output divided by the full time for all four HTTP requests with the default DFlash2 speed preset. All four passed. |
+| Flash-Next, four scored Rust completions | **230.5 tokens/s** | Complete HTTP time with the default DFlash2 speed preset. Each request reused all 2,048 prompt tokens. All four completions passed. |
 
 To use the 98K Qwen4 setting, add `--dflash2-vocab-gather 0-98270,248044-248076` to the Qwen4 serve command. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
 
