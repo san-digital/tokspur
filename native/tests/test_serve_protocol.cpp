@@ -2036,9 +2036,13 @@ int main() {
                 return body;
             };
             for (const auto& [context_length, limit, values] : std::vector<std::tuple<uint32_t, size_t, size_t>>{
+                {8192u, 256u * 1024u, 37500u},
+                {32768u, 512u * 1024u, 75000u},
                 {65536u, 1024u * 1024u, 150000u},
                 {131072u, 4u * 1024u * 1024u, 300000u},
             }) {
+                const auto resolved = context_request_limits(context_length);
+                check(resolved.has_value() && resolved->max_request_bytes == limit && resolved->max_json_values == values);
                 for (const std::string_view control : {"\\n", "\\t"}) {
                     const size_t frame = escaped_body(control, 0).size();
                     const auto body = escaped_body(control, (limit - frame) / 2);
@@ -2048,6 +2052,51 @@ int main() {
                     const auto admitted = admit_chat(parsed, "m", ToolEnumValidation::strict, ToolArgValidation::strict, context_length);
                     check(admitted.maximum_tokens == 8192);
                 }
+                const std::string prefix = R"({"model":"m","messages":[{"role":"user","content":")";
+                const std::string suffix = R"("}]})";
+                const size_t wire_frame = prefix.size() + suffix.size();
+                const std::string exact_wire = prefix + std::string(limit - wire_frame, 'a') + suffix;
+                const std::string over_wire = prefix + std::string(limit - wire_frame + 1, 'a') + suffix;
+                check(exact_wire.size() == limit && over_wire.size() == limit + 1);
+                const auto parsed_exact = parse_json(exact_wire, {limit, values, 32});
+                check(admit_chat(parsed_exact, "m", ToolEnumValidation::strict, ToolArgValidation::strict, context_length).maximum_tokens == 8192);
+                refusal([&] { static_cast<void>(parse_json(over_wire, {limit, values, 32})); });
+                const auto parsed_over_unbounded = parse_json(over_wire, {limit + 16, values, 32});
+                refusal([&] { static_cast<void>(admit_chat(parsed_over_unbounded, "m", ToolEnumValidation::strict, ToolArgValidation::strict, context_length)); });
+
+                auto build_array_json = [](size_t element_count) {
+                    std::string out = "[";
+                    out.reserve(2 * element_count + 1);
+                    for (size_t i = 0; i < element_count; ++i) {
+                        if (i > 0) out.push_back(',');
+                        out.push_back('0');
+                    }
+                    out.push_back(']');
+                    return out;
+                };
+                const auto exact_nodes = build_array_json(values - 1);
+                const auto over_nodes = build_array_json(values);
+                check(exact_nodes.size() <= limit && over_nodes.size() <= limit);
+                check(parse_json(exact_nodes, {limit, values, 32}).array().size() == values - 1);
+                refusal([&] { static_cast<void>(parse_json(over_nodes, {limit, values, 32})); });
+            }
+            check(!context_request_limits(0u).has_value() && !context_request_limits(16384u).has_value() && !context_request_limits(100000u).has_value());
+            {
+                const std::string prefix = R"({"model":"m","messages":[{"role":"user","content":")";
+                const std::string suffix = R"("}]})";
+                const size_t wire_frame = prefix.size() + suffix.size();
+                const std::string body_300k = prefix + std::string(300u * 1024u - wire_frame, 'a') + suffix;
+                const std::string body_600k = prefix + std::string(600u * 1024u - wire_frame, 'a') + suffix;
+                check(body_300k.size() == 300u * 1024u && body_600k.size() == 600u * 1024u);
+                const auto json_300k = parse_json(body_300k);
+                const auto json_600k = parse_json(body_600k);
+                refusal([&] { static_cast<void>(parse_json(body_300k, {256u * 1024u, 37500u, 32})); });
+                refusal([&] { static_cast<void>(admit_chat(json_300k, "m", ToolEnumValidation::strict, ToolArgValidation::strict, 8192u)); });
+                check(admit_chat(json_300k, "m", ToolEnumValidation::strict, ToolArgValidation::strict, 32768u).maximum_tokens == 8192);
+                refusal([&] { static_cast<void>(parse_json(body_600k, {512u * 1024u, 75000u, 32})); });
+                refusal([&] { static_cast<void>(admit_chat(json_600k, "m", ToolEnumValidation::strict, ToolArgValidation::strict, 8192u)); });
+                refusal([&] { static_cast<void>(admit_chat(json_600k, "m", ToolEnumValidation::strict, ToolArgValidation::strict, 32768u)); });
+                check(admit_chat(json_600k, "m", ToolEnumValidation::strict, ToolArgValidation::strict, 65536u).maximum_tokens == 8192);
             }
             const auto built = [](std::string content) {
                 return Json(Json::Object{

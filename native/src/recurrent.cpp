@@ -94,13 +94,19 @@ void encode_residual_read(MetalGraph& g, const ResidualWeights& w, const Residua
         TOKSPUR_OPERATOR_CHECKPOINT(g,"unclassified","before_hc",{1,shape.channels*shape.branches,shape.rank,shape.branches});
         g.rms(streams, w.gains, s.normalized, shape.channels, epsilon);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","norm",{1,shape.channels*shape.branches,shape.channels,shape.branches});
-        g.gemv(w.down.encoding, w.down.view, s.normalized, s.bottleneck, shape.channels * shape.branches, shape.rank);
+        if (s.down_inject.owner) {
+            g.gemv(w.down_inject.encoding, w.down_inject.view, s.normalized, s.down_inject,
+                   shape.channels * shape.branches, shape.rank + shape.branches);
+        } else {
+            g.gemv(w.down.encoding, w.down.view, s.normalized, s.bottleneck, shape.channels * shape.branches, shape.rank);
+        }
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","down",{1,shape.channels*shape.branches,shape.rank,w.down.encoding});
         g.activate(s.bottleneck, s.bottleneck, Activation::silu, 1.0f / shape.branches);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","activation",{1,shape.rank,shape.branches,0});
         g.gemv(w.up.encoding, w.up.view, s.bottleneck, s.scores, shape.rank, shape.channels * shape.branches);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","up_gemv",{1,shape.rank,shape.channels*shape.branches,w.up.encoding});
-        g.gemv(w.inject.encoding, w.inject.view, s.normalized, s.inject_logits, shape.channels * shape.branches, shape.branches);
+        if (!s.down_inject.owner)
+            g.gemv(w.inject.encoding, w.inject.view, s.normalized, s.inject_logits, shape.channels * shape.branches, shape.branches);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","inject_gemv",{1,shape.channels*shape.branches,shape.branches,w.inject.encoding});
         g.residual_read(s.normalized, s.scores, s.inject_logits, s.input, s.scales, shape.branches, shape.channels);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","read",{1,shape.channels*shape.branches,shape.channels,shape.branches});
@@ -118,10 +124,15 @@ void encode_gdn(MetalGraph& g, const GdnWeights& w, const GdnScratch& s, const G
         const auto scratch = s.views(); std::copy(scratch.begin(), scratch.end(), writes.begin() + 3);
         g.validate_disjoint(reads, writes);
         const auto width = static_cast<uint32_t>(gdn_qkv_count(shape)), value = shape.value_heads * shape.value_width;
-        g.gemv(w.qkv.encoding, w.qkv.view, input, s.projected, shape.channels, width);
-        g.gemv(w.gate.encoding, w.gate.view, input, s.gate, shape.channels, value);
-        g.gemv(w.alpha.encoding, w.alpha.view, input, s.alpha, shape.channels, shape.value_heads);
-        g.gemv(w.beta.encoding, w.beta.view, input, s.beta, shape.channels, shape.value_heads);
+        if (s.qkv_gate.owner) {
+            g.gemv(w.qkv_gate.encoding, w.qkv_gate.view, input, s.qkv_gate, shape.channels, width + value);
+            g.gemv(w.beta_alpha.encoding, w.beta_alpha.view, input, s.beta_alpha, shape.channels, 2 * shape.value_heads);
+        } else {
+            g.gemv(w.qkv.encoding, w.qkv.view, input, s.projected, shape.channels, width);
+            g.gemv(w.gate.encoding, w.gate.view, input, s.gate, shape.channels, value);
+            g.gemv(w.alpha.encoding, w.alpha.view, input, s.alpha, shape.channels, shape.value_heads);
+            g.gemv(w.beta.encoding, w.beta.view, input, s.beta, shape.channels, shape.value_heads);
+        }
         g.convolution(current.convolution, s.projected, w.convolution, next.convolution, s.convolved, shape.kernel);
         g.activate(s.convolved, s.convolved, Activation::silu);
         g.gdn_prepare(s.convolved, s.query, s.key, s.value, shape, policy);
@@ -169,6 +180,9 @@ void encode_recurrent_layer(MetalGraph& g, const RecurrentWeights& w, const Recu
         const auto scratch = s.views(); std::copy(scratch.begin(), scratch.end(), writes.begin() + 3);
         g.validate_disjoint(reads, writes);
         encode_residual_read(g, w.attention_read, s.residual, input, shape.residual, policy.rms_epsilon);
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (s.mixed_tap.view.owner) g.dflash2_mixed_tap(s.residual.input, s.mixed_tap);
+#endif
         encode_gdn(g, w.attention, s.gdn, current, next, s.residual.input, s.attention_output, shape.gdn, policy);
         g.residual_write(input, s.attention_output, s.residual.scales, s.intermediate_streams);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","attention_write",{1,shape.residual.channels*shape.residual.branches,shape.residual.channels,shape.residual.branches});

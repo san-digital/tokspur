@@ -111,6 +111,76 @@ double nmse_f32(std::span<const float> got, std::span<const float> ref) {
     return err / sig;
 }
 
+void test_qwen4_q8_verify(const char* metallib) {
+    constexpr uint32_t columns = 2048, outputs = 512, x_stride = columns + 8, y_stride = outputs + 8;
+    for (const bool runtime_t64 : {q8_tile64_cache_enabled, false}) {
+        MetalGraph g(metallib, 512ull << 20);
+        g.configure_q8_tile64_cache(runtime_t64);
+        need(g.q8_tile64_cache() == runtime_t64, "runtime Q8 Tile64 cache toggle mismatch");
+        g.configure_verify_nax(true, true);
+        g.configure_verify_nax_m8(true);
+        need(g.configure_profiling(16) != ProfileMode::disabled, "Qwen4 projection test requires kernel tracing");
+        Arena arena{g, {}};
+        const grouped_fixture::Shape shape{8, columns, outputs, 1, 1, 1, true, PrefillWeightLayout::gguf};
+        const auto raw = grouped_fixture::weights(shape);
+        const auto represented = grouped_fixture::represented(shape, raw);
+        const auto weight = arena.upload(raw);
+        auto up_raw = raw;
+        std::rotate(up_raw.begin(), up_raw.begin() + raw.size() / outputs, up_raw.end());
+        const auto up_weight = arena.upload(up_raw);
+        g.register_q8_matrix(weight, columns, outputs);
+        g.register_q8_matrix(up_weight, columns, outputs);
+        g.prepare_verify_nax({});
+        const auto cache_stats = g.q8_tile64_cache_stats();
+        need(cache_stats.enabled == runtime_t64 &&
+            (runtime_t64 ? cache_stats.owned_charged_bytes > 0 : cache_stats.owned_charged_bytes == 0),
+            "runtime Q8 Tile64 cache allocation state mismatch");
+        for (const uint32_t rows : {3u, 6u, 7u, 8u}) {
+            std::vector<float> x(rows * x_stride), y(rows * y_stride, -123.0f);
+            for (uint32_t t = 0; t < rows; ++t)
+                for (uint32_t c = 0; c < columns; ++c)
+                    x[t * x_stride + c] = std::sin(float(c * 13u + t) * 0.037f) + t * 0.0001f;
+            const auto input = arena.floats(x), output = arena.floats(y, false);
+            const auto swiglu = arena.floats(y, false);
+            g.set_verify_nax_scope(true);
+            g.begin();
+            g.verify_nax_dense_q8(weight, {input, rows, columns, x_stride * sizeof(float)},
+                {output, rows, outputs, y_stride * sizeof(float)}, false);
+            g.verify_nax_dense_q8_swiglu(weight, up_weight, {input, rows, columns, x_stride * sizeof(float)},
+                {swiglu, rows, outputs, y_stride * sizeof(float)});
+            static_cast<void>(g.submit());
+            g.set_verify_nax_scope(false);
+            need_kernel(g, 0, runtime_t64 ? "nax_m8_dense_q8_t64_f32stage" : "nax_m8_qmv_q8", 2);
+            need_kernel(g, 1, runtime_t64 ? "nax_m8_dense_q8_swiglu_t64_f32stage" :
+                (rows <= 4u ? "nax_verify_dense_q8_swiglu_m4" : "nax_verify_dense_q8_swiglu_m8"), 2);
+            g.read(output, std::as_writable_bytes(std::span(y)));
+            std::vector<float> sw(rows * y_stride);
+            g.read(swiglu, std::as_writable_bytes(std::span(sw)));
+            std::vector<float> result, expected, gated, expected_gated;
+            for (uint32_t t = 0; t < rows; ++t) {
+                for (uint32_t r = 0; r < outputs; ++r) {
+                    double dot = 0.0, up = 0.0;
+                    for (uint32_t c = 0; c < columns; ++c) {
+                        const double v = x[t * x_stride + c];
+                        dot += v * represented[r * columns + c];
+                        up += v * represented[((r + 1) % outputs) * columns + c];
+                    }
+                    const double e = std::exp(-std::abs(dot));
+                    gated.push_back(sw[t * y_stride + r]);
+                    expected_gated.push_back(float(up * dot * (dot >= 0 ? 1.0 : e) / (1.0 + e)));
+                    result.push_back(y[t * y_stride + r]);
+                    expected.push_back(float(dot));
+                }
+                for (uint32_t pad = outputs; pad < y_stride; ++pad)
+                    need(y[t * y_stride + pad] == -123.0f && sw[t * y_stride + pad] == -123.0f, "Qwen4 verifier wrote into output padding");
+            }
+            const double swiglu_tol = runtime_t64 ? 1e-10 : 1e-4;
+            need(nmse_f32(gated, expected_gated) < swiglu_tol, "Qwen4 Q8 SwiGLU precision exceeded tolerance");
+            need(nmse_f32(result, expected) < swiglu_tol, "Qwen4 Q8 verifier precision exceeded tolerance");
+        }
+    }
+}
+
 void test_dense_nax(const char* metallib, bool bounded_policy = false) {
     for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1}) {
         for (const auto [k, r] : std::array<std::pair<uint32_t, uint32_t>, 4>{{{64, 71}, {320, 128}, {512, 193}, {2560, 131}}}) {
@@ -380,7 +450,6 @@ void test_stack_2048_and_ple_nax(const char* metallib, uint32_t capacity) {
         g.configure_prefill_dense_nax(true);
         g.configure_prefill_grouped_nax(true);
         g.configure_prefill_hc_rows(true);
-        g.configure_prefill_router_window(true);
         g.configure_prefill_hc_down_window(true);
     };
     if (capacity != 2048) configure_prefill();
@@ -1168,7 +1237,6 @@ void test_verify_nax_m2_m3_m8(const char* metallib) {
         g.configure_qsa_stage_v8(true);
         g.configure_qsa_channel_chronological(true);
         g.configure_qsa_sparse(true);
-        g.configure_gdn_ported(true);
         if (nax) g.configure_verify_nax(true);
     };
 
@@ -1875,13 +1943,15 @@ void test_verify_nax_routed_moe_all_encodings(const char* metallib) {
             }
         }
     }
-    for (const bool use_m8 : {false, true}) {
+    for (const auto& [use_m8, qwen4] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
         for (const auto rc : cases) {
+            if (qwen4 && (rc.type != 12u || rc.layout != PrefillWeightLayout::gguf)) continue;
             MetalGraph g(metallib, 512ull << 20);
-            g.configure_verify_nax(true);
+            g.configure_verify_nax(true, qwen4);
             if (use_m8) g.configure_verify_nax_m8(true);
             Arena a{g, {}};
-            const uint32_t e = 8u, h = (rc.type == 12u || rc.type == 13u) ? 256u : 640u;
+            const uint32_t e = 8u;
+            const uint32_t h = qwen4 && use_m8 ? 512u : ((rc.type == 12u || rc.type == 13u) ? 256u : 640u);
             const grouped_fixture::Shape f_up{rc.type, rc.k, h, e, 4u, 1, true, rc.layout};
             const grouped_fixture::Shape f_dn{rc.type, h, rc.k, e, 4u, 1, true, rc.layout};
             const auto raw_gate = grouped_fixture::weights({rc.type, rc.k, h, e, 4u, 1, true, PrefillWeightLayout::gguf});
@@ -1905,7 +1975,7 @@ void test_verify_nax_routed_moe_all_encodings(const char* metallib) {
             }
             const std::array<std::pair<uint32_t, PrefillWeightLayout>, 1> moe_layouts{{{rc.type, rc.layout}}};
             g.prepare_verify_nax(moe_layouts);
-                    for (const uint32_t m_u : {2u, 8u}) {
+            for (const uint32_t m_u : {2u, 8u}) {
                 const uint32_t s_u = 4u, out_rows = m_u * s_u;
                 std::vector<uint32_t> ids(out_rows);
                 for (uint32_t rid = 0; rid < out_rows; ++rid) {
@@ -1925,7 +1995,11 @@ void test_verify_nax_routed_moe_all_encodings(const char* metallib) {
                     {yv, out_rows, rc.k, uint64_t(rc.k) * 4}, e, s_u);
                 const auto batch = g.submit();
                 g.set_verify_nax_scope(false);
-                need(batch.dispatches == 3, "verify_nax_moe_union must execute in 3 dispatches");
+                uint64_t expected_dispatches = 3;
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+                if (qwen4) expected_dispatches = 2;
+#endif
+                need(batch.dispatches == expected_dispatches, "verify_nax_moe_union dispatch count mismatch");
                 std::vector<float> got(out_rows * rc.k), ref(out_rows * rc.k);
                 g.read(yv, std::as_writable_bytes(std::span(got)));
                 for (uint32_t rid = 0; rid < out_rows; ++rid) {
@@ -1948,7 +2022,7 @@ void test_verify_nax_routed_moe_all_encodings(const char* metallib) {
                         ref[uint64_t(rid) * rc.k + col] = float(dd);
                     }
                 }
-                const double tol = (use_m8 && m_u > 2u) ? 1e-4 : 1e-9;
+                const double tol = (use_m8 && !qwen4 && m_u > 2u) ? 1e-4 : 1e-9;
                 need(nmse_f32(got, ref) <= tol, "verify_nax_moe_union NMSE exceeded tolerance");
             }
         }
@@ -2307,205 +2381,33 @@ void test_dflash2_verify_budget() {
 }
 
 void test_nax_dense_q8_swiglu_and_fast_router(const char* metallib, bool bounded_policy = false) {
-    if (bounded_policy) {
-        // Production keeps multiseg off: its provenance guard deliberately
-        // makes fused prefill unreachable. Verify that guard, not the retired
-        // implementation. Live M8 verify/DFlash fusion is tested separately.
-        MetalGraph g(metallib, 256ull << 20);
-        g.configure_prefill_dense_f32(true);
-        g.configure_prefill_dense_nax(true);
-        const auto before = g.memory();
-        const auto dispatches = g.lifetime_dispatches();
-        bool refused = false;
-        try { g.configure_prefill_multiseg(true); }
-        catch (const FormatError& error) {
-            refused = std::string(error.what()) == "this optimisation was removed because its source could not be verified";
-        }
-        need(refused, "retired prefill multiseg must retain its provenance refusal");
-        for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1})
-            need(!g.can_nax_dense_q8_swiglu(layout, layout, 256u, 96u, 64u),
-                 "retired multiseg refusal enabled fused prefill");
-        need(g.memory().live_bytes == before.live_bytes && g.memory().allocations == before.allocations &&
-             g.lifetime_dispatches() == dispatches, "retired multiseg refusal allocated or dispatched work");
-        std::cout << "PASS retired prefill multiseg provenance refusal; fused prefill and router execution are not selected\n";
-        return;
+    static_cast<void>(bounded_policy);
+    // Production keeps multiseg and router_window off: their provenance guards
+    // deliberately make fused prefill and router_window unreachable. Verify both
+    // guards rather than the retired implementations. Live M8 verify/DFlash fusion is tested separately.
+    MetalGraph g(metallib, 256ull << 20);
+    g.configure_prefill_dense_f32(true);
+    g.configure_prefill_dense_nax(true);
+    const auto before = g.memory();
+    const auto dispatches = g.lifetime_dispatches();
+    bool refused_ms = false;
+    try { g.configure_prefill_multiseg(true); }
+    catch (const FormatError& error) {
+        refused_ms = std::string(error.what()) == "this optimisation was removed because its source could not be verified";
     }
-    for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1}) {
-        for (const auto [k, r] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{64u, 64u}, {256u, 96u}, {2560u, 640u}}}) {
-            MetalGraph g_ref(metallib, 512ull << 20);
-            g_ref.configure_prefill_dense_f32(true);
-            g_ref.configure_prefill_dense_nax(true);
-            MetalGraph g_fus(metallib, 512ull << 20);
-            g_fus.configure_prefill_dense_f32(true);
-            g_fus.configure_prefill_dense_nax(true);
-            g_fus.configure_prefill_multiseg(true);
-            need(g_fus.configure_profiling(2) != ProfileMode::disabled, "fused prefill route proof requires profiling support");
-            need(!g_ref.can_nax_dense_q8_swiglu(layout, layout, k, r, 16u), "NAX dense SwiGLU must stay opt-in without prefill_multiseg");
-            need(g_fus.can_nax_dense_q8_swiglu(layout, layout, k, r, 16u), "NAX dense SwiGLU must admit valid multiseg NAX shape");
-            need(!g_fus.can_nax_dense_q8_swiglu(layout, layout, k, 71u, 16u), "NAX dense SwiGLU must reject hidden not divisible by 32");
-
-            Arena a_ref{g_ref, {}}, a_fus{g_fus, {}};
-            const grouped_fixture::Shape f{8, k, r, 1, 1, 1, true, layout};
-            const auto raw0 = grouped_fixture::weights({8, k, r, 1, 1, 1, true, PrefillWeightLayout::gguf});
-            auto raw1 = raw0;
-            for (size_t b = 0; b + 34 <= raw1.size(); b += 34) {
-                for (size_t q = 2; q < 34; ++q) {
-                    const int v = int(static_cast<int8_t>(raw1[b + q]));
-                    raw1[b + q] = static_cast<std::byte>(int8_t(((v + 5 + int(q)) % 15) - 7));
-                }
-            }
-            const auto truth0 = grouped_fixture::represented(f, raw0);
-            const auto truth1 = grouped_fixture::represented(f, raw1);
-            std::vector<std::byte> pay0 = raw0, pay1 = raw1;
-            if (layout == PrefillWeightLayout::q8_lanes_v1) {
-                const auto rl = lanes::row_layout(8, k);
-                lanes::pack_rows(rl, raw0, pay0);
-                lanes::pack_rows(rl, raw1, pay1);
-            }
-            const auto w0_ref = a_ref.upload(pay0), w1_ref = a_ref.upload(pay1);
-            const auto w0_fus = a_fus.upload(pay0), w1_fus = a_fus.upload(pay1);
-            if (layout == PrefillWeightLayout::q8_lanes_v1) {
-                g_ref.register_lane_matrix(w0_ref, {8, k, r, 1});
-                g_ref.register_lane_matrix(w1_ref, {8, k, r, 1});
-                g_fus.register_lane_matrix(w0_fus, {8, k, r, 1});
-                g_fus.register_lane_matrix(w1_fus, {8, k, r, 1});
-            } else {
-                g_ref.register_q8_matrix(w0_ref, k, r);
-                g_ref.register_q8_matrix(w1_ref, k, r);
-                g_fus.register_q8_matrix(w0_fus, k, r);
-                g_fus.register_q8_matrix(w1_fus, k, r);
-            }
-            g_ref.prepare_dense_mm_q8(layout);
-            g_fus.prepare_dense_mm_q8(layout);
-            need_tile64_state(g_ref, 2);
-            need_tile64_state(g_fus, 2);
-
-            for (const uint32_t n : {2u, 7u, 32u, 63u, 64u, 129u, 513u}) {
-                std::vector<float> x(uint64_t(n) * k);
-                uint32_t rng = 9001u + n * 13u + k;
-                for (auto& v : x) {
-                    rng = rng * 1664525u + 1013904223u;
-                    v = float(int(rng % 1993) - 996) / 997.0f;
-                }
-                const uint64_t ys = uint64_t(r) * 4 + 16;
-                const auto xv_ref = a_ref.floats(x), xv_fus = a_fus.floats(x);
-                const auto g_out = a_ref.zeros(uint64_t(n) * r * 4);
-                const auto u_out = a_ref.zeros(uint64_t(n) * r * 4);
-                const auto f_out = a_fus.zeros(uint64_t(n) * ys);
-
-                g_ref.begin();
-                g_ref.dense_mm_q8(layout, w0_ref, {xv_ref, n, k, uint64_t(k) * 4}, {g_out, n, r, uint64_t(r) * 4});
-                g_ref.dense_mm_q8(layout, w1_ref, {xv_ref, n, k, uint64_t(k) * 4}, {u_out, n, r, uint64_t(r) * 4}, true);
-                g_ref.swiglu(g_out, u_out, g_out);
-                const auto b_ref = g_ref.submit();
-
-                const uint64_t ms_before = g_fus.prefill_multiseg_calls();
-                g_fus.begin();
-                g_fus.nax_dense_q8_swiglu(layout, w0_fus, layout, w1_fus, {xv_fus, n, k, uint64_t(k) * 4}, {f_out, n, r, ys});
-                const auto b_fus = g_fus.submit();
-                need(b_fus.dispatches == 2 && b_ref.dispatches == 5, "NAX dense SwiGLU must replace 5 dispatches with 2");
-                need_kernel(g_fus, 1, q8_tile64_cache_enabled
-                    ? (n >= 64 ? "nax_prefill_dense_q8_swiglu_t64_m32" : "nax_prefill_dense_q8_swiglu_t64_m8")
-                    : (n >= 64 ? "nax_prefill_dense_q8_swiglu_m32" : "nax_prefill_dense_q8_swiglu_m8"), 2);
-                need_tile64_state(g_fus, 2);
-                need(g_fus.prefill_multiseg_calls() == ms_before + 1, "NAX dense SwiGLU must publish prefill_multiseg_calls");
-
-                const auto ref_bytes = g_ref.read(g_out);
-                const auto fus_bytes = g_fus.read(f_out);
-                std::vector<float> unfused(uint64_t(n) * r), raw_fus(fus_bytes.size() / 4), got(uint64_t(n) * r), truth_y(uint64_t(n) * r);
-                std::memcpy(unfused.data(), ref_bytes.data(), ref_bytes.size());
-                std::memcpy(raw_fus.data(), fus_bytes.data(), fus_bytes.size());
-                for (uint32_t row = 0; row < n; ++row) {
-                    for (uint32_t col = 0; col < r; ++col) {
-                        got[uint64_t(row) * r + col] = raw_fus[uint64_t(row) * (ys / 4) + col];
-                        double dg = 0.0, du = 0.0;
-                        for (uint32_t c = 0; c < k; ++c) {
-                            const double xv = double(x[uint64_t(row) * k + c]);
-                            dg += double(truth0[uint64_t(col) * k + c]) * xv;
-                            du += double(truth1[uint64_t(col) * k + c]) * xv;
-                        }
-                        const double sig = 1.0 / (1.0 + std::exp(-dg));
-                        truth_y[uint64_t(row) * r + col] = float((dg * sig) * du);
-                    }
-                }
-                need(nmse_f32(got, truth_y) <= 2e-4, "NAX dense SwiGLU NMSE vs FP64 truth exceeded 2e-4");
-                need(nmse_f32(got, unfused) <= 1e-11, "NAX dense SwiGLU drifted from unfused NAX dense + SwiGLU");
-            }
-        }
+    need(refused_ms, "retired prefill multiseg must retain its provenance refusal");
+    bool refused_rw = false;
+    try { g.configure_prefill_router_window(true); }
+    catch (const FormatError& error) {
+        refused_rw = std::string(error.what()) == "this optimisation was removed because its source could not be verified";
     }
-
-    // Verify 1-pass BF16 fast NAX router parity, kernel identity, refusal and sticky nonfinite error.
-    {
-        MetalGraph g_bad(metallib, 256ull << 20);
-        g_bad.configure_prefill_router_window(true);
-        g_bad.configure_prefill_router_fast(true);
-        bool refused = false;
-        try { g_bad.prepare_moe_router_window(); } catch (const FormatError&) { refused = true; }
-        need(refused, "fast BF16 router must refuse non-NAX router window preparation");
-    }
-    {
-        MetalGraph g_exact(metallib, 512ull << 20);
-        g_exact.configure_prefill_dense_f32(true);
-        g_exact.configure_prefill_dense_nax(true);
-        g_exact.configure_prefill_router_window(true);
-        need(std::string(g_exact.moe_router_window_projection_kernel()) == "nax_router_f32", "default NAX router kernel identity");
-        g_exact.prepare_moe_router_window();
-
-        MetalGraph g_fast(metallib, 512ull << 20);
-        g_fast.configure_prefill_dense_f32(true);
-        g_fast.configure_prefill_dense_nax(true);
-        g_fast.configure_prefill_router_window(true);
-        g_fast.configure_prefill_router_fast(true);
-        need(g_fast.prefill_router_fast() && std::string(g_fast.moe_router_window_projection_kernel()) == "nax_router_bf16_fast",
-             "fast BF16 NAX router kernel identity");
-        g_fast.prepare_moe_router_window();
-
-        Arena a_ex{g_exact, {}}, a_fa{g_fast, {}};
-        std::mt19937 rng(20261103u);
-        std::vector<float> rw(2560ull * 512ull);
-        for (auto& v : rw) v = float(int(rng() % 2001) - 1000) * 0.0005f;
-        const auto w_ex = a_ex.floats(rw), w_fa = a_fa.floats(rw);
-
-        for (const uint32_t n : {2u, 17u, 65u, 513u}) {
-            std::vector<float> x(uint64_t(n) * 2560ull);
-            for (auto& v : x) v = float(int(rng() % 2001) - 1000) * 0.001f;
-            const auto x_ex = a_ex.floats(x), x_fa = a_fa.floats(x);
-            const auto y_ex = a_ex.zeros(uint64_t(n) * 512ull * 4ull);
-            const auto y_fa = a_fa.zeros(uint64_t(n) * 512ull * 4ull);
-
-            g_exact.begin();
-            g_exact.moe_router_f32_window(w_ex, {x_ex, n, 2560u, 2560ull * 4ull}, {y_ex, n, 512u, 512ull * 4ull});
-            const auto b_ex = g_exact.submit();
-            g_fast.begin();
-            g_fast.moe_router_f32_window(w_fa, {x_fa, n, 2560u, 2560ull * 4ull}, {y_fa, n, 512u, 512ull * 4ull});
-            const auto b_fa = g_fast.submit();
-            need(b_ex.dispatches == 2 && b_fa.dispatches == 2, "NAX router dispatch count");
-
-            const auto ex_b = g_exact.read(y_ex), fa_b = g_fast.read(y_fa);
-            std::vector<float> got_ex(uint64_t(n) * 512ull), got_fa(uint64_t(n) * 512ull);
-            std::memcpy(got_ex.data(), ex_b.data(), ex_b.size());
-            std::memcpy(got_fa.data(), fa_b.data(), fa_b.size());
-            need(nmse_f32(got_fa, got_ex) <= 1e-4, "fast BF16 NAX router NMSE exceeded 1e-4 vs Sterbenz router");
-        }
-
-        // Sticky nonfinite router weight check.
-        auto bad_rw = rw;
-        bad_rw[2560u * 7u + 13u] = std::numeric_limits<float>::infinity();
-        const auto w_nan = a_fa.floats(bad_rw);
-        std::vector<float> x2(2ull * 2560ull, 0.25f);
-        const auto x_nan = a_fa.floats(x2);
-        const auto y_nan = a_fa.zeros(2ull * 512ull * 4ull);
-        bool sticky_caught = false;
-        try {
-            g_fast.begin();
-            g_fast.moe_router_f32_window(w_nan, {x_nan, 2u, 2560u, 2560ull * 4ull}, {y_nan, 2u, 512u, 512ull * 4ull});
-            static_cast<void>(g_fast.submit());
-        } catch (const FormatError&) {
-            sticky_caught = true;
-        }
-        need(sticky_caught, "fast BF16 NAX router must report sticky nonfinite weight error");
-    }
-    std::cout << "PASS NAX fused dense Q8 SwiGLU (m8 + m32, GGUF + q8_lanes_v1) and fast BF16 NAX router\n";
+    need(refused_rw, "retired prefill router window must retain its provenance refusal");
+    for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1})
+        need(!g.can_nax_dense_q8_swiglu(layout, layout, 256u, 96u, 64u),
+             "retired multiseg refusal enabled fused prefill");
+    need(g.memory().live_bytes == before.live_bytes && g.memory().allocations == before.allocations &&
+         g.lifetime_dispatches() == dispatches, "retired multiseg/router refusal allocated or dispatched work");
+    std::cout << "PASS retired prefill multiseg provenance refusal; fused prefill and router execution are not selected\n";
 }
 
 void test_nax_dense_bf16_and_verify_bf16(const char* metallib) {
@@ -2671,11 +2573,14 @@ void test_nax_dense_bf16_and_verify_bf16(const char* metallib) {
         }
     }
 
-    // 2b. Verify NAX BF16 tensor-core path (nax_m8_dense_bf16 for m<=8 and nax_m16_dense_bf16 for m=9..16, including K-splits and sticky nonfinite guards).
-    for (const auto [k, r] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{128u, 96u}, {2560u, 512u}}}) {
+    // Exercise the two input precisions, K splits, padded rows and nonfinite guards.
+    struct Projection { uint32_t k, r; bool qwen4; };
+    for (const auto [k, r, qwen4] : {Projection{128, 96, false}, Projection{2560, 512, false},
+            Projection{2048, 32, true}, Projection{8192, 260, true}}) {
         MetalGraph g(metallib, 256ull << 20);
-        g.configure_verify_nax(true);
+        g.configure_verify_nax(true, qwen4);
         g.configure_verify_nax_m8(true);
+        if (qwen4) need(g.configure_profiling(4) != ProfileMode::disabled, "Qwen4 BF16 test requires kernel tracing");
         g.prepare_verify_nax({});
         Arena a{g, {}};
         std::mt19937 rng(71701u + k + r);
@@ -2697,6 +2602,7 @@ void test_nax_dense_bf16_and_verify_bf16(const char* metallib) {
             g.set_verify_nax_scope(false);
             need(batch.dispatches == 1, "verify_nax_bf16 must execute in 1 dispatch");
 
+            if (qwen4) need_kernel(g, 0, m <= 8 ? "nax_m8_dense_bf16_f32stage" : "nax_verify_bf16_m8", 1);
             const auto out_b = g.read(yv);
             std::vector<float> raw_out(out_b.size() / 4ull), got(uint64_t(m) * r), ref(uint64_t(m) * r);
             std::memcpy(raw_out.data(), out_b.data(), out_b.size());
@@ -2705,48 +2611,71 @@ void test_nax_dense_bf16_and_verify_bf16(const char* metallib) {
                     got[uint64_t(row) * r + col] = raw_out[uint64_t(row) * (ys / 4ull) + col];
                     double acc = 0.0;
                     for (uint32_t c = 0; c < k; ++c) {
-                        acc += double(from_bf16(to_bf16(x[uint64_t(row) * k + c]))) * double(from_bf16(w_bf16[uint64_t(col) * k + c]));
+                        const float activation = x[uint64_t(row) * k + c];
+                        acc += double(qwen4 ? activation : from_bf16(to_bf16(activation))) *
+                            double(from_bf16(w_bf16[uint64_t(col) * k + c]));
                     }
                     ref[uint64_t(row) * r + col] = float(acc);
                     ++total_checks;
                 }
+                for (uint32_t col = r; col < ys / 4; ++col)
+                    need(raw_out[uint64_t(row) * (ys / 4) + col] == 0.0f, "BF16 verifier wrote output padding");
             }
-            need(nmse_f32(got, ref) <= 1e-11, "verify_nax_bf16 (m8/m16) BF16xBF16->FP32 NMSE exceeded 1e-11");
+            need(nmse_f32(got, ref) <= 1e-11, "BF16 verification disagrees with the FP64 reference");
+            if (qwen4 && r == 32u && m == 8u) {
+                auto rotated = w_bf16;
+                std::rotate(rotated.begin(), rotated.begin() + k, rotated.end());
+                const auto beta = a.upload(std::as_bytes(std::span(rotated)));
+                const auto alpha_out = a.zeros(m * r * sizeof(float)), beta_out = a.zeros(m * r * sizeof(float));
+                g.set_verify_nax_scope(true);
+                g.begin();
+                g.verify_nax_gdn_gates_f32(wv, beta, xv, alpha_out, beta_out, k, r, m, true);
+                static_cast<void>(g.submit());
+                g.set_verify_nax_scope(false);
+                need_kernel(g, 0, "nax_verify_gdn_gates_bf16", 1);
+                g.read(alpha_out, std::as_writable_bytes(std::span(got)));
+                need(nmse_f32(got, ref) < 1e-11, "BF16 GDN alpha disagrees with the FP64 reference");
+                g.read(beta_out, std::as_writable_bytes(std::span(got)));
+                for (uint32_t t = 0; t < m; ++t)
+                    std::rotate(ref.begin() + t * r, ref.begin() + t * r + 1, ref.begin() + (t + 1) * r);
+                need(nmse_f32(got, ref) < 1e-11, "BF16 GDN beta disagrees with the FP64 reference");
+            }
         }
 
-        if (k == 2560u) {
-            std::vector<float> bad_x(16ull * k, 0.25f);
-            bad_x[14ull * k + 19u] = std::numeric_limits<float>::quiet_NaN();
+        if (k == 2560u || (k == 2048u && qwen4)) {
+            const uint32_t rows = qwen4 ? 8u : 16u;
+            std::vector<float> bad_x(uint64_t(rows) * k, 0.25f);
+            bad_x[uint64_t(rows - 2u) * k + 19u] = std::numeric_limits<float>::quiet_NaN();
             const auto xv_bad = a.floats(bad_x);
-            const auto y_bad = a.zeros(16ull * r * 4ull);
+            const auto y_bad = a.zeros(uint64_t(rows) * r * 4ull);
             bool caught_in = false;
             try {
                 g.set_verify_nax_scope(true);
                 g.begin();
-                g.verify_nax_bf16(wv, {xv_bad, 16u, k, uint64_t(k) * 4ull}, {y_bad, 16u, r, uint64_t(r) * 4ull});
+                g.verify_nax_bf16(wv, {xv_bad, rows, k, uint64_t(k) * 4ull}, {y_bad, rows, r, uint64_t(r) * 4ull});
                 static_cast<void>(g.submit());
             } catch (const FormatError&) {
                 caught_in = true;
             }
             g.set_verify_nax_scope(false);
-            need(caught_in, "nax_m16_dense_bf16 must report sticky nonfinite input");
+            need(caught_in, "BF16 verifier must report sticky nonfinite input");
 
             auto bad_w = w_bf16;
             bad_w[9ull * k + 31u] = 0x7fc0u;
             const auto w_bad = a.upload(std::as_bytes(std::span(bad_w)));
-            std::vector<float> ok_x(16ull * k, 0.25f);
+            std::vector<float> ok_x(uint64_t(rows) * k, 0.25f);
             const auto xv_ok = a.floats(ok_x);
             bool caught_w = false;
             try {
                 g.set_verify_nax_scope(true);
                 g.begin();
-                g.verify_nax_bf16(w_bad, {xv_ok, 16u, k, uint64_t(k) * 4ull}, {y_bad, 16u, r, uint64_t(r) * 4ull});
+                g.verify_nax_bf16(w_bad, {xv_ok, rows, k, uint64_t(k) * 4ull}, {y_bad, rows, r, uint64_t(r) * 4ull});
                 static_cast<void>(g.submit());
             } catch (const FormatError&) {
                 caught_w = true;
             }
             g.set_verify_nax_scope(false);
-            need(caught_w, "nax_m16_dense_bf16 must report sticky nonfinite BF16 weight");
+            need(caught_w, "BF16 verifier must report sticky nonfinite BF16 weight");
         }
     }
 
@@ -3897,6 +3826,12 @@ int main(int argc, char** argv) {
             throw FormatError("target shared split controls require the existing carrier-diagnostic concurrent build");
 #endif
         }
+        if (argc == 3 && std::strcmp(argv[2], "--qwen4-verify-only") == 0) {
+            test_qwen4_q8_verify(argv[1]);
+            test_verify_nax_routed_moe_all_encodings(argv[1]);
+            std::cout << "Qwen4 verifier projection and routed expert checks passed\n";
+            return 0;
+        }
         if (argc == 3 && std::strcmp(argv[2], "--q8-cache-policy-only") == 0) {
             test_dense_nax(argv[1], true);
             test_nax_dense_q8_swiglu_and_fast_router(argv[1], true);
@@ -3985,6 +3920,7 @@ int main(int argc, char** argv) {
         test_nax_qsa_attention_and_bf16_reuse(argv[1]);
         for (const uint32_t capacity : {1024u, 2048u}) test_stack_2048_and_ple_nax(argv[1], capacity);
         test_mtp_priming_nax(argv[1]);
+        test_qwen4_q8_verify(argv[1]);
         test_verify_nax_routed_moe_all_encodings(argv[1]);
         test_verify_nax_m2_m3_m8(argv[1]);
         test_dflash2_kernels(argv[1]);

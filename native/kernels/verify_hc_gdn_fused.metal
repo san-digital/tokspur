@@ -396,6 +396,24 @@ kernel void verify_fused_hc_inject_partials(
 }
 
 // Coalesced vectorised multi-row residual stream read fusing split partial reduction + scales on channel < branches.
+// Qwen4 stores the low-rank projection and four injection coefficients in one matrix.
+kernel void verify_fused_hc_split(device const float* combined [[buffer(0)]],
+    device float* bottleneck [[buffer(1)]], device float* inject [[buffer(2)]],
+    device float* scales [[buffer(3)]], constant uint4& shape [[buffer(4)]],
+    device atomic_uint* error [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    const uint row = i / shape.w, col = i % shape.w;
+    if (row >= shape.z) return;
+    const float raw = combined[i], x = raw / float(shape.y);
+    if (!isfinite(raw)) verify_fused_detail::flag_nonfinite(error);
+    if (col < shape.x) {
+        verify_fused_detail::checked_write(bottleneck, row * shape.x + col, x * verify_fused_detail::sigmoid_fused(x), error);
+    } else {
+        const uint at = row * shape.y + col - shape.x;
+        inject[at] = raw;
+        verify_fused_detail::checked_write(scales, at, 2.0f * verify_fused_detail::sigmoid_fused(x), error);
+    }
+}
+
 kernel void verify_fused_hc_read_rows(
     device const float* normalized [[buffer(0)]],
     device const float* scores [[buffer(1)]],
@@ -729,6 +747,22 @@ kernel void verify_fused_hc_write_rms_rows(
                 *reinterpret_cast<device packed_float4*>(output + base + col2) = packed_float4(rv2);
                 *reinterpret_cast<threadgroup packed_float4*>(sram_v + col2) = packed_float4(rv2);
             }
+        } else if (channels == 2048u) {
+            const uint col0 = uint(tid) << 2u;
+            const uint col1 = 1024u + col0;
+            const float4 st0 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col0));
+            const float4 xv0 = float4(*reinterpret_cast<device const packed_float4*>(input + x_base + col0));
+            rv0 = float4(st0.x + sc * xv0.x, st0.y + sc * xv0.y, st0.z + sc * xv0.z, st0.w + sc * xv0.w);
+            if (!all(isfinite(st0)) || !all(isfinite(xv0)) || !all(isfinite(rv0))) bad = 1u;
+            *reinterpret_cast<device packed_float4*>(output + base + col0) = packed_float4(rv0);
+            *reinterpret_cast<threadgroup packed_float4*>(sram_v + col0) = packed_float4(rv0);
+
+            const float4 st1 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col1));
+            const float4 xv1 = float4(*reinterpret_cast<device const packed_float4*>(input + x_base + col1));
+            rv1 = float4(st1.x + sc * xv1.x, st1.y + sc * xv1.y, st1.z + sc * xv1.z, st1.w + sc * xv1.w);
+            if (!all(isfinite(st1)) || !all(isfinite(xv1)) || !all(isfinite(rv1))) bad = 1u;
+            *reinterpret_cast<device packed_float4*>(output + base + col1) = packed_float4(rv1);
+            *reinterpret_cast<threadgroup packed_float4*>(sram_v + col1) = packed_float4(rv1);
         } else {
             for (uint k = uint(sg); k < steps32; k += 8u) {
                 const uint idx = k * 32u + uint(lane);
@@ -788,6 +822,18 @@ kernel void verify_fused_hc_write_rms_rows(
                 if (!all(isfinite(g2)) || !all(isfinite(n2))) bad2 = 1u;
                 *reinterpret_cast<device packed_float4*>(normalized + base + col2) = packed_float4(n2);
             }
+        } else if (channels == 2048u) {
+            const uint col0 = uint(tid) << 2u;
+            const uint col1 = 1024u + col0;
+            const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col0));
+            const float4 n0 = float4((rv0.x * inv) * g0.x, (rv0.y * inv) * g0.y, (rv0.z * inv) * g0.z, (rv0.w * inv) * g0.w);
+            if (!all(isfinite(g0)) || !all(isfinite(n0))) bad2 = 1u;
+            *reinterpret_cast<device packed_float4*>(normalized + base + col0) = packed_float4(n0);
+
+            const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col1));
+            const float4 n1 = float4((rv1.x * inv) * g1.x, (rv1.y * inv) * g1.y, (rv1.z * inv) * g1.z, (rv1.w * inv) * g1.w);
+            if (!all(isfinite(g1)) || !all(isfinite(n1))) bad2 = 1u;
+            *reinterpret_cast<device packed_float4*>(normalized + base + col1) = packed_float4(n1);
         } else {
             for (uint k = uint(sg); k < steps32; k += 8u) {
                 const uint idx = k * 32u + uint(lane);
@@ -827,6 +873,235 @@ kernel void verify_fused_hc_write_rms_rows(
         if (!isfinite(g)) verify_fused_detail::flag_nonfinite(error);
         verify_fused_detail::checked_write(normalized, base + j, (output[base + j] * inv) * g, error);
     }
+}
+
+// High-occupancy (72 B SRAM, 1024 maxThreads = 4 TGs/core) residual write + RMS norm for channels == 2048.
+kernel void verify_fused_hc_write_rms_rows_qwen4(
+    device const float* streams [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* gains [[buffer(3)]],
+    device float* output [[buffer(4)]],
+    device float* normalized [[buffer(5)]],
+    constant uint4& shape [[buffer(6)]], // {branches, channels, tokens | (shared_gains << 16), eps_bits}
+    device atomic_uint* error [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint branches = shape.x;
+    const uint channels = shape.y;
+    const uint tokens = shape.z & 0xffffu;
+    const uint shared_gains = shape.z >> 16u;
+    const float eps = as_type<float>(shape.w);
+    if (!branches || branches > 16u || channels != 2048u || !tokens || tokens > 64u || !isfinite(eps) || eps < 0.0f) {
+        if (!group.x && !group.y && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    threadgroup float sg_sq[8];
+    threadgroup uint sg_bad[8];
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+
+    const uint branch = group.x;
+    const uint token = group.y;
+    if (branch >= branches || token >= tokens) return;
+
+    const ulong base = (ulong(token) * branches + branch) * 2048ul;
+    const ulong x_base = ulong(token) * 2048ul;
+    const float sc = scales[ulong(token) * branches + branch];
+
+    const uint col0 = uint(tid) << 2u;
+    const uint col1 = 1024u + col0;
+    uint bad = isfinite(sc) ? 0u : 1u;
+
+    const float4 st0 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col0));
+    const float4 xv0 = float4(*reinterpret_cast<device const packed_float4*>(input + x_base + col0));
+    const float4 rv0 = float4(st0.x + sc * xv0.x, st0.y + sc * xv0.y, st0.z + sc * xv0.z, st0.w + sc * xv0.w);
+    if (!all(isfinite(st0)) || !all(isfinite(xv0)) || !all(isfinite(rv0))) bad = 1u;
+    *reinterpret_cast<device packed_float4*>(output + base + col0) = packed_float4(rv0);
+
+    const float4 st1 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col1));
+    const float4 xv1 = float4(*reinterpret_cast<device const packed_float4*>(input + x_base + col1));
+    const float4 rv1 = float4(st1.x + sc * xv1.x, st1.y + sc * xv1.y, st1.z + sc * xv1.z, st1.w + sc * xv1.w);
+    if (!all(isfinite(st1)) || !all(isfinite(xv1)) || !all(isfinite(rv1))) bad = 1u;
+    *reinterpret_cast<device packed_float4*>(output + base + col1) = packed_float4(rv1);
+
+    const float lsq = (rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w) +
+                      (rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w);
+    const float wsq = simd_sum(lsq);
+    const uint sbad = simd_or(bad);
+    if (!lane) {
+        sg_sq[sg] = wsq;
+        sg_bad[sg] = sbad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!tid) {
+        const uint all_bad = sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3] |
+                             sg_bad[4] | sg_bad[5] | sg_bad[6] | sg_bad[7];
+        const float sum = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]) +
+                          (sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7]);
+        const float denominator = sum * (1.0f / 2048.0f) + eps;
+        const uint abort_flag = (all_bad || !isfinite(sum) || !isfinite(denominator) || denominator <= 0.0f) ? 1u : 0u;
+        shared_abort = abort_flag;
+        shared_inv = abort_flag ? 0.0f : rsqrt(denominator);
+        if (abort_flag) verify_fused_detail::flag_nonfinite(error);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_abort) return;
+
+    const float inv = shared_inv;
+    const ulong gain_base = shared_gains ? 0ul : ulong(branch) * 2048ul;
+    uint bad2 = 0u;
+
+    const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col0));
+    const float4 n0 = float4((rv0.x * inv) * g0.x, (rv0.y * inv) * g0.y, (rv0.z * inv) * g0.z, (rv0.w * inv) * g0.w);
+    if (!all(isfinite(g0)) || !all(isfinite(n0))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col0) = packed_float4(n0);
+
+    const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col1));
+    const float4 n1 = float4((rv1.x * inv) * g1.x, (rv1.y * inv) * g1.y, (rv1.z * inv) * g1.z, (rv1.w * inv) * g1.w);
+    if (!all(isfinite(g1)) || !all(isfinite(n1))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col1) = packed_float4(n1);
+
+    if (simd_or(bad2) && !lane) verify_fused_detail::flag_nonfinite(error);
+}
+
+static inline float verify_fused_sigmoid_exact(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    const float e = exp(x);
+    return e / (1.0f + e);
+}
+
+// High-occupancy (72 B SRAM, 4 TGs/core) fused MoE mixture + HC residual write + next-layer RMS norm for channels == 2048, selected == 8.
+kernel void verify_fused_mixture_hc_write_rms_rows_qwen4(
+    device const float* experts [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const float* shared [[buffer(2)]],
+    device const float* shared_logit [[buffer(3)]],
+    device const float* streams [[buffer(4)]],
+    device const float* scales [[buffer(5)]],
+    device const float* gains [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    device float* ffn_output [[buffer(8)]],
+    device float* output [[buffer(9)]],
+    device float* normalized [[buffer(10)]],
+    constant uint4& shape [[buffer(11)]], // {branches, selected, tokens | (shared_gains << 16), eps_bits}
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint branches = shape.x;
+    const uint selected = shape.y;
+    const uint tokens = shape.z & 0xffffu;
+    const uint shared_gains = shape.z >> 16u;
+    const float eps = as_type<float>(shape.w);
+    if (!branches || branches > 16u || selected != 8u || !tokens || tokens > 64u || !isfinite(eps) || eps < 0.0f) {
+        if (!group.x && !group.y && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    threadgroup float sg_sq[8];
+    threadgroup uint sg_bad[8];
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+
+    const uint branch = group.x;
+    const uint token = group.y;
+    if (branch >= branches || token >= tokens) return;
+
+    const ulong base = (ulong(token) * branches + branch) * 2048ul;
+    const ulong x_base = ulong(token) * 2048ul;
+    const float sc = scales[ulong(token) * branches + branch];
+    const float slogit = shared_logit[token];
+
+    const uint col0 = uint(tid) << 2u;
+    const uint col1 = 1024u + col0;
+    uint bad = (isfinite(sc) && isfinite(slogit)) ? 0u : 1u;
+
+    float4 xv0 = float4(0.0f);
+    float4 xv1 = float4(0.0f);
+    if (isfinite(slogit)) {
+        const float sgate = verify_fused_sigmoid_exact(slogit);
+        device const float* row_experts = experts + ulong(token) * (8ul * 2048ul);
+        device const float* row_weights = weights + ulong(token) * 8ul;
+        device const float* row_shared = shared + x_base;
+        const float4 sh0 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col0));
+        const float4 sh1 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col1));
+        xv0 = float4(sh0.x * sgate, sh0.y * sgate, sh0.z * sgate, sh0.w * sgate);
+        xv1 = float4(sh1.x * sgate, sh1.y * sgate, sh1.z * sgate, sh1.w * sgate);
+        #pragma unroll
+        for (uint route = 0u; route < 8u; ++route) {
+            const float w = row_weights[route];
+            if (!isfinite(w) || w < 0.0f) bad = 1u;
+            const ulong eoff = ulong(route) * 2048ul;
+            const float4 ev0 = float4(*reinterpret_cast<device const packed_float4*>(row_experts + eoff + col0));
+            const float4 ev1 = float4(*reinterpret_cast<device const packed_float4*>(row_experts + eoff + col1));
+            xv0 = float4(xv0.x + w * ev0.x, xv0.y + w * ev0.y, xv0.z + w * ev0.z, xv0.w + w * ev0.w);
+            xv1 = float4(xv1.x + w * ev1.x, xv1.y + w * ev1.y, xv1.z + w * ev1.z, xv1.w + w * ev1.w);
+        }
+        if (!all(isfinite(xv0)) || !all(isfinite(xv1))) bad = 1u;
+        if (branch == 0u) {
+            *reinterpret_cast<device packed_float4*>(ffn_output + x_base + col0) = packed_float4(xv0);
+            *reinterpret_cast<device packed_float4*>(ffn_output + x_base + col1) = packed_float4(xv1);
+        }
+    }
+
+    const float4 st0 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col0));
+    const float4 rv0 = float4(st0.x + sc * xv0.x, st0.y + sc * xv0.y, st0.z + sc * xv0.z, st0.w + sc * xv0.w);
+    if (!all(isfinite(st0)) || !all(isfinite(rv0))) bad = 1u;
+    if (isfinite(slogit)) {
+        *reinterpret_cast<device packed_float4*>(output + base + col0) = packed_float4(rv0);
+    }
+
+    const float4 st1 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col1));
+    const float4 rv1 = float4(st1.x + sc * xv1.x, st1.y + sc * xv1.y, st1.z + sc * xv1.z, st1.w + sc * xv1.w);
+    if (!all(isfinite(st1)) || !all(isfinite(rv1))) bad = 1u;
+    if (isfinite(slogit)) {
+        *reinterpret_cast<device packed_float4*>(output + base + col1) = packed_float4(rv1);
+    }
+
+    const float lsq = (rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w) +
+                      (rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w);
+    const float wsq = simd_sum(lsq);
+    const uint sbad = simd_or(bad);
+    if (!lane) {
+        sg_sq[sg] = wsq;
+        sg_bad[sg] = sbad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!tid) {
+        const uint all_bad = sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3] |
+                             sg_bad[4] | sg_bad[5] | sg_bad[6] | sg_bad[7];
+        const float sum = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]) +
+                          (sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7]);
+        const float denominator = sum * (1.0f / 2048.0f) + eps;
+        const uint abort_flag = (all_bad || !isfinite(sum) || !isfinite(denominator) || denominator <= 0.0f) ? 1u : 0u;
+        shared_abort = abort_flag;
+        shared_inv = abort_flag ? 0.0f : rsqrt(denominator);
+        if (abort_flag) verify_fused_detail::flag_nonfinite(error);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_abort) return;
+
+    const float inv = shared_inv;
+    const ulong gain_base = shared_gains ? 0ul : ulong(branch) * 2048ul;
+    uint bad2 = 0u;
+
+    const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col0));
+    const float4 n0 = float4((rv0.x * inv) * g0.x, (rv0.y * inv) * g0.y, (rv0.z * inv) * g0.z, (rv0.w * inv) * g0.w);
+    if (!all(isfinite(g0)) || !all(isfinite(n0))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col0) = packed_float4(n0);
+
+    const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col1));
+    const float4 n1 = float4((rv1.x * inv) * g1.x, (rv1.y * inv) * g1.y, (rv1.z * inv) * g1.z, (rv1.w * inv) * g1.w);
+    if (!all(isfinite(g1)) || !all(isfinite(n1))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col1) = packed_float4(n1);
+
+    if (simd_or(bad2) && !lane) verify_fused_detail::flag_nonfinite(error);
 }
 
 namespace verify_fused_detail {
@@ -1061,6 +1336,100 @@ kernel void verify_fused_shared_logit_f32(
         #pragma unroll 4
         for (uint k = begin + uint(lane); k < end; k += 32u) {
             sum += weights[k] * x_row[k];
+        }
+        const float part = simd_sum(sum);
+        if (!lane) {
+            if (!isfinite(part)) verify_fused_detail::flag_nonfinite(error);
+            s_part[sp] = part;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint sp = 0u; sp < a.splits; ++sp) {
+            total += s_part[sp];
+        }
+        verify_fused_detail::checked_write(y_row, 0u, total, error);
+    }
+}
+
+struct VerifyFusedRouterSharedArgs {
+    uint tokens;
+    uint columns;
+    uint outputs;
+    uint splits;
+    ulong input_stride_bytes;
+    ulong router_stride_bytes;
+    ulong shared_stride_bytes;
+    ulong reserved;
+};
+static_assert(sizeof(VerifyFusedRouterSharedArgs) == 48, "VerifyFusedRouterSharedArgs ABI");
+
+// Single-dispatch 0-ULP fusion of verify_fused_expert_gate_f32 + verify_fused_shared_logit_f32 (128 threads/TG).
+kernel void verify_fused_expert_and_shared_gate_f32(
+    device const float* exp_weights [[buffer(0)]],
+    device const float* shared_weights [[buffer(1)]],
+    device const uchar* input_bytes [[buffer(2)]],
+    device uchar* exp_out_bytes [[buffer(3)]],
+    device uchar* shared_out_bytes [[buffer(4)]],
+    constant VerifyFusedRouterSharedArgs& a [[buffer(5)]],
+    device atomic_uint* error [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_part[32];
+    if (!a.tokens || a.tokens > 8u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
+        !a.outputs || a.outputs > 4096u || a.splits > 32u ||
+        (a.input_stride_bytes % 4u) != 0u || (a.router_stride_bytes % 4u) != 0u || (a.shared_stride_bytes % 4u) != 0u) {
+        if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    const uint exp_groups = (a.outputs + 3u) / 4u;
+    if (group < exp_groups) {
+        const uint out = group * 4u + uint(sg);
+        if (out >= a.outputs) return;
+        device const float* w_row = exp_weights + ulong(out) * a.columns;
+        switch (a.tokens) {
+            case 1u: verify_fused_detail::expert_gate_accum_f32<1>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 2u: verify_fused_detail::expert_gate_accum_f32<2>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 3u: verify_fused_detail::expert_gate_accum_f32<3>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 4u: verify_fused_detail::expert_gate_accum_f32<4>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 5u: verify_fused_detail::expert_gate_accum_f32<5>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 6u: verify_fused_detail::expert_gate_accum_f32<6>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 7u: verify_fused_detail::expert_gate_accum_f32<7>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            default: verify_fused_detail::expert_gate_accum_f32<8>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+        }
+        return;
+    }
+
+    const uint tok = group - exp_groups;
+    if (tok >= a.tokens) return;
+    device const float* x_row = reinterpret_cast<device const float*>(input_bytes + ulong(tok) * a.input_stride_bytes);
+    device float* y_row = reinterpret_cast<device float*>(shared_out_bytes + ulong(tok) * a.shared_stride_bytes);
+
+    if (a.splits <= 1u) {
+        if (sg != 0u) return;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (uint k = uint(lane); k < a.columns; k += 32u) {
+            sum += shared_weights[k] * x_row[k];
+        }
+        const float total = simd_sum(sum);
+        if (!lane) verify_fused_detail::checked_write(y_row, 0u, total, error);
+        return;
+    }
+
+    const uint width = ((a.columns + a.splits * 32u - 1u) / (a.splits * 32u)) * 32u;
+    for (uint sp = uint(sg); sp < a.splits; sp += 4u) {
+        const uint begin = sp * width;
+        const uint end = begin < a.columns ? min(begin + width, a.columns) : a.columns;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (uint k = begin + uint(lane); k < end; k += 32u) {
+            sum += shared_weights[k] * x_row[k];
         }
         const float part = simd_sum(sum);
         if (!lane) {

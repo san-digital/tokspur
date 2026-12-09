@@ -162,6 +162,7 @@ fn make_codec(custom_prompt_len: usize) -> ServeCodec {
         nonordinary_ids: Vec::new(),
         render: Box::new(|_| {
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: b"test prompt".to_vec(),
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,

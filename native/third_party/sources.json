@@ -343,7 +343,7 @@
     },
     {
       "path": "native/kernels/qsa_prefill.metal",
-      "sha256": "4f4c1be72851192a86c8c3378eb040a1cef3f6cdd11c1ef8a12efe3f89cc7d62",
+      "sha256": "27f179916df183983835614ea22af0cf51f7599df9f45cc7925306635004ef3b",
       "sources": [
         "llama.cpp"
       ],
@@ -351,11 +351,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 459
+      "lines": 746
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "95ecc34b3b95a8e07630bee9545e5a871c584d85ff5c07c586ad1db8d08b0579",
+      "sha256": "cd02979dceb6edae9f3c6c8b5955f59076e1b887fef3fce7bce7da3ded770e05",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -366,19 +366,20 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 8418
+      "lines": 10464
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "8bddb1482cf17078a6f0db74adc0fa9947ddfe7bca62fba8671d36ccb314b2ff",
+      "sha256": "34745c70bbbcee7bd2626d2cfe3ee6e2300ffbf4505791bf333781db54be30fc",
       "sources": [
         "llama.cpp"
       ],
       "routines": [
-        "Q4_K and Q5_1 packed matrix-vector routines"
+        "Q4_K and Q5_1 packed matrix-vector routines",
+        "row-batched Q4_K expert gate, up and down projections"
       ],
       "status": "recorded-adaptation",
-      "lines": 150
+      "lines": 229
     },
     {
       "path": "native/src/raw_decode_component.cpp",
@@ -430,7 +431,7 @@
     },
     {
       "path": "native/kernels/dflash2.metal",
-      "sha256": "03d9f955f78064a3d2f32b3afae3f10ecf840715d4f9874d7c8e04689d5abd42",
+      "sha256": "fe1e4eaff12be9bb2ba93851ed6f8782a7235a3d48b054498802d59d06c3f708",
       "sources": [
         "Splash"
       ],
@@ -438,11 +439,11 @@
         "draft convolution, ring attention, candidate selection"
       ],
       "status": "recorded-adaptation",
-      "lines": 1426
+      "lines": 2164
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "4a3959835024b9dd3f66e3a235557276ad95796596ec85a7fc5ebb265f25d42e",
+      "sha256": "b3d16cb068ebb8bbd8dc2b891338e998e995e948269f0ebdf4254212c2d1c373",
       "sources": [
         "Splash"
       ],
@@ -450,11 +451,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 1373
+      "lines": 1507
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "68dc431ae71f822d8c831b537a3ea23cb88c56c8e0ac29d873a45f678b4ec951",
+      "sha256": "43beae37ee85feb5531e26215c4794e01a54d42a8b5213b4ec444e45833f32d4",
       "sources": [
         "Splash"
       ],
@@ -462,17 +463,17 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 307
+      "lines": 337
     },
     {
       "path": "native/kernels/gemv.metal",
-      "sha256": "9941dc3127b4a72ae1c2d2453964784a52b50ff3c68bf2e7a2de8e60527ba4dd",
+      "sha256": "e2f845c9cf30e95911e35e2d37a5f08cb0982a3fcb71baa02db6e668d52a0e71",
       "sources": [],
       "routines": [
         "Matrix-vector kernels"
       ],
       "status": "reviewed-baseline",
-      "lines": 486
+      "lines": 543
     },
     {
       "path": "native/kernels/expert_lanes.metal",
@@ -482,7 +483,7 @@
         "Expert lane kernels"
       ],
       "status": "reviewed-baseline",
-      "lines": 602
+      "lines": 526
     },
     {
       "path": "native/kernels/q8_three_rows.metal",
@@ -492,7 +493,7 @@
         "Three-row Q8 verification"
       ],
       "status": "reviewed-baseline",
-      "lines": 153
+      "lines": 54
     },
     {
       "path": "native/kernels/logit_topk.metal",
@@ -599,7 +600,7 @@
   "drafter_files": [
     {
       "path": "drafter/model.py",
-      "sha256": "f64686273b7e2543529bf3b65d17f7dbdb325be4632648bf402bce55a845b14a",
+      "sha256": "9a4dc04b8fdd8e9f4d2a0f93b0c311e811e71f8990f1446de6482f9ed30b86e1",
       "sources": [
         "DFlash"
       ],
@@ -607,7 +608,7 @@
         "layer structure, grouped dynamic convolution and candidate selector after dflash/model.py and dflash/model_mlx.py"
       ],
       "status": "recorded-adaptation",
-      "lines": 384
+      "lines": 414
     }
   ],
   "unresolved": [],

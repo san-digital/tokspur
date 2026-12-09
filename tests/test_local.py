@@ -346,6 +346,40 @@ def test_profile_has_explicit_conservative_contract():
     assert p["resident_experts"] and p["queue_size"] == 1
     assert p["native_memory_gib"] < p["api_memory_ceiling_gib"] < 128
 
+    p64 = local.read_json(local.ROOT / "profiles/m5-max-64.json")
+    assert p64["hardware"] == {
+        "chip": "Apple M5 Max",
+        "gpu_cores": 40,
+        "unified_memory_gib": 64,
+    }
+    assert (p64["context_tokens"], p64["kv_format"], p64["state_format"]) == (
+        65536,
+        "bf16",
+        "fp32",
+    )
+    assert p64["verify_rows"] == "all" and not p64["persistent_cache"]
+    assert p64["resident_experts"] and p64["queue_size"] == 1
+    assert p64["native_memory_gib"] == 48
+    assert p64["native_memory_gib"] < p64["api_memory_ceiling_gib"] < 64
+
+    for rel, host_gib, native_gib, tile64 in (
+        ("profiles/qwen4-48gb.json", 48, 36, True),
+        ("profiles/qwen4-36gb.json", 36, 27, True),
+        ("profiles/qwen4-32gb.json", 32, 25, False),
+    ):
+        pq = local.read_json(local.ROOT / rel)
+        assert pq["hardware"]["unified_memory_gib"] == host_gib
+        assert (pq["context_tokens"], pq["kv_format"], pq["state_format"]) == (
+            65536,
+            "bf16",
+            "fp32",
+        )
+        assert pq["verify_rows"] == "all" and not pq["persistent_cache"]
+        assert pq["resident_experts"] and pq["queue_size"] == 1
+        assert pq["native_memory_gib"] == native_gib
+        assert pq["q8_tile64_cache"] is tile64
+        assert pq["native_memory_gib"] < pq["api_memory_ceiling_gib"] < host_gib
+
 
 def test_adoption_variants_and_derived_pack_sealing(sandbox, tmp_path, monkeypatch):
     from tokspur import cli

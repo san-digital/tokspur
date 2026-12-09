@@ -299,6 +299,8 @@ pub struct WorkerOptions {
     pub policy: PathBuf,
     pub library: PathBuf,
     pub shards: Vec<PathBuf>,
+    /// Selected from the target GGUF metadata by the serving process.
+    pub qwen4: bool,
     /// Startup only: `direct` or `recurrent-replay`.
     pub stack_execution: String,
     pub checkpoint_slots: u32,
@@ -369,6 +371,7 @@ pub struct WorkerOptions {
     pub verify_cost_profile: Option<PathBuf>,
     pub dflash2_draft_policy: String,
     pub verify_m8_splits: Option<PathBuf>,
+    pub verify_early_commit: Option<u32>,
     pub dflash2_max_drafts: Option<u32>,
     pub dflash2_vocab_slice: Option<u32>,
     pub dflash2_vocab_gather: Option<String>,
@@ -399,6 +402,9 @@ pub struct WorkerOptions {
     pub parked_lanes_mib: u32,
     pub parked_lanes_explicit: bool,
     pub context_length: u32,
+    pub native_memory_gib: Option<u32>,
+    pub q8_tile64_cache: Option<bool>,
+    pub prompt_lookup: bool,
 }
 
 impl Default for WorkerOptions {
@@ -408,6 +414,7 @@ impl Default for WorkerOptions {
             policy: PathBuf::new(),
             library: PathBuf::new(),
             shards: Vec::new(),
+            qwen4: false,
             stack_execution: "direct".to_owned(),
             checkpoint_slots: 0,
             checkpoint_budget_bytes: 0,
@@ -470,6 +477,7 @@ impl Default for WorkerOptions {
             verify_cost_profile: None,
             dflash2_draft_policy: "always".to_owned(),
             verify_m8_splits: None,
+            verify_early_commit: None,
             dflash2_max_drafts: None,
             dflash2_vocab_slice: None,
             dflash2_vocab_gather: None,
@@ -499,6 +507,9 @@ impl Default for WorkerOptions {
             parked_lanes_mib: 0,
             parked_lanes_explicit: false,
             context_length: 65_536,
+            native_memory_gib: None,
+            q8_tile64_cache: None,
+            prompt_lookup: false,
         }
     }
 }
@@ -1455,6 +1466,17 @@ impl OwnedWorker {
                 text(&mut words, &["--derived-pack-trust-mode", mode]);
             }
         }
+        if o.prompt_lookup {
+            text(
+                &mut words,
+                &[
+                    "--prompt-lookup",
+                    "true",
+                    "--verification-budget-bytes",
+                    "134217728",
+                ],
+            );
+        }
         #[cfg(feature = "verify8")]
         if o.verify8 {
             #[cfg(feature = "qsa-stage-v8")]
@@ -1631,6 +1653,7 @@ impl OwnedWorker {
             ("--native-mtp-fast-round", o.mtp_fast_round),
             ("--native-prefill-router-fast", o.prefill_router_fast),
             ("--native-dflash2-defer-context", o.dflash2_defer_context),
+            ("--native-q8-tile64-cache", o.q8_tile64_cache),
         ] {
             if let Some(enabled) = enabled {
                 text(&mut words, &[flag, if enabled { "on" } else { "off" }]);
@@ -1646,6 +1669,10 @@ impl OwnedWorker {
         if let Some(ref splits) = o.verify_m8_splits {
             text(&mut words, &["--native-verify-m8-splits"]);
             words.push(path(splits));
+        }
+        if let Some(early_commit) = o.verify_early_commit {
+            let s = early_commit.to_string();
+            text(&mut words, &["--native-verify-early-commit", &s]);
         }
         if o.dflash2_draft_policy == "auto" {
             text(&mut words, &["--native-dflash2-draft-policy", "auto"]);
@@ -1872,6 +1899,10 @@ impl OwnedWorker {
             let ctx_str = o.context_length.to_string();
             text(&mut words, &["--context-length", &ctx_str]);
         }
+        if let Some(mem_gib) = o.native_memory_gib {
+            let mem_str = mem_gib.to_string();
+            text(&mut words, &["--native-memory-gib", &mem_str]);
+        }
 
         for shard in &o.shards {
             words.push(path(shard));
@@ -1891,8 +1922,18 @@ impl OwnedWorker {
             "unsupported owned startup execution mode",
         )?;
         require(
-            o.context_length == 65_536 || o.context_length == 131_072,
+            matches!(o.context_length, 8_192 | 32_768 | 65_536 | 131_072),
             "unsupported owned worker context length",
+        )?;
+        require(
+            o.verify_early_commit
+                .is_none_or(|n| matches!(n, 0 | 2 | 4 | 8)),
+            "unsupported verify early commit bound",
+        )?;
+        require(
+            o.native_memory_gib
+                .is_none_or(|gib| (24..=96).contains(&gib) && (o.qwen4 || gib == 96)),
+            "unsupported owned worker native memory budget",
         )?;
         require(
             o.checkpoint_slots <= 4
@@ -1920,6 +1961,15 @@ impl OwnedWorker {
             self.options.mtp_sidecar.as_os_str().is_empty()
                 || self.options.dflash2_dir.as_os_str().is_empty(),
             "cannot combine MTP sidecar and DFlash2 drafter",
+        )?;
+        require(
+            !self.options.prompt_lookup
+                || (!has_speculative(&self.options)
+                    && !self.v8_mode()
+                    && !self.options.scalar_channel
+                    && self.options.checkpoint_slots == 0
+                    && self.options.stack_execution == "direct"),
+            "standalone prompt lookup requires direct execution without a speculative worker or broker",
         )?;
         if let Some(ref prec) = self.options.dflash2_precision {
             require(
@@ -1961,11 +2011,19 @@ impl OwnedWorker {
         if !self.options.dflash2_dir.as_os_str().is_empty() {
             self.options.dflash2_dir = fixed_dir(&self.options.dflash2_dir)?;
         }
-        require(
-            self.options.shards.len() == 4
-                || (self.options.shards.len() == 1 && self.options.derived_pack.is_some()),
-            "owned target requires four fixed shards or one base file with a derived pack",
-        )?;
+        if self.options.qwen4 {
+            require(
+                self.options.shards.len() == 3
+                    || (self.options.shards.len() == 1 && self.options.derived_pack.is_some()),
+                "Qwen4 requires three target shards or one base file with a derived pack",
+            )?;
+        } else {
+            require(
+                self.options.shards.len() == 4
+                    || (self.options.shards.len() == 1 && self.options.derived_pack.is_some()),
+                "owned target requires four fixed shards or one base file with a derived pack",
+            )?;
+        }
         let mut distinct = BTreeSet::new();
         for i in 0..self.options.shards.len() {
             let shard = fixed_file(&self.options.shards[i])?;
@@ -2117,10 +2175,25 @@ impl OwnedWorker {
             )?;
         }
         #[cfg(feature = "fast-math")]
-        require(
-            crate::verify8::verify8_fast_math(&self.ready_value)? == self.options.fast_channel,
-            "owned fast-math readiness does not match the exact requested startup arm",
-        )?;
+        if self.options.qwen4 && !has_speculative(&self.options) {
+            require(
+                self.options.fast_channel.is_none()
+                    && !self
+                        .ready_value
+                        .object()?
+                        .iter()
+                        .any(|(name, _)| name.starts_with(b"qsa_channel_"))
+                    && worker_field(&self.ready_value, "ple_gate_transform")?.string()?
+                        == b"signed-root"
+                    && worker_integer(&self.ready_value, "ple_gate_transform_schema")? == 1,
+                "Qwen4 direct worker requires the signed-root PLE gate",
+            )?;
+        } else {
+            require(
+                crate::verify8::verify8_fast_math(&self.ready_value)? == self.options.fast_channel,
+                "owned fast-math readiness does not match the exact requested startup arm",
+            )?;
+        }
         if self.options.scalar_channel {
             if has_speculative(&self.options) {
                 let default_attn = if !self.options.dflash2_dir.as_os_str().is_empty() {
@@ -2764,6 +2837,11 @@ impl OwnedWorker {
                     inputs == 0 && outputs == 0 && !admitted.reset,
                     "MTP abort must have zero tokens and no reset",
                 )?;
+            } else if self.options.prompt_lookup {
+                require(
+                    (inputs == 1 && outputs == 0) || (inputs == 0 && (1..=8).contains(&outputs)),
+                    "prompt lookup requires one input or up to eight outputs",
+                )?;
             } else if self.v8_mode() {
                 require(
                     inputs <= 8 && outputs <= 8 && (inputs != 0) != (outputs != 0),
@@ -2918,6 +2996,7 @@ impl OwnedWorker {
         }
         let mut token_events: u64 = 0;
         let mut observed: Option<u64> = None;
+        let mut lookup_rounds = 0u64;
         loop {
             if !cancellation && !timed_out && !consumer_failure {
                 match cancelled.as_mut().map(|probe| probe()) {
@@ -2981,11 +3060,30 @@ impl OwnedWorker {
                 reply.event(&value)?;
                 continue; // No token/round callback before complete admission.
             }
+            if self.options.prompt_lookup && event_is(&value, "generation_round")? {
+                lookup_rounds += 1;
+                let base = worker_integer(&value, "round_base")?;
+                let end = worker_integer(&value, "committed_prefix")?;
+                require(
+                    lookup_rounds <= admitted.output_count
+                        && worker_integer(&value, "round_id")? == lookup_rounds
+                        && end > base
+                        && end - base <= admitted.output_count - token_events,
+                    "invalid direct lookup round",
+                )?;
+                continue;
+            }
             if event_is(&value, "token")? || event_is(&value, "mtp_round")? {
                 if event_is(&value, "token")? {
                     token_events += 1;
                     require(
-                        !admitted.control && token_events <= 1,
+                        !admitted.control
+                            && token_events
+                                <= if self.options.prompt_lookup {
+                                    admitted.output_count
+                                } else {
+                                    1
+                                },
                         "owned target emitted unsolicited/excess token events",
                     )?;
                     if self.broker_epoch != 0 {

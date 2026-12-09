@@ -18,6 +18,29 @@ MASKED_LOG = -1e9
 
 
 @dataclass
+class TeacherDistribution:
+    """The teacher's top token probabilities and the mass of all remaining tokens."""
+
+    ids: mx.array
+    probs: mx.array
+    tail: mx.array
+
+
+def teacher_kl(logits: mx.array, teacher: TeacherDistribution) -> mx.array:
+    """KL per position on the teacher's top tokens plus one bucket for the rest."""
+    normalizer = mx.logsumexp(logits, axis=-1)
+    top = mx.take_along_axis(logits, teacher.ids, axis=-1) - normalizer[..., None]
+    # Compute the tail directly. Subtracting the top probability from one loses it for confident rows.
+    masked = mx.put_along_axis(
+        logits, teacher.ids, mx.full(teacher.ids.shape, -mx.inf), axis=-1
+    )
+    tail = mx.logsumexp(masked, axis=-1) - normalizer
+    top_kl = teacher.probs * (mx.log(mx.maximum(teacher.probs, 1e-30)) - top)
+    tail_kl = teacher.tail * (mx.log(mx.maximum(teacher.tail, 1e-30)) - tail)
+    return mx.sum(top_kl, axis=-1) + tail_kl
+
+
+@dataclass
 class Batch:
     """Anchor blocks that share one conversation's context."""
 
@@ -27,6 +50,7 @@ class Batch:
     anchor_tokens: mx.array
     labels: mx.array
     valid: mx.array
+    teacher: TeacherDistribution | None = None
 
 
 def build_batch(
@@ -100,6 +124,7 @@ def losses(
     selector_alpha: float = 1.0,
     head_rows: int | HeadGather | None = None,
     eal_weight: float = 0.0,
+    teacher_weight: float = 0.0,
 ) -> tuple[mx.array, dict[str, mx.array]]:
     """Total loss and metrics for one batch.
 
@@ -109,7 +134,9 @@ def losses(
     """
     config = model.config
     context = model.context(batch.taps, batch.context_positions)
-    blocks = model.block_inputs(batch.anchor_tokens, target)
+    blocks = model.block_inputs(
+        batch.anchor_tokens, target, rows=batch.labels.shape[1] + 1
+    )
     hidden = model.hidden(blocks, batch.anchors, context, batch.context_positions)[
         :, 1:
     ]
@@ -184,7 +211,23 @@ def losses(
         / count,
         "positions": mx.sum(valid),
     }
-    return unary + selector_alpha * selector - eal_weight * expected_accepted, metrics
+    token_loss = unary
+    if teacher_weight:
+        if (
+            not 0 < teacher_weight <= 1
+            or batch.teacher is None
+            or head_rows is not None
+        ):
+            raise ValueError(
+                "teacher KL requires full-vocabulary scores, teacher rows and a weight in (0, 1]"
+            )
+        soft = mx.sum(teacher_kl(logits, batch.teacher) * weights) / total_weight
+        metrics["teacher_kl"] = soft
+        token_loss = (1 - teacher_weight) * unary + teacher_weight * soft
+    return (
+        token_loss + selector_alpha * selector - eal_weight * expected_accepted,
+        metrics,
+    )
 
 
 def make_step(

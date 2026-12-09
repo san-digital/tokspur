@@ -437,7 +437,7 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
         require(uint32_t(proposal_schedule) <= 1u, "unsupported DFlash2 proposal_schedule");
         require(tap_dtype == DFlash2TapDtype::fp32 || precision == DFlash2Precision::q8_0,
             "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
-        require(max_context_ == 65536 || max_context_ == 131072, "unsupported DFlash2 context limit");
+        require(max_context_ == 8192 || max_context_ == 32768 || max_context_ == 65536 || max_context_ == 131072, "unsupported DFlash2 context limit");
         require(borrowed_output_weight_.bytes > 0, "DFlash2 requires borrowed target output weight");
         require(bool(embed_token), "DFlash2 requires target embedding callback");
         const auto cfg_text = read_small_text_file(directory / "config.json", 1024 * 1024);
@@ -447,8 +447,8 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
         const auto* archs = cfg.find("architectures");
         require(archs && archs->kind() == Json::Kind::array && archs->array().size() == 1 &&
             archs->array()[0].string() == "DFlash2DraftModel", "unsupported DFlash2 architecture");
-        require(!json_at(cfg, "is_causal").boolean() && !json_at(cfg, "attention_bias").boolean(),
-            "DFlash2 requires non-causal unbiassed attention");
+        const bool causal = json_at(cfg, "is_causal").boolean();
+        require(!json_at(cfg, "attention_bias").boolean(), "DFlash2 requires unbiased attention");
         require(json_at(cfg, "hidden_act").string() == "silu", "DFlash2 requires silu MLP activation");
 
         hidden_size_ = uint32_t(json_at(cfg, "hidden_size").unsigned_integer());
@@ -484,12 +484,21 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
                 "DFlash2 target_layer_ids must be strictly ascending within [0, 48)");
             target_layer_ids_.push_back(lid);
         }
-        require(target_layer_ids_ == std::vector<uint32_t>{5, 15, 25, 35, 45}, "DFlash2 requires target layers [5, 15, 25, 35, 45]");
-
-        require(hidden_size_ == 2560 && intermediate_size_ == 7680 && num_layers_ == 5 &&
-            q_heads_ == 32 && kv_heads_ == 8 && head_dim_ == 128 && sliding_window_ == 2048 &&
+        const bool qwen4 = hidden_size_ == 2048 && intermediate_size_ == 6144 && q_heads_ == 16 &&
+            kv_heads_ == 2 && causal &&
+            target_layer_ids_ == std::vector<uint32_t>{19, 23, 27, 31, 35};
+        const bool flash = hidden_size_ == 2560 && intermediate_size_ == 7680 && q_heads_ == 32 &&
+            kv_heads_ == 8 && !causal && target_layer_ids_ == std::vector<uint32_t>{5, 15, 25, 35, 45};
+        require((qwen4 || flash) && num_layers_ == 5 && head_dim_ == 128 && sliding_window_ == 2048 &&
             vocab_size_ == 248320 && mask_token_id_ < vocab_size_ && rms_eps_ > 0.0f && rope_theta_ > 0.0f,
-            "DFlash2 geometry differs from compiled Metal 4 kernel specialisation");
+            "unsupported DFlash2 checkpoint geometry or target taps");
+
+        // HF names hidden states after a block. The next block consumes that state at its attention mixer.
+        if (qwen4) {
+            // The checkpoint indexes block outputs. Qwen4 exposes the matching
+            // attention-mixed residual at the input of the following block.
+            for (auto& layer : target_layer_ids_) ++layer;
+        }
 
         const uint64_t expected_out_bytes = uint64_t(hidden_size_ / 32u) * 34ull * vocab_size_;
         require(borrowed_output_weight_.bytes == expected_out_bytes, "borrowed output weight shape mismatch for DFlash2");
@@ -597,7 +606,7 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
 
         gpu_.prepare_dflash2();
 
-        const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_; // 12800
+        const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
         fc_proj_ = upload_matrix(require_bf16("fc.weight", {hidden_size_, target_concat}), hidden_size_, target_concat, "dflash2.fc");
         hidden_norm_ = upload_f32_from_bf16(require_bf16("hidden_norm.weight", {hidden_size_}), hidden_size_, "dflash2.hidden_norm");
         final_norm_ = upload_f32_from_bf16(require_bf16("norm.weight", {hidden_size_}), hidden_size_, "dflash2.norm");
@@ -626,18 +635,18 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
             auto& layer = layers_[l];
             layer.input_norm = upload_f32_from_bf16(require_bf16(pfx + "input_layernorm.weight", {hidden_size_}), hidden_size_, "dflash2.in_norm");
             layer.attn_conv_base = upload_f32_from_bf16(require_bf16(pfx + "attention_conv.base_kernel", {2, 2, hidden_size_}), 4ull * hidden_size_, "dflash2.attn_conv_base");
-            layer.attn_conv_proj = upload_matrix(require_bf16(pfx + "attention_conv.kernel_projection.weight", {640, hidden_size_}), 640, hidden_size_, "dflash2.attn_conv_proj");
+            layer.attn_conv_proj = upload_matrix(require_bf16(pfx + "attention_conv.kernel_projection.weight", {conv_width(), hidden_size_}), conv_width(), hidden_size_, "dflash2.attn_conv_proj");
 
-            const auto* q_src = require_bf16(pfx + "self_attn.q_proj.weight", {4096, hidden_size_});
-            const auto* k_src = require_bf16(pfx + "self_attn.k_proj.weight", {1024, hidden_size_});
-            const auto* v_src = require_bf16(pfx + "self_attn.v_proj.weight", {1024, hidden_size_});
+            const auto* q_src = require_bf16(pfx + "self_attn.q_proj.weight", {query_width(), hidden_size_});
+            const auto* k_src = require_bf16(pfx + "self_attn.k_proj.weight", {kv_width(), hidden_size_});
+            const auto* v_src = require_bf16(pfx + "self_attn.v_proj.weight", {kv_width(), hidden_size_});
             {
-                std::vector<uint16_t> qkv_bf16(6144ull * hidden_size_);
-                std::memcpy(qkv_bf16.data(), q_src, 4096ull * hidden_size_ * sizeof(uint16_t));
-                std::memcpy(qkv_bf16.data() + 4096ull * hidden_size_, k_src, 1024ull * hidden_size_ * sizeof(uint16_t));
-                std::memcpy(qkv_bf16.data() + 5120ull * hidden_size_, v_src, 1024ull * hidden_size_ * sizeof(uint16_t));
-                layer.qkv_proj = upload_matrix(qkv_bf16.data(), 6144, hidden_size_, "dflash2.qkv_proj");
-                layer.kv_proj = upload_matrix(qkv_bf16.data() + 4096ull * hidden_size_, 2048, hidden_size_, "dflash2.kv_proj");
+                std::vector<uint16_t> qkv_bf16(uint64_t(qkv_width()) * hidden_size_);
+                std::memcpy(qkv_bf16.data(), q_src, uint64_t(query_width()) * hidden_size_ * sizeof(uint16_t));
+                std::memcpy(qkv_bf16.data() + uint64_t(query_width()) * hidden_size_, k_src, uint64_t(kv_width()) * hidden_size_ * sizeof(uint16_t));
+                std::memcpy(qkv_bf16.data() + uint64_t(query_width() + kv_width()) * hidden_size_, v_src, uint64_t(kv_width()) * hidden_size_ * sizeof(uint16_t));
+                layer.qkv_proj = upload_matrix(qkv_bf16.data(), qkv_width(), hidden_size_, "dflash2.qkv_proj");
+                layer.kv_proj = upload_matrix(qkv_bf16.data() + uint64_t(query_width()) * hidden_size_, 2 * kv_width(), hidden_size_, "dflash2.kv_proj");
             }
 
             {
@@ -656,10 +665,10 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
                 layer.qk_norm_freq = track_weight(gpu_.upload(std::as_bytes(std::span(qk_freq)), "dflash2.qk_norm_freq", /*immutable=*/true));
             }
 
-            layer.o_proj = upload_matrix(require_bf16(pfx + "self_attn.o_proj.weight", {hidden_size_, 4096}), hidden_size_, 4096, "dflash2.o_proj");
+            layer.o_proj = upload_matrix(require_bf16(pfx + "self_attn.o_proj.weight", {hidden_size_, query_width()}), hidden_size_, query_width(), "dflash2.o_proj");
             layer.post_attn_norm = upload_f32_from_bf16(require_bf16(pfx + "post_attention_layernorm.weight", {hidden_size_}), hidden_size_, "dflash2.post_norm");
             layer.mlp_conv_base = upload_f32_from_bf16(require_bf16(pfx + "mlp_conv.base_kernel", {2, 2, hidden_size_}), 4ull * hidden_size_, "dflash2.mlp_conv_base");
-            layer.mlp_conv_proj = upload_matrix(require_bf16(pfx + "mlp_conv.kernel_projection.weight", {640, hidden_size_}), 640, hidden_size_, "dflash2.mlp_conv_proj");
+            layer.mlp_conv_proj = upload_matrix(require_bf16(pfx + "mlp_conv.kernel_projection.weight", {conv_width(), hidden_size_}), conv_width(), hidden_size_, "dflash2.mlp_conv_proj");
             layer.gate_proj = upload_matrix(require_bf16(pfx + "mlp.gate_proj.weight", {intermediate_size_, hidden_size_}), intermediate_size_, hidden_size_, "dflash2.gate_proj");
             layer.up_proj = upload_matrix(require_bf16(pfx + "mlp.up_proj.weight", {intermediate_size_, hidden_size_}), intermediate_size_, hidden_size_, "dflash2.up_proj");
             layer.down_proj = upload_matrix(require_bf16(pfx + "mlp.down_proj.weight", {hidden_size_, intermediate_size_}), hidden_size_, intermediate_size_, "dflash2.down_proj");
@@ -673,21 +682,22 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
         priming_cap_ = std::min<uint32_t>(2048u, std::max<uint32_t>(checkpoint_block_size_, known_token_capacity ? known_token_capacity : 512u));
         prime_projected_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * hidden_size_ * sizeof(float), "dflash2.prime_proj"));
         prime_hidden_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * hidden_size_ * sizeof(float), "dflash2.prime_hidden"));
-        prime_kv_ = track_priming(gpu_.zeros(uint64_t(priming_cap_) * 2048ull * sizeof(float), "dflash2.prime_kv"));
+        const uint64_t prime_kv_cap = std::max<uint64_t>(priming_cap_, blk_rows * num_layers_);
+        prime_kv_ = track_priming(gpu_.zeros(prime_kv_cap * (2 * kv_width()) * sizeof(float), "dflash2.prime_kv"));
         const uint64_t tap_elem_b = dflash2_tap_element_bytes(tap_dtype_);
         if (defer_context_) pending_context_.prepare(track_workspace(gpu_.zeros(blk_rows * target_concat * tap_elem_b, "dflash2.pending_context")), target_concat, checkpoint_block_size_, tap_dtype_);
 
         draft_hidden_[0] = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.hidden0"));
         draft_hidden_[1] = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.hidden1"));
         draft_norm_ = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.norm_rows"));
-        draft_dynamic_ = track_workspace(gpu_.zeros(blk_rows * 640ull * sizeof(float), "dflash2.dynamic"));
+        draft_dynamic_ = track_workspace(gpu_.zeros(blk_rows * conv_width() * sizeof(float), "dflash2.dynamic"));
         draft_conv_ = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.conv"));
-        draft_qkv_ = track_workspace(gpu_.zeros(blk_rows * 6144ull * sizeof(float), "dflash2.qkv"));
-        draft_queries_ = track_workspace(gpu_.zeros(32ull * blk_rows * 128ull * sizeof(uint16_t), "dflash2.queries"));
-        draft_query_keys_ = track_workspace(gpu_.zeros(8ull * blk_rows * 128ull * sizeof(uint16_t), "dflash2.qkeys"));
-        draft_query_values_ = track_workspace(gpu_.zeros(8ull * 128ull * blk_rows * sizeof(uint16_t), "dflash2.qvals"));
-        draft_partials_ = track_workspace(gpu_.zeros(blk_rows * 16ull * (32ull * 128ull + 64ull) * sizeof(float), "dflash2.partials"));
-        draft_attn_out_ = track_workspace(gpu_.zeros(blk_rows * 4096ull * sizeof(float), "dflash2.attn_out"));
+        draft_qkv_ = track_workspace(gpu_.zeros(blk_rows * qkv_width() * sizeof(float), "dflash2.qkv"));
+        draft_queries_ = track_workspace(gpu_.zeros(uint64_t(query_width()) * blk_rows * sizeof(uint16_t), "dflash2.queries"));
+        draft_query_keys_ = track_workspace(gpu_.zeros(uint64_t(kv_width()) * blk_rows * sizeof(uint16_t), "dflash2.qkeys"));
+        draft_query_values_ = track_workspace(gpu_.zeros(uint64_t(kv_width()) * blk_rows * sizeof(uint16_t), "dflash2.qvals"));
+        draft_partials_ = track_workspace(gpu_.zeros(blk_rows * 16ull * (query_width() + 2 * q_heads_) * sizeof(float), "dflash2.partials"));
+        draft_attn_out_ = track_workspace(gpu_.zeros(blk_rows * query_width() * sizeof(float), "dflash2.attn_out"));
         draft_proj_ = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.proj"));
         draft_residual_ = track_workspace(gpu_.zeros(blk_rows * hidden_size_ * sizeof(float), "dflash2.residual"));
         draft_inter_ = track_workspace(gpu_.zeros(blk_rows * intermediate_size_ * sizeof(float), "dflash2.inter"));
@@ -716,6 +726,7 @@ void DFlash2Drafter::reset() noexcept {
     pending_context_.clear();
     verify_budget_.reset();
     consecutive_full_accepts_ = 0;
+    optimistic_burst_ = true;
 }
 
 uint64_t DFlash2Drafter::ssd_cache_bytes(uint32_t rows) const {
@@ -765,6 +776,7 @@ void DFlash2Drafter::truncate(uint32_t position) {
     context_len_ = position;
     pending_context_.truncate(position);
     consecutive_full_accepts_ = 0;
+    optimistic_burst_ = true;
 }
 
 void DFlash2Drafter::set_max_drafts(uint32_t max_drafts) {
@@ -797,10 +809,13 @@ uint32_t DFlash2Drafter::effective_max_drafts() const noexcept {
 void DFlash2Drafter::note_lookup_round(uint32_t proposed, uint32_t accepted, bool stopped) noexcept {
     if (stopped || proposed == 0u) {
         consecutive_full_accepts_ = 0u;
+        optimistic_burst_ = false;
     } else if (accepted == proposed && proposed >= 7u) {
         consecutive_full_accepts_ = std::min<uint32_t>(consecutive_full_accepts_ + 1u, 8u);
+        optimistic_burst_ = true;
     } else if (accepted < proposed && accepted < 7u) {
         consecutive_full_accepts_ = 0u;
+        optimistic_burst_ = false;
     }
 }
 
@@ -863,12 +878,12 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
     const auto in_slice = gpu_.slice(captured_target_hidden, 0, uint64_t(rows) * row_bytes);
     const auto proj_slice = gpu_.slice(prime_projected_, 0, uint64_t(rows) * hidden_size_ * sizeof(float));
     const auto hid_slice = gpu_.slice(prime_hidden_, 0, uint64_t(rows) * hidden_size_ * sizeof(float));
-    const auto kv_slice = gpu_.slice(prime_kv_, 0, uint64_t(rows) * 2048ull * sizeof(float));
+    const auto kv_slice = gpu_.slice(prime_kv_, 0, uint64_t(rows) * (2 * kv_width()) * sizeof(float));
 
     const GpuRowsF32 in_rows{in_slice, rows, target_concat, row_bytes};
     const GpuRowsF32 proj_rows{proj_slice, rows, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
     const GpuRowsF32 hid_rows{hid_slice, rows, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
-    const GpuRowsF32 kv_rows{kv_slice, rows, 2048u, 2048ull * sizeof(float)};
+    const GpuRowsF32 kv_rows{kv_slice, rows, 2 * kv_width(), uint64_t(2 * kv_width()) * sizeof(float)};
 
     if (tap_dtype_ == DFlash2TapDtype::bf16) {
         require(precision_ == DFlash2Precision::q8_0, "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
@@ -877,10 +892,24 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
         dense_proj(fc_proj_, in_rows, proj_rows, false);
     }
     gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
-    for (uint32_t l = 0; l < num_layers_; ++l) {
-        dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
-        gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-            rows, start_position, sliding_window_, rms_eps_);
+    const uint64_t kv_stride = uint64_t(2 * kv_width()) * sizeof(float);
+    const uint64_t kv_chunk_bytes = uint64_t(rows) * kv_stride;
+    if (uint64_t(num_layers_) * kv_chunk_bytes <= prime_kv_.bytes) {
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            const auto l_slice = gpu_.slice(prime_kv_, uint64_t(l) * kv_chunk_bytes, kv_chunk_bytes);
+            dense_proj(layers_[l].kv_proj, hid_rows, GpuRowsF32{l_slice, rows, 2 * kv_width(), kv_stride}, false);
+        }
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            const auto l_slice = gpu_.slice(prime_kv_, uint64_t(l) * kv_chunk_bytes, kv_chunk_bytes);
+            gpu_.dflash2_context_kv_write(l_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+                rows, start_position, sliding_window_, rms_eps_, kv_heads_);
+        }
+    } else {
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
+            gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+                rows, start_position, sliding_window_, rms_eps_, kv_heads_);
+        }
     }
 }
 
@@ -942,12 +971,12 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         const auto in_slice = gpu_.slice(captured_target_hidden, uint64_t(offset) * row_bytes, uint64_t(chunk) * row_bytes);
         const auto proj_slice = gpu_.slice(prime_projected_, 0, uint64_t(chunk) * hidden_size_ * sizeof(float));
         const auto hid_slice = gpu_.slice(prime_hidden_, 0, uint64_t(chunk) * hidden_size_ * sizeof(float));
-        const auto kv_slice = gpu_.slice(prime_kv_, 0, uint64_t(chunk) * 2048ull * sizeof(float));
+        const auto kv_slice = gpu_.slice(prime_kv_, 0, uint64_t(chunk) * (2 * kv_width()) * sizeof(float));
 
         const GpuRowsF32 in_rows{in_slice, chunk, target_concat, row_bytes};
         const GpuRowsF32 proj_rows{proj_slice, chunk, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
         const GpuRowsF32 hid_rows{hid_slice, chunk, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
-        const GpuRowsF32 kv_rows{kv_slice, chunk, 2048u, 2048ull * sizeof(float)};
+        const GpuRowsF32 kv_rows{kv_slice, chunk, 2 * kv_width(), uint64_t(2 * kv_width()) * sizeof(float)};
 
         TOKSPUR_OPERATOR_CONTEXT(gpu_, "dflash2_context", -1, pos, chunk);
         gpu_.begin();
@@ -966,7 +995,7 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                 for (uint32_t l = 0; l < num_layers_; ++l) {
                     dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
                     gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                        chunk, pos, sliding_window_, rms_eps_);
+                        chunk, pos, sliding_window_, rms_eps_, kv_heads_);
                 }
             } else {
                 if (tap_dtype_ == DFlash2TapDtype::bf16) {
@@ -979,7 +1008,7 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                 for (uint32_t l = 0; l < num_layers_; ++l) {
                     gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, layers_[l].kv_proj, hid_rows, kv_rows, can_reuse && l > 0u);
                     gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                        chunk, pos, sliding_window_, rms_eps_);
+                        chunk, pos, sliding_window_, rms_eps_, kv_heads_);
                 }
             }
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {chunk, target_concat, hidden_size_, num_layers_});
@@ -1018,7 +1047,8 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     require(anchor_id < vocab_size_ && anchor_row.size() == hidden_size_, "DFlash2 anchor token or embedding mismatch");
     for (float v : anchor_row) require(finite_bits(v), "nonfinite DFlash2 anchor embedding");
 
-    const uint32_t block_rows = k <= 7u ? 8u : 16u;
+    // A causal checkpoint cannot observe masked rows beyond the last proposal.
+    const uint32_t block_rows = kv_heads_ == 2u ? k + 1u : (k <= 7u ? 8u : 16u);
     const uint64_t max_pos = k <= 7u ? 7ull : 15ull;
     const uint64_t sel_bytes = max_pos * (16ull * 8ull + 256ull * 4ull);
     const uint64_t hid_stride = uint64_t(hidden_size_) * sizeof(float);
@@ -1028,10 +1058,10 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
                std::as_bytes(std::span(host_input_8_).first(uint64_t(block_rows) * hidden_size_)));
 
     const GpuRowsF32 norm_rows{draft_norm_, block_rows, hidden_size_, hid_stride};
-    const GpuRowsF32 dyn_rows{draft_dynamic_, block_rows, 640u, 640ull * sizeof(float)};
+    const GpuRowsF32 dyn_rows{draft_dynamic_, block_rows, conv_width(), uint64_t(conv_width()) * sizeof(float)};
     const GpuRowsF32 conv_rows{draft_conv_, block_rows, hidden_size_, hid_stride};
-    const GpuRowsF32 qkv_rows{draft_qkv_, block_rows, 6144u, 6144ull * sizeof(float)};
-    const GpuRowsF32 attn_rows{draft_attn_out_, block_rows, 4096u, 4096ull * sizeof(float)};
+    const GpuRowsF32 qkv_rows{draft_qkv_, block_rows, qkv_width(), uint64_t(qkv_width()) * sizeof(float)};
+    const GpuRowsF32 attn_rows{draft_attn_out_, block_rows, query_width(), uint64_t(query_width()) * sizeof(float)};
     const GpuRowsF32 proj_rows{draft_proj_, block_rows, hidden_size_, hid_stride};
     const GpuRowsF32 inter_rows{draft_inter_, block_rows, intermediate_size_, uint64_t(intermediate_size_) * sizeof(float)};
 
@@ -1067,8 +1097,8 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
             dense_proj(layer.attn_conv_proj, norm_rows, dyn_rows, false);
             gpu_.dflash2_conv_f32(draft_norm_, draft_dynamic_, layer.attn_conv_base, draft_hidden_[cur], draft_conv_, hidden_size_, false, block_rows);
             dense_proj(layer.qkv_proj, conv_rows, qkv_rows, false);
-            gpu_.dflash2_qkv_prepare(draft_qkv_, layer.qk_norm_freq, draft_queries_, draft_query_keys_, draft_query_values_, base_position, block_rows, rms_eps_);
-            gpu_.dflash2_attention(draft_queries_, layer.ring_k, layer.ring_v, draft_query_keys_, draft_query_values_, draft_partials_, draft_attn_out_, base_position, sliding_window_, block_rows);
+            gpu_.dflash2_qkv_prepare(draft_qkv_, layer.qk_norm_freq, draft_queries_, draft_query_keys_, draft_query_values_, base_position, block_rows, rms_eps_, kv_heads_);
+            gpu_.dflash2_attention(draft_queries_, layer.ring_k, layer.ring_v, draft_query_keys_, draft_query_values_, draft_partials_, draft_attn_out_, base_position, sliding_window_, block_rows, kv_heads_);
             dense_proj(layer.o_proj, attn_rows, proj_rows, false);
             gpu_.dflash2_conv_finish_rms_f32(draft_proj_, draft_dynamic_, layer.attn_conv_base, draft_hidden_[cur],
                 layer.post_attn_norm, draft_residual_, draft_norm_, hidden_size_, rms_eps_, block_rows);
@@ -1081,6 +1111,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
             const GpuView next_norm_out = (l + 1u < num_layers_) ? draft_norm_ : draft_final_;
             gpu_.dflash2_conv_finish_rms_f32(draft_proj_, draft_dynamic_, layer.mlp_conv_base, draft_residual_,
                 next_gains, draft_hidden_[nxt], next_norm_out, hidden_size_, rms_eps_, block_rows);
+            if (l == 0u && gpu_.qwen4_dflash2_verify()) static_cast<void>(gpu_.commit_partial());
         }
         TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "draft_layers", {block_rows, hidden_size_, intermediate_size_, num_layers_});
         gpu_.dflash2_dense_q8(active_output_weight_, final_rows_k, logits_rows_k, false);
@@ -1132,11 +1163,22 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     const uint32_t cap_rows = std::clamp(max_verify_rows, 1u, 1u + k);
     const std::span<const float, DFlash2VerifyBudget::kPositions> first7_conf(out.confidences.data(), DFlash2VerifyBudget::kPositions);
     uint32_t verify_rows = cap_rows;
+    const bool qwen4_adaptive = checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify() && !optimistic_burst_;
     if (measured_budget_) {
         verify_rows = measured_budget_(base_position, first7_conf, std::min(cap_rows, 8u));
-    } else if (adaptive_budget) {
+    } else if (adaptive_budget || qwen4_adaptive) {
         if (cap_rows <= 8u) {
             verify_rows = verify_budget_.choose_verify_rows(first7_conf, cap_rows);
+            if (qwen4_adaptive && verify_rows >= 3u && verify_rows < cap_rows && first7_conf[0] >= 0.90f) {
+                float min_bridge = 1.0f;
+                for (uint32_t pos = verify_rows - 1u; pos + 1u < cap_rows; ++pos) {
+                    min_bridge = std::min(min_bridge, first7_conf[pos]);
+                    if (min_bridge < 0.25f) break;
+                    if (first7_conf[pos] >= 0.90f) {
+                        verify_rows = pos + 2u;
+                    }
+                }
+            }
         } else {
             const uint32_t base8 = verify_budget_.choose_verify_rows(first7_conf, 8u);
             if (base8 < 7u && !verify_budget_.explores()) {
@@ -1205,14 +1247,20 @@ void DFlash2Drafter::observe_verify_round_any(
     const uint32_t proposed = verify_rows - 1u;
     if (!record_labels || proposed == 0u) {
         consecutive_full_accepts_ = 0u;
+        optimistic_burst_ = false;
     } else if (accepted == proposed) {
+        if (proposed >= 5u) {
+            optimistic_burst_ = true;
+        }
         if (proposed >= 7u) {
             consecutive_full_accepts_ = std::min<uint32_t>(consecutive_full_accepts_ + 1u, 8u);
         }
     } else if (accepted >= 7u) {
         consecutive_full_accepts_ = std::max<uint32_t>(consecutive_full_accepts_, 1u);
+        optimistic_burst_ = true;
     } else {
         consecutive_full_accepts_ = 0u;
+        optimistic_burst_ = false;
     }
 
     const std::span<const float, DFlash2VerifyBudget::kPositions> first7(

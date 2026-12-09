@@ -16,7 +16,15 @@ from pathlib import Path
 ARTIFACTS = ("tokspur-native", "tokspur-server", "tokspur-owned.metallib")
 POLICY = "profiles/owned-target-experimental.json"
 HARDWARE_PROFILE = "profiles/m5-max-128.json"
+QWEN4_HARDWARE_PROFILE = "profiles/m5-max-64.json"
+QWEN4_EXTRA_HARDWARE_PROFILES = (
+    "profiles/qwen4-48gb.json",
+    "profiles/qwen4-36gb.json",
+    "profiles/qwen4-32gb.json",
+)
 ASSETS_PROFILE = "profiles/flash-next-assets.json"
+QWEN4_ASSETS = "profiles/qwen4-35b-assets.json"
+QWEN4_POLICY = "profiles/qwen4-35b-target.json"
 MANIFEST = "provenance.json"
 NOTICE_FILES = (
     "LICENSE",
@@ -679,22 +687,44 @@ def admit_rust(
     rec_profiles = receipt.get("profile_digests")
     require(isinstance(rec_profiles, dict), "Missing profile_digests in receipt")
     hw_bytes = read_file(root / HARDWARE_PROFILE)
+    qwen4_hw_bytes = read_file(root / QWEN4_HARDWARE_PROFILE)
+    qwen4_extra_hw_bytes = {
+        rel: read_file(root / rel) for rel in QWEN4_EXTRA_HARDWARE_PROFILES
+    }
     assets_bytes = read_file(root / ASSETS_PROFILE)
+    qwen4_assets = read_file(root / QWEN4_ASSETS)
+    qwen4_policy = read_file(root / QWEN4_POLICY)
     require(
         rec_profiles.get(POLICY) == sha256(policy_bytes)
         and rec_profiles.get(HARDWARE_PROFILE) == sha256(hw_bytes)
-        and rec_profiles.get(ASSETS_PROFILE) == sha256(assets_bytes),
+        and rec_profiles.get(QWEN4_HARDWARE_PROFILE) == sha256(qwen4_hw_bytes)
+        and all(
+            rec_profiles.get(rel) == sha256(data)
+            for rel, data in qwen4_extra_hw_bytes.items()
+        )
+        and rec_profiles.get(ASSETS_PROFILE) == sha256(assets_bytes)
+        and rec_profiles.get(QWEN4_ASSETS) == sha256(qwen4_assets)
+        and rec_profiles.get(QWEN4_POLICY) == sha256(qwen4_policy),
         "Profile digests differ from build receipt",
     )
     notices = {name: read_file(root / name).decode("utf-8") for name in NOTICE_FILES}
+    staged_profiles = {
+        Path(POLICY).name: (policy, sha256(policy_bytes)),
+        Path(HARDWARE_PROFILE).name: (root / HARDWARE_PROFILE, sha256(hw_bytes)),
+        Path(QWEN4_HARDWARE_PROFILE).name: (
+            root / QWEN4_HARDWARE_PROFILE,
+            sha256(qwen4_hw_bytes),
+        ),
+        Path(QWEN4_POLICY).name: (root / QWEN4_POLICY, sha256(qwen4_policy)),
+        Path(QWEN4_ASSETS).name: (root / QWEN4_ASSETS, sha256(qwen4_assets)),
+        Path(ASSETS_PROFILE).name: (root / ASSETS_PROFILE, sha256(assets_bytes)),
+    }
+    for rel, data in qwen4_extra_hw_bytes.items():
+        staged_profiles[Path(rel).name] = (root / rel, sha256(data))
     return {
         "verified_artifacts": verified_artifacts,
         "system_dependencies": staged_links,
-        "profiles": {
-            Path(POLICY).name: (policy, sha256(policy_bytes)),
-            Path(HARDWARE_PROFILE).name: (root / HARDWARE_PROFILE, sha256(hw_bytes)),
-            Path(ASSETS_PROFILE).name: (root / ASSETS_PROFILE, sha256(assets_bytes)),
-        },
+        "profiles": staged_profiles,
         "proof_record": {
             "git_head": receipt.get("git_head"),
             "git_dirty": receipt.get("git_dirty"),

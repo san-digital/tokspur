@@ -46,7 +46,14 @@ if (dflash2 && mtp_depth == 7) {
 
     if (is_ordinary_step) {
         dflash2->reset_burst_streak();
-        advance(anchor);
+        {
+            struct OrdinaryStepFlagGuard {
+                bool& flag;
+                ~OrdinaryStepFlagGuard() { flag = false; }
+            } flag_guard{dflash2_ordinary_step};
+            dflash2_ordinary_step = geometry.fused_projections;
+            advance(anchor);
+        }
         sampler.publish(std::move(random));
         if (pending) ++mtp_carried_anchors;
         static_cast<void>(mtp_anchor.clear());
@@ -77,17 +84,19 @@ if (dflash2 && mtp_depth == 7) {
     const uint32_t max_k = std::min({gated_cap_k, compute_remaining - 1u, max_context_steps - 1u});
     const uint32_t lookup_max_k = std::min(7u, max_k);
     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(anchor) * row_bytes, row_bytes),
-        std::span(mtp_candidate_rows).first(2560));
+        std::span(mtp_candidate_rows).first(channels));
 
     uint32_t lookup_bypass_k = 0;
     std::array<uint32_t, 7> lookup_proposed{};
     if (mtp_lookup && mtp_lookup_valid) {
         require(mtp_lookup->committed_length() == base, "DFlash2 lookup prefix differs from target frontier");
         mtp_lookup->append(mtp_lookup->epoch(), base, std::span(&anchor, 1));
-        if (max_k <= 7u && width_gate.allow_lookup && width_gate.max_lookup_width >= 1 && lookup_max_k >= 1) {
+        const bool allow_lkp = !dflash2->adaptive_budget() || (width_gate.allow_lookup && width_gate.max_lookup_width >= 1);
+        const uint32_t max_lkp_w = !dflash2->adaptive_budget() ? lookup_max_k : width_gate.max_lookup_width;
+        if (max_k <= 7u && allow_lkp && lookup_max_k >= 1) {
             const auto prop = mtp_lookup->propose(mtp_lookup->epoch(), base + 1);
             if (prop.outcome == LookupOutcome::proposed && prop.count >= 1) {
-                const uint32_t limit = std::min({prop.count, lookup_max_k, width_gate.max_lookup_width});
+                const uint32_t limit = std::min({prop.count, lookup_max_k, max_lkp_w});
                 uint32_t usable = 0;
                 for (uint32_t t = 0; t < limit; ++t) {
                     lookup_proposed[t] = prop.tokens[t];
@@ -96,7 +105,7 @@ if (dflash2 && mtp_depth == 7) {
                         break;
                     }
                 }
-                if (mtp_lookup_mode == MtpLookupMode::hybrid || usable >= 2 || (usable == 1 && lookup_max_k == 1)) {
+                if (usable >= 2 || (usable == 1 && lookup_max_k == 1)) {
                     lookup_bypass_k = usable;
                 }
             }
@@ -136,12 +145,13 @@ if (dflash2 && mtp_depth == 7) {
     } else {
         if (ple_async) {
             ple_hist = stack.committed_history();
-            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(2560));
+            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(channels));
         }
         const auto head_started = Clock::now();
         measured_observer.drafted_rows = max_k + 1;
-        draft = dflash2->draft_block(max_k, base, anchor, std::span(mtp_candidate_rows).first(2560),
-            sampler.options().policy, random, dflash2->adaptive_budget(), width_gate.max_dflash2_verify_rows);
+        const uint32_t cap_verify_rows = dflash2->adaptive_budget() ? width_gate.max_dflash2_verify_rows : (1u + max_k);
+        draft = dflash2->draft_block(max_k, base, anchor, std::span(mtp_candidate_rows).first(channels),
+            sampler.options().policy, random, dflash2->adaptive_budget(), cap_verify_rows);
         if (measured_controller) {
             measured_observer.probabilities = dflash_measured_probabilities(
                 *dflash2, std::span<const float, 7>(draft.confidences.data(), 7));
@@ -198,14 +208,14 @@ if (dflash2 && mtp_depth == 7) {
     if (ple_async) {
         if (lookup_round) {
             ple_guard.start(*ple_async, stack.committed_history(), cand_span,
-                std::span(mtp_candidate_memory).first(uint64_t(1 + k) * 2560));
+                std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels));
         } else {
             ple_guard.start(*ple_async, ple_hist, cand_span.subspan(1),
-                std::span(mtp_candidate_memory).subspan(2560, uint64_t(k) * 2560));
+                std::span(mtp_candidate_memory).subspan(channels, uint64_t(k) * channels));
         }
         for (uint32_t t = 1; t <= k; ++t) {
             dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
         }
         static_cast<void>(ple_guard.finish());
     } else {
@@ -215,7 +225,7 @@ if (dflash2 && mtp_depth == 7) {
             for (uint32_t t = 0; t <= k; ++t) {
                 if (t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                 }
                 std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
             }
@@ -224,24 +234,24 @@ if (dflash2 && mtp_depth == 7) {
             for (uint32_t t = 0; t <= k; ++t) {
                 if (t) {
                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
+                        std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
                 }
                 std::copy(staged[t].rows.begin(), staged[t].rows.end(), batch_ple_rows.begin() + ptrdiff_t(t * 16));
             }
         }
         cache.gather(std::span<const uint64_t>(batch_ple_rows).first(size_t(1 + k) * 16),
-                     std::span(mtp_candidate_memory).first(uint64_t(1 + k) * 2560));
+                     std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels));
     }
 
-    TargetDFlash2Selection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity};
+    TargetDFlash2Selection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width};
     const auto verified = dflash2_verify16
         ? stack.verify_sampled16(cand_span,
-            std::span(mtp_candidate_rows).first(uint64_t(1 + k) * 2560),
-            std::span(mtp_candidate_memory).first(uint64_t(1 + k) * 2560),
+            std::span(mtp_candidate_rows).first(uint64_t(1 + k) * channels),
+            std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels),
             base, {TargetDFlash2Selection::choose, &selector, current_allow_topk()})
         : stack.verify_sampled8(cand_span,
-            std::span(mtp_candidate_rows).first(uint64_t(1 + k) * 2560),
-            std::span(mtp_candidate_memory).first(uint64_t(1 + k) * 2560),
+            std::span(mtp_candidate_rows).first(uint64_t(1 + k) * channels),
+            std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels),
             base, {TargetDFlash2Selection::choose, &selector, current_allow_topk()});
     require(selector.decision && selector.publication &&
         verified.committed == 1 + selector.decision->accepted &&

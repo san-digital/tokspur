@@ -1062,6 +1062,9 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
         "owned-target-experimental.json",
         "m5-max-128.json",
         "flash-next-assets.json",
+        staged.model.active_hardware_profile(),
+        staged.model.assets(),
+        staged.model.policy(),
     ] {
         if !declared_names.contains(required) {
             return Err(CliError::Validation(format!(

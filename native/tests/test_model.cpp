@@ -47,6 +47,19 @@ int main() {
         require(table != requirements.end() && table->shape == std::vector<uint64_t>({160, 320001536}), "PLE table shape");
         rejected([] { static_cast<void>(tokspur::flash_next_requirements(0)); });
         rejected([] { static_cast<void>(tokspur::flash_next_requirements(uint64_t(-1))); });
+        const auto qwen = tokspur::text_requirements(tokspur::qwen4_geometry, 160003584);
+        require(qwen.size() == 882, "Qwen4 target tensor count");
+        const auto check_shape = [&](const char* name, std::vector<uint64_t> dimensions) {
+            for (const auto& tensor : qwen) if (tensor.name == name) {
+                require(tensor.shape == dimensions, "Qwen4 tensor dimensions");
+                return;
+            }
+            require(false, "missing Qwen4 tensor");
+        };
+        check_shape("blk.0.hc_attn_down_inject.weight", {8192, 260});
+        check_shape("blk.0.attn_qkv_gate.weight", {2048, 12288});
+        check_shape("blk.0.ssm_beta_alpha.weight", {2048, 64});
+        check_shape("per_layer_token_embd.weight", {128, 160003584});
         tokspur::FlashLayout layout;
         layout.tensors = 1224;
         layout.resident_matrix_bytes = 82523491840;
@@ -60,6 +73,11 @@ int main() {
         // Nine PLE history vectors (kernel=4,dilation=3), not three unit-dilation vectors.
         require(value(description, "known_payload_subtotal_bytes") == 84839351808, "payload subtotal");
         require(value(tokspur::parse_json(description.dump()), "tensors_consumed") == 1224, "layout protocol roundtrip");
+        for (const uint32_t ctx : {8192u, 32768u, 65536u, 131072u}) {
+            require(tokspur::is_supported_context_length(ctx), "supported context length rejected");
+            require(value(layout.describe(ctx), "context_tokens") == ctx, "FlashLayout context_tokens mismatch");
+        }
+        require(!tokspur::is_supported_context_length(16384u), "unsupported context length accepted");
         std::cout << "Model geometry checks passed: " << checks << '\n';
     } catch (const std::exception& error) {
         std::cerr << "Model geometry check failed: " << error.what() << '\n';

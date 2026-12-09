@@ -177,6 +177,10 @@ def test_fuzz_build_unsets_shadowing_rustflags_and_env_paths_hash_cleanly(tmp_pa
         "profiles/flash-next-assets.json",
         "profiles/flash-next-text-assets.json",
         "profiles/m5-max-128.json",
+        "profiles/m5-max-64.json",
+        "profiles/qwen4-48gb.json",
+        "profiles/qwen4-36gb.json",
+        "profiles/qwen4-32gb.json",
         "profiles/owned-target-experimental.json",
     ):
         assert profile_rel in inputs

@@ -450,6 +450,8 @@ pub struct ByteBpe {
     special: Vec<bool>,
     single: [u32; 256],
     merges: PairMap,
+    declared_merges: usize,
+    piece_ranks: Option<HashMap<Vec<u8>, u32>>,
     markers: Vec<MarkerNode>,
     /// Whether some added token starts with the byte: `markers[0]` has a child for it. Text scanning skips every other byte with one table read.
     marker_starts: [bool; 256],
@@ -489,6 +491,10 @@ impl ByteBpe {
 
     /// `ByteBpe(BpeData)`: validates the model and builds the merge table and the added-token trie. Checks run in the C++ order, so the first failing check names the refusal.
     pub fn new(data: BpeData) -> Result<Self, TokenizerError> {
+        Self::from_data(data, false)
+    }
+
+    pub fn from_data(data: BpeData, tiktoken_ranks: bool) -> Result<Self, TokenizerError> {
         let BpeData {
             vocabulary,
             merges: ranked,
@@ -593,6 +599,30 @@ impl ByteBpe {
                 }
             }
         }
+        // tiktoken ranks the joined byte string, including pairs absent from the
+        // compatibility merges.txt. Whole regex pieces can also be vocabulary entries.
+        let piece_ranks = if tiktoken_ranks {
+            let first_control = added_ids
+                .first()
+                .copied()
+                .ok_or(TokenizerError::New("missing Qwen4 control tokens"))?;
+            let mut pieces = HashMap::with_capacity(first_control as usize);
+            merges.clear();
+            for (id, token) in vocabulary.iter().take(first_control as usize).enumerate() {
+                let rank = id as u32;
+                pieces.insert(token.clone(), rank);
+                for split in 1..token.len() {
+                    if let (Some(&left), Some(&right)) =
+                        (ids.get(&token[..split]), ids.get(&token[split..]))
+                    {
+                        merges.insert(pair_key(left, right), Merge { rank, output: rank });
+                    }
+                }
+            }
+            Some(pieces)
+        } else {
+            None
+        };
         let mut marker_starts = [false; 256];
         for &byte in markers[0].next.keys() {
             marker_starts[usize::from(byte)] = true;
@@ -602,6 +632,8 @@ impl ByteBpe {
             special,
             single,
             merges,
+            declared_merges: ranked.len(),
+            piece_ranks,
             markers,
             marker_starts,
         })
@@ -636,6 +668,9 @@ impl ByteBpe {
         }
         if bytes.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(id) = self.piece_ranks.as_ref().and_then(|ranks| ranks.get(bytes)) {
+            return Ok(vec![*id]);
         }
         let mut nodes = Vec::with_capacity(bytes.len());
         for (i, &byte) in bytes.iter().enumerate() {
@@ -867,7 +902,7 @@ impl ByteBpe {
     }
 
     pub fn merge_count(&self) -> usize {
-        self.merges.len()
+        self.declared_merges
     }
 }
 

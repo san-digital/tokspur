@@ -55,6 +55,21 @@ struct AdmittedChat {
     uint32_t maximum_tokens = 8192;
 };
 
+struct ContextRequestLimits {
+    size_t max_request_bytes;
+    size_t max_json_values;
+};
+
+[[nodiscard]] constexpr std::optional<ContextRequestLimits> context_request_limits(uint32_t context_length) noexcept {
+    switch (context_length) {
+        case 8192u: return ContextRequestLimits{256u * 1024u, 37500u};
+        case 32768u: return ContextRequestLimits{512u * 1024u, 75000u};
+        case 65536u: return ContextRequestLimits{1024u * 1024u, 150000u};
+        case 131072u: return ContextRequestLimits{4u * 1024u * 1024u, 300000u};
+        default: return std::nullopt;
+    }
+}
+
 AdmittedChat admit_chat(const Json& request, std::string_view alias,
                         ToolEnumValidation = ToolEnumValidation::strict,
                         ToolArgValidation = ToolArgValidation::strict,

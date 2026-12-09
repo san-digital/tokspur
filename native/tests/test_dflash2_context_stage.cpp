@@ -235,6 +235,61 @@ void check_dflash2_nan_inf_propagation(const char* metallib) {
     }
 }
 
+void check_qwen4_causal_rows(const char* metallib) {
+    constexpr uint32_t dim = 128, q_heads = 16, kv_heads = 2, window = 2048;
+    constexpr uint32_t q_width = q_heads * dim, kv_width = kv_heads * dim;
+    constexpr uint32_t packed_width = q_width + 2 * kv_width;
+    constexpr float eps = 1e-6f;
+    const auto normalized = f32_to_bf16(1.0f / std::sqrt(1.0f / dim + eps));
+    for (uint32_t rows : {2u, 8u, 9u, 12u, 15u, 16u}) {
+        MetalGraph graph(metallib, 8ull << 20);
+        graph.prepare_dflash2();
+        std::vector<float> packed(size_t(rows) * packed_width, 0.0f), norm_freq(320, 0.0f);
+        std::fill_n(norm_freq.begin(), 2 * dim, 1.0f);
+        for (uint32_t r = 0; r < rows; ++r) {
+            auto* row = packed.data() + size_t(r) * packed_width;
+            for (uint32_t h = 0; h < q_heads; ++h) row[h * dim + (h + r) % 32u] = 1.0f;
+            for (uint32_t h = 0; h < kv_heads; ++h) {
+                row[q_width + h * dim + 64u + (h + r) % 32u] = 1.0f;
+                for (uint32_t d = 0; d < dim; ++d)
+                    row[q_width + kv_width + h * dim + d] = float(r + 32u * h + d % 4u);
+            }
+        }
+        const auto input = graph.upload(std::as_bytes(std::span(packed)), "causal qwen4 packed qkv");
+        const auto norm = graph.upload(std::as_bytes(std::span(norm_freq)), "causal qwen4 norms");
+        const auto q = graph.zeros(uint64_t(rows) * q_width * 2, "causal qwen4 queries");
+        const auto k = graph.zeros(uint64_t(rows) * kv_width * 2, "causal qwen4 keys");
+        const auto v = graph.zeros(k.bytes, "causal qwen4 values");
+        const auto ring_k = graph.zeros(uint64_t(window) * kv_width * 2, "causal qwen4 key ring");
+        const auto ring_v = graph.zeros(ring_k.bytes, "causal qwen4 value ring");
+        const auto output = graph.zeros(uint64_t(rows) * q_width * 4, "causal qwen4 attention");
+        graph.begin();
+        graph.set_dflash2_scope(true);
+        graph.dflash2_qkv_prepare(input, norm, q, k, v, 0, rows, eps, kv_heads);
+        graph.dflash2_attention(q, ring_k, ring_v, k, v, {}, output, 0, window, rows, kv_heads);
+        static_cast<void>(graph.submit());
+        graph.set_dflash2_scope(false);
+        std::vector<uint16_t> actual_q(size_t(rows) * q_width), actual_k(size_t(rows) * kv_width);
+        std::vector<float> actual(size_t(rows) * q_width);
+        graph.read(q, std::as_writable_bytes(std::span(actual_q)));
+        graph.read(k, std::as_writable_bytes(std::span(actual_k)));
+        graph.read(output, std::as_writable_bytes(std::span(actual)));
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t h = 0; h < kv_heads; ++h)
+                check(actual_k[(h * rows + r) * dim + 64u + (h + r) % 32u] == normalized, "Qwen4 K row packing");
+            for (uint32_t h = 0; h < q_heads; ++h) {
+                check(actual_q[(h * rows + r) * dim + (h + r) % 32u] == normalized, "Qwen4 Q row packing");
+                // Q and K have disjoint support. Uniform attention must average exactly the causal prefix.
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const float expected = 0.5f * float(r) + float(32u * (h / 8u) + d % 4u);
+                    check(std::abs(actual[(r * q_heads + h) * dim + d] - expected) < 1e-4f, "Qwen4 causal prefix mismatch");
+                }
+            }
+        }
+    }
+    std::cout << "PASS Qwen4 causal QKV and attention at 2, 8, 9, 12, 15 and 16 rows\n";
+}
+
 void check_dflash2_verify_budget_save_restore() {
     DFlash2VerifyBudget budget;
     const std::array<float, DFlash2VerifyBudget::kPositions> probe_conf{
@@ -517,6 +572,7 @@ int main(int argc, char** argv) {
         check(argc == 2, "usage: test-dflash2_context_stage METALLIB");
         check_dflash2_verify_budget_save_restore();
         check_dflash2_bf16_kernel(argv[1]);
+        check_qwen4_causal_rows(argv[1]);
         check_dflash2_nan_inf_propagation(argv[1]);
         check_dflash2_bf16_tap_staging_and_q8_consumers(argv[1]);
         MetalGraph graph(argv[1], 1ull << 20);

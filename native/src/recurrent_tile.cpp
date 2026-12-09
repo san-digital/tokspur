@@ -59,8 +59,8 @@ void weight_shapes(const MetalGraph& g, const RecurrentWeights& w, RecurrentShap
     }
     const auto raw = static_cast<uint32_t>(gdn_qkv_count(s.gdn)), value = s.gdn.value_heads * s.gdn.value_width;
     const auto& a = w.attention;
-    require(a.qkv.encoding == 8 && a.gate.encoding == 8 && a.output.encoding == 8 && a.alpha.encoding == 0 && a.beta.encoding == 0,
-        "recurrent tile requires Q8/F32 GDN projections");
+    require(a.qkv.encoding == 8 && a.gate.encoding == 8 && a.output.encoding == 8 && (a.alpha.encoding == 0 || a.alpha.encoding == 30) && a.beta.encoding == a.alpha.encoding,
+        "recurrent tile requires Q8 GDN projections and F32 or BF16 gates");
     matrix(a.qkv, c, raw); matrix(a.gate, c, value); matrix(a.output, value, c);
     matrix(a.alpha, c, s.gdn.value_heads); matrix(a.beta, c, s.gdn.value_heads);
     bytes(a.convolution, uint64_t(raw) * 16); bytes(a.negative_rates, uint64_t(s.gdn.value_heads) * 4);
@@ -76,9 +76,20 @@ void state(const GdnState& v, GdnShape s) {
     bytes(v.matrix, gdn_state_count(s) * 4); bytes(v.convolution, gdn_qkv_count(s) * 12);
 }
 GpuView row(MetalGraph& g, GpuView v, uint64_t count, uint32_t step) { return g.slice(v, uint64_t(step) * count * 4, count * 4); }
+bool qwen4_known_tile_batch(const MetalGraph& g, StateTile tile) {
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
+    return !g.verify_nax_active() && g.qwen4_known_batch_ready() &&
+        tile.capacity <= 16u && tile.steps >= 2u && tile.steps <= 8u &&
+        !(g.q8_three_rows_enabled() && tile.steps == 3u);
+#else
+    static_cast<void>(g);
+    static_cast<void>(tile);
+    return false;
+#endif
+}
 void projection_rows(MetalGraph& g, GpuMatrix matrix, GpuView input, GpuView output,
-    uint32_t columns, uint32_t rows, uint32_t steps) {
-    // Only unchanged Q8 block arithmetic has a qualified multi-input primitive.
+    uint32_t columns, uint32_t rows, uint32_t steps, bool allow_bf16_batch = false) {
+    // Only unchanged Q8 block arithmetic (and 0-ULP BF16 row batching) has a qualified multi-input primitive.
     // Every other encoding retains the existing per-row GEMV and split policy.
     if (matrix.encoding == 8) {
         uint32_t at = 0;
@@ -88,12 +99,34 @@ void projection_rows(MetalGraph& g, GpuMatrix matrix, GpuView input, GpuView out
                 g.slice(output, uint64_t(at) * rows * 4, uint64_t(n) * rows * 4), columns, rows, n);
             at += n;
         }
+    } else if (allow_bf16_batch && matrix.encoding == 30u) {
+        g.bf16_gemv_rows(matrix.view,
+            {g.slice(input, 0, uint64_t(steps) * columns * 4), steps, columns, uint64_t(columns) * 4},
+            {g.slice(output, 0, uint64_t(steps) * rows * 4), steps, rows, uint64_t(rows) * 4});
     } else for (uint32_t t = 0; t < steps; ++t)
         g.gemv(matrix.encoding, matrix.view, row(g, input, columns, t), row(g, output, rows, t), columns, rows);
 }
 void residual_rows(MetalGraph& g, const ResidualWeights& w, const RecurrentScratch& scratch,
     GpuView input, RecurrentShape shape, StateTile tile, float epsilon) {
     const auto width = shape.residual.branches * shape.residual.channels;
+    const bool qwen4_batch = qwen4_known_tile_batch(g, tile);
+    if (qwen4_batch) {
+        const uint32_t steps = tile.steps, b = shape.residual.branches, c = shape.residual.channels, r = shape.residual.rank;
+        const auto active_in = g.slice(input, 0, uint64_t(steps) * width * 4);
+        const auto active_norm = g.slice(scratch.residual.normalized, 0, uint64_t(steps) * width * 4);
+        const auto active_bot = g.slice(scratch.residual.bottleneck, 0, uint64_t(steps) * r * 4);
+        const auto active_scores = g.slice(scratch.residual.scores, 0, uint64_t(steps) * width * 4);
+        const auto active_inj = g.slice(scratch.residual.inject_logits, 0, uint64_t(steps) * b * 4);
+        const auto active_out = g.slice(scratch.residual.input, 0, uint64_t(steps) * c * 4);
+        const auto active_scales = g.slice(scratch.residual.scales, 0, uint64_t(steps) * b * 4);
+        g.rms_periodic(active_in, w.gains, active_norm, c, epsilon);
+        projection_rows(g, w.down, scratch.residual.normalized, scratch.residual.bottleneck, width, r, steps, true);
+        g.activate(active_bot, active_bot, Activation::silu, 1.0f / b);
+        projection_rows(g, w.up, scratch.residual.bottleneck, scratch.residual.scores, r, width, steps, true);
+        projection_rows(g, w.inject, scratch.residual.normalized, scratch.residual.inject_logits, width, b, steps, true);
+        g.residual_read_rows(active_norm, active_scores, active_inj, active_out, active_scales, b, c, steps);
+        return;
+    }
     for (uint32_t t = 0; t < tile.steps; ++t) {
         const auto s = recurrent_tile_token(g, scratch, shape, tile.capacity, t).residual;
         g.rms(row(g, input, width, t), w.gains, s.normalized, shape.residual.channels, epsilon);
@@ -190,10 +223,17 @@ void encode_recurrent_layer_tile(MetalGraph& g, const RecurrentWeights& w, const
             } else {
                 encode_verify_nax_residual_read(g, w.attention_read, s.residual, input, shape.residual, tile.steps, policy.rms_epsilon);
             }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            if (s.mixed_tap.view.owner) g.dflash2_mixed_tap(s.residual.input, s.mixed_tap);
+#endif
             encode_gdn_core_tile(g, w.attention, s.gdn, accepted, candidate, s.residual.input, s.attention_output, shape.gdn, policy, tile);
             encode_verify_nax_residual_write_read(g, w.ffn_read, s.residual, input, s.attention_output, s.residual.scales, s.intermediate_streams, shape.residual, tile.steps, policy.rms_epsilon);
-            encode_verify_nax_moe(g, w.ffn, s.moe, *verify_nax_moe, s.residual.input, s.ffn_output, shape.moe, mode, normalize, tile.steps);
-            if (next_rms_gains.owner != 0) {
+            const bool fuse_mix_write = verify_nax_fused_mixture_hc_write_rms_supported(g, w.ffn, shape.moe, next_rms_gains, shape.residual, tile.steps);
+            encode_verify_nax_moe(g, w.ffn, s.moe, *verify_nax_moe, s.residual.input, s.ffn_output, shape.moe, mode, normalize, tile.steps, fuse_mix_write);
+            if (fuse_mix_write) {
+                encode_verify_nax_mixture_residual_write_rms(g, s.moe, s.intermediate_streams, s.ffn_output, s.residual.scales,
+                    next_rms_gains, output, s.residual.normalized, shape.moe, shape.residual, tile.steps, next_rms_epsilon);
+            } else if (next_rms_gains.owner != 0) {
                 encode_verify_nax_residual_write_rms(g, s.intermediate_streams, s.ffn_output, s.residual.scales,
                     next_rms_gains, output, s.residual.normalized, shape.residual, tile.steps, next_rms_epsilon);
             } else {
@@ -211,6 +251,9 @@ void encode_recurrent_layer_tile(MetalGraph& g, const RecurrentWeights& w, const
             const auto t = recurrent_tile_token(g, s, shape, tile.capacity, step);
             encode_residual_read(g, w.attention_read, t.residual, row(g, input, width, step), shape.residual, policy.rms_epsilon);
         }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (s.mixed_tap.view.owner) g.dflash2_mixed_tap(s.residual.input, s.mixed_tap);
+#endif
         encode_gdn_core_tile(g, w.attention, s.gdn, accepted, candidate, s.residual.input, s.attention_output, shape.gdn, policy, tile);
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
         if (tile.capacity == 512) {
@@ -269,6 +312,35 @@ void encode_recurrent_layer_tile(MetalGraph& g, const RecurrentWeights& w, const
             // Consume EVERY attention-read scale before reusing the same
             // capacity-sized residual scratch for the FFN read. No accepted
             // recurrent state is published by this encoder.
+            if (qwen4_known_tile_batch(g, tile)) {
+                const uint32_t steps = tile.steps, b = shape.residual.branches, c = shape.residual.channels;
+                g.residual_write_rows(
+                    g.slice(input, 0, uint64_t(steps) * width * 4),
+                    g.slice(s.attention_output, 0, uint64_t(steps) * c * 4),
+                    g.slice(s.residual.scales, 0, uint64_t(steps) * b * 4),
+                    g.slice(s.intermediate_streams, 0, uint64_t(steps) * width * 4),
+                    b, c, steps);
+                residual_rows(g, w.ffn_read, s, s.intermediate_streams, shape, tile, policy.rms_epsilon);
+                if (qwen4_known_moe_batch_supported(g, w.ffn, shape.moe, steps)) {
+                    encode_qwen4_known_moe_rows(g, w.ffn, s.moe, s.residual.input, s.ffn_output, shape.moe, mode, normalize, steps);
+                } else {
+                    for (uint32_t step = 0; step < steps; ++step) {
+                        const auto t = recurrent_tile_token(g, s, shape, tile.capacity, step);
+                        encode_moe(g, w.ffn, t.moe, t.residual.input, t.ffn_output, shape.moe, mode, normalize
+#ifdef TOKSPUR_PRIVATE_ROUTE_LOCK
+                            , step
+#endif
+                            );
+                    }
+                }
+                g.residual_write_rows(
+                    g.slice(s.intermediate_streams, 0, uint64_t(steps) * width * 4),
+                    g.slice(s.ffn_output, 0, uint64_t(steps) * c * 4),
+                    g.slice(s.residual.scales, 0, uint64_t(steps) * b * 4),
+                    g.slice(output, 0, uint64_t(steps) * width * 4),
+                    b, c, steps);
+                return;
+            }
             for (uint32_t step = 0; step < tile.steps; ++step) {
                 const auto t = recurrent_tile_token(g, s, shape, tile.capacity, step);
                 g.residual_write(row(g, input, width, step), t.attention_output, t.residual.scales, t.intermediate_streams);

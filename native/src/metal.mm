@@ -55,7 +55,7 @@ MetalResult MetalGemv::run(uint32_t type, std::span<const std::byte> matrix, uin
                           uint32_t rows, std::span<const float> input, uint32_t repetitions) {
     @autoreleasepool {
         const auto start = Clock::now();
-        if (!can_decode(type) || !columns || !rows || columns != input.size() || rows > 16384 ||
+        if (!can_decode(type) || type == 2 || !columns || !rows || columns != input.size() || rows > 16384 ||
             columns > 65536 || !repetitions || repetitions > 1000) throw FormatError("unsupported Metal GEMV request");
         const auto& layout = encoding(type);
         const auto row_bytes = checked_mul(columns / layout.elements_per_block, layout.bytes_per_block);

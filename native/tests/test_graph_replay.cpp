@@ -248,6 +248,39 @@ void dynamic_routes(MetalGraph& g) {
     }
 }
 
+void raw_q4k_known_rows(MetalGraph& g) {
+    Fixture f{g, std::mt19937(24), {}, {}, {}, {}};
+    constexpr uint32_t experts = 5, selected = 3, columns = 512, rows = 7;
+    const auto format = encoding(12);
+    std::vector<std::byte> encoded(experts * rows * (columns / format.elements_per_block) * format.bytes_per_block);
+    for (auto& b : encoded) b = std::byte(f.rng() & 255u);
+    for (size_t offset = 0; offset < encoded.size(); offset += format.bytes_per_block) {
+        encoded[offset] = encoded[offset + 2] = std::byte(0);
+        encoded[offset + 1] = encoded[offset + 3] = std::byte(0x20);
+    }
+    const auto weights = f.bytes(encoded);
+    for (uint32_t tokens : {2u, 7u, 8u}) {
+        std::vector<uint32_t> routes(tokens * selected);
+        for (size_t i = 0; i < routes.size(); ++i) routes[i] = i % experts;
+        const auto indices = f.bytes(std::as_bytes(std::span(routes)));
+        for (bool broadcast : {true, false}) {
+            const uint32_t width = columns * (broadcast ? 1u : selected);
+            const auto input = f.upload(f.values(tokens * width));
+            const auto single = f.guarded(tokens * selected * rows), batch = f.guarded(tokens * selected * rows);
+            g.begin();
+            for (uint32_t i = 0; i < tokens; ++i) {
+                g.routed_gemv(12, weights, g.slice(indices, i * selected * 4, selected * 4),
+                    g.slice(input, i * width * 4, width * 4),
+                    g.slice(single.body, i * selected * rows * 4, selected * rows * 4), columns, rows, experts, broadcast);
+            }
+            g.routed_gemv(12, weights, indices, input, batch.body, columns, rows, experts, broadcast, tokens);
+            done(g, tokens + 1, 0, g.memory().allocations);
+            exact(g, single.body, batch.body);
+            f.canaries(single); f.canaries(batch);
+        }
+    }
+}
+
 void compare_gdn(MetalGraph& g, const GdnScratch& s, const GdnState& next, GpuView output, const ReferenceGdn& e) {
     close(g, s.projected, e.projected); close(g, s.gate, e.gate); close(g, s.alpha, e.alpha); close(g, s.beta, e.beta);
     auto activated = e.convolution.output; for (auto& value : activated) value = stable_silu(value);
@@ -938,7 +971,10 @@ int main(int argc, char** argv) {
         const auto initial = g.memory().live_bytes;
         if (sparse) sparse_offsets(g);
         else {
-            chains(g); encoded_formats(g); dynamic_routes(g); recurrent_components(g, false); recurrent_components(g, true); safety(g, argv[1]);
+            chains(g); encoded_formats(g); dynamic_routes(g); raw_q4k_known_rows(g); recurrent_components(g, false); recurrent_components(g, true); safety(g, argv[1]);
+            MetalGraph scalar_gemv(argv[1], 64 * 1024 * 1024);
+            scalar_gemv.configure_block_gemv(0);
+            raw_q4k_known_rows(scalar_gemv);
             mapped_lifetime(g); mapped_residency_lifetime(argv[1]); mapped_q8_isolation(g, false); mapped_q8_isolation(g, true);
         }
         require(g.memory().live_bytes == initial && !g.memory().live_captures && !g.memory().capture_resource_bytes &&

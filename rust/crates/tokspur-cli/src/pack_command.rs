@@ -10,9 +10,12 @@ use tokspur_pack::MTP_SIDECAR_SHA256;
 use crate::state::{check_adoption, format_pretty_sorted_json, read_json_file};
 use crate::{CliError, PackFormat, RuntimeLayout};
 
+const QWEN4_MTP_SIDECAR_SHA256: &[u8] =
+    b"665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
+
 pub(super) fn adopted_pack_sources(
     layout: &RuntimeLayout,
-) -> Result<(Vec<PathBuf>, PathBuf), CliError> {
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), CliError> {
     let tokspur_base = layout.tokspur_base()?;
     let adoption = read_json_file(&tokspur_base.join("adoption.json"))?;
     let assets_profile = read_json_file(&layout.assets_profile_path())?;
@@ -41,13 +44,19 @@ pub(super) fn adopted_pack_sources(
         .map(PathBuf::from)
         .collect();
 
-    let draft_assets = adoption
-        .find("draft")
-        .ok()
-        .flatten()
+    let draft_section = adoption.find("draft").ok().flatten();
+    if draft_section.is_none() && layout.model() == crate::layout::ModelProfile::Qwen4 {
+        return Ok((shard_paths, None));
+    }
+    let draft_assets = draft_section
         .and_then(|t| t.find("assets").ok().flatten())
         .and_then(|a| a.array().ok())
         .ok_or_else(|| CliError::Validation("adoption missing draft assets".to_owned()))?;
+    let expected_mtp_sha = if layout.model() == crate::layout::ModelProfile::Qwen4 {
+        QWEN4_MTP_SIDECAR_SHA256
+    } else {
+        MTP_SIDECAR_SHA256.as_bytes()
+    };
     let mtp_path = draft_assets
         .iter()
         .find(|a| {
@@ -55,7 +64,7 @@ pub(super) fn adopted_pack_sources(
                 .ok()
                 .flatten()
                 .and_then(|v| v.string().ok())
-                == Some(MTP_SIDECAR_SHA256.as_bytes())
+                == Some(expected_mtp_sha)
         })
         .or_else(|| (draft_assets.len() == 1).then(|| &draft_assets[0]))
         .and_then(|a| a.find("path").ok().flatten())
@@ -64,7 +73,7 @@ pub(super) fn adopted_pack_sources(
         .map(PathBuf::from)
         .ok_or_else(|| CliError::Validation("adopted draft missing MTP sidecar".to_owned()))?;
 
-    Ok((shard_paths, mtp_path))
+    Ok((shard_paths, Some(mtp_path)))
 }
 
 const MIB: u64 = 1 << 20;
@@ -177,19 +186,16 @@ fn run_native(cmd: &mut Command) -> Result<Json, CliError> {
 fn native_command(
     tool: &Path,
     operation: &str,
-    sources: &(Vec<PathBuf>, PathBuf),
+    sources: &(Vec<PathBuf>, Option<PathBuf>),
     output: &Path,
     reserve: u64,
 ) -> Command {
     let mut cmd = Command::new(tool);
-    cmd.env_clear()
-        .arg(operation)
-        .arg("--output")
-        .arg(output)
-        .arg("--mtp")
-        .arg(&sources.1)
-        .arg("--reserve-bytes")
-        .arg(reserve.to_string());
+    cmd.env_clear().arg(operation).arg("--output").arg(output);
+    if let Some(mtp) = &sources.1 {
+        cmd.arg("--mtp").arg(mtp);
+    }
+    cmd.arg("--reserve-bytes").arg(reserve.to_string());
     for shard in &sources.0 {
         cmd.arg("--gguf").arg(shard);
     }

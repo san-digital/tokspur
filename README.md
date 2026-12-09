@@ -3,82 +3,86 @@
   <a href="https://tokspur.com/#gh-dark-mode-only"><img src="https://tokspur.com/assets/brand/tokspur-wordmark-reversed-960.png" width="320" alt="tokspur"></a>
 </p>
 
-<p align="center"><strong>Private chat and code on your Mac.</strong></p>
+# Run Qwen on your Mac
 
-<p align="center">
-  <a href="https://tokspur.com/">Website</a> |
-  <a href="https://tokspur.com/get-started/">Get started</a> |
-  <a href="https://tokspur.com/docs/">Docs</a> |
-  <a href="https://tokspur.com/engine/">Engine</a> |
-  <a href="https://github.com/san-digital/tokspur">GitHub</a>
-</p>
+tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Connect your editor, coding agent or chat client to its OpenAI-compatible API. tokspur processes your prompts on the Mac.
 
-Tokspur runs Qwen3.8 Flash-Next locally on a Mac. It uses a native Metal worker and serves an OpenAI-compatible chat API.
+[Get started](https://tokspur.com/get-started/) | [Model guide](https://tokspur.com/docs/models/) | [Benchmarks](https://tokspur.com/results/)
 
 ## Install
 
-You need an Apple M5 Max with a 40-core GPU, 128 GB of unified memory and macOS 27 or later.
+The signed installer needs macOS 27 or later. Check the version after installing. Flash-Next is available in 0.6.0. Qwen4 needs 0.7.0 or later. If your installer gives you an earlier version, use the [source build below](#build-from-source) for Qwen4.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
+tokspur --version
+tokspur doctor
 ```
 
-The [setup guide](https://tokspur.com/get-started/) covers checking the install and connecting a client.
+## Run Qwen4-35B-A3B
 
-## Add the model
+```sh
+tokspur --model qwen4 pull --dflash2
+tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
+```
+
+The download includes three Q4_K shards (32.90 GB) and the tokspur drafter (790 MB). The drafter proposes up to seven tokens at a time. Qwen4 checks them against the same weights it uses for direct decoding. By default tokspur reads the raw shards and uses the full draft vocabulary. [Q4_K weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | [tokspur drafter and llama.cpp instructions](https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2)
+
+Run `tokspur --model qwen4 doctor` to see the memory profile for your Mac. The 32, 36, 48 and 64+ GB profiles use worker budgets of 25, 27, 36 and 48 GiB respectively. We tested all four budgets on a 128 GB M5 Max. Tests on Macs with those smaller physical memory sizes are still pending. [Memory and configuration](https://tokspur.com/docs/configuration/)
+
+## Run Qwen3.8 Flash-Next
+
+Flash-Next is the default model. The 118.2 GB download is built for a 128 GB M5 Max with a 40-core GPU. `pull` checks the files and sets up the server with no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur pull
 tokspur serve --speed-preset
 ```
 
-`tokspur pull` downloads the pinned model from [`san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF), checks every file by SHA-256 and sets up local state with no extra `adopt`, `configure` or `pack build` step. See the [model guide](https://tokspur.com/docs/models/) for details.
-
-If you already downloaded that repository, serve it directly:
-
-```sh
-tokspur serve /path/to/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF --speed-preset
-```
-
-Connect to `http://127.0.0.1:18081/v1` with model `tokspur` and the generated API key.
-
-## Faster decoding with DFlash2
-
-The optional [DFlash2 drafter](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2) speeds up code, `<think>` reasoning and multilingual output.
+For faster decoding with the optional tokspur DFlash2 drafter, use these commands.
 
 ```sh
 tokspur pull --dflash2
 tokspur serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
-For multilingual or CJK prompts with reasoning, add `--dflash2-vocab-gather cjk64k --dflash2-lookup hybrid --ple-ram-resident`.
+[Flash-Next weights](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF) | [Flash-Next drafter](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2)
 
-## Context and output
+## Connect a client
 
-- The default context is 64K (65,536 tokens). Start the server with `--context-length 131072` for 128K, which needs more memory.
-- The prompt, chat history and tool declarations share the context with the output. Set your client's context size to match the server.
-- Output defaults to 8,192 tokens, including thinking. Set `max_tokens` or `max_completion_tokens` from 1 to 32,768. The server lowers the limit to fit the space left and refuses prompts that leave none.
-- Thinking is on by default. Turn it off with `enable_thinking: false`, guide it with `reasoning_effort` (`low`, `medium`, `high` or `xhigh`), or cap it with `thinking_budget` from 0 to 32,768, where 0 turns it off.
+Set the base URL to `http://127.0.0.1:18081/v1`, the model to `tokspur` and the API key to the local key for the model you started. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
 
-The [API guide](https://tokspur.com/docs/api/) lists every request setting.
+## How fast is it?
 
-## Memory and parked chats
+These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of unified memory.
 
-- With the MTP drafter, `--speed-preset` parks up to 4 GiB of conversation state in RAM once a chat reaches 2,048 tokens. To resume, resend the previous messages with the same sampling settings and the same `seed`, if you set one. `--parked-lanes-mib` changes the budget, and `--parked-lanes-mib 0` turns parking off.
-- DFlash2 parking is experimental. It needs an explicit `--parked-lanes-mib`, `--shared-prefix-cache` and `--native-dflash2-defer-context off`.
-- The worker maps the 85.9 GB Pack v3 read-only as Metal buffers of up to 4 GiB each. `--pack-v3` refuses to fall back to an older pack layout.
-- With MTP or DFlash2 and the checkpoint broker off, the worker stops a request when macOS reports memory pressure. The client gets HTTP 503, or an error in the stream if it has started. Once pressure clears, the next request can use the same worker.
+| Workload | Result | What we timed |
+| --- | ---: | --- |
+| Qwen4, six prompts, optional 98K draft vocabulary | **405 tokens/s** | Native decode. The two passes reached 405.21 and 404.73. Both matched all 484 reference tokens across the full 11 traces. |
+| Qwen4, six prompts, full draft vocabulary | **9.1×** | 392.42 tokens/s with DFlash2 against 43.30 in direct mode, on the same native timer. |
+| Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.2 tokens/s. The server reused a 2,059-token prompt. The first payload arrived in 75 ms. |
+| Flash-Next, four scored Rust completions | **230.5 tokens/s** | Complete HTTP time with the default DFlash2 speed preset. Each request reused all 2,048 prompt tokens. All four completions passed. |
+
+To use the 98K Qwen4 setting, add `--dflash2-vocab-gather 0-98270,248044-248076` to the Qwen4 serve command. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
 
 ## Build from source
 
-Install Xcode with the Metal toolchain, Git, Python 3.12 and Rust 1.99.1, then run these from the checkout root.
+Install Xcode with the Metal toolchain, Git, Python 3.12 and Rust 1.99.1, then clone the repository.
 
 ```sh
-python3.12 scripts/bootstrap.py
-.venv/bin/tokspur doctor
+git clone https://github.com/san-digital/tokspur.git
+cd tokspur
+```
+
+For Qwen4 before the signed 0.7.0 release, run `git fetch origin refs/pull/17/head` and `git switch --detach FETCH_HEAD` in the checkout to select the [release candidate](https://github.com/san-digital/tokspur/pull/17). Build the CLI and run its local checks.
+
+```sh
+python3.12 scripts/bootstrap.py --python python3.12
+. .venv/bin/activate
+tokspur doctor
 ```
 
 ## Licences
 
-[Apache 2.0](LICENSE). See [NOTICE](NOTICE) for third-party credits and [model licences](MODEL_LICENCES.md) for the weights. Report vulnerabilities through the [Security page](https://github.com/san-digital/tokspur/security).
+The runtime uses the [Apache 2.0 licence](LICENSE). The weights have their own [model licences](MODEL_LICENCES.md). See [NOTICE](NOTICE) for credits and [Security](https://github.com/san-digital/tokspur/security) to report a vulnerability.

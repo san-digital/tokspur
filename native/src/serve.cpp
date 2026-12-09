@@ -524,8 +524,8 @@ Options options(int argc, char** argv) {
             out.worker.parked_lanes_explicit = true;
         }
         else if (option == "--context-length" || option == "--native-context-length") {
-            const auto ctx = integer(value, 65536, 131072);
-            require(ctx == 65536 || ctx == 131072, "context-length must be 65536 or 131072");
+            const auto ctx = integer(value, 8192, 131072);
+            require(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "context-length must be 8192, 32768, 65536 or 131072");
             out.worker.context_length = ctx;
         }
         else if (option == "--tokenizer") out.tokenizer = value;
@@ -970,8 +970,10 @@ int server_cli(int argc, char** argv) {
             ready.emplace_back("context_length", Json::integer(config.worker.context_length));
         }
         std::cout << Json(std::move(ready)).dump() << std::endl;
-        const size_t max_body_bytes = config.worker.context_length > 65536 ? 4 * 1024 * 1024 : 1024 * 1024;
-        const size_t max_json_values = config.worker.context_length > 65536 ? 300000 : 150000;
+        const auto req_limits = context_request_limits(config.worker.context_length);
+        require(req_limits.has_value(), "unsupported serving context length");
+        const size_t max_body_bytes = req_limits->max_request_bytes;
+        const size_t max_json_values = req_limits->max_json_values;
         const auto route_connection = [&](http::Connection connection, Clock::time_point arrival, std::variant<http::Request, http::Error> read) {
             try {
                 if (std::holds_alternative<http::Error>(read)) throw std::get<http::Error>(read);

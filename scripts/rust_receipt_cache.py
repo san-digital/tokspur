@@ -188,6 +188,10 @@ def _collect_inputs(
         "profiles/flash-next-assets.json",
         "profiles/flash-next-text-assets.json",
         "profiles/m5-max-128.json",
+        "profiles/m5-max-64.json",
+        "profiles/qwen4-48gb.json",
+        "profiles/qwen4-36gb.json",
+        "profiles/qwen4-32gb.json",
         "profiles/owned-target-experimental.json",
         "tests/fixtures/native-build-inputs.txt",
     )

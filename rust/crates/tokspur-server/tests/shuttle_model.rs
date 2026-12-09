@@ -145,6 +145,7 @@ fn broker_codec() -> ServeCodec {
             let messages = request.find("messages").unwrap().unwrap().array().unwrap();
             let last = messages.last().unwrap();
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: String::from_utf8(
                     last.find("content")
                         .unwrap()

@@ -479,3 +479,268 @@ kernel void qsa_prefill_verify_index_pool(device const float* raw [[buffer(0)]],
         if(complete){pooled[ulong(pool_idx)*p.v[4]+c]=value/4.0f;++pool_idx;}
     }
 }
+
+struct QsaVerifyPrepAllArgs {
+    uint steps;
+    uint base;
+    uint query_heads;
+    uint kv_heads;
+    uint head_width;
+    uint index_heads;
+    uint index_width;
+    uint pairs;
+    uint packing;
+    uint rotary_pairs;
+    uint pool_count;
+    uint first_pool;
+    float rms_epsilon;
+    uint q_groups;
+    uint kv_groups;
+    uint iq_groups;
+};
+static_assert(sizeof(QsaVerifyPrepAllArgs) == 64, "QsaVerifyPrepAllArgs ABI");
+
+// Single-dispatch 0-ULP fusion of prep_query + prep_kv + prep_index_query + verify_index_pool
+// + pooled index-key RMS + RoPE + BF16 cache store for Qwen4 verification batches (2..16 tokens).
+kernel void verify_fused_qsa_prep_qwen4(
+    device const float* packed [[buffer(0)]],
+    device const float* raw_key [[buffer(1)]],
+    device const float* raw_value [[buffer(2)]],
+    device const float* raw_index_query [[buffer(3)]],
+    device const float* raw_index_key [[buffer(4)]],
+    device const float* accepted_sum [[buffer(5)]],
+    device const float* freq [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    device const float* q_gains [[buffer(8)]],
+    device const float* k_gains [[buffer(9)]],
+    device const float* iq_gains [[buffer(10)]],
+    device const float* ik_gains [[buffer(11)]],
+    device float* rotary_query [[buffer(12)]],
+    device float* gate [[buffer(13)]],
+    device ushort* cache_keys [[buffer(14)]],
+    device ushort* cache_values [[buffer(15)]],
+    device float* rotary_index_query [[buffer(16)]],
+    device float* prefix_sums [[buffer(17)]],
+    device float* next_sum [[buffer(18)]],
+    device float* pooled [[buffer(19)]],
+    device ushort* cache_index_keys [[buffer(20)]],
+    constant QsaVerifyPrepAllArgs& a [[buffer(21)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float norm_sh[4][256];
+    threadgroup uint pool_abort;
+
+    if (group < a.q_groups) {
+        const uint H = a.query_heads, D = a.head_width, width = H * D;
+        const uint id = group * 4u + uint(sg);
+        if (id >= a.steps * H) return;
+        const uint row = id / H, h = id % H;
+        const uint in_stride = 2u * width, out_stride = width;
+        float sum = 0.0f;
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const uint c = h * D + d;
+            const uint q = a.packing ? c : (h * 2u * D + d);
+            const uint z = q + (a.packing ? width : D);
+            const float qv = packed[ulong(row) * in_stride + q];
+            const float zv = packed[ulong(row) * in_stride + z];
+            qpf_write(gate, ulong(row) * out_stride + c, zv, error);
+            if (!isfinite(qv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            sum = fma(qv, qv, sum);
+        }
+        sum = simd_sum(sum);
+        const float denom = sum / float(D) + a.rms_epsilon;
+        if (!isfinite(sum) || !isfinite(denom)) {
+            atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+        const float inv = rsqrt(denom);
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const uint q = a.packing ? (h * D + d) : (h * 2u * D + d);
+            const float g = q_gains[d];
+            if (!isfinite(g)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            const float nv = (packed[ulong(row) * in_stride + q] * inv) * g;
+            if (!isfinite(nv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            norm_sh[sg][d] = nv;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = uint(lane); d < a.pairs; d += 32u) {
+            if (!isfinite(freq[d]) || freq[d] <= 0.0f) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            const uint ia = a.rotary_pairs ? 2u * d : d;
+            const uint ib = ia + (a.rotary_pairs ? 1u : a.pairs);
+            const float angle = float(a.base + row) * freq[d], cosine = cos(angle), sine = sin(angle);
+            const float x = norm_sh[sg][ia], y = norm_sh[sg][ib];
+            qpf_write(rotary_query, ulong(row) * out_stride + h * D + ia, fma(x, cosine, (-y) * sine), error);
+            qpf_write(rotary_query, ulong(row) * out_stride + h * D + ib, fma(y, cosine, x * sine), error);
+        }
+        for (uint d = 2u * a.pairs + uint(lane); d < D; d += 32u) {
+            qpf_write(rotary_query, ulong(row) * out_stride + h * D + d, norm_sh[sg][d], error);
+        }
+        return;
+    }
+
+    const uint g_kv = group - a.q_groups;
+    if (g_kv < a.kv_groups) {
+        const uint H = a.kv_heads, D = a.head_width, k_stride = H * D;
+        const uint id = g_kv * 4u + uint(sg);
+        if (id >= a.steps * H) return;
+        const uint row = id / H, h = id % H;
+        float sum = 0.0f;
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const float kv = raw_key[ulong(row) * k_stride + h * D + d];
+            if (!isfinite(kv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            sum = fma(kv, kv, sum);
+            qpf_bf16_write(cache_values, ulong(row) * k_stride + h * D + d, raw_value[ulong(row) * k_stride + h * D + d], error);
+        }
+        sum = simd_sum(sum);
+        const float denom = sum / float(D) + a.rms_epsilon;
+        if (!isfinite(sum) || !isfinite(denom)) {
+            atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+        const float inv = rsqrt(denom);
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const float g = k_gains[d];
+            if (!isfinite(g)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            const float nv = (raw_key[ulong(row) * k_stride + h * D + d] * inv) * g;
+            if (!isfinite(nv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            norm_sh[sg][d] = nv;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = uint(lane); d < a.pairs; d += 32u) {
+            if (!isfinite(freq[d]) || freq[d] <= 0.0f) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            const uint ia = a.rotary_pairs ? 2u * d : d;
+            const uint ib = ia + (a.rotary_pairs ? 1u : a.pairs);
+            const float angle = float(a.base + row) * freq[d], cosine = cos(angle), sine = sin(angle);
+            const float x = norm_sh[sg][ia], y = norm_sh[sg][ib];
+            qpf_bf16_write(cache_keys, ulong(row) * k_stride + h * D + ia, fma(x, cosine, (-y) * sine), error);
+            qpf_bf16_write(cache_keys, ulong(row) * k_stride + h * D + ib, fma(y, cosine, x * sine), error);
+        }
+        for (uint d = 2u * a.pairs + uint(lane); d < D; d += 32u) {
+            qpf_bf16_write(cache_keys, ulong(row) * k_stride + h * D + d, norm_sh[sg][d], error);
+        }
+        return;
+    }
+
+    const uint g_iq = g_kv - a.kv_groups;
+    if (g_iq < a.iq_groups) {
+        const uint H = a.index_heads, D = a.index_width, iq_stride = H * D;
+        const uint id = g_iq * 4u + uint(sg);
+        if (id >= a.steps * H) return;
+        const uint row = id / H, h = id % H;
+        float sum = 0.0f;
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const float v = raw_index_query[ulong(row) * iq_stride + h * D + d];
+            if (!isfinite(v)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            sum = fma(v, v, sum);
+        }
+        sum = simd_sum(sum);
+        const float denom = sum / float(D) + a.rms_epsilon;
+        if (!isfinite(sum) || !isfinite(denom)) {
+            atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+        const float inv = rsqrt(denom);
+        for (uint d = uint(lane); d < D; d += 32u) {
+            const float g = iq_gains[d];
+            if (!isfinite(g)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            const float nv = (raw_index_query[ulong(row) * iq_stride + h * D + d] * inv) * g;
+            if (!isfinite(nv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            norm_sh[sg][d] = nv;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = uint(lane); d < a.pairs; d += 32u) {
+            if (!isfinite(freq[d]) || freq[d] <= 0.0f) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            const uint ia = a.rotary_pairs ? 2u * d : d;
+            const uint ib = ia + (a.rotary_pairs ? 1u : a.pairs);
+            const float angle = float(a.base + row) * freq[d], cosine = cos(angle), sine = sin(angle);
+            const float x = norm_sh[sg][ia], y = norm_sh[sg][ib];
+            qpf_write(rotary_index_query, ulong(row) * iq_stride + h * D + ia, fma(x, cosine, (-y) * sine), error);
+            qpf_write(rotary_index_query, ulong(row) * iq_stride + h * D + ib, fma(y, cosine, x * sine), error);
+        }
+        for (uint d = 2u * a.pairs + uint(lane); d < D; d += 32u) {
+            qpf_write(rotary_index_query, ulong(row) * iq_stride + h * D + d, norm_sh[sg][d], error);
+        }
+        return;
+    }
+
+    if (g_iq > a.iq_groups) return;
+    if (tid == 0u) pool_abort = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint ik = a.index_width;
+    if (uint(tid) < ik) {
+        const uint c = uint(tid);
+        float acc = accepted_sum[c];
+        uint pool_idx = 0u;
+        for (uint t = 0u; t < a.steps; ++t) {
+            const float value = acc + raw_index_key[ulong(t) * ik + c];
+            if (!isfinite(value)) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                pool_abort = 1u;
+                break;
+            }
+            const bool complete = ((a.base + t + 1u) % 4u == 0u);
+            acc = complete ? 0.0f : value;
+            if (t + 1u < a.steps) prefix_sums[ulong(t) * ik + c] = acc;
+            else next_sum[c] = acc;
+            if (complete) {
+                const float pv = value / 4.0f;
+                pooled[ulong(pool_idx) * ik + c] = pv;
+                norm_sh[pool_idx][c] = pv;
+                ++pool_idx;
+            }
+        }
+    }
+    if (a.pool_count == 0u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (pool_abort != 0u || uint(sg) >= a.pool_count) return;
+
+    uint bad = 0u;
+    float sum_sq = 0.0f;
+    for (uint d = uint(lane); d < ik; d += 32u) {
+        const float pv = norm_sh[sg][d];
+        if (!isfinite(pv)) bad = 1u;
+        sum_sq = fma(pv, pv, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    const float denom = sum_sq / float(ik) + a.rms_epsilon;
+    if (simd_or(bad) || !isfinite(sum_sq) || !isfinite(denom)) {
+        if (!lane) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    const float inv = rsqrt(denom);
+    for (uint d = uint(lane); d < ik; d += 32u) {
+        const float g = ik_gains[d];
+        if (!isfinite(g)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        const float nv = (norm_sh[sg][d] * inv) * g;
+        if (!isfinite(nv)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        norm_sh[sg][d] = nv;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = uint(lane); d < a.pairs; d += 32u) {
+        if (!isfinite(freq[d]) || freq[d] <= 0.0f) {
+            atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+        const uint ia = a.rotary_pairs ? 2u * d : d;
+        const uint ib = ia + (a.rotary_pairs ? 1u : a.pairs);
+        const float angle = float(a.first_pool * 4u + uint(sg) * 4u) * freq[d], cosine = cos(angle), sine = sin(angle);
+        const float x = norm_sh[sg][ia], y = norm_sh[sg][ib];
+        qpf_bf16_write(cache_index_keys, ulong(sg) * ik + ia, fma(x, cosine, (-y) * sine), error);
+        qpf_bf16_write(cache_index_keys, ulong(sg) * ik + ib, fma(y, cosine, x * sine), error);
+    }
+    for (uint d = 2u * a.pairs + uint(lane); d < ik; d += 32u) {
+        qpf_bf16_write(cache_index_keys, ulong(sg) * ik + d, norm_sh[sg][d], error);
+    }
+}

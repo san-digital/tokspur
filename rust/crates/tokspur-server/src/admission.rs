@@ -1399,6 +1399,17 @@ fn short_escape_savings(value: &Json) -> usize {
     }
 }
 
+/// Returns `(max_request_bytes, max_json_values)` for a checked serving context geometry.
+pub const fn context_request_limits(context_length: u32) -> Option<(usize, usize)> {
+    match context_length {
+        8_192 => Some((256 * 1024, 37_500)),
+        32_768 => Some((512 * 1024, 75_000)),
+        65_536 => Some((1024 * 1024, 150_000)),
+        131_072 => Some((4 * 1024 * 1024, 300_000)),
+        _ => None,
+    }
+}
+
 /// `admit_chat`: validates one OpenAI-style request without side effects under the selected policies and configured context length.
 pub fn admit_chat_with_context(
     request: &Json,
@@ -1407,14 +1418,21 @@ pub fn admit_chat_with_context(
     tool_args: ToolArgValidation,
     context_length: u32,
 ) -> Result<AdmittedChat> {
-    require(
-        context_length == 65_536 || context_length == 131_072,
-        "unsupported serving context length",
-    )?;
-    let max_request_bytes = if context_length > 65_536 {
-        4 * 1024 * 1024
-    } else {
-        1024 * 1024
+    admit_chat_for_model(request, alias, tool_enums, tool_args, context_length, false)
+}
+
+pub(crate) fn admit_chat_for_model(
+    request: &Json,
+    alias: &[u8],
+    tool_enums: ToolEnumValidation,
+    tool_args: ToolArgValidation,
+    context_length: u32,
+    qwen4: bool,
+) -> Result<AdmittedChat> {
+    let Some((max_request_bytes, _)) = context_request_limits(context_length) else {
+        return Err(AdmissionError::Refused(
+            "unsupported serving context length",
+        ));
     };
     // The request is measured as a client could have sent it, not as the writer spells it: a body within the limit must not be refused because its newlines and tabs dump to six bytes each. The dump still refuses what only a value built in code can hold (invalid UTF-8, a duplicate key, nesting beyond 64).
     let dumped = request.dump_limited(DUMP_GROWTH * max_request_bytes)?;
@@ -1591,14 +1609,27 @@ pub fn admit_chat_with_context(
     }
     if let Some(p) = options.find("reasoning_effort")? {
         let effort = p.string()?;
-        require(
-            effort == b"xhigh"
-                || effort == b"high"
-                || effort == b"medium"
-                || effort == b"low"
-                || (!out.thinking && effort == b"none"),
-            "unsupported reasoning effort",
-        )?;
+        if qwen4 {
+            if matches!(effort, b"off" | b"none") {
+                require(
+                    explicit_thinking != Some(true),
+                    "conflicting thinking options",
+                )?;
+                out.thinking = false;
+                out.thinking_budget = None;
+            } else {
+                require(
+                    out.thinking && matches!(effort, b"low" | b"high" | b"xhigh"),
+                    "unsupported Qwen4 reasoning effort",
+                )?;
+            }
+        } else {
+            require(
+                matches!(effort, b"xhigh" | b"high" | b"medium" | b"low")
+                    || (!out.thinking && effort == b"none"),
+                "unsupported reasoning effort",
+            )?;
+        }
     }
     require(
         !(request.find("max_tokens")?.is_some()
@@ -2574,9 +2605,15 @@ mod tests {
     #[test]
     fn a_body_within_the_request_limit_is_admitted_whatever_its_escapes_dump_to() {
         for (context_length, limit, values) in [
+            (8_192, 256 * 1024, 37_500),
+            (32_768, 512 * 1024, 75_000),
             (65_536, 1024 * 1024, 150_000),
             (131_072, 4 * 1024 * 1024, 300_000),
         ] {
+            assert_eq!(
+                context_request_limits(context_length),
+                Some((limit, values))
+            );
             for control in [br"\n", br"\t"] {
                 // Arrange: as long as the received-body limit allows, nearly all of it escaped control characters.
                 let frame = escaped_body(control, 0).len();
@@ -2599,7 +2636,148 @@ mod tests {
                 // Assert
                 assert!(admitted.is_ok(), "{:?}", admitted.err());
             }
+
+            // Paired exact byte-limit and JSON-value boundary checks across 8K, 32K, 64K, and 128K.
+            let prefix = br#"{"model":"m","messages":[{"role":"user","content":""#;
+            let suffix = br#""}]}"#;
+            let wire_frame = prefix.len() + suffix.len();
+            let mut exact_wire = Vec::with_capacity(limit);
+            exact_wire.extend_from_slice(prefix);
+            exact_wire.resize(limit - suffix.len(), b'a');
+            exact_wire.extend_from_slice(suffix);
+
+            let mut over_wire = Vec::with_capacity(limit + 1);
+            over_wire.extend_from_slice(prefix);
+            over_wire.resize(limit + 1 - suffix.len(), b'a');
+            over_wire.extend_from_slice(suffix);
+            assert_eq!(exact_wire.len(), limit);
+            assert_eq!(over_wire.len(), limit + 1);
+            assert_eq!(exact_wire.len() - wire_frame + wire_frame, limit);
+
+            let parsed_exact =
+                parse_json_limited(&exact_wire, JsonLimits::new(limit, values, 32)).unwrap();
+            assert!(
+                admit_chat_with_context(
+                    &parsed_exact,
+                    b"m",
+                    ToolEnumValidation::Strict,
+                    ToolArgValidation::Strict,
+                    context_length,
+                )
+                .is_ok()
+            );
+            assert!(parse_json_limited(&over_wire, JsonLimits::new(limit, values, 32)).is_err());
+            let parsed_over_unbounded =
+                parse_json_limited(&over_wire, JsonLimits::new(limit + 16, values, 32)).unwrap();
+            assert_eq!(
+                admit_chat_with_context(
+                    &parsed_over_unbounded,
+                    b"m",
+                    ToolEnumValidation::Strict,
+                    ToolArgValidation::Strict,
+                    context_length,
+                )
+                .unwrap_err()
+                .to_string(),
+                "chat request exceeds byte limit"
+            );
+
+            let build_array_json = |elements: usize| -> Vec<u8> {
+                let mut out = Vec::with_capacity(2 * elements + 1);
+                out.push(b'[');
+                for idx in 0..elements {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    out.push(b'0');
+                }
+                out.push(b']');
+                out
+            };
+            let exact_nodes = build_array_json(values - 1);
+            let over_nodes = build_array_json(values);
+            assert!(exact_nodes.len() <= limit && over_nodes.len() <= limit);
+            assert!(parse_json_limited(&exact_nodes, JsonLimits::new(limit, values, 32)).is_ok());
+            assert!(parse_json_limited(&over_nodes, JsonLimits::new(limit, values, 32)).is_err());
         }
+
+        assert_eq!(context_request_limits(0), None);
+        assert_eq!(context_request_limits(16_384), None);
+        assert_eq!(context_request_limits(100_000), None);
+
+        // Cross-tier checks matching C++: 300 KiB rejected at 8K (admitted >=32K), 600 KiB rejected at 8K/32K (admitted >=64K).
+        let prefix = br#"{"model":"m","messages":[{"role":"user","content":""#;
+        let suffix = br#""}]}"#;
+        let wire_frame = prefix.len() + suffix.len();
+        let make_wire = |total_bytes: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(total_bytes);
+            out.extend_from_slice(prefix);
+            out.resize(total_bytes - suffix.len(), b'a');
+            out.extend_from_slice(suffix);
+            debug_assert_eq!(out.len(), total_bytes);
+            debug_assert!(total_bytes > wire_frame);
+            out
+        };
+        let body_300k = make_wire(300 * 1024);
+        let body_600k = make_wire(600 * 1024);
+        let json_300k =
+            parse_json_limited(&body_300k, JsonLimits::new(1024 * 1024, 150_000, 32)).unwrap();
+        let json_600k =
+            parse_json_limited(&body_600k, JsonLimits::new(1024 * 1024, 150_000, 32)).unwrap();
+
+        assert!(parse_json_limited(&body_300k, JsonLimits::new(256 * 1024, 37_500, 32)).is_err());
+        assert!(
+            admit_chat_with_context(
+                &json_300k,
+                b"m",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                8_192,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_chat_with_context(
+                &json_300k,
+                b"m",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                32_768,
+            )
+            .is_ok()
+        );
+
+        assert!(parse_json_limited(&body_600k, JsonLimits::new(512 * 1024, 75_000, 32)).is_err());
+        assert!(
+            admit_chat_with_context(
+                &json_600k,
+                b"m",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                8_192,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_chat_with_context(
+                &json_600k,
+                b"m",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                32_768,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_chat_with_context(
+                &json_600k,
+                b"m",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                65_536,
+            )
+            .is_ok()
+        );
     }
 
     /// A chat request built in code, with `content` as its one message.

@@ -167,7 +167,7 @@ public:
     [[nodiscard]] uint32_t checkpoint_block_size() const noexcept { return checkpoint_block_size_; }
     [[nodiscard]] uint32_t effective_max_drafts() const noexcept;
     [[nodiscard]] uint32_t burst_max_drafts() const noexcept;
-    void reset_burst_streak() noexcept { consecutive_full_accepts_ = 0; }
+    void reset_burst_streak() noexcept { consecutive_full_accepts_ = 0; optimistic_burst_ = false; }
     void note_lookup_round(uint32_t proposed, uint32_t accepted, bool stopped) noexcept;
     void configure_draft_vocab_slice(uint32_t slice_vocab);
     [[nodiscard]] uint32_t draft_vocab_slice() const noexcept { return active_output_vocab_ < vocab_size_ ? active_output_vocab_ : 0u; }
@@ -264,6 +264,10 @@ private:
     uint32_t checkpoint_block_size_ = 8;
     uint32_t consecutive_full_accepts_ = 0;
 
+    uint32_t query_width() const { return q_heads_ * head_dim_; }
+    uint32_t kv_width() const { return kv_heads_ * head_dim_; }
+    uint32_t qkv_width() const { return query_width() + 2 * kv_width(); }
+    uint32_t conv_width() const { return hidden_size_ / 4; }
     uint32_t hidden_size_ = 2560;
     uint32_t intermediate_size_ = 7680;
     uint32_t num_layers_ = 5;
@@ -325,6 +329,7 @@ private:
     uint32_t context_len_ = 0;
     uint32_t max_context_ = 65536;
     bool adaptive_budget_ = false;
+    bool optimistic_burst_ = true;
     DFlash2VerifyBudget verify_budget_{};
     MeasuredBudget measured_budget_;
 };

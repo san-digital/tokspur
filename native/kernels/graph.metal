@@ -197,6 +197,141 @@ kernel void graph_gdn_silu_prepare_verify_rows(device const float* input [[buffe
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
 
+struct GdnConvSiluPrepareArgs {
+    uint key_heads;
+    uint value_heads;
+    uint steps;
+    uint l2_mode;
+    float query_scale;
+    float l2_epsilon;
+};
+
+// Single-pass 0-ULP fusion of graph_gdn_convolution_tile + graph_gdn_silu_prepare_verify_rows
+// for ratio-2 128-dim GDN verify (eliminates s.convolved DRAM traffic and duplicate Q/K L2 norms).
+kernel void graph_gdn_conv_silu_prepare_qwen4(
+    device const float* history [[buffer(0)]],
+    device const float* projected [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device float* next_history [[buffer(3)]],
+    device float* query [[buffer(4)]],
+    device float* key [[buffer(5)]],
+    device float* value [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    constant GdnConvSiluPrepareArgs& a [[buffer(8)]],
+    uint h_qk [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    if (!a.key_heads || a.value_heads != 2u * a.key_heads || !a.steps || a.steps > 16u) {
+        if (!h_qk && !sg && !lane) atomic_fetch_or_explicit(error, 2u, memory_order_relaxed);
+        return;
+    }
+    if (h_qk >= a.key_heads) return;
+    const uint block = a.key_heads * 128u;
+    const uint raw = 4u * block;
+    const uint ch_base = (sg == 0u) ? (h_qk * 128u)
+                       : (sg == 1u) ? (block + h_qk * 128u)
+                       : (sg == 2u) ? (2u * block + h_qk * 128u)
+                                    : (2u * block + (h_qk + a.key_heads) * 128u);
+
+    float h0[4], h1[4], h2[4];
+    float4 w[4];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint ch = ch_base + uint(lane) + k * 32u;
+        h0[k] = history[ch];
+        h1[k] = history[raw + ch];
+        h2[k] = history[2u * raw + ch];
+        w[k] = float4(*reinterpret_cast<device const packed_float4*>(weights + 4ul * ch));
+        if (!isfinite(h0[k]) || !isfinite(h1[k]) || !isfinite(h2[k]) || !all(isfinite(w[k]))) {
+            atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+    }
+
+    for (uint step = 0u; step < a.steps; ++step) {
+        float y[4];
+        uint bad = 0u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint ch = ch_base + uint(lane) + k * 32u;
+            const float x = projected[ulong(step) * raw + ch];
+            if (!isfinite(x)) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            float conv = x * w[k].w;
+            conv += h0[k] * w[k].x;
+            conv += h1[k] * w[k].y;
+            conv += h2[k] * w[k].z;
+            if (!isfinite(conv)) {
+                atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                return;
+            }
+            h0[k] = h1[k];
+            h1[k] = h2[k];
+            h2[k] = x;
+            y[k] = silu_checked(conv, bad);
+        }
+
+        if (sg == 0u) {
+            float qs = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) qs += y[k] * y[k];
+            qs = simd_sum(qs);
+            const float qd = a.l2_mode ? max(qs, a.l2_epsilon) : qs + a.l2_epsilon;
+            if (bad || !isfinite(qs) || !isfinite(qd)) {
+                if (bad || lane == 0u) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            } else {
+                const float qi = rsqrt(qd);
+                device float* q_row = query + ulong(step) * a.value_heads * 128ul;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint i = uint(lane) + k * 32u;
+                    const float qv = (y[k] * qi) * a.query_scale;
+                    checked_store(q_row, h_qk * 128u + i, qv, error);
+                    checked_store(q_row, (h_qk + a.key_heads) * 128u + i, qv, error);
+                }
+            }
+        } else if (sg == 1u) {
+            float ks = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) ks += y[k] * y[k];
+            ks = simd_sum(ks);
+            const float kd = a.l2_mode ? max(ks, a.l2_epsilon) : ks + a.l2_epsilon;
+            if (bad || !isfinite(ks) || !isfinite(kd)) {
+                if (bad || lane == 0u) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            } else {
+                const float ki = rsqrt(kd);
+                device float* k_row = key + ulong(step) * a.value_heads * 128ul;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint i = uint(lane) + k * 32u;
+                    const float kv = y[k] * ki;
+                    checked_store(k_row, h_qk * 128u + i, kv, error);
+                    checked_store(k_row, (h_qk + a.key_heads) * 128u + i, kv, error);
+                }
+            }
+        } else {
+            const uint vh = (sg == 2u) ? h_qk : (h_qk + a.key_heads);
+            device float* v_row = value + ulong(step) * a.value_heads * 128ul;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint i = uint(lane) + k * 32u;
+                checked_store(v_row, vh * 128u + i, y[k], error);
+            }
+            if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint ch = ch_base + uint(lane) + k * 32u;
+        next_history[ch] = h0[k];
+        next_history[raw + ch] = h1[k];
+        next_history[2u * raw + ch] = h2[k];
+    }
+}
+
 kernel void graph_gdn_gates_verify_rows(device const float* alpha [[buffer(0)]],
                             device const float* beta_logits [[buffer(1)]],
                             device const float* rates [[buffer(2)]],
@@ -243,6 +378,71 @@ kernel void graph_rms(device const float* input [[buffer(0)]],
     for (uint i = lane; i < shape.y; i += 32) {
         checked_store(output, base + i, input[base + i] * inverse * gains[(shape.z ? 0 : base) + i], error);
     }
+}
+
+// High-occupancy 128-thread (4-SG, 24 B SRAM) vectorised RMS norm for group_width == 2048.
+kernel void graph_rms_2048_fast(
+    device const float* input [[buffer(0)]],
+    device const float* gains [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint4& shape [[buffer(3)]],
+    constant float& epsilon [[buffer(4)]],
+    device atomic_uint* error [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    if (shape.y != 2048u || group >= (shape.x >> 11u)) return;
+    threadgroup float sg_sq[4];
+    threadgroup uint sg_bad[4];
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+
+    const ulong base = ulong(group) * 2048ul;
+    const uint c0 = uint(tid) << 2u;
+    const float4 v0 = float4(*reinterpret_cast<device const packed_float4*>(input + base + c0));
+    const float4 v1 = float4(*reinterpret_cast<device const packed_float4*>(input + base + 512ul + c0));
+    const float4 v2 = float4(*reinterpret_cast<device const packed_float4*>(input + base + 1024ul + c0));
+    const float4 v3 = float4(*reinterpret_cast<device const packed_float4*>(input + base + 1536ul + c0));
+    const uint bad = (!all(isfinite(v0)) || !all(isfinite(v1)) || !all(isfinite(v2)) || !all(isfinite(v3))) ? 1u : 0u;
+    const float lsq = (dot(v0, v0) + dot(v1, v1)) + (dot(v2, v2) + dot(v3, v3));
+    const float wsq = simd_sum(lsq);
+    const uint sbad = simd_or(bad);
+    if (!lane) {
+        sg_sq[sg] = wsq;
+        sg_bad[sg] = sbad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!tid) {
+        const uint all_bad = sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3];
+        const float sum = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]);
+        const float denom = sum * (1.0f / 2048.0f) + epsilon;
+        const uint abort_flag = (all_bad || !isfinite(sum) || !isfinite(denom) || denom <= 0.0f) ? 1u : 0u;
+        shared_abort = abort_flag;
+        shared_inv = abort_flag ? 0.0f : rsqrt(denom);
+        if (abort_flag) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_abort) return;
+
+    const float inv = shared_inv;
+    const ulong gbase = shape.z ? 0ul : base;
+    const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(gains + gbase + c0));
+    const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(gains + gbase + 512ul + c0));
+    const float4 g2 = float4(*reinterpret_cast<device const packed_float4*>(gains + gbase + 1024ul + c0));
+    const float4 g3 = float4(*reinterpret_cast<device const packed_float4*>(gains + gbase + 1536ul + c0));
+    const float4 o0 = (v0 * inv) * g0;
+    const float4 o1 = (v1 * inv) * g1;
+    const float4 o2 = (v2 * inv) * g2;
+    const float4 o3 = (v3 * inv) * g3;
+    if (!all(isfinite(o0)) || !all(isfinite(o1)) || !all(isfinite(o2)) || !all(isfinite(o3))) {
+        atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    }
+    *reinterpret_cast<device packed_float4*>(output + base + c0) = packed_float4(o0);
+    *reinterpret_cast<device packed_float4*>(output + base + 512ul + c0) = packed_float4(o1);
+    *reinterpret_cast<device packed_float4*>(output + base + 1024ul + c0) = packed_float4(o2);
+    *reinterpret_cast<device packed_float4*>(output + base + 1536ul + c0) = packed_float4(o3);
 }
 
 // Exact composition of graph_rms and graph_multiply(sigmoid_gate=true).
@@ -356,6 +556,80 @@ kernel void graph_residual_write(device const float* streams [[buffer(0)]],
                                  device atomic_uint* error [[buffer(7)]],
                                  uint i [[thread_position_in_grid]]) {
     if (i < shape.x * shape.y) checked_store(output, i, streams[i] + scales[i / shape.y] * input[i % shape.y], error);
+}
+
+kernel void graph_rms_periodic(device const float* input [[buffer(0)]],
+                               device const float* gains [[buffer(1)]],
+                               device float* output [[buffer(2)]],
+                               constant uint4& shape [[buffer(3)]],
+                               constant float& epsilon [[buffer(4)]],
+                               device atomic_uint* error [[buffer(7)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               ushort subgroup [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint block = group * 4 + subgroup;
+    if (block >= shape.x / shape.y || !shape.z) return;
+    const uint base = block * shape.y;
+    const uint gain_base = base % shape.z;
+    float squared = 0;
+    for (uint i = lane; i < shape.y; i += 32) squared += input[base + i] * input[base + i];
+    const float total = simd_sum(squared);
+    const float denominator = total / float(shape.y) + epsilon;
+    if (!isfinite(total) || !isfinite(denominator)) {
+        if (lane == 0) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    const float inverse = rsqrt(denominator);
+    for (uint i = lane; i < shape.y; i += 32) {
+        checked_store(output, base + i, input[base + i] * inverse * gains[gain_base + i], error);
+    }
+}
+
+kernel void graph_residual_read_rows(device const float* normalized [[buffer(0)]],
+                                     device const float* scores [[buffer(1)]],
+                                     device const float* inject [[buffer(2)]],
+                                     device float* output [[buffer(3)]],
+                                     device float* scales [[buffer(4)]],
+                                     constant uint4& shape [[buffer(5)]],
+                                     device atomic_uint* error [[buffer(7)]],
+                                     uint index [[thread_position_in_grid]]) {
+    const uint stride = max(shape.x, shape.y);
+    if (!stride) return;
+    const uint token = index / stride;
+    const uint channel = index % stride;
+    if (token >= shape.z) return;
+    const uint width = shape.x * shape.y;
+    const uint norm_base = token * width;
+    if (channel < shape.y) {
+        float total = 0;
+        for (uint branch = 0; branch < shape.x; ++branch) {
+            const uint at = norm_base + branch * shape.y + channel;
+            if (!isfinite(normalized[at]) || !isfinite(scores[at])) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
+            total = fma(normalized[at], sigmoid_value(scores[at]), total);
+        }
+        checked_store(output, token * shape.y + channel, total / float(shape.x), error);
+    }
+    if (channel < shape.x) {
+        const uint inj_at = token * shape.x + channel;
+        if (!isfinite(inject[inj_at])) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
+        checked_store(scales, inj_at, 2.0f * sigmoid_value(inject[inj_at] / float(shape.x)), error);
+    }
+}
+
+kernel void graph_residual_write_rows(device const float* streams [[buffer(0)]],
+                                      device const float* input [[buffer(1)]],
+                                      device const float* scales [[buffer(2)]],
+                                      device float* output [[buffer(3)]],
+                                      constant uint4& shape [[buffer(4)]],
+                                      device atomic_uint* error [[buffer(7)]],
+                                      uint idx [[thread_position_in_grid]]) {
+    const uint width = shape.x * shape.y;
+    if (!width) return;
+    const uint token = idx / width;
+    const uint i = idx % width;
+    if (token >= shape.z) return;
+    const uint at = token * width + i;
+    checked_store(output, at, streams[at] + scales[token * shape.x + i / shape.y] * input[token * shape.y + i % shape.y], error);
 }
 
 // One thread owns a channel across all time taps, including the history shift.

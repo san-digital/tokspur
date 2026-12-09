@@ -297,6 +297,7 @@ fn codec() -> ServeCodec {
                 .replace("[fixture_end]", "<|im_end|>")
                 .into_bytes();
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt,
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,

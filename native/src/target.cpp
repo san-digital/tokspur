@@ -89,7 +89,10 @@
 #endif
 
 #include <libproc.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <pthread/qos.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/resource.h>
@@ -146,11 +149,10 @@ namespace {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
 [[gnu::used]] const char carrier_diagnostic_build_marker[] = "tokspur-carrier-diagnostic-v1";
 #endif
-constexpr uint64_t gib = uint64_t(1024) * 1024 * 1024, native_limit = 96 * gib;
+constexpr uint64_t gib = uint64_t(1024) * 1024 * 1024, default_native_limit = 96 * gib, qwen4_default_native_limit = 48 * gib;
 constexpr uint64_t cache_budget = TOKSPUR_PRIVATE_PLE_CACHE_MIB
     ? uint64_t(TOKSPUR_PRIVATE_PLE_CACHE_MIB) * 1024 * 1024
     : (TOKSPUR_PRIVATE_M5_RESOURCE_SCREEN ? gib / 4 : gib / 2);
-constexpr uint64_t gpu_budget = native_limit - gib / 2 - 2 * gib;
 using Clock = std::chrono::steady_clock;
 double milliseconds(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 void require(bool ok, const char* why) { if (!ok) throw FormatError(why); }
@@ -355,6 +357,64 @@ uint64_t sysctl_value(const char* name) {
     uint64_t value = 0; size_t size = sizeof(value);
     require(sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof(value), "cannot inspect target host memory"); return value;
 }
+// PLE worker count probe (extracted by tests/test_owned_ple_async_gather.py).
+#ifdef __APPLE__
+[[maybe_unused]] uint32_t sysctl_u32_or(const char* name, uint32_t fallback) noexcept {
+    uint32_t value = 0; size_t size = sizeof(value);
+    if (sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof(value) && value > 0) return value;
+    return fallback;
+}
+#endif
+[[maybe_unused]] uint32_t perflevel0_physical_cpus() noexcept {
+#ifdef __APPLE__
+    return sysctl_u32_or("hw.perflevel0.physicalcpu", sysctl_u32_or("hw.physicalcpu", 4u));
+#else
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0u ? uint32_t(hc) : 4u;
+#endif
+}
+[[maybe_unused]] uint32_t total_physical_cpus() noexcept {
+#ifdef __APPLE__
+    return sysctl_u32_or("hw.physicalcpu", perflevel0_physical_cpus());
+#else
+    return perflevel0_physical_cpus();
+#endif
+}
+// End PLE worker count probe.
+[[maybe_unused]] uint32_t perflevel1_physical_cpus() noexcept {
+    return sysctl_u32_or("hw.perflevel1.physicalcpu", 0u);
+}
+[[maybe_unused]] std::string current_binary_lc_uuid() {
+    const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
+    if (!header || header->magic != MH_MAGIC_64) return "unknown";
+    const auto* cmd = reinterpret_cast<const load_command*>(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        if (cmd->cmd == LC_UUID && cmd->cmdsize >= sizeof(uuid_command)) {
+            const auto* u = reinterpret_cast<const uuid_command*>(cmd);
+            constexpr char hex[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(36);
+            for (size_t b = 0; b < 16; ++b) {
+                if (b == 4 || b == 6 || b == 8 || b == 10) out.push_back('-');
+                out.push_back(hex[u->uuid[b] >> 4]);
+                out.push_back(hex[u->uuid[b] & 0x0f]);
+            }
+            return out;
+        }
+        cmd = reinterpret_cast<const load_command*>(reinterpret_cast<const uint8_t*>(cmd) + cmd->cmdsize);
+    }
+    return "missing";
+}
+[[nodiscard]] uint64_t qwen4_host_default_native_limit(uint64_t host_mem_bytes) noexcept {
+    if (host_mem_bytes >= 64 * gib) return qwen4_default_native_limit;
+    if (host_mem_bytes >= 48 * gib) return 36 * gib;
+    if (host_mem_bytes >= 36 * gib) return 27 * gib;
+    return 25 * gib;
+}
+[[nodiscard]] uint64_t host_file_reserve(uint64_t host_bytes) noexcept {
+    if (host_bytes >= 64 * gib) return 8 * gib;
+    return host_bytes >= 36 * gib ? 4 * gib : 2 * gib;
+}
 struct Memory { uint64_t current, peak, free_inactive, free_file, swap; uint32_t pressure; uint64_t resident_size, pageins, compressed; };
 Memory memory() {
     rusage_info_v4 info{};
@@ -387,25 +447,25 @@ class HostMemoryPressure : public FormatError {
 public:
     using FormatError::FormatError;
 };
-[[noreturn]] void refuse_memory_work(Memory m) {
+[[noreturn]] void refuse_memory_work(Memory m, uint64_t limit = default_native_limit, uint64_t extra_charged = 0) {
     const auto reason = "target process/host memory guard refused further work: " + describe(m).dump();
-    if (m.current <= native_limit && (m.pressure == DISPATCH_MEMORYPRESSURE_WARN || m.pressure == DISPATCH_MEMORYPRESSURE_CRITICAL))
+    if (checked_add(m.current, extra_charged) <= limit && (m.pressure == DISPATCH_MEMORYPRESSURE_WARN || m.pressure == DISPATCH_MEMORYPRESSURE_CRITICAL))
         throw HostMemoryPressure(reason);
     throw FormatError(reason);
 }
-void own_memory_guard(const std::function<bool()>& reclaim = {}) {
+void own_memory_guard(uint64_t limit = default_native_limit, uint64_t extra_charged = 0, const std::function<bool()>& reclaim = {}) {
     auto m = memory();
-    if (!memory_work_admitted({m.current, m.pressure}, native_limit) && reclaim && reclaim()) {
+    if (!memory_work_admitted({checked_add(m.current, extra_charged), m.pressure}, limit) && reclaim && reclaim()) {
         malloc_zone_pressure_relief(nullptr, 0);
         m = memory();
-        for (int attempt = 0; attempt < 20 && m.current <= native_limit && m.pressure != 1; ++attempt) {
+        for (int attempt = 0; attempt < 20 && checked_add(m.current, extra_charged) <= limit && m.pressure != 1; ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             m = memory();
         }
     }
     // Lifetime peak remains diagnostic because releasing memory cannot lower it.
-    if (!memory_work_admitted({m.current, m.pressure}, native_limit))
-        refuse_memory_work(m);
+    if (!memory_work_admitted({checked_add(m.current, extra_charged), m.pressure}, limit))
+        refuse_memory_work(m, limit, extra_charged);
 }
 void other_workers() {
     // proc_name() yields nothing for processes owned by other users, so a root or
@@ -451,18 +511,41 @@ void other_workers() {
             throw FormatError("known inference worker is still running: " + std::string(name.data()) + " (" + std::to_string(pid) + ")");
     }
 }
-void admit(const FlashLayout& layout, uint32_t context_length) {
-    other_workers(); require(sysctl_value("hw.memsize") >= 128 * gib, "full target requires at least 128 GiB unified memory");
-    require(context_length == 65536 || context_length == 131072, "unsupported target context length");
-    // The 5 GiB allowance was sized with the 64K caches. State that grows with the context is added per token beyond that: BF16 keys and values for the 12 QSA layers, their pooled index keys, and the MTP draft keys and values.
-    constexpr uint64_t context_bytes_per_token = 12ull * 2 * 256 * 2 * 2 + 12ull * 128 * 2 / 4 + 2ull * 256 * 2 * 2;
-    const uint64_t context_extra = uint64_t(context_length - 65536) * context_bytes_per_token;
-    const auto m = memory(); const uint64_t estimate = checked_add(checked_add(layout.resident_matrix_bytes, 5 * gib), context_extra);
+void admit(const TextLayout& layout, uint32_t context_length, uint64_t native_limit, bool tile64_enabled) {
+    other_workers();
+    const uint64_t host_mem = sysctl_value("hw.memsize");
+    const uint64_t required_mem = layout.geometry.fused_projections ? (32 * gib) : (128 * gib);
+    require(host_mem >= required_mem,
+        layout.geometry.fused_projections
+            ? "Qwen4 target requires at least 32 GiB unified memory"
+            : "full target requires at least 128 GiB unified memory");
+    require(is_supported_context_length(context_length), "unsupported target context length");
+    // Reserve KV and pooled index storage around the 64K baseline, including one optional Flash-Next MTP layer.
+    const auto qsa_layers = layout.geometry.layers / 4;
+    const uint64_t kv_bytes = 2ull * 256 * 2 * 2;
+    const uint64_t context_bytes_per_token = qsa_layers * (kv_bytes + 128 * 2 / 4)
+        + (layout.geometry.fused_projections ? 0 : kv_bytes);
+    const uint64_t context_extra = context_length > 65536u
+        ? uint64_t(context_length - 65536u) * context_bytes_per_token
+        : 0ull;
+    const uint64_t context_saving = context_length < 65536u
+        ? std::min<uint64_t>(4 * gib, uint64_t(65536u - context_length) * context_bytes_per_token)
+        : 0ull;
+    const uint64_t min_native_saving = tile64_enabled ? 0ull : context_saving;
+    const uint64_t minimum = checked_add(layout.resident_matrix_bytes, 4 * gib - min_native_saving);
+    require(native_limit >= checked_add(minimum, layout.geometry.fused_projections ? context_extra : 0),
+        "native memory budget below resident model requirement");
+    constexpr uint64_t mib = uint64_t(1024) * 1024;
+    const uint64_t overhead = layout.geometry.fused_projections && !tile64_enabled ? (5 * gib / 2) : (5 * gib);
+    const uint64_t clamped_saving = std::min<uint64_t>(overhead - 512 * mib, context_saving);
+    const uint64_t estimate = checked_add(checked_add(layout.resident_matrix_bytes, overhead - clamped_saving), context_extra);
+    const uint64_t host_reserve = layout.geometry.fused_projections ? host_file_reserve(host_mem) : (8 * gib);
+    const auto m = memory();
     // Read-only file cache can be active, not just inactive. Do not count
     // anonymous inactive pages as freely disposable or double-count speculative
     // file cache. This remains a hint; the unchanged pressure/footprint guard and
     // external headroom/ownership check apply as well.
-    if (m.pressure != 1 || m.free_file < checked_add(estimate, 8 * gib))
+    if (m.pressure != 1 || m.free_file < checked_add(estimate, host_reserve))
         throw FormatError("insufficient host headroom for complete target: " + describe(m).dump());
 }
 bool read_line(std::istream& input, std::string& out, size_t max_bytes = 1024 * 1024) {
@@ -540,16 +623,16 @@ class TargetSampler {
 public:
     explicit TargetSampler(TargetSampling options = {}, uint32_t context_length = 65536)
         : options_(options), random_(options.seed), context_length_(context_length) {
-        require(context_length_ == 65536 || context_length_ == 131072, "unsupported target context length");
+        require(context_length_ == 8192 || context_length_ == 32768 || context_length_ == 65536 || context_length_ == 131072, "unsupported target context length");
     }
     static TargetSampler fresh_branch(TargetSampling options, uint32_t prefix, uint32_t context_length = 65536) {
-        require((context_length == 65536 || context_length == 131072) &&
+        require((context_length == 8192 || context_length == 32768 || context_length == 65536 || context_length == 131072) &&
             options.policy.temperature == 0 && prefix && prefix <= context_length,
             "branch restore requires greedy policy and nonempty bounded prefix");
         TargetSampler out(options, context_length); out.prefix_ = prefix; return out;
     }
     static TargetSampler restore_branch(TargetSampling options, uint32_t prefix, const SamplingRng& rng, uint32_t context_length = 65536) {
-        require((context_length == 65536 || context_length == 131072) && prefix && prefix <= context_length,
+        require((context_length == 8192 || context_length == 32768 || context_length == 65536 || context_length == 131072) && prefix && prefix <= context_length,
             "branch restore requires nonempty bounded prefix");
         TargetSampler out(options, context_length); out.prefix_ = prefix; out.random_ = rng; return out;
     }
@@ -704,7 +787,7 @@ template<class Handle, class Result> class BranchSession {
 public:
     static uint64_t minimum_bytes(uint32_t slots, uint32_t vocabulary, uint32_t context_length = 65536) {
         require(slots && slots <= 4 && vocabulary && vocabulary <= maximum_sampling_vocabulary &&
-            (context_length == 65536 || context_length == 131072), "branch session shape bound");
+            (context_length == 8192 || context_length == 32768 || context_length == 65536 || context_length == 131072), "branch session shape bound");
         return sizeof(BranchSession) + uint64_t(slots) * sizeof(Record) +
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
             2ull * uint64_t(context_length) * sizeof(uint32_t) +
@@ -924,7 +1007,7 @@ template<class Result> class TargetLookup {
 #endif
         , uint32_t context_length = 65536
     ) {
-        require(context_length == 65536 || context_length == 131072, "unsupported target context length");
+        require(context_length == 8192 || context_length == 32768 || context_length == 65536 || context_length == 131072, "unsupported target context length");
         LookupConfig out; out.match_tokens = 16; out.proposal_tokens = 2;
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
         require(proposal_tokens == 2 || proposal_tokens == 7, "private lookup proposal limit must be 2 or 7");
@@ -1143,7 +1226,7 @@ public:
 #endif
         {
             require(epoch, "nonzero native broker epoch required");
-            require(context_length_ == 65536 || context_length_ == 131072, "unsupported target context length");
+            require(context_length_ == 8192 || context_length_ == 32768 || context_length_ == 65536 || context_length_ == 131072, "unsupported target context length");
         }
     [[nodiscard]] uint64_t epoch() const noexcept { return epoch_; }
     [[nodiscard]] BrokerCommand admit(const Json& wire, uint32_t prefix) const {
@@ -1324,7 +1407,7 @@ Request request(const Json& data, uint32_t position, uint32_t current_splits, ui
                 uint32_t checkpoint_slots = 0, bool lookup_prepared = false, bool allow_lookup_experiments = false,
                 bool current_lookup = false, bool final_input_logits = false, uint32_t context_length = 65536,
                 bool lane_parking = false, uint32_t pending_overflow = 0) {
-    require(context_length == 65536 || context_length == 131072, "unsupported target context length");
+    require(context_length == 8192 || context_length == 32768 || context_length == 65536 || context_length == 131072, "unsupported target context length");
     keys(data, {"tokens", "generate", "reset", "stop_ids", "small_gemv_splits", "block_gemv_formats", "sampling", "seed", "stack_execution", "known_prefill", "known_residual_reuse", "checkpoint_mode", "prompt_lookup", "lane_prompt", "lane_inherit_seed"
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         , "mtp_generation"
@@ -1521,10 +1604,10 @@ struct TargetMtpSelection {
     std::span<const uint32_t> stops;
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> anchor_publication;
-    uint32_t context_limit = 65536;
+    uint32_t context_limit, residual_width;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetMtpSelection*>(raw);
-        require(rows.position == self.base && rows.count == 2 && rows.residual_width == 10240,
+        require(rows.position == self.base && rows.count == 2 && rows.residual_width == self.residual_width,
             "native MTP target verification row identity mismatch");
         if (rows.has_topk) {
             self.decision.emplace(decide_mtp_depth1_topk(self.base + 1, self.anchor, self.draft,
@@ -1638,11 +1721,11 @@ struct TargetMtpSelection2 {
     SamplingPolicy policy; std::span<const uint32_t> stops;
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> publication;
-    uint32_t context_limit = 65536;
+    uint32_t context_limit, residual_width;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetMtpSelection2*>(raw);
         if (self.third) {
-            require(self.second && rows.position == self.base && rows.count == 4 && rows.residual_width == 10240,
+            require(self.second && rows.position == self.base && rows.count == 4 && rows.residual_width == self.residual_width,
                 "depth-three MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth3_topk(self.base + 1, self.anchor, self.first, *self.second, *self.third,
@@ -1652,7 +1735,7 @@ struct TargetMtpSelection2 {
                     rows.logits[0], rows.logits[1], rows.logits[2], rows.logits[3], self.policy, self.stops));
             }
         } else if (self.second) {
-            require(rows.position == self.base && rows.count == 3 && rows.residual_width == 10240,
+            require(rows.position == self.base && rows.count == 3 && rows.residual_width == self.residual_width,
                 "depth-two MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth2_topk(self.base + 1, self.anchor, self.first, *self.second,
@@ -1662,7 +1745,7 @@ struct TargetMtpSelection2 {
                     rows.logits[0], rows.logits[1], rows.logits[2], self.policy, self.stops));
             }
         } else {
-            require(rows.position == self.base && rows.count == 2 && rows.residual_width == 10240,
+            require(rows.position == self.base && rows.count == 2 && rows.residual_width == self.residual_width,
                 "depth-one MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth1_topk(self.base + 1, self.anchor, self.first,
@@ -1688,11 +1771,11 @@ struct TargetDFlash2Selection {
     std::span<const uint32_t> stops;
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> publication;
-    uint32_t context_limit = 65536;
+    uint32_t context_limit, residual_width;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetDFlash2Selection*>(raw);
         require(rows.position == self.base && rows.count == 1 + self.draft.count &&
-            rows.residual_width == 10240 && self.draft.count >= 1 && self.draft.count <= 15,
+            rows.residual_width == self.residual_width && self.draft.count >= 1 && self.draft.count <= 15,
             "DFlash2 target verification row identity mismatch");
         const uint32_t prefix = self.base + 1;
         if (rows.has_topk) {
@@ -1731,15 +1814,28 @@ class PleAsyncGatherer {
 public:
     static constexpr size_t kWorkers = 8;
     static constexpr size_t kMaxSlots = 16 * 16;
-    static constexpr size_t kRowWidth = 160;
+    static constexpr size_t kMaxRowWidth = 160;
+
+    [[nodiscard]] static constexpr size_t bounded_worker_count(uint32_t p_cores, uint32_t total_physical = 0u) noexcept {
+        if (total_physical >= 12u) return kWorkers;
+        const size_t bounded = p_cores > 1u ? size_t(p_cores - 1u) : 1u;
+        return bounded < kWorkers ? bounded : kWorkers;
+    }
+
+    [[nodiscard]] static size_t default_worker_count() noexcept {
+        return bounded_worker_count(perflevel0_physical_cpus(), total_physical_cpus());
+    }
 
     PleAsyncGatherer(EmbeddingRows& cache, const NgramSpec& spec, NgramPolicy policy,
                      std::span<const std::byte> ple_bytes, uint32_t ple_type,
-                     uint64_t stored_rows, uint64_t logical_rows, PreadSource pread_source = {})
+                     uint64_t stored_rows, uint64_t logical_rows, PreadSource pread_source = {},
+                     size_t worker_count = default_worker_count())
         : cache_(cache), spec_(spec), policy_(policy), ple_bytes_(ple_bytes), ple_type_(ple_type),
-          stored_rows_(stored_rows), logical_rows_(logical_rows), pread_source_(pread_source) {
+          stored_rows_(stored_rows), logical_rows_(logical_rows), pread_source_(pread_source),
+          configured_workers_(std::clamp<size_t>(worker_count, 1, kWorkers)) {
+        require(spec_.row_width <= kMaxRowWidth, "unsupported async PLE row width");
         try {
-            for (size_t i = 0; i < kWorkers; ++i) {
+            for (size_t i = 0; i < configured_workers_; ++i) {
                 workers_[i] = std::thread([this, i] { worker_loop(i); });
             }
         } catch (...) {
@@ -1768,7 +1864,7 @@ public:
     PleAsyncGatherer& operator=(const PleAsyncGatherer&) = delete;
 
     void start_tokens(NgramHistory entry_history, std::span<const uint32_t> tokens, std::span<float> dst) {
-        require(!tokens.empty() && tokens.size() <= 16 && dst.size() == tokens.size() * 2560ull,
+        require(!tokens.empty() && tokens.size() <= 16 && dst.size() == tokens.size() * 16 * spec_.row_width,
             "invalid async PLE gather token batch");
         require(!busy_, "concurrent async PLE gather overlap");
 
@@ -1781,7 +1877,7 @@ public:
         size_t miss_slots = 0;
         for (size_t s = 0; s < total_slots; ++s) {
             const uint64_t row = active_ids_[s];
-            if (!cache_.try_copy(row, dst.subspan(s * kRowWidth, kRowWidth))) {
+            if (!cache_.try_copy(row, dst.subspan(s * spec_.row_width, spec_.row_width))) {
                 miss_slots_[miss_slots++] = {row, uint32_t(s)};
             }
         }
@@ -1809,7 +1905,7 @@ public:
         }
         miss_unique_count_ = unique_count;
 
-        const size_t launch_workers = std::min<size_t>(kWorkers, unique_count);
+        const size_t launch_workers = std::min<size_t>(configured_workers_, unique_count);
         for (size_t w = 0; w < launch_workers; ++w) worker_errors_[w] = nullptr;
         next_item_.store(0, std::memory_order_relaxed);
         {
@@ -1847,11 +1943,11 @@ public:
         size_t u = 0;
         for (size_t i = 0; i < miss_slot_count_; ++u) {
             const uint64_t row = miss_slots_[i].first;
-            const auto decoded = std::span<const float>(miss_decoded_.data() + u * kRowWidth, kRowWidth);
+            const auto decoded = std::span<const float>(miss_decoded_.data() + u * spec_.row_width, spec_.row_width);
             cache_.insert_decoded(row, decoded, true);
             while (i < miss_slot_count_ && miss_slots_[i].first == row) {
                 const uint32_t slot = miss_slots_[i].second;
-                std::memcpy(dst_.data() + size_t(slot) * kRowWidth, decoded.data(), kRowWidth * sizeof(float));
+                std::memcpy(dst_.data() + size_t(slot) * spec_.row_width, decoded.data(), spec_.row_width * sizeof(float));
                 ++i;
             }
         }
@@ -1870,6 +1966,9 @@ public:
 
 private:
     void worker_loop(size_t worker_id) {
+#ifdef __APPLE__
+        static_cast<void>(pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0));
+#endif
         uint64_t seen_epoch = 0;
         for (;;) {
             size_t active = 0;
@@ -1885,9 +1984,9 @@ private:
                     const size_t idx = next_item_.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= miss_unique_count_) break;
                     try {
-                        dequantize_row_at(ple_bytes_, ple_type_, uint32_t(kRowWidth), stored_rows_, logical_rows_,
+                        dequantize_row_at(ple_bytes_, ple_type_, uint32_t(spec_.row_width), stored_rows_, logical_rows_,
                             unique_misses_[idx],
-                            std::span<float>(miss_decoded_.data() + idx * kRowWidth, kRowWidth),
+                            std::span<float>(miss_decoded_.data() + idx * spec_.row_width, spec_.row_width),
                             pread_source_);
                     } catch (...) {
                         if (!worker_errors_[worker_id]) worker_errors_[worker_id] = std::current_exception();
@@ -1906,6 +2005,7 @@ private:
     uint32_t ple_type_ = 0;
     uint64_t stored_rows_ = 0, logical_rows_ = 0;
     PreadSource pread_source_{};
+    size_t configured_workers_ = kWorkers;
     std::mutex mu_;
     std::condition_variable cv_req_, cv_done_;
     bool stop_ = false, busy_ = false, async_inflight_ = false;
@@ -1917,7 +2017,7 @@ private:
     std::array<uint64_t, kMaxSlots> active_ids_{};
     std::array<std::pair<uint64_t, uint32_t>, kMaxSlots> miss_slots_{};
     std::array<uint64_t, kMaxSlots> unique_misses_{};
-    std::array<float, kMaxSlots * kRowWidth> miss_decoded_{};
+    std::array<float, kMaxSlots * kMaxRowWidth> miss_decoded_{};
     size_t miss_slot_count_ = 0, miss_unique_count_ = 0;
     std::array<std::exception_ptr, kWorkers> worker_errors_{};
     std::array<std::thread, kWorkers> workers_{};
@@ -2392,9 +2492,9 @@ int target_cli(int argc, char** argv) {
     bool prefill_multiseg = false, prefill_swizzle = false, qsa_prefill_fused = false, hc_consumer_fused = false;
     bool ple_overlap = false, shared_prefix_cache_enabled = false;
     uint64_t parked_lane_budget_bytes = 0;
-    bool mtp_lookup_explicit = false, dflash2_lookup_explicit = false;
-    bool dflash2_defer_context_explicit = false;
-    bool shared_prefix_cache_explicit = false, parked_lanes_explicit = false;
+    [[maybe_unused]] bool mtp_lookup_explicit = false, dflash2_lookup_explicit = false;
+    [[maybe_unused]] bool dflash2_defer_context_explicit = false;
+    [[maybe_unused]] bool shared_prefix_cache_explicit = false, parked_lanes_explicit = false;
     std::filesystem::path policy_path; auto library = std::filesystem::absolute(argv[0]).parent_path() / "tokspur-owned.metallib";
     std::vector<std::filesystem::path> paths; std::set<std::string> seen; bool allow = false, dry = false, profiling = false;
 #ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
@@ -2444,7 +2544,9 @@ int target_cli(int argc, char** argv) {
     std::optional<Task4ProfileBoundary> task4_profile_boundary;
 #endif
     uint32_t small_gemv_splits = 0, block_gemv_formats = 0, known_token_capacity = 0; bool allow_kernel_experiments = false;
+    bool small_splits_explicit = false, block_formats_explicit = false;
     uint32_t target_context_length = 65536;
+    std::optional<uint32_t> native_verify_early_commit;
     uint32_t hc_q8_splits = 0;
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
     std::optional<bool> grouped_prefill_ffn;
@@ -2474,6 +2576,9 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_HTTP_QSA_SPARSE
     std::optional<bool> native_qsa_sparse;
     std::array<uint64_t, 2> qsa_sparse_request_before{};
+#endif
+#if defined(TOKSPUR_PRIVATE_QSA_CHANNEL_CHRONOLOGICAL) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
+    std::optional<uint32_t> native_qsa_sparse_max_bn;
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_GDN_PORTED
     std::optional<bool> native_gdn_ported;
@@ -2628,6 +2733,8 @@ int target_cli(int argc, char** argv) {
     bool verification8_branch_reuse = false;
 #endif
     StackExecution execution = StackExecution::direct; bool allow_stack_experiments = false, allow_prefill_experiments = false, reuse_residual = false;
+    std::optional<bool> native_q8_tile64_cache;
+    std::optional<uint64_t> explicit_native_memory_gib;
     for (int i = 2; i < argc; ++i) {
         const std::string_view option(argv[i]); if (!option.starts_with("--")) { paths.emplace_back(argv[i]); continue; }
         require(seen.emplace(option).second && ++i < argc, "duplicate target option or missing value"); const std::string_view value(argv[i]);
@@ -2982,6 +3089,14 @@ int target_cli(int argc, char** argv) {
             require(value == "on" || value == "off", "native sparse QSA requires off/on"); native_qsa_sparse = value == "on";
         }
 #endif
+#if defined(TOKSPUR_PRIVATE_QSA_CHANNEL_CHRONOLOGICAL) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
+        else if (option == "--native-qsa-sparse-max-bn") {
+            if (value == "8") native_qsa_sparse_max_bn = 8u;
+            else if (value == "16") native_qsa_sparse_max_bn = 16u;
+            else if (value == "32") native_qsa_sparse_max_bn = 32u;
+            else throw FormatError("native-qsa-sparse-max-bn must be 8, 16 or 32");
+        }
+#endif
 #ifdef TOKSPUR_PRIVATE_HTTP_GDN_PORTED
         else if (option == "--native-gdn-ported") {
             require(value == "on" || value == "off", "native ported GDN requires off/on"); native_gdn_ported = value == "on";
@@ -3231,11 +3346,13 @@ int target_cli(int argc, char** argv) {
             require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size(), "invalid HC Q8 split count");
         }
         else if (option == "--small-gemv-splits") {
+            small_splits_explicit = true;
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), small_gemv_splits);
             require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
                 (small_gemv_splits == 0 || small_gemv_splits == 1 || small_gemv_splits == 4 || small_gemv_splits == 8 || small_gemv_splits == 16 || small_gemv_splits == 32), "invalid small GEMV split count");
         }
         else if (option == "--block-gemv-formats") {
+            block_formats_explicit = true;
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), block_gemv_formats);
             require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && block_gemv_formats <= 3, "invalid block GEMV format mask");
         }
@@ -3250,9 +3367,30 @@ int target_cli(int argc, char** argv) {
         }
 #endif
         else if (option == "--context-length" || option == "--native-context-length") {
-            if (value == "65536") target_context_length = 65536;
+            if (value == "8192") target_context_length = 8192;
+            else if (value == "32768") target_context_length = 32768;
+            else if (value == "65536") target_context_length = 65536;
             else if (value == "131072") target_context_length = 131072;
-            else throw FormatError("context-length must be 65536 or 131072");
+            else throw FormatError("context-length must be 8192, 32768, 65536 or 131072");
+        }
+        else if (option == "--native-verify-early-commit") {
+            if (value == "0") native_verify_early_commit = 0u;
+            else if (value == "2") native_verify_early_commit = 2u;
+            else if (value == "4") native_verify_early_commit = 4u;
+            else if (value == "8") native_verify_early_commit = 8u;
+            else throw FormatError("native-verify-early-commit must be 0, 2, 4 or 8");
+        }
+        else if (option == "--native-q8-tile64-cache") {
+            if (value == "on" || value == "true") native_q8_tile64_cache = true;
+            else if (value == "off" || value == "false") native_q8_tile64_cache = false;
+            else throw FormatError("native-q8-tile64-cache must be on or off");
+        }
+        else if (option == "--native-memory-gib" || option == "--memory-budget-gib") {
+            uint64_t gib_val = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), gib_val);
+            require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                gib_val >= 24 && gib_val <= 96, "native-memory-gib must be between 24 and 96");
+            explicit_native_memory_gib = gib_val;
         }
         else if (option == "--allow-full-model" || option == "--preflight-only" || option == "--profile" || option == "--allow-kernel-experiments" || option == "--allow-stack-experiments" || option == "--allow-prefill-experiments" || option == "--reuse-residual-projections") {
             require(value == "true" || value == "false", "expected explicit target boolean");
@@ -4009,7 +4147,32 @@ int target_cli(int argc, char** argv) {
     const std::shared_ptr<const ModelFiles> pack_model = pack ? pack->model : (pack_v3 ? pack_v3->model : nullptr);
     const bool pack_shared_mapping = pack_model && pack_model->shards().front().backing_mapping() &&
         pack_model->shards().front().backing_mapping()->mapping_mode() == ReadOnlyMapMode::shared_file;
-    const auto layout = inspect_flash_next(files, pack_model.get(), target_context_length); admit(layout, target_context_length);
+    const auto layout = inspect_text_target(files, pack_model.get(), target_context_length);
+    const auto& geometry = layout.geometry;
+    if (geometry.fused_projections) {
+        // The public worker uses these reductions for the Q4_K target, including its expert down matrices.
+        if (!small_splits_explicit) small_gemv_splits = 16;
+        if (!block_formats_explicit) block_gemv_formats = 3;
+    }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+    require(!geometry.fused_projections || !dflash2_dir || (known_token_capacity >= 8 &&
+        dflash2_tap_dtype.value_or(DFlash2TapDtype::fp32) == DFlash2TapDtype::fp32),
+        "Qwen4 DFlash2 uses eight-row verification and FP32 mixed attention taps");
+#endif
+    const uint32_t channels = geometry.channels;
+    const uint32_t hc_width = geometry.residual_width();
+    const uint32_t ple_width = geometry.ple_row_width();
+    require(geometry.fused_projections || !explicit_native_memory_gib || *explicit_native_memory_gib == 96,
+        "Flash-Next requires the 96 GiB native memory budget");
+    const uint64_t native_limit = explicit_native_memory_gib
+        ? (*explicit_native_memory_gib * gib)
+        : (geometry.fused_projections ? qwen4_host_default_native_limit(sysctl_value("hw.memsize")) : default_native_limit);
+    require(!native_q8_tile64_cache.has_value() || geometry.fused_projections, "native-q8-tile64-cache requires Qwen4");
+    require(!native_q8_tile64_cache.value_or(false) || q8_tile64_cache_enabled, "Q8 Tile64 cache disabled at compile time");
+    const bool selected_q8_tile64_cache = q8_tile64_cache_enabled &&
+        native_q8_tile64_cache.value_or(!(geometry.fused_projections && native_limit <= 26 * gib));
+    const uint64_t gpu_budget = native_limit - gib / 2 - 2 * gib;
+    admit(layout, target_context_length, native_limit, selected_q8_tile64_cache);
     const auto before = memory();
     if (dry) { std::cout << Json(Json::Object{{"event", Json("preflight")}, {"memory", describe(before)}, {"full_model_loaded", Json(false)}
 #ifdef TOKSPUR_PRIVATE_PLE_GATE_COMPAT
@@ -4032,7 +4195,15 @@ int target_cli(int argc, char** argv) {
     auto identity_worker = execution_identity_artifact(std::filesystem::path(executable_path.data()));
     auto identity_library = execution_identity_artifact(library);
 #endif
-    MetalGraph gpu(library, gpu_budget); std::set<std::string> consumed{"token_embd.weight", "per_layer_token_embd.weight"};
+    MetalGraph gpu(library, gpu_budget);
+    gpu.configure_q8_tile64_cache(selected_q8_tile64_cache);
+    std::set<std::string> consumed{"token_embd.weight", "per_layer_token_embd.weight"};
+    const auto mapped_backing_charge = [&]() -> uint64_t {
+        return geometry.fused_projections ? gpu.memory().imported_backing_bytes : 0ull;
+    };
+    const auto charged_footprint = [&](uint64_t footprint) -> uint64_t {
+        return checked_add(footprint, mapped_backing_charge());
+    };
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_MOE_ROUTER_F32_BATCH)
     if(operator_router_f32_batch.has_value()){gpu.configure_moe_router_f32_batch(*operator_router_f32_batch);operator_sink.router_batch=operator_router_f32_batch;operator_sink.router_kernel=gpu.moe_router_f32_projection_kernel();}
 #endif
@@ -4142,6 +4313,7 @@ int target_cli(int argc, char** argv) {
 #endif
 #endif
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
+    if (native_qsa_sparse_max_bn.has_value()) gpu.configure_qsa_sparse_max_bn(*native_qsa_sparse_max_bn);
     if (qsa_sparse.has_value()) gpu.configure_qsa_sparse(*qsa_sparse);
 #ifdef TOKSPUR_PRIVATE_HTTP_QSA_SPARSE
     if (native_qsa_sparse.has_value()) gpu.configure_qsa_sparse(*native_qsa_sparse);
@@ -4209,7 +4381,7 @@ int target_cli(int argc, char** argv) {
     ImportedWeights imports;
     if (!slices.empty()) {
         imports = gpu.import_weights(source, slices, mapped_region_limit);
-        own_memory_guard();
+        tokspur::own_memory_guard(native_limit, mapped_backing_charge());
     }
     size_t imported_region_count = imports.regions.size();
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
@@ -4224,7 +4396,7 @@ int target_cli(int argc, char** argv) {
             gpu.register_lane_matrix(packed.tensors.at(i), {tensor.type, uint32_t(dims.at(0)), uint32_t(dims.at(1)), dims.size() == 3 ? uint32_t(dims.at(2)) : 1});
             require(packed_views.emplace(tensor.name, packed.tensors.at(i)).second, "duplicate adopted lane tensor view");
         }
-        lane_weights->model->assert_unchanged(); own_memory_guard();
+        lane_weights->model->assert_unchanged(); tokspur::own_memory_guard(native_limit, mapped_backing_charge());
     }
 #endif
     std::map<std::string, GpuView> pack_views;
@@ -4257,14 +4429,15 @@ int target_cli(int argc, char** argv) {
             }
 #endif
         }
-        pack->model->assert_unchanged(); own_memory_guard();
+        pack->model->assert_unchanged(); tokspur::own_memory_guard(native_limit, mapped_backing_charge());
     } else if (pack_v3) {
         std::vector<TensorSlice> packed_slices;
         std::vector<size_t> packed_plan_indices;
+        const std::string mtp_prefix = "blk." + std::to_string(geometry.layers) + ".";
         for (size_t i = 0; i < pack_v3->plan.tensors.size(); ++i) {
             const auto& tensor = pack_v3->plan.tensors[i];
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-            if (!mtp_sidecar && tensor.name.starts_with("blk.48.")) continue;
+            if (!mtp_sidecar && tensor.name.starts_with(mtp_prefix)) continue;
 #endif
             packed_slices.push_back({tensor.name, 0, 0});
             packed_plan_indices.push_back(i);
@@ -4311,25 +4484,45 @@ int target_cli(int argc, char** argv) {
 #else
             512u;
 #endif
-        for (const auto [gu_enc, dn_enc] : {std::pair{12u, 7u}, std::pair{13u, 7u}, std::pair{8u, 8u}}) {
-            gpu.prepare_planar_moe_v3(gu_enc, dn_enc, prep_planar_nax, planar_nax_cap, 512, 10, 2560, 640);
+        if (geometry.fused_projections) {
+            gpu.prepare_planar_moe_v3(12u, 12u, prep_planar_nax, planar_nax_cap,
+                geometry.experts, geometry.selected, geometry.channels, geometry.expert_width);
         }
-        pack_v3->model->assert_unchanged(); own_memory_guard();
+        for (const auto [gu_enc, dn_enc] : {std::pair{12u, 7u}, std::pair{13u, 7u}, std::pair{8u, 8u}}) {
+            gpu.prepare_planar_moe_v3(gu_enc, dn_enc, prep_planar_nax, planar_nax_cap,
+                geometry.experts, geometry.selected, geometry.channels, geometry.expert_width);
+        }
+        pack_v3->model->assert_unchanged(); tokspur::own_memory_guard(native_limit, mapped_backing_charge());
     }
     const auto load = [&](const std::string& name) {
-        require(consumed.emplace(name).second, "duplicate full target tensor use"); own_memory_guard();
+        require(consumed.emplace(name).second, "duplicate full target tensor use"); tokspur::own_memory_guard(native_limit, mapped_backing_charge());
         if (const auto packed = pack_views.find(name); packed != pack_views.end()) return GpuMatrix{packed->second, pack_source_types.at(name)};
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
         if (const auto packed = packed_views.find(name); packed != packed_views.end()) return GpuMatrix{packed->second, files.tensor(name).type};
 #endif
         return GpuMatrix{imports.tensors.at(indices.at(name)), files.tensor(name).type};
     };
-    StackWeights weights; weights.layers.reserve(48);
+    // The Qwen4 GGUF concatenates complete, independently quantized output rows.
+    // Slice those same bytes for the existing projections; no second weight pack is needed.
+    const auto split_rows = [&](GpuMatrix matrix, uint32_t first_rows, uint32_t total_rows) {
+        require(first_rows > 0 && first_rows < total_rows && matrix.view.bytes % total_rows == 0, "invalid fused projection");
+        const uint64_t offset = matrix.view.bytes / total_rows * first_rows;
+        return std::pair{GpuMatrix{gpu.slice(matrix.view, 0, offset), matrix.encoding},
+            GpuMatrix{gpu.slice(matrix.view, offset, matrix.view.bytes - offset), matrix.encoding}};
+    };
+    StackWeights weights; weights.layers.reserve(geometry.layers);
     const auto freq_data = rotary_frequencies(64, layout.rope_base); const auto frequencies = gpu.upload(std::as_bytes(std::span(freq_data)), "owned rotary frequencies");
-    for (uint32_t layer = 0; layer < 48; ++layer) {
+    for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
         const auto prefix = "blk." + std::to_string(layer) + ".";
         const auto tensor = [&](const std::string& suffix) { return load(prefix + suffix); };
-        const auto residual = [&](const std::string& kind) { return ResidualWeights{tensor(kind + "_norm.weight").view, tensor(kind + "_down.weight"), tensor(kind + "_up.weight"), tensor(kind + "_inject.weight")}; };
+        const auto residual = [&](const std::string& kind) {
+            if (geometry.fused_projections) {
+                const auto joined = tensor(kind + "_down_inject.weight");
+                const auto [down, inject] = split_rows(joined, geometry.residual_rank, geometry.residual_rank + 4);
+                return ResidualWeights{tensor(kind + "_norm.weight").view, down, tensor(kind + "_up.weight"), inject, joined};
+            }
+            return ResidualWeights{tensor(kind + "_norm.weight").view, tensor(kind + "_down.weight"), tensor(kind + "_up.weight"), tensor(kind + "_inject.weight")};
+        };
         const auto attention_read = residual("hc_attn"), ffn_read = residual("hc_ffn");
         const MoeWeights moe{tensor("ffn_gate_inp.weight"), tensor("ffn_gate_exps.weight"), tensor("ffn_up_exps.weight"), tensor("ffn_down_exps.weight"), tensor("ffn_gate_shexp.weight"), tensor("ffn_up_shexp.weight"), tensor("ffn_down_shexp.weight"), tensor("ffn_gate_inp_shexp.weight")};
         if (layer % 4 == 3) {
@@ -4337,12 +4530,28 @@ int target_cli(int argc, char** argv) {
                 tensor("attn_q_norm.weight").view, tensor("attn_k_norm.weight").view, tensor("indexer.q_norm.weight").view, tensor("indexer.k_norm.weight").view, frequencies};
             weights.layers.emplace_back(AttentionLayerWeights{attention_read, ffn_read, attention, moe});
         } else {
-            const GdnWeights attention{tensor("attn_qkv.weight"), tensor("attn_gate.weight"), tensor("ssm_alpha.weight"), tensor("ssm_beta.weight"), tensor("ssm_out.weight"), tensor("ssm_conv1d.weight").view,
-                tensor("ssm_a").view, tensor("ssm_dt.bias").view, tensor("ssm_norm.weight").view};
+            const auto qkv_gate = geometry.fused_projections ? tensor("attn_qkv_gate.weight") : GpuMatrix{};
+            const auto beta_alpha = geometry.fused_projections ? tensor("ssm_beta_alpha.weight") : GpuMatrix{};
+            const auto [qkv, gate] = geometry.fused_projections
+                ? split_rows(qkv_gate, geometry.qkv_width(), geometry.qkv_width() + geometry.value_width())
+                : std::pair{tensor("attn_qkv.weight"), tensor("attn_gate.weight")};
+            const auto [beta, alpha] = geometry.fused_projections
+                ? split_rows(beta_alpha, geometry.value_heads, 2 * geometry.value_heads)
+                : std::pair{tensor("ssm_beta.weight"), tensor("ssm_alpha.weight")};
+            const GdnWeights attention{qkv, gate, alpha, beta, tensor("ssm_out.weight"), tensor("ssm_conv1d.weight").view,
+                tensor("ssm_a").view, tensor("ssm_dt.bias").view, tensor("ssm_norm.weight").view, qkv_gate, beta_alpha};
             weights.layers.emplace_back(RecurrentWeights{attention_read, ffn_read, attention, moe});
         }
-        if (layer == 1) weights.memory = {tensor("ple_key.weight"), tensor("ple_value.weight"), tensor("ple_norm_key.weight").view, tensor("ple_norm_query.weight").view, tensor("ple_norm_conv.weight").view, tensor("ple_conv1d.weight").view};
-        std::cerr << "Owned target weight views bound: " << layer + 1 << "/48 layers\n";
+        if (layer == 1) {
+            auto convolution = tensor("ple_conv1d.weight");
+            if (convolution.encoding == 30) {
+                std::vector<float> coefficients(4 * hc_width);
+                dequantize(convolution.encoding, files.tensor_bytes(prefix + "ple_conv1d.weight"), coefficients);
+                convolution.view = gpu.upload(std::as_bytes(std::span(coefficients)), "PLE convolution coefficients");
+            }
+            weights.memory = {tensor("ple_key.weight"), tensor("ple_value.weight"), tensor("ple_norm_key.weight").view, tensor("ple_norm_query.weight").view, tensor("ple_norm_conv.weight").view, convolution.view};
+        }
+        std::cerr << "Owned target weight views bound: " << layer + 1 << "/" << geometry.layers << " layers\n";
     }
     weights.mixer = {load("output_hc_norm.weight").view, load("output_hc_down.weight"), load("output_hc_up.weight")}; weights.output = load("output.weight");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -4359,7 +4568,7 @@ int target_cli(int argc, char** argv) {
             require(gpu.prefill_weight_layout(matrix->view) == PrefillWeightLayout::gguf, "raw routed decode refuses packed expert weights");
     }, layer);
 #endif
-    const NgramSpec spec{3, 8, 160, 248320, 248044, 248056, layout.ple_multipliers, layout.ple_offsets, layout.ple_vocabularies};
+    const NgramSpec spec{3, 8, ple_width, 248320, 248044, 248056, layout.ple_multipliers, layout.ple_offsets, layout.ple_vocabularies};
     const auto& table = files.tensor("per_layer_token_embd.weight");
     const bool ple_async_gather_enabled =
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -4382,7 +4591,7 @@ int target_cli(int argc, char** argv) {
             files.evict_tensor_pages(table.name);
         }
     }
-    EmbeddingRows cache(files.tensor_bytes(table.name), table.type, 160, layout.ple_storage_rows, layout.ple_addressable_rows, cache_budget, ple_nocache_file.source(), ple_async_gather_enabled);
+    EmbeddingRows cache(files.tensor_bytes(table.name), table.type, ple_width, layout.ple_storage_rows, layout.ple_addressable_rows, cache_budget, ple_nocache_file.source(), ple_async_gather_enabled);
     std::function<uint64_t()> reclaim_parked;
 #if defined(TOKSPUR_PRIVATE_CACHE_PRESSURE_RECLAIM) && TOKSPUR_PRIVATE_CACHE_PRESSURE_RECLAIM
     uint64_t cache_reclamations = 0, cache_reclaimed_bytes = 0, cache_allocator_released_bytes = 0;
@@ -4398,14 +4607,14 @@ int target_cli(int argc, char** argv) {
     const auto own_memory_guard = [&]() {
         Memory observed{};
         const bool admitted = reclaim_before_memory_refusal(native_limit, [&]() {
-            observed = memory(); return MemoryGuardReading{observed.current, observed.pressure};
+            observed = memory(); return MemoryGuardReading{charged_footprint(observed.current), observed.pressure};
         }, reclaim_own_caches);
-        if (!admitted) refuse_memory_work(observed);
+        if (!admitted) refuse_memory_work(observed, native_limit, mapped_backing_charge());
     };
 #else
     std::function<uint64_t()> reclaim_shared_prefix;
     const auto own_memory_guard = [&]() {
-        tokspur::own_memory_guard([&]() {
+        tokspur::own_memory_guard(native_limit, mapped_backing_charge(), [&]() {
             const bool ended = gpu.suspend_mapped_weight_residency();
             const uint64_t ple_bytes = cache.reclaim();
             const uint64_t shared_bytes = reclaim_shared_prefix ? reclaim_shared_prefix() : 0;
@@ -4430,7 +4639,10 @@ int target_cli(int argc, char** argv) {
     };
 #endif
     uint64_t stateless_prefill_ple_rows = 0;
-    StackShape shape{{4, 2560, 320}, {2560, 16, 48, 128, 128, 4}, {2560, 24, 2, 256, 4, 128, 64, 4, 2048, target_context_length}, {2560, 640, 512, 10}, {4, 2560, 2560, 4, dil}, 248320, 1};
+    StackShape shape{{4, channels, geometry.residual_rank}, {channels, 16, geometry.value_heads, 128, 128, 4},
+        {channels, geometry.query_heads, 2, 256, 4, 128, 64, 4, 2048, target_context_length},
+        {channels, geometry.expert_width, geometry.experts, geometry.selected}, {4, channels, channels, 4, dil}, 248320, 1};
+    if (geometry.fused_projections) shape.memory.gate_transform = PleGateTransform::signed_root;
     if (ple_gate_transform) shape.memory.gate_transform = *ple_gate_transform;
     auto effective_policy = chosen_policy; effective_policy.recurrent.rms_epsilon = effective_policy.attention.rms_epsilon = float(layout.rms_epsilon);
 #ifdef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
@@ -4440,7 +4652,8 @@ int target_cli(int argc, char** argv) {
     }
 #endif
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-    if (native_verify_nax.has_value()) gpu.configure_verify_nax(*native_verify_nax);
+    if (native_verify_nax.has_value())
+        gpu.configure_verify_nax(*native_verify_nax, geometry.fused_projections && dflash2_dir.has_value());
     if (native_verify_nax_m8.has_value()) gpu.configure_verify_nax_m8(*native_verify_nax_m8);
     if (target_m8_splits_path) {
         require(gpu.verify_nax_m8(), "M8 split override requires explicitly enabled M8");
@@ -4452,6 +4665,7 @@ int target_cli(int argc, char** argv) {
     if (native_verify_hc_gdn_fused.has_value()) gpu.configure_verify_hc_gdn_fused(*native_verify_hc_gdn_fused);
 #endif
     TextStack stack(gpu, std::move(weights), shape, effective_policy, spec, execution, known_token_capacity, reuse_residual); files.assert_unchanged(); own_memory_guard();
+    if (native_verify_early_commit.has_value()) stack.configure_verify_early_commit(*native_verify_early_commit);
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
     stack.configure_sampled_logit_views(host_logit_views);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -4607,8 +4821,8 @@ int target_cli(int argc, char** argv) {
         mtp_binding = std::make_unique<MtpSharedBinding>(source, *mtp_sidecar, MtpTemplatePolicy::target_rendered_ids_only, pack_model);
         mtp = std::make_unique<MtpHead>(gpu, *mtp_binding, mtp_borrowed_output, target_context_length, mtp_draft_attention, pack_model ? &pack_views : nullptr);
         if (native_mtp_draft_slice) {
-            const auto draft_slice = gpu.suballocate_draft_output_slice(mtp_borrowed_output.view, 32768, 2560);
-            static_cast<void>(gpu.allocate_draft_embedding_slice(32768, 2560));
+            const auto draft_slice = gpu.suballocate_draft_output_slice(mtp_borrowed_output.view, 32768, channels);
+            static_cast<void>(gpu.allocate_draft_embedding_slice(32768, channels));
             const GpuMatrix draft_matrix{draft_slice, mtp_borrowed_output.encoding};
             mtp->configure_draft_vocabulary(32768, draft_matrix);
         }
@@ -4646,8 +4860,8 @@ int target_cli(int argc, char** argv) {
         own_memory_guard();
     } else if (dflash2_dir) {
         require(mtp_borrowed_output.encoding == 8 &&
-            gpu.prefill_weight_layout(mtp_borrowed_output.view) == PrefillWeightLayout::q8_lanes_v1,
-            "DFlash2 requires borrowed q8_lanes_v1 output.weight from tokspur-pack-v2");
+            (geometry.fused_projections || gpu.prefill_weight_layout(mtp_borrowed_output.view) == PrefillWeightLayout::q8_lanes_v1),
+            "DFlash2 requires the model's Q8 output projection");
         dflash2 = std::make_unique<DFlash2Drafter>(gpu, *dflash2_dir, mtp_borrowed_output.view, known_token_capacity,
             [source](uint32_t token_id, std::span<float> dst) {
                 const auto& tt = source->tensor("token_embd.weight");
@@ -5089,6 +5303,11 @@ int target_cli(int argc, char** argv) {
 #endif
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
         feed_opt_bool(qsa_sparse);
+        if (qsa_sparse.value_or(false) &&
+            (gpu.qsa_sparse_decode_bn() != TOKSPUR_QSA_SPARSE_DECODE_BN || gpu.qsa_sparse_verify_bn() != TOKSPUR_QSA_SPARSE_VERIFY_BN)) {
+            feed_pod(gpu.qsa_sparse_decode_bn());
+            feed_pod(gpu.qsa_sparse_verify_bn());
+        }
 #endif
 #ifdef TOKSPUR_PRIVATE_GDN_PORTED
         feed_opt_bool(gdn_ported);
@@ -5113,6 +5332,14 @@ int target_cli(int argc, char** argv) {
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_QSA_SPARSE
         feed_opt_bool(native_qsa_sparse);
+        if (native_qsa_sparse.value_or(false) &&
+            (gpu.qsa_sparse_decode_bn() != TOKSPUR_QSA_SPARSE_DECODE_BN || gpu.qsa_sparse_verify_bn() != TOKSPUR_QSA_SPARSE_VERIFY_BN)) {
+            feed_pod(gpu.qsa_sparse_decode_bn());
+            feed_pod(gpu.qsa_sparse_verify_bn());
+        }
+#endif
+#if defined(TOKSPUR_PRIVATE_QSA_CHANNEL_CHRONOLOGICAL) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
+        if (native_qsa_sparse_max_bn.has_value()) feed_pod(*native_qsa_sparse_max_bn);
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_GDN_PORTED
         feed_opt_bool(native_gdn_ported);
@@ -5270,7 +5497,21 @@ int target_cli(int argc, char** argv) {
 #endif
     } shared_prefix_cache;
     shared_prefix_cache.max_prefix_tokens = target_context_length;
-    shared_prefix_cache.max_ram_bytes = std::max<uint64_t>(768ull << 20, parked_lane_budget_bytes);
+    const bool tight_qwen_cache = geometry.fused_projections &&
+        native_limit < checked_add(layout.resident_matrix_bytes, (gpu.q8_tile64_cache() ? 11 : 8) * gib);
+    const uint64_t cache_guard_margin = tight_qwen_cache ? (768ull << 20) : 0;
+    const uint64_t park_file_reserve = geometry.fused_projections ? host_file_reserve(sysctl_value("hw.memsize")) : 8 * gib;
+    if (tight_qwen_cache) {
+        constexpr uint64_t cache_cap = 384ull << 20;
+        parked_lane_budget_bytes = std::min(parked_lane_budget_bytes, cache_cap);
+        shared_prefix_cache.max_ram_bytes = cache_cap;
+    } else {
+        shared_prefix_cache.max_ram_bytes = std::max<uint64_t>(768ull << 20, parked_lane_budget_bytes);
+    }
+    const auto cache_allocation_admitted = [&](const Memory& mem, uint64_t needed) {
+        const uint64_t projected = checked_add(checked_add(mem.current, needed), cache_guard_margin);
+        return memory_work_admitted({charged_footprint(projected), mem.pressure}, native_limit);
+    };
     // Whole conversations parked in host RAM when another conversation takes the single live lane. Exact token keys; the Rust
     // session names the whole new prompt on its first fresh packet so a lane longer than one input packet can be matched.
     ParkedLanes<SharedPrefixAnchor> parked;
@@ -5414,7 +5655,7 @@ int target_cli(int argc, char** argv) {
         // Report-only: computed from readings the events already take; no budget reads it.
         if (const auto* event = value.find("event"); event && (event->string() == "ready" || event->string() == "done")) {
             const auto now = memory();
-            const auto plan = memory_plan_room(native_limit, now.current, memory_plan_reserve_bytes);
+            const auto plan = memory_plan_room(native_limit, charged_footprint(now.current), memory_plan_reserve_bytes);
             const uint64_t staging = ssd_manager && ssd_manager->enabled() ? uint64_t(staging_slab_bytes) : 0;
             auto fields = value.object();
             fields.emplace_back("memory_plan", Json(Json::Object{{"schema", Json::integer(1)}, {"applied", Json(false)},
@@ -5758,7 +5999,7 @@ int target_cli(int argc, char** argv) {
                         const std::array<uint64_t, 2> completed{gpu.qsa_sparse_decode_calls(), gpu.qsa_sparse_verify_calls()};
                         std::array<uint64_t, 2> request{};
                         for (size_t i = 0; i < 2; ++i) { require(completed[i] >= qsa_sparse_request_before[i], "sparse QSA counter rewound"); request[i] = completed[i] - qsa_sparse_request_before[i]; }
-                        for (const auto& field : mtp_qsa_sparse_fields(completed, request)) fields.push_back(field);
+                        for (const auto& field : mtp_qsa_sparse_fields(completed, request, gpu.qsa_sparse_decode_bn(), gpu.qsa_sparse_verify_bn())) fields.push_back(field);
                     }
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_GDN_PORTED
@@ -5778,7 +6019,7 @@ int target_cli(int argc, char** argv) {
                     }
                 }
 #endif
-                fields.emplace_back("native_mtp_attention", Json(dflash2 ? "sliding-window-2048" : "dense-compression0"));
+                fields.emplace_back("native_mtp_attention", Json(dflash2 ? "sliding-window-2048" : geometry.fused_projections ? "sparse-compression4" : "dense-compression0"));
                 fields.emplace_back("native_mtp_draft_attention", Json(mtp_draft_attention == MtpDraftAttention::serial ? "serial" :
                     mtp_draft_attention == MtpDraftAttention::tiled128 ? "tiled128" :
                     mtp_draft_attention == MtpDraftAttention::tiled256 ? "tiled256" : "split16"));
@@ -5927,7 +6168,11 @@ int target_cli(int argc, char** argv) {
                     q8_gemv_rg4 == Q8GemvRg4Mode::wide ? "wide" : "off";
                 const char* msg_name = q8_three_msg == Q8ThreeMsgMode::on ? "on" :
                     q8_three_msg == Q8ThreeMsgMode::wide ? "wide" : "off";
-                const auto active_lookup_mode = dflash2 ? dflash2_lookup_mode : mtp_lookup_mode;
+                const auto active_lookup_mode =
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                    dflash2 ? dflash2_lookup_mode :
+#endif
+                    mtp_lookup_mode;
                 const char* lookup_name = active_lookup_mode == MtpLookupMode::bypass ? "bypass" :
                     active_lookup_mode == MtpLookupMode::hybrid ? "hybrid" : "off";
                 auto fields = value.object();
@@ -5973,7 +6218,11 @@ int target_cli(int argc, char** argv) {
             }
         } else if (mtp_lookup_mode != MtpLookupMode::off || dflash2_lookup_mode != MtpLookupMode::off) {
             if (const auto* event = value.find("event"); event && (event->string() == "ready" || event->string() == "done")) {
-                const auto active_mode = dflash2 ? dflash2_lookup_mode : mtp_lookup_mode;
+                const auto active_mode =
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                    dflash2 ? dflash2_lookup_mode :
+#endif
+                    mtp_lookup_mode;
                 const char* lookup_name = active_mode == MtpLookupMode::bypass ? "bypass" :
                     active_mode == MtpLookupMode::hybrid ? "hybrid" : "off";
                 auto fields = value.object();
@@ -6076,8 +6325,8 @@ int target_cli(int argc, char** argv) {
                 ) && qsa_sparse_event && (qsa_sparse_event->string() == "ready" || qsa_sparse_event->string() == "done")) {
                 fields.emplace_back("operator_qsa_sparse_schema", Json::integer(1));
                 fields.emplace_back("operator_qsa_sparse_route", Json(gpu.qsa_sparse_enabled() ? "online-softmax-single-pass" : "chronological-three-pass"));
-                fields.emplace_back("operator_qsa_sparse_decode_bn", Json::integer(TOKSPUR_QSA_SPARSE_DECODE_BN));
-                fields.emplace_back("operator_qsa_sparse_verify_bn", Json::integer(TOKSPUR_QSA_SPARSE_VERIFY_BN));
+                fields.emplace_back("operator_qsa_sparse_decode_bn", Json::integer(gpu.qsa_sparse_decode_bn()));
+                fields.emplace_back("operator_qsa_sparse_verify_bn", Json::integer(gpu.qsa_sparse_verify_bn()));
                 fields.emplace_back("operator_qsa_sparse_decode_calls", Json::integer(gpu.qsa_sparse_decode_calls()));
                 fields.emplace_back("operator_qsa_sparse_verify_calls", Json::integer(gpu.qsa_sparse_verify_calls()));
             }
@@ -6113,10 +6362,11 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
             fields.emplace_back("native_gdn_cooperative4", Json(gdn_cooperative4_enabled));
             fields.emplace_back("native_verify_gdn_row_batch", Json(verify_gdn_row_batch));
-#ifdef TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT
-            // The build's selection only: a batch that is not a plain NAX verification still uses one command buffer.
-            fields.emplace_back("native_verify_early_commit", Json::integer(TOKSPUR_PRIVATE_VERIFY_EARLY_COMMIT));
-#endif
+            fields.emplace_back("native_verify_early_commit", Json::integer(stack.verify_early_commit()));
+            fields.emplace_back("binary_lc_uuid", Json(current_binary_lc_uuid()));
+            fields.emplace_back("perflevel0_physical_cpus", Json::integer(perflevel0_physical_cpus()));
+            fields.emplace_back("perflevel1_physical_cpus", Json::integer(perflevel1_physical_cpus()));
+            fields.emplace_back("ple_async_workers", Json::integer(PleAsyncGatherer::default_worker_count()));
             if (native_verify_nax.has_value()) {
                 fields.emplace_back("native_verify_nax", Json(gpu.verify_nax()));
             }
@@ -6167,10 +6417,10 @@ int target_cli(int argc, char** argv) {
         if (broker) return broker->decorate(std::move(value)); return value;
     };
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-    std::vector<float> mtp_priming_hc_rows(mtp && mtp_chunked_prefill ? uint64_t(std::max(known_token_capacity, 512u)) * 10240 : 0);
+    std::vector<float> mtp_priming_hc_rows(mtp && mtp_chunked_prefill ? uint64_t(std::max(known_token_capacity, 512u)) * hc_width : 0);
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-    std::vector<float> known_rows(uint64_t(known_token_capacity) * 2560), known_embeddings(known_rows.size());
+    std::vector<float> known_rows(uint64_t(known_token_capacity) * channels), known_embeddings(known_rows.size());
     own_memory_guard();
 #endif
     if (ple_ram_resident_enabled) {
@@ -6200,7 +6450,7 @@ int target_cli(int argc, char** argv) {
         }
         return decorate(std::move(value));
     };
-    std::cout << decorate_ready(Json(Json::Object{{"event", Json("ready")}, {"scope", Json("complete 48-layer text target, experimental checkpoint policies; not quality or performance qualified")},
+    std::cout << decorate_ready(Json(Json::Object{{"event", Json("ready")}, {"scope", Json("complete " + std::to_string(geometry.layers) + "-layer text target, experimental checkpoint policies; not quality or performance qualified")},
 #ifdef TOKSPUR_PRIVATE_VERIFICATION_COST
         {"verification_cost_probe", Json(bool(verification_cost_manifest))},
         {"verification_cost_sealed_source_sha256", verification_cost_manifest ? Json(verification_cost_manifest->sealed_source_sha256) : Json()},
@@ -6308,15 +6558,19 @@ int target_cli(int argc, char** argv) {
         {"block_gemv_formats", Json::integer(block_gemv_formats)}, {"maximum_generated_tokens", Json::integer(4096)},
         {"allow_request_kernel_experiments", Json(allow_kernel_experiments)},
         {"thermal_state", Json::integer(host_thermal_state())},
+        {"native_q8_tile64_cache", Json(gpu.q8_tile64_cache())},
+        {"cache_guard_margin_bytes", Json::integer(cache_guard_margin)},
+        {"shared_prefix_cache_budget_bytes", Json::integer(shared_prefix_cache_enabled ? shared_prefix_cache.max_ram_bytes : 0)},
+        {"parked_lane_budget_bytes", Json::integer(parked_lane_budget_bytes)},
         {"host_row_cache_charged_bytes", Json::integer(cache.charged_bytes())}, {"native_limit_bytes", Json::integer(native_limit)},
         {"ple_cache", Json(Json::Object{{"hits", Json::integer(cache.stats().hits)}, {"misses", Json::integer(cache.stats().misses)}, {"evictions", Json::integer(cache.stats().evictions)}, {"failures", Json::integer(cache.stats().failures)}})},
         {"stateless_prefill_ple_rows", Json::integer(stateless_prefill_ple_rows)},
         {"memory", describe(memory())}, {"timings_qualified", Json(false)}})).dump() << std::endl;
-    std::vector<float> row(2560), embedding(2560); const auto& token_table = files.tensor("token_embd.weight"); const auto row_bytes = token_table.bytes / 248320;
+    std::vector<float> row(channels), embedding(channels); const auto& token_table = files.tensor("token_embd.weight"); const auto row_bytes = token_table.bytes / 248320;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
     const size_t spec_cand_cap = dflash2 ? (dflash2_verify16 ? 16u : 8u) : (mtp ? (mtp_depth + 1u) : 0u);
-    std::vector<float> mtp_previous_hc(mtp ? 10240 : 0), mtp_candidate_rows(2560 * spec_cand_cap), mtp_candidate_memory(2560 * spec_cand_cap);
-    std::vector<float> mtp_lookup_prime_hc((mtp && mtp_lookup) ? 10240 * (mtp_depth + 1) : 0);
+    std::vector<float> mtp_previous_hc(mtp ? hc_width : 0), mtp_candidate_rows(channels * spec_cand_cap), mtp_candidate_memory(channels * spec_cand_cap);
+    std::vector<float> mtp_lookup_prime_hc((mtp && mtp_lookup) ? hc_width * (mtp_depth + 1) : 0);
     std::optional<StackResult> mtp_spare;
     if (mtp || dflash2) { mtp_spare.emplace(); mtp_spare->logits.resize(shape.vocabulary); }
     std::unique_ptr<PleAsyncGatherer> ple_async;
@@ -6348,6 +6602,7 @@ int target_cli(int argc, char** argv) {
         ++mtp_prime_calls; mtp_prime_gpu_ms += batch.gpu_ms; mtp_prime_wall_ms += milliseconds(started);
     };
 #endif
+    bool dflash2_ordinary_step = false;
     const auto step = [&](uint32_t token) {
         own_memory_guard(); const auto ids = stack.lookup(token); cache.gather(ids.rows, embedding);
         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(token) * row_bytes, row_bytes), row);
@@ -6365,7 +6620,26 @@ int target_cli(int argc, char** argv) {
             }
         }
 #endif
-        auto res = stack.step(token, row, embedding);
+        struct StepVerifyScope {
+            MetalGraph& g;
+            bool active;
+            StepVerifyScope(MetalGraph& g_in, bool on) : g(g_in), active(on) {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+                if (active) g.set_verify_nax_scope(true);
+#else
+                (void)g; (void)active;
+#endif
+            }
+            ~StepVerifyScope() {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+                if (active) { try { g.set_verify_nax_scope(false); } catch (...) {} }
+#endif
+            }
+        };
+        auto res = [&]() {
+            StepVerifyScope scope(gpu, dflash2_ordinary_step);
+            return stack.step(token, row, embedding);
+        }();
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (dflash2) {
             const auto cap = stack.last_dflash_capture();
@@ -6374,8 +6648,14 @@ int target_cli(int argc, char** argv) {
             dump_dflash2_taps(DFlash2TapDump::Source::step, cap, base_before, std::span<const uint32_t>(&token, 1));
 #endif
             const auto started = Clock::now();
-            const auto batch = dflash2->commit_context(cap.rows, 1, base_before);
-            ++mtp_prime_calls; mtp_prime_gpu_ms += batch.gpu_ms; mtp_prime_wall_ms += milliseconds(started);
+            if (dflash2->deferred_context() && dflash2_ordinary_step) {
+                mtp_prime_gpu_ms += dflash2->flush_context().gpu_ms;
+                dflash2->stage_context_commit(cap.rows, 1, base_before);
+            } else {
+                const auto batch = dflash2->commit_context(cap.rows, 1, base_before);
+                mtp_prime_gpu_ms += batch.gpu_ms;
+            }
+            ++mtp_prime_calls; mtp_prime_wall_ms += milliseconds(started);
         }
 #endif
         return res;
@@ -6401,7 +6681,7 @@ int target_cli(int argc, char** argv) {
     // borrowed across another lookup. This advances known INPUT only, never a
     // proposed/generated token or a partially accepted speculative batch.
 #ifndef TOKSPUR_PRIVATE_HTTP_PREFILL512
-    std::vector<float> known_rows(uint64_t(known_token_capacity) * 2560), known_embeddings(known_rows.size());
+    std::vector<float> known_rows(uint64_t(known_token_capacity) * channels), known_embeddings(known_rows.size());
 #endif
     struct ScopedJoinThread {
         std::thread thread;
@@ -6415,8 +6695,8 @@ int target_cli(int argc, char** argv) {
     BatchResult last_known_step_batch{};
     const auto advance_known_prepared = [&](std::span<const uint32_t> tokens, uint32_t base, bool emit_logits,
                                             [[maybe_unused]] uint64_t remaining_after, std::optional<CommandTiming>* timing) {
-        auto result = stack.step_known(tokens, std::span(known_rows).first(tokens.size() * 2560),
-            std::span(known_embeddings).first(tokens.size() * 2560), emit_logits, timing);
+        auto result = stack.step_known(tokens, std::span(known_rows).first(tokens.size() * channels),
+            std::span(known_embeddings).first(tokens.size() * channels), emit_logits, timing);
         last_known_step_batch = result.batch;
         require(result.logits_available == emit_logits && (emit_logits ? result.logits.size() == 248320 : result.logits.empty()),
             "known-token result logits readiness differs");
@@ -6431,10 +6711,10 @@ int target_cli(int argc, char** argv) {
                     const uint32_t batch_cap = mtp->priming_batch_capacity();
                     const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_rows() : GpuView{};
                     if (hc_gpu.owner) {
-                        constexpr uint64_t hc_row_bytes = 10240ull * sizeof(float);
+                        const uint64_t hc_row_bytes = hc_width * sizeof(float);
                         for (uint32_t offset = 0; offset < count; offset += batch_cap) {
                             const uint32_t chunk_count = std::min(batch_cap, count - offset);
-                            const auto chunk_emb = std::span(known_rows).subspan(uint64_t(first + offset) * 2560, uint64_t(chunk_count) * 2560);
+                            const auto chunk_emb = std::span(known_rows).subspan(uint64_t(first + offset) * channels, uint64_t(chunk_count) * channels);
                             require(mtp->next_absolute_position() == base + first + offset, "native MTP batch priming frontier differs");
                             const auto started = Clock::now();
                             const auto batch = (base && offset == 0)
@@ -6453,13 +6733,13 @@ int target_cli(int argc, char** argv) {
                         std::span<const float> prime_hc;
                         if (base) {
                             std::copy(mtp_previous_hc.begin(), mtp_previous_hc.end(), mtp_priming_hc_rows.begin());
-                            std::copy_n(hc_rows.begin(), uint64_t(count - 1) * 10240, mtp_priming_hc_rows.begin() + 10240);
-                            prime_hc = std::span(mtp_priming_hc_rows).first(uint64_t(count) * 10240);
-                        } else prime_hc = hc_rows.first(uint64_t(count) * 10240);
+                            std::copy_n(hc_rows.begin(), uint64_t(count - 1) * hc_width, mtp_priming_hc_rows.begin() + hc_width);
+                            prime_hc = std::span(mtp_priming_hc_rows).first(uint64_t(count) * hc_width);
+                        } else prime_hc = hc_rows.first(uint64_t(count) * hc_width);
                         for (uint32_t offset = 0; offset < count; offset += batch_cap) {
                             const uint32_t chunk_count = std::min(batch_cap, count - offset);
-                            const auto chunk_hc = prime_hc.subspan(uint64_t(offset) * 10240, uint64_t(chunk_count) * 10240);
-                            const auto chunk_emb = std::span(known_rows).subspan(uint64_t(first + offset) * 2560, uint64_t(chunk_count) * 2560);
+                            const auto chunk_hc = prime_hc.subspan(uint64_t(offset) * hc_width, uint64_t(chunk_count) * hc_width);
+                            const auto chunk_emb = std::span(known_rows).subspan(uint64_t(first + offset) * channels, uint64_t(chunk_count) * channels);
                             require(mtp->next_absolute_position() == base + first + offset, "native MTP batch priming frontier differs");
                             const auto started = Clock::now();
                             const auto batch = mtp->prime_batch(chunk_hc, chunk_emb, base + first + offset);
@@ -6473,8 +6753,8 @@ int target_cli(int argc, char** argv) {
             {
                 const auto hc_rows = stack.last_final_hc_rows();
                 for (uint32_t i = 0; i < tokens.size(); ++i) if (base + i) {
-                    const auto hc = i ? hc_rows.subspan(uint64_t(i - 1) * 10240, 10240) : std::span<const float>(mtp_previous_hc);
-                    mtp_prime(hc, std::span(known_rows).subspan(uint64_t(i) * 2560, 2560), base + i);
+                    const auto hc = i ? hc_rows.subspan(uint64_t(i - 1) * hc_width, hc_width) : std::span<const float>(mtp_previous_hc);
+                    mtp_prime(hc, std::span(known_rows).subspan(uint64_t(i) * channels, channels), base + i);
                 }
             }
         } else if (dflash2) {
@@ -6540,8 +6820,8 @@ int target_cli(int argc, char** argv) {
             std::exception_ptr worker_error = nullptr;
             ScopedJoinThread ple_worker{std::thread([&]() {
                 try {
-                    dequantize_rows_sorted_dedup(ple_bytes, table.type, 160, layout.ple_storage_rows,
-                        layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * 2560),
+                    dequantize_rows_sorted_dedup(ple_bytes, table.type, ple_width, layout.ple_storage_rows,
+                        layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * channels),
                         scratch_buf, ple_async_gather_enabled ? 16u : 1u, ple_nocache_file.source());
                 } catch (...) {
                     worker_error = std::current_exception();
@@ -6549,17 +6829,17 @@ int target_cli(int argc, char** argv) {
             })};
             for (size_t i = 0; i < tokens.size(); ++i) {
                 dequantize(token_table.type, tok_bytes.subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    out_rows.subspan(i * 2560, 2560));
+                    out_rows.subspan(i * channels, channels));
             }
             ple_worker.join();
             if (worker_error) std::rethrow_exception(worker_error);
         } else {
-            dequantize_rows_sorted_dedup(ple_bytes, table.type, 160, layout.ple_storage_rows,
-                layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * 2560),
+            dequantize_rows_sorted_dedup(ple_bytes, table.type, ple_width, layout.ple_storage_rows,
+                layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * channels),
                 scratch_buf, ple_async_gather_enabled ? 12u : 1u, ple_nocache_file.source());
             for (size_t i = 0; i < tokens.size(); ++i) {
                 dequantize(token_table.type, tok_bytes.subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    out_rows.subspan(i * 2560, 2560));
+                    out_rows.subspan(i * channels, channels));
             }
         }
         return hist;
@@ -6577,17 +6857,17 @@ int target_cli(int argc, char** argv) {
             require(entry_history == stack.committed_history(),
                 "prefill window history assertion failed: entry_history == stack_committed_history");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(tokens.size() * 2560));
+            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(tokens.size() * channels));
 #endif
             stateless_prefill_ple_rows += tokens.size() * 16;
         } else if (tokens.size() > 1) {
             const auto worker_entry_history = stack.committed_history();
-            std::vector<float> alternate_embeddings(tokens.size() * 2560);
+            std::vector<float> alternate_embeddings(tokens.size() * channels);
             std::exception_ptr worker_error = nullptr;
             const auto ple_bytes = files.tensor_bytes(table.name);
             const auto ple_type = table.type;
             const auto& e = encoding(ple_type);
-            const uint64_t ple_row_bytes = uint64_t(160 / e.elements_per_block) * e.bytes_per_block;
+            const uint64_t ple_row_bytes = uint64_t(ple_width / e.elements_per_block) * e.bytes_per_block;
             const uint64_t ple_logical = layout.ple_addressable_rows;
 
             auto worker_task = [&]() {
@@ -6603,9 +6883,9 @@ int target_cli(int argc, char** argv) {
                                 worker_history = ngram_step(spec, effective_policy.ngram, worker_history,
                                     tokens[off + t], std::span<uint64_t>(slice_ids).subspan(t * 16, 16));
                             }
-                            dequantize_rows_sorted_dedup(ple_bytes, ple_type, 160, layout.ple_storage_rows,
+                            dequantize_rows_sorted_dedup(ple_bytes, ple_type, ple_width, layout.ple_storage_rows,
                                 layout.ple_addressable_rows, slice_ids,
-                                std::span<float>(alternate_embeddings).subspan(off * 2560, n_slice * 2560),
+                                std::span<float>(alternate_embeddings).subspan(off * channels, n_slice * channels),
                                 local_scratch, 16u, ple_nocache_file.source());
                         }
                     } else {
@@ -6635,13 +6915,13 @@ int target_cli(int argc, char** argv) {
                                     items.reserve((end - begin) * 16);
                                     for (size_t t = begin; t < end; ++t) {
                                         for (size_t h = 0; h < 16; ++h) {
-                                            items.push_back({all_rows[t][h], uint32_t(t * 2560 + h * 160)});
+                                            items.push_back({all_rows[t][h], uint32_t(t * channels + h * ple_width)});
                                         }
                                     }
                                     std::sort(items.begin(), items.end(), [](const PleGatherItem& a, const PleGatherItem& b) {
                                         return a.row != b.row ? a.row < b.row : a.out_offset < b.out_offset;
                                     });
-                                    std::vector<float> scratch(160);
+                                    std::vector<float> scratch(ple_width);
                                     uint64_t prev_row = UINT64_MAX;
                                     for (const auto& item : items) {
                                         if (item.row >= ple_logical) throw FormatError("stateless worker gather addresses out-of-range row");
@@ -6649,7 +6929,7 @@ int target_cli(int argc, char** argv) {
                                             dequantize(ple_type, ple_bytes.subspan(item.row * ple_row_bytes, ple_row_bytes), scratch);
                                             prev_row = item.row;
                                         }
-                                        std::memcpy(alternate_embeddings.data() + item.out_offset, scratch.data(), 160 * sizeof(float));
+                                        std::memcpy(alternate_embeddings.data() + item.out_offset, scratch.data(), ple_width * sizeof(float));
                                     }
                                 } catch (...) {
                                     sub_errors[wid] = std::current_exception();
@@ -6667,7 +6947,7 @@ int target_cli(int argc, char** argv) {
                         } else {
                             NgramHistory worker_history = worker_entry_history;
                             std::vector<uint64_t> step_rows(spec.offsets.size());
-                            std::vector<float> scratch(160);
+                            std::vector<float> scratch(ple_width);
                             for (size_t t = 0; t < n_tok; ++t) {
                                 worker_history = ngram_step(spec, effective_policy.ngram, worker_history, tokens[t], step_rows);
                                 std::array<std::pair<uint64_t, size_t>, 16> sorted_rows;
@@ -6675,11 +6955,11 @@ int target_cli(int argc, char** argv) {
                                 std::sort(sorted_rows.begin(), sorted_rows.end(), [](const auto& a, const auto& b) {
                                     return a.first < b.first;
                                 });
-                                float* token_out = alternate_embeddings.data() + t * 2560;
+                                float* token_out = alternate_embeddings.data() + t * channels;
                                 for (const auto& [r, head_idx] : sorted_rows) {
                                     if (r >= ple_logical) throw FormatError("stateless worker gather addresses out-of-range row");
                                     dequantize(ple_type, ple_bytes.subspan(r * ple_row_bytes, ple_row_bytes), scratch);
-                                    std::memcpy(token_out + head_idx * 160, scratch.data(), 160 * sizeof(float));
+                                    std::memcpy(token_out + head_idx * ple_width, scratch.data(), ple_width * sizeof(float));
                                 }
                             }
                         }
@@ -6692,7 +6972,7 @@ int target_cli(int argc, char** argv) {
             ScopedJoinThread worker_thread{std::thread(worker_task)};
             for (size_t i = 0; i < tokens.size(); ++i) {
                 dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    std::span(known_rows).subspan(i * 2560, 2560));
+                    std::span(known_rows).subspan(i * channels, channels));
             }
             worker_thread.join();
             if (worker_error) std::rethrow_exception(worker_error);
@@ -6704,9 +6984,9 @@ int target_cli(int argc, char** argv) {
         } else {
             const auto lookups = stack.lookups(tokens);
             for (size_t i = 0; i < tokens.size(); ++i) {
-                cache.gather(lookups[i].rows, std::span(known_embeddings).subspan(i * 2560, 2560));
+                cache.gather(lookups[i].rows, std::span(known_embeddings).subspan(i * channels, channels));
                 dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    std::span(known_rows).subspan(i * 2560, 2560));
+                    std::span(known_rows).subspan(i * channels, channels));
             }
         }
         advance_known_prepared(tokens, base, emit_logits, remaining_after, timing);
@@ -7051,7 +7331,8 @@ int target_cli(int argc, char** argv) {
                 existing.last_access_tick = ++shared_prefix_cache.tick;
                 if (has_logits && !existing.has_logits) {
                     const uint64_t extra = uint64_t(shape.vocabulary) * sizeof(float);
-                    if (shared_prefix_cache.occupied_bytes + extra <= shared_prefix_cache.max_ram_bytes) {
+                    if (shared_prefix_cache.occupied_bytes + extra <= shared_prefix_cache.max_ram_bytes &&
+                        (!tight_qwen_cache || cache_allocation_admitted(memory(), extra))) {
                         existing.logits = retained.get(pfx).logits;
                         existing.has_logits = true;
                         shared_prefix_cache.occupied_bytes += extra;
@@ -7071,7 +7352,7 @@ int target_cli(int argc, char** argv) {
         const uint64_t needed_ram = total_payload + (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t) + verify_budget_bytes;
         if (needed_ram > shared_prefix_cache.max_ram_bytes) return false;
         const auto mem_check = memory();
-        if (!memory_work_admitted({checked_add(mem_check.current, needed_ram), mem_check.pressure}, native_limit)) return false;
+        if (!cache_allocation_admitted(mem_check, needed_ram)) return false;
         while ((shared_prefix_cache.occupied_bytes + needed_ram > shared_prefix_cache.max_ram_bytes ||
                 shared_prefix_cache.anchors.size() >= SharedPrefixCacheState::max_anchors) &&
                !shared_prefix_cache.anchors.empty()) {
@@ -7253,8 +7534,7 @@ int target_cli(int argc, char** argv) {
             ++parked.evictions;
         }
         const auto m = memory();
-        if (!memory_work_admitted({checked_add(m.current, needed), m.pressure}, native_limit) ||
-            m.free_file < checked_add(needed, 8 * gib)) {
+        if (!cache_allocation_admitted(m, needed) || m.free_file < checked_add(needed, park_file_reserve)) {
             fallback_spill_ssd();
             ++parked.skips;
             return;
@@ -7299,7 +7579,7 @@ int target_cli(int argc, char** argv) {
     [[maybe_unused]] bool session_generated_since_reset = false;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
     bool carrier_component_needs_reset = false, carrier_preparation_sealed = false;
-    std::vector<float> carrier_component_rows(carrier_forced_input ? 8 * 2560 : 0), carrier_component_memory(carrier_forced_input ? 8 * 2560 : 0);
+    std::vector<float> carrier_component_rows(carrier_forced_input ? 8 * channels : 0), carrier_component_memory(carrier_forced_input ? 8 * channels : 0);
 #endif
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
     double last_prefill_wall_ms = 0.0;
@@ -7378,7 +7658,7 @@ int target_cli(int argc, char** argv) {
                     const bool persistent = operation == "reclaim-refuse";
                     const bool admitted = reclaim_before_memory_refusal(native_limit, [&]() {
                         after = memory(); ++readings;
-                        return MemoryGuardReading{after.current, readings == 1 || persistent ? 2u : after.pressure};
+                        return MemoryGuardReading{charged_footprint(after.current), readings == 1 || persistent ? 2u : after.pressure};
                     }, reclaim_own_caches);
                     require(readings == 2 && cache_reclamations == attempts + 1 && cache_reclaimed_bytes > released &&
                         cache.charged_bytes() < row_cache_bytes && shared_prefix_cache.anchors.empty() && shared_prefix_cache.recent_prefixes.empty() &&
@@ -7660,13 +7940,13 @@ int target_cli(int argc, char** argv) {
                     const auto staged = stack.sampled_verification8_lookups(job.tokens);
                     for (uint32_t t = 0; t < count; ++t) {
                         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(job.tokens[t]) * row_bytes, row_bytes),
-                            std::span(carrier_component_rows).subspan(uint64_t(t) * 2560, 2560));
-                        cache.gather(staged[t].rows, std::span(carrier_component_memory).subspan(uint64_t(t) * 2560, 2560));
+                            std::span(carrier_component_rows).subspan(uint64_t(t) * channels, channels));
+                        cache.gather(staged[t].rows, std::span(carrier_component_memory).subspan(uint64_t(t) * channels, channels));
                     }
                     CarrierComponentSelection selector{carrier_prefix};
                     const auto result = stack.verify_sampled8(job.tokens,
-                        std::span(carrier_component_rows).first(uint64_t(count) * 2560),
-                        std::span(carrier_component_memory).first(uint64_t(count) * 2560), position,
+                        std::span(carrier_component_rows).first(uint64_t(count) * channels),
+                        std::span(carrier_component_memory).first(uint64_t(count) * channels), position,
                         {CarrierComponentSelection::choose, &selector, sampling_topk_eligible(sampler.options().policy, shape.vocabulary)});
                     require(result.committed == carrier_prefix && stack.position() == position + carrier_prefix, "target component physical frontier differs");
                     // This target-only branch deliberately leaves auxiliary context untouched. It cannot continue serving or seed a full-action cost profile.
@@ -7998,7 +8278,7 @@ int target_cli(int argc, char** argv) {
             const auto ram_eligible = parked_lane_budget_bytes && job.reset && !job.tokens.empty() && !job.branch && !broker &&
                 stack.position() == 0 && job.known_prefill;
             const auto [ram_best_idx, ram_best_match] = ram_eligible ? parked.find(job) : std::pair<size_t, ParkedMatch>{parked.lanes.size(), ParkedMatch::miss};
-            const uint32_t ram_best_len = ram_best_idx != parked.lanes.size() ? uint32_t(parked.lanes[ram_best_idx].tokens.size()) : 0u;
+            [[maybe_unused]] const uint32_t ram_best_len = ram_best_idx != parked.lanes.size() ? uint32_t(parked.lanes[ram_best_idx].tokens.size()) : 0u;
             const auto try_ram_parked_restore = [&]() {
                 if (!ram_eligible || lane_restored || ssd_restored_this_request || ram_best_idx == parked.lanes.size()) return;
                 const auto restore_started = Clock::now();
@@ -8122,32 +8402,47 @@ int target_cli(int argc, char** argv) {
                 !job.tokens.empty() && shared_prefix_cache.active_valid &&
                 shared_prefix_cache.active_tokens.size() == stack.position()) {
                 const uint32_t before_pos = stack.position();
+                const bool sp_use_lane = !job.lane_prompt.empty() && parked_lane_budget_bytes && job.reset &&
+                    job.known_prefill && before_pos == 0 && job.lane_prompt.size() > 1;
                 std::vector<uint32_t> candidate_history = shared_prefix_cache.active_tokens;
-                candidate_history.insert(candidate_history.end(), job.tokens.begin(), job.tokens.end());
+                if (sp_use_lane) {
+                    candidate_history.insert(candidate_history.end(), job.lane_prompt.begin(), job.lane_prompt.end() - 1);
+                } else {
+                    candidate_history.insert(candidate_history.end(), job.tokens.begin(), job.tokens.end());
+                }
                 SharedPrefixAnchor* best_anchor = nullptr;
                 for (auto& anchor : shared_prefix_cache.anchors) {
                     const size_t alen = anchor.tokens.size();
                     if (alen <= before_pos || alen > candidate_history.size()) continue;
-                    if (alen < candidate_history.size() && !job.known_prefill) continue;
-                    if (alen == candidate_history.size() && (packet_emits_logits || job.generate > 0) && !anchor.has_logits) continue;
+                    const bool overshoot_packet = alen > before_pos + job.tokens.size();
+                    if (!overshoot_packet && alen < before_pos + job.tokens.size() && !job.known_prefill) continue;
+                    if (!overshoot_packet && alen == before_pos + job.tokens.size() &&
+                        (packet_emits_logits || job.generate > 0) && !anchor.has_logits) continue;
                     if (!std::equal(anchor.tokens.begin(), anchor.tokens.end(), candidate_history.begin())) continue;
                     if (!best_anchor || alen > best_anchor->tokens.size()) best_anchor = &anchor;
                 }
                 if (best_anchor) {
                     const auto restore_started = Clock::now();
-                    const bool full_packet_restore = best_anchor->tokens.size() == candidate_history.size();
+                    const size_t restored_delta = best_anchor->tokens.size() - before_pos;
+                    const bool overshoot_packet = restored_delta > job.tokens.size();
+                    const size_t in_packet = std::min<size_t>(restored_delta, job.tokens.size());
+                    const bool full_packet_restore = !overshoot_packet && (restored_delta == job.tokens.size());
                     const bool expect_logits = full_packet_restore ? (packet_emits_logits || job.generate > 0) : false;
                     const auto opts = job.reset ? job.sampling : sampler.options();
                     // Copied before the restore: an append keeps this exact stream.
                     const SamplingRng live_stream = sampler.random();
                     if (restore_shared_prefix_anchor(*best_anchor, expect_logits, opts, job.reset ? nullptr : &live_stream)) {
-                        const size_t restored_in_job = best_anchor->tokens.size() - before_pos;
+                        if (overshoot_packet) {
+                            retained.clear();
+                        }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                         if (mtp || dflash2) {
-                            mtp_prime_calls += uint32_t(restored_in_job) - (mtp && before_pos == 0 ? 1u : 0u);
+                            mtp_prime_calls += uint32_t(in_packet) - (mtp && before_pos == 0 ? 1u : 0u);
                         }
 #endif
-                        const auto restored_span = std::span<const uint32_t>(job.tokens).first(restored_in_job);
+                        const auto restored_span = sp_use_lane
+                            ? std::span<const uint32_t>(job.lane_prompt).subspan(before_pos, restored_delta)
+                            : std::span<const uint32_t>(job.tokens).first(restored_delta);
                         if (branches) {
                             if (job.reset) branches->reset();
                             require(branches->committed(stack.position(), restored_span), "shared prefix branch history sync failed");
@@ -8158,9 +8453,17 @@ int target_cli(int argc, char** argv) {
                         }
                         shared_prefix_cache.active_tokens.assign(best_anchor->tokens.begin(), best_anchor->tokens.end());
                         ++shared_prefix_cache.hits;
-                        shared_prefix_cache.restored_tokens += restored_in_job;
-                        input_at = restored_in_job;
-                        shared_prefix_restored_this_request = full_packet_restore;
+                        shared_prefix_cache.restored_tokens += restored_delta;
+                        if (parked_lane_budget_bytes && job.reset && job.known_prefill) {
+                            lane_tokens = best_anchor->tokens;
+                            lane_tokens_valid = true;
+                            const size_t prompt_len = sp_use_lane ? job.lane_prompt.size() : job.tokens.size();
+                            if (restored_delta > job.tokens.size() || (job.lane_inherit_seed && restored_delta < prompt_len)) {
+                                lane_restored = uint32_t(restored_delta);
+                            }
+                        }
+                        input_at = in_packet;
+                        shared_prefix_restored_this_request = (in_packet == job.tokens.size());
                         session_generated_since_reset = true;
                         restore_ms += milliseconds(restore_started);
                     }
@@ -8244,7 +8547,10 @@ int target_cli(int argc, char** argv) {
                     PrefillChunkTiming chunk_timing{};
                     chunk_timing.tokens = uint32_t(count);
                     auto* command_timing = prefill_timing.chunks < PrefillTiming::command_timing_chunks ? &chunk_timing.stack_command : nullptr;
-                    const double chunk_capture_before = capture_ms, chunk_prime_gpu_before = mtp_prime_gpu_ms;
+                    const double chunk_capture_before = capture_ms;
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                    const double chunk_prime_gpu_before = mtp_prime_gpu_ms;
+#endif
                     last_known_step_batch = {};
                     std::optional<Clock::time_point> advance_started, advance_finished;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -8273,7 +8579,7 @@ int target_cli(int argc, char** argv) {
                             std::swap(known_embeddings, ple_prefetch_embeddings);
                             std::swap(ple_gather_scratch.pairs, ple_prefetch_scratch.pairs);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(count * 2560));
+                            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(count * channels));
 #endif
                             stateless_prefill_ple_rows += count * 16;
                             ++ple_overlap_chunks;
@@ -8286,15 +8592,15 @@ int target_cli(int argc, char** argv) {
                             require(entry_history == stack.committed_history(),
                                 "prefill window history assertion failed: entry_history == stack_committed_history");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(count * 2560));
+                            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(count * channels));
 #endif
                             stateless_prefill_ple_rows += count * 16;
                         } else {
                             const auto lookups = stack.lookups(chunk_tokens);
                             for (size_t i = 0; i < count; ++i) {
-                                cache.gather(lookups[i].rows, std::span(known_embeddings).subspan(i * 2560, 2560));
+                                cache.gather(lookups[i].rows, std::span(known_embeddings).subspan(i * channels, channels));
                                 dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(chunk_tokens[i]) * row_bytes, row_bytes),
-                                    std::span(known_rows).subspan(i * 2560, 2560));
+                                    std::span(known_rows).subspan(i * channels, channels));
                             }
                             if (next_count > 1 && ple_host_cap >= next_count) {
                                 current_exit_history = ngram_step(spec, effective_policy.ngram, stack.committed_history(),
@@ -8340,7 +8646,9 @@ int target_cli(int argc, char** argv) {
                     chunk_timing.advance_ms = milliseconds_between(*advance_started, *advance_finished);
                     chunk_timing.stack_wall_ms = last_known_step_batch.wall_ms;
                     chunk_timing.stack_gpu_ms = last_known_step_batch.gpu_ms;
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                     chunk_timing.mtp_prime_gpu_ms = mtp_prime_gpu_ms - chunk_prime_gpu_before;
+#endif
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                     if (ssd_manager && ssd_manager->enabled() && ssd_token_history.size() == stack.position() - count) {
                         ssd_token_history.insert(ssd_token_history.end(), job.tokens.begin() + at, job.tokens.begin() + at + count);
@@ -8600,12 +8908,12 @@ int target_cli(int argc, char** argv) {
                         require(mtp_spare && mtp_spare->logits.size() == shape.vocabulary,
                             "native MTP retained-row storage unavailable");
                         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(anchor) * row_bytes, row_bytes),
-                            std::span(mtp_candidate_rows).first(2560));
+                            std::span(mtp_candidate_rows).first(channels));
                         PleAsyncScopeGuard ple_guard;
                         NgramHistory ple_hist{};
                         if (ple_async) {
                             ple_hist = stack.committed_history();
-                            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(2560));
+                            ple_guard.start(*ple_async, ple_hist, std::span(&anchor, 1), std::span(mtp_candidate_memory).first(channels));
                         }
                         const auto head_started = Clock::now();
                         double draft_gpu = 0;
@@ -8613,15 +8921,15 @@ int target_cli(int argc, char** argv) {
                         if (mtp_fast_round) {
                             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
                             const auto head = hc_gpu.owner
-                                ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(2560), base)
-                                : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base);
+                                ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(channels), base)
+                                : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
                             draft_gpu = head.batch.gpu_ms;
                             draft_opt.emplace(draw_mtp_depth1_topk(head.topk, sampler.options().policy, random, shape.vocabulary));
                         } else {
                             const auto residual_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
                             const auto head = residual_gpu.owner
-                                ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(2560), base)
-                                : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(2560), base);
+                                ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(channels), base)
+                                : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
                             draft_gpu = head.batch.gpu_ms;
                             draft_opt.emplace(draw_mtp_depth1(head.logits, sampler.options().policy, random, shape.vocabulary));
                         }
@@ -8632,21 +8940,21 @@ int target_cli(int argc, char** argv) {
                         if (ple_async) {
                             ple_hist = ple_guard.finish();
                             ple_guard.start(*ple_async, ple_hist, std::span(&draft.token, 1),
-                                std::span(mtp_candidate_memory).subspan(2560, 2560));
+                                std::span(mtp_candidate_memory).subspan(channels, channels));
                             dequantize(token_table.type,
                                 files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[1]) * row_bytes, row_bytes),
-                                std::span(mtp_candidate_rows).subspan(2560, 2560));
+                                std::span(mtp_candidate_rows).subspan(channels, channels));
                             static_cast<void>(ple_guard.finish());
                         } else {
                             const auto staged = stack.sampled_verification_lookups(candidates);
                             for (uint32_t t = 0; t < 2; ++t) {
                                 if (t) dequantize(token_table.type,
                                     files.tensor_bytes(token_table.name).subspan(uint64_t(candidates[t]) * row_bytes, row_bytes),
-                                    std::span(mtp_candidate_rows).subspan(uint64_t(t) * 2560, 2560));
-                                cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * 2560, 2560));
+                                    std::span(mtp_candidate_rows).subspan(uint64_t(t) * channels, channels));
+                                cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * channels, channels));
                             }
                         }
-                        TargetMtpSelection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity};
+                        TargetMtpSelection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width};
                         const auto verified = stack.verify_sampled2(candidates, mtp_candidate_rows, mtp_candidate_memory,
                             base, {TargetMtpSelection::choose, &selector, current_allow_topk()});
                         require(selector.decision && verified.committed == 1 + selector.decision->accepted,
@@ -8668,19 +8976,19 @@ int target_cli(int argc, char** argv) {
                             // accepted draft from authoritative HC after anchor.
                             if (mtp_fast_round) {
                                 const auto prime_started = Clock::now();
-                                const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, 10240 * sizeof(float));
-                                mtp->defer_prime_batch(prime_hc_gpu, std::span(mtp_candidate_rows).subspan(2560, 2560), base + 1);
+                                const auto prime_hc_gpu = gpu.slice(verified.evaluated.final_hc_gpu_rows, 0, hc_width * sizeof(float));
+                                mtp->defer_prime_batch(prime_hc_gpu, std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                                 ++mtp_prime_calls;
                                 mtp_prime_wall_ms += milliseconds(prime_started);
                             } else if (stack.has_last_final_hc_gpu()) {
                                 const auto hc_gpu = stack.last_final_hc_gpu_rows();
                                 const auto prime_started = Clock::now();
-                                const auto batch = mtp->prime_pair(gpu.slice(hc_gpu, 0, 10240ull * sizeof(float)),
-                                    std::span(mtp_candidate_rows).subspan(2560, 2560), base + 1);
+                                const auto batch = mtp->prime_pair(gpu.slice(hc_gpu, 0, hc_width * sizeof(float)),
+                                    std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                                 ++mtp_prime_calls; mtp_prime_gpu_ms += batch.gpu_ms; mtp_prime_wall_ms += milliseconds(prime_started);
                             } else {
-                                mtp_prime(verified.evaluated.final_hc_rows.first(10240),
-                                    std::span(mtp_candidate_rows).subspan(2560, 2560), base + 1);
+                                mtp_prime(verified.evaluated.final_hc_rows.first(hc_width),
+                                    std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                             }
                         }
                         const auto materialize_started = Clock::now();
@@ -8783,21 +9091,21 @@ int target_cli(int argc, char** argv) {
                                     require(staged.count >= 2, "eligible verification8 has no reserved active tile");
                                     const auto active = tokens.first(staged.count);
                                     for (size_t n = 0; n < staged.count; ++n) {
-                                        cache.gather(staged.rows[n].rows, std::span(lookup->embeddings).subspan(n * 2560, 2560));
+                                        cache.gather(staged.rows[n].rows, std::span(lookup->embeddings).subspan(n * channels, channels));
                                         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(active[n]) * row_bytes, row_bytes),
-                                            std::span(lookup->rows).subspan(n * 2560, 2560));
+                                            std::span(lookup->rows).subspan(n * channels, channels));
                                     }
                                     gather_ms = milliseconds(gather_started);
-                                    const auto result = stack.verify_greedy8(active, std::span(lookup->rows).first(uint64_t(staged.count) * 2560),
-                                        std::span(lookup->embeddings).first(uint64_t(staged.count) * 2560), base, logits, remaining, stops);
+                                    const auto result = stack.verify_greedy8(active, std::span(lookup->rows).first(uint64_t(staged.count) * channels),
+                                        std::span(lookup->embeddings).first(uint64_t(staged.count) * channels), base, logits, remaining, stops);
                                     verify_ms = result.wall_ms; verification = result.verification; recovery = result.recovery; return result;
                                 }
 #endif
                                 const auto staged = stack.verification_lookups(tokens);
                                 for (size_t n = 0; n < 2; ++n) {
-                                    cache.gather(staged[n].rows, std::span(lookup->embeddings).subspan(n * 2560, 2560));
+                                    cache.gather(staged[n].rows, std::span(lookup->embeddings).subspan(n * channels, channels));
                                     dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(tokens[n]) * row_bytes, row_bytes),
-                                        std::span(lookup->rows).subspan(n * 2560, 2560));
+                                        std::span(lookup->rows).subspan(n * channels, channels));
                                 }
                                 gather_ms = milliseconds(gather_started);
                                 const auto result = stack.verify_greedy2(tokens, lookup->rows, lookup->embeddings, base, logits, remaining, stops);

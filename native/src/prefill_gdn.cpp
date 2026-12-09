@@ -80,7 +80,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
     const GdnChunkScratch& core, const MoeMmManyScratch& moe, const GdnState& accepted, const GdnState& candidate,
     GpuRowsF32 input, GpuRowsF32 output, RecurrentShape shape, GdnPolicy policy,
     RouterMode router, bool normalize, GdnChunkMode mode, GdnPrefillLayouts p, bool legacy_order,
-    const GdnState* work_state) {
+    const GdnState* work_state, GpuRowsF32 mixed_tap) {
     try {
         validate_recurrent_shape(shape); check_layouts(g, w, p); const auto n = input.rows, c = shape.residual.channels, width = shape.residual.branches * c;
         const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
@@ -94,14 +94,18 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             "multi-slice GDN prefill requires temporary state workspace");
         std::array<GpuView, 28> reads{input.view, accepted.matrix, accepted.convolution}; const auto wv = weights(w);
         std::copy(wv.begin(), wv.end(), reads.begin() + 3);
-        std::array<GpuView, 45> writes{}; size_t used = 0;
+        std::array<GpuView, 46> writes{}; size_t used = 0;
         const auto append = [&](auto views) { for (auto v : views) if (v.owner) writes[used++] = v; };
         append(s.views()); append(core.views()); append(moe.views()); append(std::array{candidate.matrix, candidate.convolution, output.view});
         if (num_slices > 1) append(std::array{work_state->matrix, work_state->convolution});
+        if (mixed_tap.view.owner) writes[used++] = mixed_tap.view;
         g.validate_disjoint(reads, std::span(writes).first(used));
         const auto intermediate = rows(s.intermediate_streams, n, width), attention = rows(s.attention_output, n, c), ffn = rows(s.ffn_output, n, c);
         encode_prefill_residual(g, w.attention_read, s.residual, input, shape.residual, policy.rms_epsilon);
         const auto res_in = prefill_residual_input(s.residual, shape.residual, n);
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (mixed_tap.view.owner) g.dflash2_mixed_tap(res_in.view, mixed_tap);
+#endif
         for (uint32_t idx = 0; idx < num_slices; ++idx) {
             const uint32_t offset = idx * slice_cap, chunk = std::min(slice_cap, n - offset), rem = num_slices - 1 - idx;
             const GdnState& in_state = idx == 0 ? accepted : ((rem % 2 == 1) ? candidate : *work_state);

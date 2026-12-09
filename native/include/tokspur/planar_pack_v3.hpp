@@ -24,6 +24,12 @@ inline constexpr uint32_t pack_version_v3 = 3;
 inline constexpr const char* pack_recipe_v3 = "tokspur-pack-v3";
 inline constexpr const char* block_recipe_prefix_v3 = "tokspur-pack-v3-block-";
 inline constexpr uint64_t expected_pack_v3_payload_bytes = 85'881'974'272ULL;
+inline constexpr const char* qwen4_target_revision = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e";
+inline constexpr const char* qwen4_mtp_sidecar_sha256 = "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
+inline constexpr size_t expected_qwen4_target_gpu_tensors = 880;
+inline constexpr uint64_t expected_qwen4_target_payload_bytes = 21'329'547'776ULL;
+inline constexpr size_t expected_qwen4_mtp_gpu_tensors = 910;
+inline constexpr uint64_t expected_qwen4_mtp_payload_bytes = 22'244'716'032ULL;
 inline constexpr uint64_t max_streaming_scratch_bytes = 96ULL * 1024 * 1024; // 96 MiB (well within 4.00 GB ceiling)
 
 enum class PlanarKind : uint32_t {
@@ -37,6 +43,7 @@ enum class PlanarKind : uint32_t {
     q8_coloc_up_v3 = 7,
     q51_planar_v3 = 8,
     q8_planar_v3 = 9,
+    q4k_planar_v3 = 10,
 };
 
 [[nodiscard]] const char* planar_kind_name(PlanarKind kind);
@@ -44,6 +51,8 @@ enum class PlanarKind : uint32_t {
 [[nodiscard]] bool is_planar_v3_kind(PlanarKind kind) noexcept;
 [[nodiscard]] bool is_coloc_gate_kind(PlanarKind kind) noexcept;
 [[nodiscard]] bool is_coloc_up_kind(PlanarKind kind) noexcept;
+[[nodiscard]] bool is_down_planar_kind(PlanarKind kind) noexcept;
+[[nodiscard]] bool is_qwen4_source(const ModelFiles& source) noexcept;
 
 struct PlanarExpertSpec {
     uint32_t source_type = 0; // 7 (Q5_1), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K)
@@ -93,6 +102,8 @@ struct PlanarExpertSpec {
 }
 
 static_assert(discharge_planar_tiling_invariants(12u, 256u, 4u, 2u));
+static_assert(discharge_planar_tiling_invariants(12u, 2048u, 512u, 256u));
+static_assert(discharge_planar_tiling_invariants(12u, 512u, 2048u, 256u));
 static_assert(discharge_planar_tiling_invariants(13u, 2560u, 640u, 512u));
 static_assert(discharge_planar_tiling_invariants(12u, 65536u, 65536u, 512u));
 static_assert(discharge_planar_tiling_invariants(7u, 96u, 512u, 1u));
@@ -166,6 +177,7 @@ struct PackPlanV3 {
     uint64_t expanded_16b_scale_header_bytes = 0;
     std::string recipe = pack_recipe_v3;
     std::string target_revision = derived_pack::target_revision;
+    std::string mtp_sidecar_sha256 = derived_pack::mtp_sidecar_sha256;
     uint32_t version = pack_version_v3;
     uint32_t alignment = static_cast<uint32_t>(derived_pack::pack_alignment);
 };

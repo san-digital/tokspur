@@ -54,7 +54,13 @@ RUNTIME_FILES = {
     "tokspur-owned.metallib",
     "provenance.json",
     "m5-max-128.json",
+    "m5-max-64.json",
+    "qwen4-48gb.json",
+    "qwen4-36gb.json",
+    "qwen4-32gb.json",
     "flash-next-assets.json",
+    "qwen4-35b-assets.json",
+    "qwen4-35b-target.json",
     "owned-target-experimental.json",
 }
 API = "https://api.github.com"
@@ -366,18 +372,28 @@ def release_body(tag: str, repository: str, digest: str) -> str:
             f"curl -fsSL https://github.com/{repository}/releases/download/{tag}/install.sh"
             f" | TOKSPUR_REPOSITORY={repository} TOKSPUR_VERSION={tag} sh"
         )
-        guide = f"https://github.com/{repository}#add-the-model"
+        guide = f"https://github.com/{repository}#install"
 
     return (
-        f"Install {version} on an Apple M5 Max with a 40-core GPU, 128 GB of unified memory and macOS 27 or later.\n\n"
+        f"Install {version} on an Apple silicon Mac running macOS 27 or later.\n\n"
         "```sh\n"
         f"{command}\n"
         'export PATH="$HOME/.local/bin:$PATH"\n'
         "tokspur verify-build\n"
         "```\n\n"
+        "To run Qwen4-35B-A3B with the tokspur drafter, download the raw Q4_K weights and start the server.\n\n"
+        "```sh\n"
+        "tokspur --model qwen4 pull --dflash2\n"
+        "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
+        "```\n\n"
+        "Flash-Next is the default model. It needs a 40-core M5 Max with 128 GB of unified memory.\n\n"
+        "```sh\n"
+        "tokspur pull\n"
+        "tokspur serve --speed-preset\n"
+        "```\n\n"
         f"The installer verifies the archive checksum, checks the pinned Apple Developer ID signing team and authenticates every packaged file. The SHA-256 of the {tag} archive is `{digest}`.\n\n"
         "Add `~/.local/bin` to your shell's `PATH` for future sessions. Automatic updates are on by default. When you run tokspur, it checks for a new release in the background at most once a day. "
-        f"Run `tokspur update` to update now or `tokspur update --off` to turn off automatic updates. Follow the [setup guide]({guide}) to add the model and start the server.\n"
+        f"Run `tokspur update` to update now or `tokspur update --off` to turn off automatic updates. Follow the [setup guide]({guide}) for memory profiles and client settings.\n"
     )
 
 

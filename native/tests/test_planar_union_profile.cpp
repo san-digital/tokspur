@@ -233,7 +233,7 @@ ArmResult run_arm(const char* library, const std::array<Packed, 3>& weights, Env
         need(complete_batch(f, arm, 13, 3, 2, true, "after_repeated_gate") == result.snapshots[5], "refusal retry changed outputs");
         f.graph.begin();
         const auto& l = f.layers[0];
-        refuses([&] { f.graph.planar_moe_gate_up_swiglu_m8(l.lo, l.hi, f.graph.slice(l.ids, 0, 3 * selected * 4), f.input(0, 3), f.intermediate(0, 3), experts, selected); }, "complete routed operator", "standalone_gate_up");
+        refuses([&] { f.graph.planar_moe_gate_up_swiglu_m8(l.lo, l.hi, f.graph.slice(l.ids, 0, 3 * selected * 4), f.input(0, 3), f.intermediate(0, 3), experts, selected); }, "complete 2..8-row routed operator", "standalone_gate_up");
         f.graph.abort();
         need(complete_batch(f, arm, 14, 3, 2, true, "after_standalone_refusal") == result.snapshots[5], "standalone refusal retry changed outputs");
         f.graph.set_verify_nax_scope(false);

@@ -56,11 +56,18 @@ void halves() {
 void formats() {
     // The fixture encoder uses logical values and bit ownership; it does not
     // call the production decoder or its scale-unpacking helper.
-    for (const uint32_t type : {7, 8, 12, 13, 14, 20}) {
+    for (const uint32_t type : {2, 7, 8, 12, 13, 14, 20}) {
         const auto& layout = tokspur::encoding(type);
         Bytes block(layout.bytes_per_block);
         std::vector<float> expected(layout.elements_per_block);
-        if (type == 7) {
+        if (type == 2) {
+            put(block, 0, 0x3400, 2); // 0.25
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t code = (i * 5 + 3) % 16;
+                block[2 + i % 16] |= std::byte(code << ((i / 16) * 4));
+                expected[i] = 0.25f * float(int(code) - 8);
+            }
+        } else if (type == 7) {
             put(block, 0, 0x3800, 2); // 0.5
             put(block, 2, 0xc000, 2); // -2
             uint32_t high = 0;

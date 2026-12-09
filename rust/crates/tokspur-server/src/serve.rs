@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 use tokspur_gguf::{GgufError, MappedFile, ModelFiles};
 use tokspur_json::{Json, JsonError, JsonLimits, from_chars_u32, parse_json_limited};
 use tokspur_sys::fd as sysfd;
-use tokspur_text::chat::{ChatRenderer, extract_flash_next_literals};
+use tokspur_text::chat::{ModelChatRenderer, qwen4};
 use tokspur_text::response_protocol::ResponseAdmission;
 use tokspur_text::sha256::{hex, sha256};
 use tokspur_wire::worker::{CallbackFailed, OwnedWorker, WorkerError, WorkerOptions};
 
 use crate::admission::{
-    AdmissionError, ToolArgValidation, ToolEnumValidation, admit_chat_with_context,
+    AdmissionError, ToolArgValidation, ToolEnumValidation, admit_chat_for_model,
     parse_tool_arg_validation, parse_tool_enum_validation, tool_arg_validation_name,
     tool_arg_validation_policy, tool_enum_validation_name, tool_enum_validation_policy,
     validate_worker_ready,
@@ -594,7 +594,7 @@ impl PrivateState {
     }
 }
 
-fn template_data(path: &Path) -> Result<Vec<u8>> {
+fn template_data(path: &Path, expected_pin: &str) -> Result<Vec<u8>> {
     let file = MappedFile::new(path)?;
     require(
         file.size() != 0 && file.size() <= 65536,
@@ -602,7 +602,7 @@ fn template_data(path: &Path) -> Result<Vec<u8>> {
     )?;
     let bytes = file.bytes()?;
     require(
-        hex(&sha256(&bytes)) == TEMPLATE_PIN,
+        hex(&sha256(&bytes)) == expected_pin,
         "template pin mismatch",
     )?;
     file.assert_unchanged()?;
@@ -701,6 +701,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                     "derived pack trust mode must be full or local-seal",
                 )?;
                 out.worker.derived_pack_trust_mode = Some(value.to_owned());
+            }
+            "--native-prompt-lookup" => {
+                require(
+                    value == "on" || value == "off",
+                    "prompt lookup must be on or off",
+                )?;
+                out.worker.prompt_lookup = value == "on";
             }
             "--native-scalar-channel" => {
                 require(
@@ -1280,13 +1287,35 @@ fn options(args: &[OsString]) -> Result<Options> {
                 out.worker.parked_lanes_mib = integer(value, 0, 16_384)? as u32;
                 out.worker.parked_lanes_explicit = true;
             }
-            "--context-length" | "--native-context-length" => {
-                let ctx = integer(value, 65_536, 131_072)?;
+            "--native-verify-early-commit" | "--verify-early-commit" => {
+                let early_commit = integer(value, 0, 8)?;
                 require(
-                    ctx == 65_536 || ctx == 131_072,
-                    "context-length must be 65536 or 131072",
+                    matches!(early_commit, 0 | 2 | 4 | 8),
+                    "native verify early commit must be 0, 2, 4 or 8",
+                )?;
+                out.worker.verify_early_commit = Some(early_commit);
+            }
+            "--context-length" | "--native-context-length" => {
+                let ctx = integer(value, 8_192, 131_072)?;
+                require(
+                    matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
+                    "context-length must be 8192, 32768, 65536 or 131072",
                 )?;
                 out.worker.context_length = ctx;
+            }
+            "--native-q8-tile64-cache" => {
+                out.worker.q8_tile64_cache = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(ServerError::Refused(
+                            "native-q8-tile64-cache requires on or off",
+                        ));
+                    }
+                });
+            }
+            "--native-memory-gib" | "--memory-budget-gib" => {
+                out.worker.native_memory_gib = Some(integer(value, 24, 96)?);
             }
             _ => return Err(ServerError::Refused("unknown server option")),
         }
@@ -1690,6 +1719,7 @@ struct Serving<'a> {
     worker_pid: Option<u32>,
     guardian_pid: Option<u32>,
     alias: &'a str,
+    qwen4: bool,
     stack_execution: &'a str,
     tool_enums: ToolEnumValidation,
     tool_args: ToolArgValidation,
@@ -1790,12 +1820,28 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         state.enable_prefix_trace()?;
     }
     let listener = Listener::new(config.port, 4)?; // Port and state are reserved before loading a model.
-    let tokenizer = NativeText::new(&config.tokenizer, TOKENIZER_PIN)?;
-    let literals = extract_flash_next_literals(&template_data(&config.model_template)?)
-        .map_err(|error| ServerError::Chat(Box::new(error)))?;
-    let renderer =
-        ChatRenderer::new(literals).map_err(|error| ServerError::Chat(Box::new(error)))?;
-    tokenizer.verify_gguf(&ModelFiles::new(&config.worker.shards)?)?;
+    let model = ModelFiles::new(&config.worker.shards)?;
+    let is_qwen4 = model
+        .shards()
+        .iter()
+        .find(|s| s.find("tokenizer.ggml.pre").is_some())
+        .map(|s| s.string_value("tokenizer.ggml.pre"))
+        .transpose()?
+        .is_some_and(|pre| pre == b"qwen4");
+    config.worker.qwen4 = is_qwen4;
+    let (tokenizer_pin, template_pin) = if is_qwen4 {
+        (qwen4::TOKENIZER_PIN, qwen4::TEMPLATE_PIN)
+    } else {
+        (TOKENIZER_PIN, TEMPLATE_PIN)
+    };
+    let tokenizer = NativeText::new(&config.tokenizer, tokenizer_pin)?;
+    let renderer = ModelChatRenderer::from_template(
+        &template_data(&config.model_template, template_pin)?,
+        is_qwen4,
+    )
+    .map_err(|error| ServerError::Chat(Box::new(error)))?;
+    tokenizer.verify_gguf(&model)?;
+    drop(model);
     let marker = |text: &[u8]| -> Result<u32> {
         let ids = tokenizer.encode(text)?;
         require(
@@ -1823,6 +1869,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     )?;
     let stack_execution = config.worker.stack_execution.clone();
     let checkpoint_slots = config.worker.checkpoint_slots;
+    let prompt_lookup = config.worker.prompt_lookup;
     let checkpoint_budget = config.worker.checkpoint_budget_bytes;
     let context_length = config.worker.context_length;
     #[cfg(feature = "verify8")]
@@ -1889,6 +1936,8 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         codec,
         SessionOptions {
             alias: config.alias.as_bytes().to_vec(),
+            qwen4: is_qwen4,
+            prompt_lookup,
             stack_execution: stack_execution.clone(),
             tool_enums: config.tool_enums,
             tool_args: config.tool_args,
@@ -1930,6 +1979,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         worker_pid: if telemetry_stdout { worker_pid } else { None },
         guardian_pid: if telemetry_stdout { guardian_pid } else { None },
         alias: &config.alias,
+        qwen4: is_qwen4,
         stack_execution: &stack_execution,
         tool_enums: config.tool_enums,
         tool_args: config.tool_args,
@@ -2655,12 +2705,10 @@ impl Serving<'_> {
                 }));
             }
             drop(failures);
+            let (body_bytes, _) = crate::admission::context_request_limits(self.context_length)
+                .unwrap_or((1024 * 1024, 150_000));
             let limits = Limits {
-                body_bytes: if self.context_length > 65_536 {
-                    4 * 1024 * 1024
-                } else {
-                    1024 * 1024
-                },
+                body_bytes,
                 ..Limits::default()
             };
             // Peers still sending their request, oldest first.
@@ -2887,18 +2935,16 @@ impl Serving<'_> {
             )?;
             return Ok(None);
         }
-        let (max_bytes, max_values) = if self.context_length > 65_536 {
-            (4 * 1024 * 1024, 300_000)
-        } else {
-            (1024 * 1024, 150_000)
-        };
+        let (max_bytes, max_values) = crate::admission::context_request_limits(self.context_length)
+            .unwrap_or((1024 * 1024, 150_000));
         let input = parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))?;
-        admit_chat_with_context(
+        admit_chat_for_model(
             &input,
             self.alias.as_bytes(),
             self.tool_enums,
             self.tool_args,
             self.context_length,
+            self.qwen4,
         )?; // No mutation on invalid admission.
         Ok(Some(input))
     }
@@ -3360,6 +3406,7 @@ mod tests {
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",
+                qwen4: false,
                 stack_execution: "direct",
                 tool_enums: policy,
                 tool_args: ToolArgValidation::Strict,
@@ -3434,6 +3481,7 @@ mod tests {
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",
+                qwen4: false,
                 stack_execution: "direct",
                 tool_enums: ToolEnumValidation::Strict,
                 tool_args: ToolArgValidation::Strict,
@@ -3697,6 +3745,7 @@ mod readiness_network_tests {
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",
+                qwen4: false,
                 stack_execution: "direct",
                 tool_enums: ToolEnumValidation::Strict,
                 tool_args: ToolArgValidation::Strict,

@@ -36,7 +36,7 @@ kernel void graph_gdn_convolution_tile(device const float* history [[buffer(0)]]
         float result = x * w3;
         result += h0 * w0; result += h1 * w1; result += h2 * w2;
         if (!isfinite(result)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
-        output[ulong(step) * s.x + channel] = result;
+        if (!s.w) output[ulong(step) * s.x + channel] = result;
         h0 = h1; h1 = h2; h2 = x;
     }
     next_history[channel] = h0; next_history[s.x + channel] = h1; next_history[2 * s.x + channel] = h2;
@@ -60,8 +60,10 @@ kernel void graph_gdn_delta_tile(device const float* accepted [[buffer(0)]],
                                 uint i [[thread_position_in_grid]],
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint simd_width [[threads_per_simdgroup]]) {
+    const bool skip_output = (steps & 0x80000000u) != 0u;
+    const uint actual_steps = steps & 0x7fffffffu;
     if (!s.x || s.x > 48 || !s.y || s.y > 128 || s.w != 128 ||
-        !gdn_tile_count(s.z, steps) || simd_width != 32) {
+        !gdn_tile_count(s.z, actual_steps) || simd_width != 32) {
         if (!i) atomic_fetch_or_explicit(error, 2u, memory_order_relaxed); return;
     }
     const uint columns_per_head = (s.y + 7) / 8;
@@ -83,7 +85,7 @@ kernel void graph_gdn_delta_tile(device const float* accepted [[buffer(0)]],
         if (invalid) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         return;
     }
-    for (uint step = 0; step < steps; ++step) {
+    for (uint step = 0; step < actual_steps; ++step) {
         const uint gate = step * s.x + head, qbase = gate * 128;
         const float a = decay[gate], b = beta[gate];
         if (!isfinite(a) || !isfinite(b) || a < 0 || a > 1 || b < 0 || b > 1) {
@@ -121,7 +123,7 @@ kernel void graph_gdn_delta_tile(device const float* accepted [[buffer(0)]],
             if (!isfinite(result)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
             return;
         }
-        if (active && segment == 0) output[ulong(step) * s.x * s.y + value_index] = result;
+        if (!skip_output && active && segment == 0) output[ulong(step) * s.x * s.y + value_index] = result;
     }
     if (active) {
         #pragma clang loop unroll(full)
@@ -148,8 +150,10 @@ static inline void gdn_delta_tile_impl(device const float* accepted,
                                        uint i,
                                        ushort tid,
                                        threadgroup float (*state_hi)[MaxThr]) {
-    // s={heads,value_width,capacity,128}; steps may be a strict prefix for replay.
-    if (!s.x || s.x > 48 || !s.y || s.y > 128 || s.w != 128 || !gdn_tile_count(s.z, steps) || tid >= MaxThr) {
+    // s={heads,value_width,capacity,128}; steps may be a strict prefix for replay (bit 31 skips output write).
+    const bool skip_output = (steps & 0x80000000u) != 0u;
+    const uint actual_steps = steps & 0x7fffffffu;
+    if (!s.x || s.x > 48 || !s.y || s.y > 128 || s.w != 128 || !gdn_tile_count(s.z, actual_steps) || tid >= MaxThr) {
         if (!i) atomic_fetch_or_explicit(error, 2u, memory_order_relaxed); return;
     }
     if (i >= s.x * s.y) return;
@@ -169,7 +173,7 @@ static inline void gdn_delta_tile_impl(device const float* accepted,
         invalid = invalid || !isfinite(v);
     }
     if (invalid) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
-    for (uint step = 0; step < steps; ++step) {
+    for (uint step = 0; step < actual_steps; ++step) {
         const uint gate = step * s.x + head, qbase = gate * 128;
         const float a = decay[gate], b = beta[gate];
         if (!isfinite(a) || !isfinite(b) || a < 0 || a > 1 || b < 0 || b > 1) {
@@ -225,7 +229,7 @@ static inline void gdn_delta_tile_impl(device const float* accepted,
             state_hi[kh + 3][tid] = u3; result += u3 * qv.w;
         }
         if (!isfinite(result)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
-        output[ulong(step) * s.x * s.y + i] = result;
+        if (!skip_output) output[ulong(step) * s.x * s.y + i] = result;
     }
     #pragma clang loop unroll(full)
     for (uint k = 0; k < KReg; ++k) candidate[base + k * s.y] = state_lo[k];

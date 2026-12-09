@@ -147,7 +147,7 @@ std::string build_manifest_v3(const PackPlanV3& plan) {
         {"recipe", Json(plan.recipe)},
         {"source_architecture", Json(derived_pack::source_architecture)},
         {"target_revision", Json(plan.target_revision)},
-        {"mtp_sidecar_sha256", Json(derived_pack::mtp_sidecar_sha256)},
+        {"mtp_sidecar_sha256", Json(plan.mtp_sidecar_sha256)},
         {"source_payload_bytes", Json::integer(plan.source_payload_bytes)},
         {"payload_bytes", Json::integer(plan.payload_bytes)},
         {"tensors", Json(std::move(tensors))},
@@ -354,11 +354,42 @@ bool coloc_eligible(const Tensor& gate, const Tensor& up) {
 }
 
 bool down_planar_eligible(const Tensor& down) {
-    if (down.dimensions.size() != 3 || (down.type != 7 && down.type != 8)) return false;
+    if (down.dimensions.size() != 3 || (down.type != 7 && down.type != 8 && down.type != 12)) return false;
     const uint64_t cols = down.dimensions[0], rows = down.dimensions[1], experts = down.dimensions[2];
-    if (experts < 1 || cols < 32 || cols % 32 != 0 || rows < 4 || rows % 4 != 0) return false;
+    if (experts < 1 || experts > 512 || rows < 4 || rows % 4 != 0) return false;
+    if (down.type == 12) return cols >= 256 && cols % 256 == 0;
+    if (cols < 32 || cols % 32 != 0) return false;
     if (down.type == 8 && ((rows * (cols / 32)) % 8 != 0)) return false;
     return true;
+}
+
+PackTensorV3 make_down_entry(const Tensor& t) {
+    const auto spec = make_expert_spec(t.type, static_cast<uint32_t>(t.dimensions[0]),
+                                       static_cast<uint32_t>(t.dimensions[1]));
+    const uint64_t experts = t.dimensions[2];
+    const uint64_t packed_bytes = checked_mul(spec.planar_expert_bytes, experts);
+    const PlanarKind kind = t.type == 7 ? PlanarKind::q51_planar_v3
+                          : (t.type == 8 ? PlanarKind::q8_planar_v3 : PlanarKind::q4k_planar_v3);
+    const bool expanded = packed_bytes != t.bytes;
+    const uint32_t dir_type = expanded ? 24u : t.type;
+    std::vector<uint64_t> dir_dims = expanded
+        ? std::vector<uint64_t>{spec.planar_row_bytes, t.dimensions[1], experts}
+        : t.dimensions;
+    return PackTensorV3{
+        t.name,
+        dir_type,
+        t.type,
+        kind,
+        planar_kind_name(kind),
+        std::move(dir_dims),
+        t.dimensions,
+        t.bytes,
+        packed_bytes,
+        0,
+        {},
+        {},
+        {}
+    };
 }
 
 PackTensorV3 make_coloc_entry(const Tensor& t, bool is_gate, std::string partner) {
@@ -404,7 +435,16 @@ std::string resolve_source_target_revision(const ModelFiles& source) {
         if (found) require(*found == rev, "conflicting tokspur.source.revision across shards");
         else found = rev;
     }
-    return found.value_or(std::string(derived_pack::target_revision));
+    if (found) return *found;
+    if (is_qwen4_source(source)) return std::string(qwen4_target_revision);
+    return std::string(derived_pack::target_revision);
+}
+
+std::string resolve_mtp_sidecar_sha256(const ModelFiles& source, const ModelFiles* mtp_sidecar) {
+    if (is_qwen4_source(source)) {
+        return mtp_sidecar ? std::string(qwen4_mtp_sidecar_sha256) : std::string{};
+    }
+    return std::string(derived_pack::mtp_sidecar_sha256);
 }
 
 bool is_cpu_base_only_source(const ModelFiles& source) {
@@ -471,20 +511,23 @@ void populate_plan_entries_v3(
         }
 
         if (ends_with(name, ".ffn_down_exps.weight") && down_planar_eligible(*meta)) {
-            const PlanarKind kind = meta->type == 7 ? PlanarKind::q51_planar_v3 : PlanarKind::q8_planar_v3;
-            plan.source_payload_bytes = checked_add(plan.source_payload_bytes, meta->bytes);
-            plan.payload_bytes = checked_add(plan.payload_bytes, meta->bytes);
-            plan.tensors.push_back(PackTensorV3{
-                name, meta->type, meta->type, kind, planar_kind_name(kind),
-                meta->dimensions, meta->dimensions, meta->bytes, meta->bytes, 0, {}, {}, {}
-            });
+            auto d_entry = make_down_entry(*meta);
+            if (meta->type == 12) {
+                const uint64_t sbs = (meta->dimensions[0] / 256) * meta->dimensions[1] * meta->dimensions[2];
+                plan.q4k_superblocks = checked_add(plan.q4k_superblocks, sbs);
+            }
+            plan.source_payload_bytes = checked_add(plan.source_payload_bytes, d_entry.source_bytes);
+            plan.payload_bytes = checked_add(plan.payload_bytes, d_entry.bytes);
+            plan.tensors.push_back(std::move(d_entry));
             emitted.insert(name);
             continue;
         }
 
-        // Dense Q8_0 matrices retain q8_lanes_v1 where eligible; all other non-MoE tensors stay plain.
+        // Dense Q8_0 matrices retain q8_lanes_v1 where eligible, except Qwen4 fused row-concatenated
+        // projections that are sliced into subviews at target/MTP load time; all other non-MoE tensors stay plain.
         PlanarKind kind = PlanarKind::plain;
-        if (meta->type == 8 && lanes::lane_sidecar_eligible(*meta)) {
+        const bool fused_row_split = ends_with(name, ".attn_qkv_gate.weight") || ends_with(name, "_down_inject.weight");
+        if (meta->type == 8 && !fused_row_split && lanes::lane_sidecar_eligible(*meta)) {
             kind = PlanarKind::q8_lanes_v1;
         }
         plan.source_payload_bytes = checked_add(plan.source_payload_bytes, meta->bytes);
@@ -518,18 +561,21 @@ void reconstruct_cpu_base_plan_v3(
     const ModelFiles& model,
     const ModelFiles* mtp_sidecar
 ) {
-    require(model.tensors().size() == derived_pack::expected_gpu_tensors,
+    const size_t total_tensors = model.tensors().size();
+    const bool is_qwen4 = total_tensors == expected_qwen4_target_gpu_tensors ||
+                          total_tensors == expected_qwen4_mtp_gpu_tensors;
+    require(is_qwen4 || total_tensors == derived_pack::expected_gpu_tensors,
             "pack v3 tensor count does not satisfy full GPU census");
     std::map<std::string, TensorRequirement, std::less<>> req_map;
-    for (auto& item : flash_next_requirements(1)) {
+    for (auto& item : (is_qwen4 ? text_requirements(qwen4_geometry, 1) : flash_next_requirements(1))) {
         if (derived_pack::is_cpu_pinned_embedding(item.name)) continue;
-        require(req_map.emplace(item.name, item).second, "duplicate Flash-Next GPU tensor requirement");
+        require(req_map.emplace(item.name, item).second, "duplicate target GPU tensor requirement");
     }
 
     const auto mjson = parse_json(file.string_value("tokspur_pack.manifest"), {max_header_bytes, 600'000, 16});
     const auto* mtensors = mjson.find("tensors");
     require(mtensors && mtensors->kind() == Json::Kind::array &&
-            mtensors->array().size() == derived_pack::expected_gpu_tensors,
+            mtensors->array().size() == total_tensors,
             "pack v3 manifest tensor count mismatch");
 
     const auto parse_dims = [](const Json* arr_p) {
@@ -541,6 +587,7 @@ void reconstruct_cpu_base_plan_v3(
         return out;
     };
 
+    const std::string_view mtp_prefix = is_qwen4 ? "blk.40." : "blk.48.";
     std::map<std::string, Tensor, std::less<>> synth_target;
     std::map<std::string, Tensor, std::less<>> synth_mtp;
     for (const auto& entry : mtensors->array()) {
@@ -563,7 +610,7 @@ void reconstruct_cpu_base_plan_v3(
         synth.type = src_type;
         synth.bytes = src_bytes;
 
-        if (tname.starts_with("blk.48.")) {
+        if (tname.starts_with(mtp_prefix)) {
             if (mtp_sidecar) {
                 require(mtp_sidecar->tensors().contains(tname), "pack v3 MTP tensor missing from MTP sidecar");
                 const auto& sidecar_t = mtp_sidecar->tensor(tname);
@@ -577,18 +624,25 @@ void reconstruct_cpu_base_plan_v3(
             require(req_it != req_map.end(), "unrecognised target GPU tensor in pack v3 manifest");
             require(synth.dimensions == req_it->second.shape &&
                     std::find(req_it->second.encodings.begin(), req_it->second.encodings.end(), synth.type) != req_it->second.encodings.end(),
-                    "pack v3 target tensor violates Flash-Next geometry or encoding contract");
+                    "pack v3 target tensor violates geometry or encoding contract");
             require(synth_target.emplace(tname, std::move(synth)).second, "duplicate target tensor in pack v3 manifest");
         }
     }
 
+    const size_t expected_mtp_count = !is_qwen4 ? 32u
+        : (total_tensors == expected_qwen4_mtp_gpu_tensors ? 30u : 0u);
     require(synth_target.size() == req_map.size() &&
-            (!mtp_sidecar || synth_mtp.size() == mtp_sidecar->tensors().size()) &&
-            synth_target.size() + synth_mtp.size() == derived_pack::expected_gpu_tensors,
+            synth_mtp.size() == expected_mtp_count &&
+            (!mtp_sidecar || is_qwen4 || synth_mtp.size() == mtp_sidecar->tensors().size()) &&
+            synth_target.size() + synth_mtp.size() == total_tensors,
             "pack v3 manifest missing required target or MTP GPU tensors");
 
+    if (is_qwen4) {
+        plan.mtp_sidecar_sha256 = synth_mtp.empty() ? std::string{} : std::string(qwen4_mtp_sidecar_sha256);
+    }
+
     std::vector<std::string> candidate_names;
-    candidate_names.reserve(derived_pack::expected_gpu_tensors);
+    candidate_names.reserve(total_tensors);
     std::set<std::string> seen;
     for (const auto& [name, _] : synth_target) {
         seen.insert(name);
@@ -616,25 +670,37 @@ PackPlanV3 plan_filtered_v3(
 ) {
     source.assert_unchanged();
     require(source.architecture() != derived_pack::pack_architecture, "cannot repack an existing derived pack");
-    if (mtp_sidecar) mtp_sidecar->assert_unchanged();
+    if (mtp_sidecar) {
+        mtp_sidecar->assert_unchanged();
+        if (is_qwen4_source(source)) {
+            require(mtp_sidecar->architecture() == derived_pack::source_architecture &&
+                    mtp_sidecar->shards().size() == 1 &&
+                    mtp_sidecar->shards()[0].find("qwen4exp.block_count") &&
+                    mtp_sidecar->shards()[0].unsigned_value("qwen4exp.block_count") == qwen4_geometry.layers + 1,
+                    "Qwen4 pack v3 MTP sidecar does not match Qwen4-35B-A3B block count");
+        }
+    }
 
     std::vector<std::string> candidate_names;
     std::set<std::string> seen;
-    const auto collect = [&](const ModelFiles& files) {
+    const std::string_view mtp_prefix = is_qwen4_source(source) ? "blk.40." : "blk.48.";
+    const auto collect = [&](const ModelFiles& files, bool allow_mtp_layer) {
         for (const auto& [name, loc] : files.tensors()) {
             static_cast<void>(loc);
             if (!derived_pack::is_gpu_pack_tensor(name)) continue;
+            if (!allow_mtp_layer && std::string_view(name).starts_with(mtp_prefix)) continue;
             if (!prefix_filter.empty() && std::string_view(name).substr(0, prefix_filter.size()) != prefix_filter) continue;
             if (seen.insert(name).second) candidate_names.push_back(name);
         }
     };
-    collect(source);
-    if (mtp_sidecar) collect(*mtp_sidecar);
+    collect(source, mtp_sidecar != nullptr);
+    if (mtp_sidecar) collect(*mtp_sidecar, true);
     require(!candidate_names.empty(), "empty pack v3 tensor selection");
 
     PackPlanV3 plan;
     plan.recipe = std::move(recipe_name);
     plan.target_revision = resolve_source_target_revision(source);
+    plan.mtp_sidecar_sha256 = resolve_mtp_sidecar_sha256(source, mtp_sidecar);
     populate_plan_entries_v3(plan, candidate_names, seen, [&](std::string_view name) {
         return lookup_tensor_meta(source, mtp_sidecar, name);
     }, byte_budget);
@@ -666,6 +732,8 @@ void parse_manifest_v3_into_plan(PackPlanV3& plan, const Gguf& file) {
     const auto json = parse_json(file.string_value("tokspur_pack.manifest"), {max_header_bytes, 600'000, 16});
     const auto* rev_p = json.find("target_revision");
     require(rev_p && rev_p->string() == plan.target_revision, "pack v3 manifest target_revision mismatch");
+    const auto* mtp_p = json.find("mtp_sidecar_sha256");
+    require(mtp_p && mtp_p->string() == plan.mtp_sidecar_sha256, "pack v3 manifest mtp_sidecar_sha256 mismatch");
     const auto* tensors_val = json.find("tensors");
     require(tensors_val && tensors_val->kind() == Json::Kind::array, "pack v3 manifest missing tensors array");
     const auto& entries = tensors_val->array();
@@ -712,6 +780,7 @@ const char* planar_kind_name(PlanarKind kind) {
         case PlanarKind::q8_coloc_up_v3: return "q8_coloc_up_v3";
         case PlanarKind::q51_planar_v3: return "q51_planar_v3";
         case PlanarKind::q8_planar_v3: return "q8_planar_v3";
+        case PlanarKind::q4k_planar_v3: return "q4k_planar_v3";
     }
     throw FormatError("unknown PlanarKind");
 }
@@ -727,6 +796,7 @@ PlanarKind parse_planar_kind(std::string_view name) {
     if (name == "q8_coloc_up_v3") return PlanarKind::q8_coloc_up_v3;
     if (name == "q51_planar_v3") return PlanarKind::q51_planar_v3;
     if (name == "q8_planar_v3") return PlanarKind::q8_planar_v3;
+    if (name == "q4k_planar_v3") return PlanarKind::q4k_planar_v3;
     throw FormatError("unrecognised planar v3 layout string: " + std::string(name));
 }
 
@@ -744,6 +814,27 @@ bool is_coloc_up_kind(PlanarKind kind) noexcept {
     return kind == PlanarKind::q4k_coloc_up_v3 ||
            kind == PlanarKind::q5k_coloc_up_v3 ||
            kind == PlanarKind::q8_coloc_up_v3;
+}
+
+bool is_down_planar_kind(PlanarKind kind) noexcept {
+    return kind == PlanarKind::q51_planar_v3 ||
+           kind == PlanarKind::q8_planar_v3 ||
+           kind == PlanarKind::q4k_planar_v3;
+}
+
+bool is_qwen4_source(const ModelFiles& source) noexcept {
+    try {
+        if (source.architecture() != derived_pack::source_architecture) return false;
+        for (const auto& shard : source.shards()) {
+            if (shard.find("qwen4exp.block_count") &&
+                shard.unsigned_value("qwen4exp.block_count") == qwen4_geometry.layers) {
+                return true;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 PlanarExpertSpec make_expert_spec(uint32_t source_type, uint32_t columns, uint32_t rows) {
@@ -1292,7 +1383,8 @@ BudgetReportV3 measure_pack_v3_budget(
 
     uint64_t max_expert_pair_bytes = chunk_bytes * 2;
     for (const auto& t : plan.tensors) {
-        if (t.kind == PlanarKind::q4k_coloc_gate_v3 || t.kind == PlanarKind::q4k_coloc_up_v3) {
+        if (t.kind == PlanarKind::q4k_coloc_gate_v3 || t.kind == PlanarKind::q4k_coloc_up_v3 ||
+            t.kind == PlanarKind::q4k_planar_v3) {
             r.q4k_planar_bytes = checked_add(r.q4k_planar_bytes, t.bytes);
         } else if (t.kind == PlanarKind::q5k_coloc_gate_v3 || t.kind == PlanarKind::q5k_coloc_up_v3) {
             r.q5k_planar_bytes = checked_add(r.q5k_planar_bytes, t.bytes);
@@ -1457,7 +1549,7 @@ PackPlanV3 build_pack_v3_from_plan(
         const auto orig = lookup_tensor_bytes(*source, mtp_sidecar.get(), t.name);
         Sha256 src_h, pack_h;
 
-        if (t.kind == PlanarKind::q51_planar_v3 || t.kind == PlanarKind::q8_planar_v3) {
+        if (is_down_planar_kind(t.kind)) {
             const auto spec = make_expert_spec(t.source_type,
                 static_cast<uint32_t>(t.source_dimensions[0]),
                 static_cast<uint32_t>(t.source_dimensions[1]));
@@ -1632,14 +1724,21 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
 
     const auto& file = model->shards()[0];
     const bool cpu_base_only = require_full_census && plan.tensors.empty() && is_cpu_base_only_source(*source);
+    const bool qwen4_source = is_qwen4_source(*source) ||
+        (cpu_base_only && (model->tensors().size() == expected_qwen4_target_gpu_tensors ||
+                           model->tensors().size() == expected_qwen4_mtp_gpu_tensors));
+    const size_t expected_full_with_mtp = qwen4_source
+        ? expected_qwen4_mtp_gpu_tensors
+        : derived_pack::expected_gpu_tensors;
+    const std::string_view mtp_prefix = qwen4_source ? "blk.40." : "blk.48.";
     if (cpu_base_only) {
         reconstruct_cpu_base_plan_v3(plan, file, *model, mtp_sidecar.get());
-    } else if (!mtp_sidecar && model->tensors().size() == derived_pack::expected_gpu_tensors &&
-               plan.tensors.size() < derived_pack::expected_gpu_tensors) {
+    } else if (!mtp_sidecar && model->tensors().size() == expected_full_with_mtp &&
+               plan.tensors.size() < expected_full_with_mtp) {
         const auto mjson = parse_json(file.string_value("tokspur_pack.manifest"), {max_header_bytes, 600'000, 16});
         const auto* mtensors = mjson.find("tensors");
         require(mtensors && mtensors->kind() == Json::Kind::array &&
-                mtensors->array().size() == derived_pack::expected_gpu_tensors,
+                mtensors->array().size() == expected_full_with_mtp,
                 "pack v3 manifest tensor count mismatch");
         std::set<std::string> seen;
         for (const auto& t : plan.tensors) seen.insert(t.name);
@@ -1651,11 +1750,11 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
             for (const auto& d : arr_p->array()) out.push_back(d.unsigned_integer());
             return out;
         };
-        for (size_t i = plan.tensors.size(); i < derived_pack::expected_gpu_tensors; ++i) {
+        for (size_t i = plan.tensors.size(); i < expected_full_with_mtp; ++i) {
             const auto& entry = mtensors->array()[i];
             const auto* name_p = entry.find("name");
             const std::string tname(name_p ? name_p->string() : "");
-            require(tname.starts_with("blk.48.") && derived_pack::is_gpu_pack_tensor(tname) &&
+            require(tname.starts_with(mtp_prefix) && derived_pack::is_gpu_pack_tensor(tname) &&
                     seen.insert(tname).second && model->tensors().contains(tname),
                     "unexpected trailing pack v3 tensor without MTP sidecar");
             const auto* type_p = entry.find("type");
@@ -1686,6 +1785,7 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
                 src_bytes, pk_bytes, 0, partner_str, {}, {}
             });
         }
+        if (qwen4_source) plan.mtp_sidecar_sha256 = qwen4_mtp_sidecar_sha256;
         uint64_t relative_offset = 0;
         for (auto& t : plan.tensors) {
             relative_offset = aligned(relative_offset);
@@ -1746,7 +1846,7 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
     const auto verify_unit = [&](size_t unit_idx) {
         if (check_cancelled) check_cancelled();
         const auto is_pack_only_tensor = [&](std::string_view tname) {
-            return tname.starts_with("blk.48.") ? (mtp_sidecar == nullptr) : cpu_base_only;
+            return tname.starts_with(mtp_prefix) ? (mtp_sidecar == nullptr) : cpu_base_only;
         };
         const size_t i = units[unit_idx];
         const auto& t = plan.tensors[i];
@@ -1844,7 +1944,7 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
         const auto packed_bytes = model->tensor_bytes(t.name);
         Sha256 src_h, pack_h;
 
-        if (t.kind == PlanarKind::q51_planar_v3 || t.kind == PlanarKind::q8_planar_v3) {
+        if (is_down_planar_kind(t.kind)) {
             // Manifest geometry is untrusted until it accounts for every packed and source byte, so check it before any expert is read.
             require(t.source_dimensions.size() == 3 && t.source_dimensions[2] != 0 &&
                     t.source_dimensions[0] <= UINT32_MAX && t.source_dimensions[1] <= UINT32_MAX && t.source_dimensions[2] <= UINT32_MAX,
@@ -2009,9 +2109,39 @@ void validate_pack_v3_output_name(const std::filesystem::path& output) {
 }
 
 void require_full_pack_v3_census(const PackPlanV3& plan) {
-    require(plan.recipe == pack_recipe_v3 && plan.tensors.size() == derived_pack::expected_gpu_tensors &&
-            plan.payload_bytes == expected_pack_v3_payload_bytes,
+    require(plan.recipe == pack_recipe_v3, "pack v3 full census verification failed");
+    if (plan.tensors.size() == derived_pack::expected_gpu_tensors &&
+        plan.payload_bytes == expected_pack_v3_payload_bytes &&
+        plan.mtp_sidecar_sha256 == derived_pack::mtp_sidecar_sha256) {
+        return;
+    }
+    const bool qwen4_target_only =
+        plan.tensors.size() == expected_qwen4_target_gpu_tensors &&
+        plan.payload_bytes == expected_qwen4_target_payload_bytes &&
+        plan.mtp_sidecar_sha256.empty();
+    const bool qwen4_with_mtp =
+        plan.tensors.size() == expected_qwen4_mtp_gpu_tensors &&
+        plan.payload_bytes == expected_qwen4_mtp_payload_bytes &&
+        plan.mtp_sidecar_sha256 == qwen4_mtp_sidecar_sha256;
+    require((qwen4_target_only || qwen4_with_mtp) && plan.target_revision == qwen4_target_revision,
             "pack v3 full census verification failed");
+    bool has_output = false, has_output_hc = false, has_gdn = false, has_qsa_l3 = false, has_ple_l1 = false, has_l39_down = false;
+    size_t blk40_count = 0, blk48_count = 0, routed_planar_count = 0;
+    for (const auto& t : plan.tensors) {
+        if (t.name == "output.weight") has_output = true;
+        else if (t.name == "output_hc_norm.weight") has_output_hc = true;
+        else if (t.name == "blk.0.ssm_a") has_gdn = true;
+        else if (t.name == "blk.3.attn_q.weight") has_qsa_l3 = true;
+        else if (t.name == "blk.1.ple_key.weight") has_ple_l1 = true;
+        else if (t.name == "blk.39.ffn_down_exps.weight") has_l39_down = true;
+        if (t.name.starts_with("blk.40.")) ++blk40_count;
+        if (t.name.starts_with("blk.48.")) ++blk48_count;
+        if (is_planar_v3_kind(t.kind)) ++routed_planar_count;
+    }
+    require(has_output && has_output_hc && has_gdn && has_qsa_l3 && has_ple_l1 && has_l39_down &&
+            blk48_count == 0 && blk40_count == (qwen4_with_mtp ? 30u : 0u) &&
+            routed_planar_count == (qwen4_with_mtp ? 123u : 120u),
+            "pack v3 Qwen4 full census verification failed");
 }
 
 namespace {
@@ -2046,7 +2176,8 @@ PublishedPackV3 build_or_verify_pack_v3(
     uint64_t chunk_bytes, void (*check_cancelled)()
 ) {
     validate_pack_v3_output_name(output);
-    require(source && mtp_sidecar, "verified pack v3 publication requires target and MTP sources");
+    require(source && (mtp_sidecar || is_qwen4_source(*source)),
+            "verified pack v3 publication requires target and MTP sources");
     const bool full_recipe = plan.recipe == pack_recipe_v3;
     if (full_recipe) require_full_pack_v3_census(plan);
     else require(plan.recipe.starts_with(block_recipe_prefix_v3), "invalid pack v3 recipe");
@@ -2113,12 +2244,19 @@ AdoptedPackV3 adopt_derived_pack_v3(
     bool require_full_census
 ) {
     require(bool(source), "missing source model files");
+    if (mtp_sidecar && is_qwen4_source(*source)) {
+        Gguf probe(path);
+        if (probe.tensors().size() == expected_qwen4_target_gpu_tensors) {
+            mtp_sidecar.reset();
+        }
+    }
     PackPlanV3 plan;
     if (require_full_census && is_cpu_base_only_source(*source)) {
         source->assert_unchanged();
         if (mtp_sidecar) mtp_sidecar->assert_unchanged();
         plan.recipe = pack_recipe_v3;
         plan.target_revision = resolve_source_target_revision(*source);
+        plan.mtp_sidecar_sha256 = resolve_mtp_sidecar_sha256(*source, mtp_sidecar.get());
     } else {
         plan = plan_derived_pack_v3(*source, mtp_sidecar.get());
     }

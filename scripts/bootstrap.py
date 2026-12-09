@@ -348,7 +348,13 @@ def record_build_manifest(env: dict[str, str], *, stripped: bool = False) -> dic
     profile_digests = {}
     for rel in (
         "profiles/flash-next-assets.json",
+        "profiles/qwen4-35b-assets.json",
+        "profiles/qwen4-35b-target.json",
         "profiles/m5-max-128.json",
+        "profiles/m5-max-64.json",
+        "profiles/qwen4-48gb.json",
+        "profiles/qwen4-36gb.json",
+        "profiles/qwen4-32gb.json",
         "profiles/owned-target-experimental.json",
     ):
         p = ROOT / rel
@@ -455,8 +461,8 @@ def preflight(env: dict[str, str]) -> list[str]:
     )
     if memory < REQUIRED_MEMORY_BYTES:
         warnings.append(
-            "This Mac has less than 128 GB of unified memory, so `tokspur serve` "
-            "will refuse to start."
+            "Flash-Next requires 128 GB of unified memory. "
+            "Qwen4 profiles start at 32 GiB. Run `tokspur --model qwen4 doctor` to see this Mac's profile."
         )
     major = macos_major(platform.mac_ver()[0])
     if major is None or major < TESTED_MACOS_MAJOR:

@@ -45,7 +45,13 @@ uint32_t qsa_nax_indexer_stripe(uint32_t base, uint32_t rows, uint32_t block_bud
     const uint32_t fit = uint32_t(41'943'040ull / row_bytes);
     return std::clamp((fit / 32u) * 32u, 32u, 2048u);
 }
-uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape) {
+uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape) {
+    // Split the 2K-token scan across more workgroups when only a few query rows are active.
+    return shape.query_heads == 16 && shape.kv_heads == 2 && shape.head_width == 256 &&
+        shape.token_budget == 2048 && base >= shape.token_budget ? 8u : 1u;
+}
+uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying) {
+    if (verifying && qsa_verify_attention_splits(base, shape) > 1u) return 2u;
     if (shape.query_heads != shape.kv_heads * 12u || shape.kv_heads > 2u) return 1ull;
     const uint32_t num_tiles = (rows + 7u) / 8u;
     const uint32_t block_budget = shape.token_budget / 4u;

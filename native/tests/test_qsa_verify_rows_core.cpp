@@ -249,6 +249,136 @@ struct Fixture {
         check_outputs();
     }
 };
+void wide_frontiers(MetalGraph& graph, QsaShape shape, uint32_t base) {
+    Fixture first(graph, shape, base, 8), second(graph, shape, base + 8, 8);
+    first.references(); second.references();
+    auto queries = first.queries;
+    queries.insert(queries.end(), second.queries.begin(), second.queries.end());
+    auto selections = first.ids;
+    selections.insert(selections.end(), second.ids.begin(), second.ids.end());
+    const auto q = first.arena.array<float>(queries), ids = first.arena.array<uint32_t>(selections);
+    const auto out = first.arena.floats(16ull * first.vector_width, sentinel);
+    const auto clean = graph.read(out);
+    auto oracle = graph.read(first.ordinary);
+    const auto tail = graph.read(second.ordinary);
+    oracle.insert(oracle.end(), tail.begin(), tail.end());
+    for (const uint32_t rows : {1u, 7u, 8u, 9u, 12u, 15u, 16u}) {
+        graph.write(out, clean);
+        const auto memory = graph.memory();
+        auto routes = graph.qsa_verify_rows_routes();
+        graph.begin();
+        graph.sparse_attention_rows_chronological(q, second.k, second.v, ids, out,
+            first.scores, first.factors, base, rows, shape);
+        const uint32_t tiles = (rows + 7) / 8;
+        first.submit(3 * tiles, memory);
+        const QsaVerifyRowsRoutes delta{tiles, rows, tiles, tiles, tiles};
+        for (size_t i = 0; i < routes.size(); ++i) routes[i] += delta[i];
+        require(graph.qsa_verify_rows_routes() == routes, "wide QSA attention tile accounting differs");
+        auto expected = clean;
+        std::copy_n(oracle.begin(), uint64_t(rows) * first.vector_width * sizeof(float), expected.begin());
+        require(graph.read(out) == expected, "wide QSA causal outputs or inactive rows differ from the scalar reference");
+    }
+    first.arena.guards(); second.arena.guards();
+}
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+void long_qwen_qsa(const char* metallib, uint32_t base, uint32_t pattern) {
+    const QsaShape shape{2048, 16, 2, 256, 4, 128, 64, 4, 2048, 4096};
+    MetalGraph scalar(metallib, 256ull << 20), tensor(metallib, 256ull << 20);
+    prepare_scalar(scalar); scalar.prepare_qsa_verify_rows();
+#ifdef TOKSPUR_PRIVATE_QSA_SPARSE
+    scalar.prepare_qsa_sparse_variants();
+#endif
+    tensor.configure_verify_nax(true, true); tensor.prepare_verify_nax({});
+    require(!tensor.verify_nax_qsa_attention_supported(shape, 2047) &&
+        tensor.verify_nax_qsa_attention_supported(shape, 2048), "Qwen4 long prefix selection boundary");
+    Fixture first(scalar, shape, base, 8, pattern), second(scalar, shape, base + 8, 8, pattern);
+    first.references(); second.references();
+    std::vector<float> oracle = read<float>(scalar, first.ordinary);
+    const auto row_tail = read<float>(scalar, second.ordinary);
+    oracle.insert(oracle.end(), row_tail.begin(), row_tail.end());
+    auto queries = first.queries; queries.insert(queries.end(), second.queries.begin(), second.queries.end());
+    auto selections = first.ids; selections.insert(selections.end(), second.ids.begin(), second.ids.end());
+    const auto qs = scalar.upload(std::as_bytes(std::span(queries)), "Q"), ids = scalar.upload(std::as_bytes(std::span(selections)), "I");
+    const auto os = scalar.zeros(queries.size() * 4ull, "O");
+    const auto qt = tensor.upload(std::as_bytes(std::span(queries)), "Q"), idt = tensor.upload(std::as_bytes(std::span(selections)), "I");
+    const auto kt = tensor.upload(std::as_bytes(std::span(second.keys)), "K"), vt = tensor.upload(std::as_bytes(std::span(second.values)), "V");
+    const auto ot = tensor.zeros(queries.size() * 4ull, "O");
+#ifdef TOKSPUR_PRIVATE_QSA_SPARSE
+    // Compare the two production candidates on identical eight-row inputs.
+    // Alternate order and discard the first submission for each pipeline.
+    if (base == 2059) {
+        const auto paired_output = tensor.zeros(8ull * first.vector_width * sizeof(float), "paired QSA output");
+        std::array<double, 12> bn_ms{}, split_ms{};
+        auto bn32 = [&] {
+            scalar.begin();
+            scalar.sparse_attention_rows_bn(first.q, second.k, second.v, first.id, first.output, base, 8, shape, 32);
+            const auto submission = scalar.submit();
+            require(submission.dispatches == 1, "Qwen4 FP32 BN32 dispatch count");
+            return submission.gpu_ms;
+        };
+        auto split = [&] {
+            tensor.set_verify_nax_scope(true); tensor.begin();
+            tensor.nax_qsa_attention(qt, kt, vt, idt, paired_output, base, 8, shape, first.id_width);
+            const auto submission = tensor.submit(); tensor.set_verify_nax_scope(false);
+            require(submission.dispatches == 2, "Qwen4 split attention dispatch count");
+            return submission.gpu_ms;
+        };
+        bn32(); split();
+        for (size_t i = 0; i < bn_ms.size(); ++i) {
+            if (i % 2 == 0) { bn_ms[i] = bn32(); split_ms[i] = split(); }
+            else { split_ms[i] = split(); bn_ms[i] = bn32(); }
+        }
+        std::sort(bn_ms.begin(), bn_ms.end()); std::sort(split_ms.begin(), split_ms.end());
+        const auto fp32 = read<float>(scalar, first.output);
+        double error2 = 0, norm2 = 0;
+        for (size_t i = 0; i < fp32.size(); ++i) {
+            const double delta = double(fp32[i]) - oracle[i];
+            error2 += delta * delta; norm2 += double(oracle[i]) * oracle[i];
+        }
+        const double nmse = error2 / std::max(norm2, 1e-20);
+        require(nmse <= 1e-8, "Qwen4 FP32 BN32 attention differs from scalar reference");
+        std::cout << "Qwen4 paired QSA prefix " << base << " rows 8 bn32_ms " << (bn_ms[5] + bn_ms[6]) / 2
+            << " split_ms " << (split_ms[5] + split_ms[6]) / 2 << " bn32_nmse " << nmse << '\n';
+    }
+#endif
+    for (const uint32_t rows : {2u, 7u, 8u, 9u, 15u, 16u}) {
+        double normal_time = 0, tensor_time = 0;
+        for (uint32_t i = 0; i < 5; ++i) {
+            scalar.begin();
+            scalar.sparse_attention_rows_chronological(qs, second.k, second.v, ids, os, first.scores, first.factors, base, rows, shape);
+            const auto normal = scalar.submit();
+            tensor.set_verify_nax_scope(true); tensor.begin();
+            tensor.nax_qsa_attention(qt, kt, vt, idt, ot, base, rows, shape, first.id_width);
+            const auto candidate = tensor.submit(); tensor.set_verify_nax_scope(false);
+            require(candidate.dispatches == 2, "Qwen4 split attention must issue both scan and reduction");
+            if (i) { normal_time += normal.gpu_ms; tensor_time += candidate.gpu_ms; }
+        }
+        const auto out = read<float>(tensor, ot); double squared = 0, norm = 0, max_abs = 0;
+        for (uint64_t i = 0; i < uint64_t(rows) * first.vector_width; ++i) {
+            const double error = double(out[i]) - oracle[i];
+            require(std::isfinite(error), "nonfinite Qwen4 long attention");
+            squared += error * error; norm += double(oracle[i]) * oracle[i];
+            max_abs = std::max(max_abs, std::abs(error));
+        }
+        require(std::all_of(out.begin() + uint64_t(rows) * first.vector_width, out.end(),
+            [](float x) { return x == 0.0f; }), "Qwen4 split attention wrote inactive rows");
+        const double nmse = squared / std::max(norm, 1e-20);
+        std::cout << "Qwen4 long QSA prefix " << base << " pattern " << pattern << " rows " << rows << " current_ms " << normal_time / 4
+            << " tensor_ms " << tensor_time / 4 << " nmse " << nmse << " max_abs " << max_abs << '\n';
+        require(nmse <= 1e-4 && max_abs <= 5e-3, "Qwen4 long attention exceeds BF16 tolerance");
+    }
+    if (pattern == 0) {
+        // At row zero, block 64 is the first selected block in the second split.
+        selections[64] = selections[63];
+        const auto bad_ids = tensor.upload(std::as_bytes(std::span(selections)), "duplicate across QSA splits");
+        tensor.set_verify_nax_scope(true); tensor.begin();
+        tensor.nax_qsa_attention(qt, kt, vt, bad_ids, ot, base, 8, shape, first.id_width);
+        reject([&] { static_cast<void>(tensor.submit()); });
+        tensor.set_verify_nax_scope(false);
+    }
+    std::cout << "PASS Qwen4 long-prefix tensor attention versus scalar reference\n";
+}
+#endif
 void exercise(MetalGraph& graph, QsaShape shape, uint32_t base, uint32_t rows, uint32_t pattern = 0) {
     Fixture f(graph, shape, base, rows, pattern); f.references(); f.run();
     const auto old_output = graph.read(f.output), old_scores = graph.read(f.scores), old_factors = graph.read(f.factors); const auto before = graph.qsa_verify_rows_routes();
@@ -408,6 +538,21 @@ void preparation_refusals(const char* full, const char* partial) {
 int main(int argc, char** argv) {
     try {
         require(argc == 2 || argc == 3, "expected full library and optional missing-row-PSO library");
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        if (argc == 3 && std::string_view(argv[2]) == "--qwen-long") {
+            long_qwen_qsa(argv[1], 2059, 0);
+            long_qwen_qsa(argv[1], 2048, 2);
+            long_qwen_qsa(argv[1], 2283, 3);
+            return 0;
+        }
+#endif
+        if (argc == 3 && std::string_view(argv[2]) == "--wide-only") {
+            MetalGraph graph(argv[1], 256ull << 20); prepare_scalar(graph); graph.prepare_qsa_verify_rows();
+            wide_frontiers(graph, small, 62);
+            wide_frontiers(graph, {2048, 16, 2, 256, 4, 128, 64, 4, 2048, 4096}, 2043);
+            std::cout << "PASS sixteen-row QSA workspace and causal scalar parity at 1, 7, 8, 9, 12, 15 and 16 rows\n";
+            return 0;
+        }
         require(maximum_qsa_verify_rows_scores == 1'575'168 && maximum_qsa_verify_rows_factors == 3'150'336,
             "fixed verifier-row score/factor bounds changed");
         for (uint32_t n = 1; n <= 8; ++n) {
@@ -441,6 +586,11 @@ int main(int argc, char** argv) {
         exercise(graph, actual, 4999, 3); exercise(graph, actual, 8191, 7);
         for (uint32_t pattern = 1; pattern <= 5; ++pattern) exercise(graph, actual, 2047, 8, pattern);
         exercise(graph, actual, 65528, 8);
+        wide_frontiers(graph, small, 62);
+        wide_frontiers(graph, {2048, 16, 2, 256, 4, 128, 64, 4, 2048, 4096}, 2043);
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        long_qwen_qsa(argv[1], 2059, 0);
+#endif
         partial_frontiers(graph); device_refusals(graph); host_refusals(argv[1]);
         if (argc == 3) preparation_refusals(argv[1], argv[2]);
         require(graph.memory().live_bytes == initial.live_bytes, "QSA verifier rows component leaked a caller allocation");

@@ -14,6 +14,7 @@ import re
 import struct
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 LOADER_SOURCE = "native/src/dflash2_drafter.cpp"
@@ -43,69 +44,109 @@ CONV_DYNAMIC = 2 * CONV_KERNEL * (HIDDEN // CONV_GROUP)
 QUERY_WIDTH = QUERY_HEADS * HEAD_DIM
 KEY_VALUE_WIDTH = KEY_VALUE_HEADS * HEAD_DIM
 
-GLOBAL_TENSORS = {
-    "fc.weight": (HIDDEN, TARGET_CONCAT),
-    "hidden_norm.weight": (HIDDEN,),
-    "norm.weight": (HIDDEN,),
-    "candidate_selector.hidden_projection.weight": (SELECTOR_RANK, HIDDEN),
-    "candidate_selector.predecessor_codebook": (VOCABULARY, SELECTOR_RANK),
-    "candidate_selector.successor_codebook": (VOCABULARY, SELECTOR_RANK),
-}
 
-LAYER_TENSORS = {
-    "input_layernorm.weight": (HIDDEN,),
-    "attention_conv.base_kernel": (2, CONV_KERNEL, HIDDEN),
-    "attention_conv.kernel_projection.weight": (CONV_DYNAMIC, HIDDEN),
-    "self_attn.q_proj.weight": (QUERY_WIDTH, HIDDEN),
-    "self_attn.k_proj.weight": (KEY_VALUE_WIDTH, HIDDEN),
-    "self_attn.v_proj.weight": (KEY_VALUE_WIDTH, HIDDEN),
-    "self_attn.q_norm.weight": (HEAD_DIM,),
-    "self_attn.k_norm.weight": (HEAD_DIM,),
-    "self_attn.o_proj.weight": (HIDDEN, QUERY_WIDTH),
-    "post_attention_layernorm.weight": (HIDDEN,),
-    "mlp_conv.base_kernel": (2, CONV_KERNEL, HIDDEN),
-    "mlp_conv.kernel_projection.weight": (CONV_DYNAMIC, HIDDEN),
-    "mlp.gate_proj.weight": (INTERMEDIATE, HIDDEN),
-    "mlp.up_proj.weight": (INTERMEDIATE, HIDDEN),
-    "mlp.down_proj.weight": (HIDDEN, INTERMEDIATE),
-}
+class DrafterGeometry(NamedTuple):
+    hidden: int
+    intermediate: int
+    query_heads: int
+    kv_heads: int
+    taps: tuple[int, ...]
+    causal: bool
+    blocks: tuple[int, ...]
 
-# Names the loader source uses for dimensions, with the values the geometry check fixes them to.
-LOADER_SYMBOLS = {
-    "hidden_size_": HIDDEN,
-    "intermediate_size_": INTERMEDIATE,
-    "head_dim_": HEAD_DIM,
-    "vocab_size_": VOCABULARY,
-    "selector_rank_": SELECTOR_RANK,
-    "target_concat": TARGET_CONCAT,
-}
+
+FLASH = DrafterGeometry(
+    HIDDEN, INTERMEDIATE, QUERY_HEADS, KEY_VALUE_HEADS, TARGET_LAYER_IDS, False, BLOCKS
+)
+QWEN4 = DrafterGeometry(2048, 6144, 16, 2, (19, 23, 27, 31, 35), True, BLOCKS)
+
+
+def checkpoint_geometry(config: object) -> DrafterGeometry:
+    # Hidden size selects the expected profile. check_config validates every field.
+    return (
+        QWEN4
+        if isinstance(config, dict) and config.get("hidden_size") == QWEN4.hidden
+        else FLASH
+    )
+
+
+def tensor_groups(profile: DrafterGeometry):
+    global_tensors = {
+        "fc.weight": (profile.hidden, len(profile.taps) * profile.hidden),
+        "hidden_norm.weight": (profile.hidden,),
+        "norm.weight": (profile.hidden,),
+        "candidate_selector.hidden_projection.weight": (SELECTOR_RANK, profile.hidden),
+        "candidate_selector.predecessor_codebook": (VOCABULARY, SELECTOR_RANK),
+        "candidate_selector.successor_codebook": (VOCABULARY, SELECTOR_RANK),
+    }
+
+    layer_tensors = {
+        "input_layernorm.weight": (profile.hidden,),
+        "attention_conv.base_kernel": (2, CONV_KERNEL, profile.hidden),
+        "attention_conv.kernel_projection.weight": (
+            2 * CONV_KERNEL * (profile.hidden // CONV_GROUP),
+            profile.hidden,
+        ),
+        "self_attn.q_proj.weight": (profile.query_heads * HEAD_DIM, profile.hidden),
+        "self_attn.k_proj.weight": (profile.kv_heads * HEAD_DIM, profile.hidden),
+        "self_attn.v_proj.weight": (profile.kv_heads * HEAD_DIM, profile.hidden),
+        "self_attn.q_norm.weight": (HEAD_DIM,),
+        "self_attn.k_norm.weight": (HEAD_DIM,),
+        "self_attn.o_proj.weight": (profile.hidden, profile.query_heads * HEAD_DIM),
+        "post_attention_layernorm.weight": (profile.hidden,),
+        "mlp_conv.base_kernel": (2, CONV_KERNEL, profile.hidden),
+        "mlp_conv.kernel_projection.weight": (
+            2 * CONV_KERNEL * (profile.hidden // CONV_GROUP),
+            profile.hidden,
+        ),
+        "mlp.gate_proj.weight": (profile.intermediate, profile.hidden),
+        "mlp.up_proj.weight": (profile.intermediate, profile.hidden),
+        "mlp.down_proj.weight": (profile.hidden, profile.intermediate),
+    }
+    return global_tensors, layer_tensors
+
+
+GLOBAL_TENSORS, LAYER_TENSORS = tensor_groups(FLASH)
 
 REQUIRE_CALL = re.compile(
     r'require_bf16\(\s*(pfx\s*\+\s*)?"([^"]+)"\s*,\s*\{([^}]*)\}\s*\)'
 )
 
 
-def tensors() -> dict[str, tuple[int, ...]]:
+def tensors(profile: DrafterGeometry = FLASH) -> dict[str, tuple[int, ...]]:
     """Every tensor the loader requires, by full name."""
-    table = dict(GLOBAL_TENSORS)
+    table, layer_tensors = tensor_groups(profile)
     for layer in range(LAYERS):
-        for name, shape in LAYER_TENSORS.items():
+        for name, shape in layer_tensors.items():
             table[f"layers.{layer}.{name}"] = shape
     return table
 
 
-def parameters() -> int:
-    return sum(math.prod(shape) for shape in tensors().values())
+def parameters(profile: DrafterGeometry = FLASH) -> int:
+    return sum(math.prod(shape) for shape in tensors(profile).values())
 
 
-def loader_tensors(source: str) -> dict[str, tuple[int, ...]]:
+def loader_tensors(
+    source: str, profile: DrafterGeometry = FLASH
+) -> dict[str, tuple[int, ...]]:
     """Re-derive the tensor table from the require_bf16 calls in the loader source."""
+    symbols = {
+        "hidden_size_": profile.hidden,
+        "intermediate_size_": profile.intermediate,
+        "head_dim_": HEAD_DIM,
+        "vocab_size_": VOCABULARY,
+        "selector_rank_": SELECTOR_RANK,
+        "target_concat": len(profile.taps) * profile.hidden,
+        "conv_width()": profile.hidden // 4,
+        "query_width()": profile.query_heads * HEAD_DIM,
+        "kv_width()": profile.kv_heads * HEAD_DIM,
+    }
     table: dict[str, tuple[int, ...]] = {}
     for per_layer, name, dims in REQUIRE_CALL.findall(source):
         shape = []
         for token in (part.strip() for part in dims.split(",")):
-            if token in LOADER_SYMBOLS:
-                shape.append(LOADER_SYMBOLS[token])
+            if token in symbols:
+                shape.append(symbols[token])
             elif token.isdigit():
                 shape.append(int(token))
             else:
@@ -135,6 +176,7 @@ def check_config(config: object) -> list[str]:
     """Problems that make the loader reject config.json, in the loader's own order."""
     if not isinstance(config, dict):
         return ["config.json is not a JSON object"]
+    profile = checkpoint_geometry(config)
     problems = []
 
     def expect(
@@ -146,14 +188,14 @@ def check_config(config: object) -> list[str]:
             problems.append(f"{label}{key} must be {wanted!r}, found {found!r}")
 
     expect("architectures", ["DFlash2DraftModel"])
-    expect("is_causal", False)
+    expect("is_causal", profile.causal)
     expect("attention_bias", False)
     expect("hidden_act", "silu")
-    expect("hidden_size", HIDDEN)
-    expect("intermediate_size", INTERMEDIATE)
+    expect("hidden_size", profile.hidden)
+    expect("intermediate_size", profile.intermediate)
     expect("num_hidden_layers", LAYERS)
-    expect("num_attention_heads", QUERY_HEADS)
-    expect("num_key_value_heads", KEY_VALUE_HEADS)
+    expect("num_attention_heads", profile.query_heads)
+    expect("num_key_value_heads", profile.kv_heads)
     expect("head_dim", HEAD_DIM)
     expect("sliding_window", WINDOW)
     expect("vocab_size", VOCABULARY)
@@ -170,18 +212,18 @@ def check_config(config: object) -> list[str]:
     block_found = draft.get("block_size", None)
     if (
         "block_size" not in draft
-        or isinstance(block_found, bool)
-        or block_found not in BLOCKS
+        or not is_count(block_found)
+        or block_found not in profile.blocks
     ):
         problems.append(
-            f"dflash_config.block_size must be one of {list(BLOCKS)!r}, found {block_found!r}"
+            f"dflash_config.block_size must be one of {list(profile.blocks)!r}, found {block_found!r}"
         )
     for key, wanted in (
         ("conv_group_size", CONV_GROUP),
         ("conv_kernel_size", CONV_KERNEL),
         ("selector_rank", SELECTOR_RANK),
         ("selector_top_k", SELECTOR_TOP_K),
-        ("target_layer_ids", list(TARGET_LAYER_IDS)),
+        ("target_layer_ids", list(profile.taps)),
     ):
         expect(key, wanted, draft, "dflash_config.")
     mask = draft.get("mask_token_id")
@@ -192,7 +234,9 @@ def check_config(config: object) -> list[str]:
     return problems
 
 
-def check_header(header: object, payload_bytes: int) -> list[str]:
+def check_header(
+    header: object, payload_bytes: int, profile: DrafterGeometry = FLASH
+) -> list[str]:
     """Problems that make the loader reject the safetensors header."""
     if not isinstance(header, dict):
         return ["safetensors header is not a JSON object"]
@@ -224,7 +268,7 @@ def check_header(header: object, payload_bytes: int) -> list[str]:
             continue
         entries[name] = (meta["dtype"], tuple(shape), end - begin)
 
-    for name, shape in tensors().items():
+    for name, shape in tensors(profile).items():
         if name not in entries:
             problems.append(f"{name}: missing")
             continue
@@ -259,24 +303,31 @@ def regular_file(path: Path) -> Path:
     return resolved
 
 
+def read_config(directory: Path) -> dict:
+    path = regular_file(directory / "config.json")
+    if not 0 < path.stat().st_size <= MAX_CONFIG_BYTES:
+        raise ValueError("config.json is empty or above 1 MiB")
+    return json.loads(path.read_bytes())
+
+
 def check_directory(directory: Path) -> dict:
     """Check config.json and model.safetensors in a checkpoint directory."""
     problems: list[str] = []
     extra: list[str] = []
+    profile = FLASH
     try:
-        config_path = regular_file(directory / "config.json")
-        if not 0 < config_path.stat().st_size <= MAX_CONFIG_BYTES:
-            raise ValueError("config.json is empty or above 1 MiB")
-        problems += check_config(json.loads(config_path.read_bytes()))
+        config = read_config(directory)
+        profile = checkpoint_geometry(config)
+        problems += check_config(config)
     except (OSError, ValueError) as error:
         problems.append(f"config.json: {error}")
     try:
         header, payload_bytes = read_header(
             regular_file(directory / "model.safetensors")
         )
-        problems += check_header(header, payload_bytes)
+        problems += check_header(header, payload_bytes, profile)
         if isinstance(header, dict):
-            known = tensors()
+            known = tensors(profile)
             extra = sorted(set(header) - set(known) - {"__metadata__"})
     except (OSError, ValueError, struct.error) as error:
         problems.append(f"model.safetensors: {error}")
@@ -285,27 +336,31 @@ def check_directory(directory: Path) -> dict:
         "accepted": not problems,
         "problems": problems,
         "extra_tensors": extra,
-        "required_tensors": len(tensors()),
-        "required_parameters": parameters(),
+        "required_tensors": len(tensors(profile)),
+        "required_parameters": parameters(profile),
     }
 
 
 def check_loader(root: Path) -> list[str]:
     """Differences between this script's tensor table and the loader source."""
-    found = loader_tensors((root / LOADER_SOURCE).read_text())
-    wanted = tensors()
-    problems = [
-        f"loader no longer requires {name}" for name in sorted(set(wanted) - set(found))
-    ]
-    problems += [
-        f"loader requires {name}, which the table lacks"
-        for name in sorted(set(found) - set(wanted))
-    ]
-    for name in sorted(set(wanted) & set(found)):
-        if wanted[name] != found[name]:
-            problems.append(
-                f"{name}: table has {list(wanted[name])}, loader has {list(found[name])}"
-            )
+    source = (root / LOADER_SOURCE).read_text()
+    problems = []
+    for profile in (FLASH, QWEN4):
+        found = loader_tensors(source, profile)
+        wanted = tensors(profile)
+        problems += [
+            f"loader no longer requires {name}"
+            for name in sorted(set(wanted) - set(found))
+        ]
+        problems += [
+            f"loader requires {name}, which the table lacks"
+            for name in sorted(set(found) - set(wanted))
+        ]
+        for name in sorted(set(wanted) & set(found)):
+            if wanted[name] != found[name]:
+                problems.append(
+                    f"{name}: table has {list(wanted[name])}, loader has {list(found[name])}"
+                )
     return problems
 
 

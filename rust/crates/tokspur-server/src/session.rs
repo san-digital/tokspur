@@ -16,7 +16,7 @@ use tokspur_text::response_protocol::{
 };
 
 use crate::admission::{
-    AdmissionError, AdmittedChat, ToolArgValidation, ToolEnumValidation, admit_chat_with_context,
+    AdmissionError, AdmittedChat, ToolArgValidation, ToolEnumValidation, admit_chat_for_model,
     broker_storage, chunk, field, number, parser_manifest, real, require,
     validate_executor_tool_arguments, validate_tool_value_with_policy, validate_worker_ready,
     worker_execution,
@@ -168,6 +168,8 @@ pub struct ServeSink<'a> {
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
     pub alias: Vec<u8>,
+    pub qwen4: bool,
+    pub prompt_lookup: bool,
     /// Immutable startup choice, never a request field.
     pub stack_execution: String,
     pub tool_enums: ToolEnumValidation,
@@ -190,6 +192,8 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             alias: b"tokspur".to_vec(),
+            qwen4: false,
+            prompt_lookup: false,
             stack_execution: "direct".to_owned(),
             tool_enums: ToolEnumValidation::Strict,
             tool_args: ToolArgValidation::Strict,
@@ -222,6 +226,8 @@ struct ParkedReasoning {
 pub struct ServeSession {
     codec: ServeCodec,
     alias: Vec<u8>,
+    qwen4: bool,
+    prompt_lookup: bool,
     stack_execution: String,
     tool_enums: ToolEnumValidation,
     tool_args: ToolArgValidation,
@@ -307,6 +313,8 @@ impl ServeSession {
         let mut session = Self {
             codec,
             alias: options.alias,
+            qwen4: options.qwen4,
+            prompt_lookup: options.prompt_lookup,
             stack_execution: options.stack_execution,
             tool_enums: options.tool_enums,
             tool_args: options.tool_args,
@@ -350,7 +358,7 @@ impl ServeSession {
         };
         require(!session.alias.is_empty(), "invalid serving codec")?;
         require(
-            session.context_length == 65_536 || session.context_length == 131_072,
+            crate::admission::context_request_limits(session.context_length).is_some(),
             "unsupported serving context length",
         )?;
         require(
@@ -692,12 +700,13 @@ impl ServeSession {
                 ..PhaseStamps::default()
             };
         }
-        let request = admit_chat_with_context(
+        let request = admit_chat_for_model(
             input,
             &self.alias,
             self.tool_enums,
             self.tool_args,
             self.context_length,
+            self.qwen4,
         )?;
         crate::admission::validate_calibrated_sampling(&request.sampling, &self.mtp_ready)?;
         if !self.mtp && self.verify8_mode() {
@@ -812,10 +821,11 @@ impl ServeSession {
         }
         require(
             !prompt.is_empty() && prompt.len() < context_cap,
-            if self.context_length == 131_072 {
-                "request leaves no generation space in the 128K context"
-            } else {
-                "request leaves no generation space in the 64K context"
+            match self.context_length {
+                8_192 => "request leaves no generation space in the 8K context",
+                32_768 => "request leaves no generation space in the 32K context",
+                131_072 => "request leaves no generation space in the 128K context",
+                _ => "request leaves no generation space in the 64K context",
             },
         )?;
         let maximum_tokens =
@@ -1186,6 +1196,12 @@ impl Completion<'_> {
     ) -> Result<Json> {
         cancelled(sink)?;
         let mut events: Vec<u32> = Vec::new();
+        let limit = field(&job, "generate")?.unsigned_integer()? as usize;
+        let max_outputs = if session.prompt_lookup { 8 } else { 1 };
+        require(
+            limit <= max_outputs && decode == (limit > 0),
+            "direct packet size mismatch",
+        )?;
         let position = self.position;
         let vocabulary = session.codec.admission.vocabulary;
         let (epoch, next_command, lease) = (
@@ -1200,11 +1216,24 @@ impl Completion<'_> {
             )?;
             let id = field(event, "id")?.unsigned_integer()?;
             require(
-                id < u64::from(vocabulary) && events.is_empty(),
+                id < u64::from(vocabulary) && events.len() < limit,
                 "invalid worker token count/ID",
             )?;
+            let committed = field(event, "committed_prefix")?.unsigned_integer()?;
+            let expected = position as u64 + events.len() as u64 + 1;
+            let token_prefix = if session.prompt_lookup {
+                event
+                    .find("token_prefix")?
+                    .map(Json::unsigned_integer)
+                    .transpose()?
+                    .unwrap_or(committed)
+            } else {
+                committed
+            };
             require(
-                field(event, "committed_prefix")?.unsigned_integer()? == position as u64 + 1,
+                token_prefix == expected
+                    && committed >= expected
+                    && committed <= position as u64 + limit as u64,
                 "worker token prefix mismatch",
             )?;
             events.push(id as u32);
@@ -1218,32 +1247,32 @@ impl Completion<'_> {
             }
             Ok(())
         })?;
+        let end = self.position + if decode { events.len() } else { 1 };
         require(
             is(field(&done, "event")?, "done")?
-                && field(&done, "committed_prefix")?.unsigned_integer()?
-                    == self.position as u64 + 1,
+                && field(&done, "committed_prefix")?.unsigned_integer()? == end as u64,
             "worker completion prefix mismatch",
         )?;
         worker_execution(&done, &session.stack_execution)?;
         self.broker_reply(session, &done, field(&job, "reset")?.boolean()?)?;
-        self.sampling_matches(&done, self.position + 1, self.seed)?;
+        self.sampling_matches(&done, end, self.seed)?;
         let ids = field(&done, "generated_ids")?.array()?;
         require(
-            ids.len() == usize::from(decode) && events.len() == ids.len(),
+            ids.len() == events.len() && (!decode || !ids.is_empty()),
             "worker generated count mismatch",
         )?;
-        if decode {
+        for (id, event_id) in ids.iter().zip(&events) {
             require(
-                ids[0].unsigned_integer()? == u64::from(events[0]),
+                id.unsigned_integer()? == u64::from(*event_id),
                 "worker token/done disagreement",
             )?;
         }
-        self.position += 1;
-        let token = match input_token {
-            Some(token) => token,
-            None => events[0],
-        };
-        session.committed.push(token);
+        self.position = end;
+        if let Some(token) = input_token {
+            session.committed.push(token);
+        } else {
+            session.committed.extend(events);
+        }
         Ok(done)
     }
 
@@ -1520,6 +1549,7 @@ impl Completion<'_> {
 
     fn encode_forced_tokens(session: &ServeSession, text: &[u8]) -> Result<Vec<u32>> {
         let rendered = RenderedChat {
+            segments: Vec::new(),
             prompt: text.to_vec(),
             ..RenderedChat::default()
         };
@@ -1696,19 +1726,27 @@ impl Completion<'_> {
             }
         } else {
             while self.generated.len() < phase_limit {
+                let limit = if session.prompt_lookup { 8 } else { 1 };
+                let count = limit.min(phase_limit - self.generated.len());
                 let job = Json::new_object([
                     ("tokens", Json::Array(Vec::new())),
-                    ("generate", Json::integer(1)),
+                    ("generate", Json::integer(count as u64)),
                     ("reset", Json::Bool(false)),
                     ("stop_ids", stop_ids()),
                 ]);
                 let done = self.step(session, target, sink, job, None, true)?;
-                let id = session.committed.last().copied().unwrap_or(0);
-                require(
-                    id != admission.im_start,
-                    "unexpected generated role/terminal token",
-                )?;
-                *stopped = admission.is_stop(id);
+                let ids = field(&done, "generated_ids")?.array()?;
+                let last = session.committed.last().copied().unwrap_or(0);
+                for (index, token) in ids.iter().enumerate() {
+                    let id = token.unsigned_integer()? as u32;
+                    require(
+                        id != admission.im_start
+                            && (!admission.is_stop(id) || index + 1 == ids.len()),
+                        "unexpected generated role/terminal token",
+                    )?;
+                }
+                *stopped = admission.is_stop(last);
+                require(*stopped || ids.len() == count, "short direct output packet")?;
                 require(
                     is(
                         field(&done, "finish_reason")?,
@@ -1721,7 +1759,7 @@ impl Completion<'_> {
                 )?;
                 if *stopped {
                     require(
-                        field(&done, "stop_id")?.unsigned_integer()? == u64::from(id)
+                        field(&done, "stop_id")?.unsigned_integer()? == u64::from(last)
                             && !field(&done, "continuation_allowed")?.boolean()?,
                         "invalid terminal admission",
                     )?;
@@ -1732,8 +1770,11 @@ impl Completion<'_> {
                         "invalid continuation admission",
                     )?;
                 }
-                self.generated.push(id);
-                self.feed(session, sink, id)?;
+                for token in ids {
+                    let id = token.unsigned_integer()? as u32;
+                    self.generated.push(id);
+                    self.feed(session, sink, id)?;
+                }
                 if *stopped {
                     break;
                 }
@@ -2741,6 +2782,7 @@ mod tests {
                 }
             }
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt,
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,
@@ -2840,6 +2882,7 @@ mod tests {
                 }
             }
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt,
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,
@@ -3182,6 +3225,7 @@ mod tests {
                 }
             }
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt,
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,
@@ -3836,5 +3880,75 @@ mod tests {
 
         session.invalidate();
         assert_eq!(session.apply_request_telemetry(&gen_done), gen_done);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn context_geometries_admit_8k_32k_64k_128k_and_emit_exact_overflow_refusals() {
+        for unsupported in [0, 4_096, 16_384, 100_000, 262_144] {
+            let err = ServeSession::new(
+                parked_reasoning_codec(),
+                SessionOptions {
+                    context_length: unsupported,
+                    ..SessionOptions::default()
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "unsupported serving context length");
+        }
+
+        for (context_length, expected_msg) in [
+            (
+                8_192,
+                "request leaves no generation space in the 8K context",
+            ),
+            (
+                32_768,
+                "request leaves no generation space in the 32K context",
+            ),
+            (
+                65_536,
+                "request leaves no generation space in the 64K context",
+            ),
+            (
+                131_072,
+                "request leaves no generation space in the 128K context",
+            ),
+        ] {
+            let mut session = ServeSession::new(
+                parked_reasoning_codec(),
+                SessionOptions {
+                    context_length,
+                    ..SessionOptions::default()
+                },
+            )
+            .unwrap();
+            let req = Json::new_object([
+                ("model", Json::from("tokspur")),
+                (
+                    "messages",
+                    Json::Array(vec![Json::new_object([
+                        ("role", Json::from("user")),
+                        ("content", Json::String(vec![b'A'; context_length as usize])),
+                    ])]),
+                ),
+            ]);
+            let mut call = |_job: &Json, _event: TokenCallback<'_>| -> Result<Json> {
+                panic!("worker must not be invoked on context overflow")
+            };
+            let mut cancelled = || false;
+            let mut seed = || 1u64;
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut cancelled,
+                new_seed: &mut seed,
+                prefix_trace: None,
+            };
+            let err = session
+                .complete(&req, b"overflow", &mut call, &mut sink)
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected_msg);
+        }
     }
 }

@@ -45,7 +45,7 @@ struct DFlash2CheckpointLayout {
     uint32_t first = 0, rows = 0, window = 2048, layers = 5, heads = 8, width = 128, max_context = 65536;
 
     [[nodiscard]] bool valid() const noexcept {
-        return (max_context == 65536 || max_context == 131072) &&
+        return (max_context == 8192 || max_context == 32768 || max_context == 65536 || max_context == 131072) &&
             window && layers && heads && width && first <= max_context && rows <= max_context - first &&
             rows == std::min(first + rows, window) && layers <= 64 && heads <= 128 && width <= 1024;
     }

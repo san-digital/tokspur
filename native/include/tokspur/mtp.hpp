@@ -32,6 +32,7 @@ enum class MtpTemplatePolicy {
 };
 
 struct MtpSharedLayout {
+    TextGeometry geometry = flash_next_geometry;
     size_t owned_tensor_count = 0;
     size_t identical_tokenizer_records = 0;
     uint64_t owned_tensor_bytes = 0;

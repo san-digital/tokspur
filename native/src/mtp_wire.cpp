@@ -54,7 +54,7 @@ uint64_t ready_context_limit(const Json& ready) {
     const auto* field = ready.find("context_length");
     if (!field) return 65536;
     const auto ctx = field->unsigned_integer();
-    need(ctx == 65536 || ctx == 131072, "MTP context length bound");
+    need(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "MTP context length bound");
     return ctx;
 }
 void final_logits_state(const Json& value, bool available) {
@@ -131,8 +131,13 @@ void fixed(const Json& value) {
         "MTP execution/numerical policy differs");
     for (const auto& [name, expected] : {std::pair{"small_gemv_column_splits", 16ull}, {"block_gemv_formats", 3ull},
         {"hc_exact_rows_per_group", 1ull}, {"hc_exact_unroll", 16ull},
-        {"native_limit_bytes", 96ull << 30}, {"known_qsa_rows_schema", 1ull}})
+        {"known_qsa_rows_schema", 1ull}})
         need(integer(value, name) == expected, "MTP fixed startup geometry differs");
+    const auto native_limit = integer(value, "native_limit_bytes");
+    const auto mtp_attn = get(value, "native_mtp_attention").string();
+    need((mtp_attn == "dense-compression0" ? native_limit == (96ull << 30)
+          : (native_limit >= (24ull << 30) && native_limit <= (96ull << 30) && (native_limit % (1ull << 30)) == 0)),
+        "MTP fixed startup geometry differs");
     need(integer(value, "known_token_capacity") == std::min(input_packet, 2048u), "MTP known-input capacity differs from negotiated bound");
     for (const auto name : {"hc_q8_splits", "hc_q8_scratch_logical_bytes", "hc_q8_scratch_charged_bytes", "hc_exact_scratch_logical_bytes",
         "hc_exact_scratch_charged_bytes", "checkpoint_slots", "checkpoint_combined_budget_bytes", "checkpoint_host_bytes",
@@ -148,7 +153,7 @@ void fixed(const Json& value) {
     else need(logical && logical <= charged && charged <= (64ull << 20) && integer(value, "known_qsa_rows_allocations") == 46, "MTP known-row workspace bound");
     const auto live = integer(value, "tracked_metal_buffer_bytes"), peak = integer(value, "peak_metal_buffer_bytes");
     const auto budget = integer(value, "gpu_buffer_limit_bytes"), workspace = integer(value, "native_mtp_workspace_bytes");
-    need(live && live <= peak && peak <= budget && budget == (96ull << 30) - (512ull << 20) - (2ull << 30) &&
+    need(live && live <= peak && peak <= budget && budget == native_limit - (512ull << 20) - (2ull << 30) &&
         integer(value, "gpu_allocation_count") && integer(value, "imported_weight_backing_bytes") <= live &&
         workspace && workspace <= (512ull << 20), "MTP fixed GPU resource ledger");
     for (const auto name : {"wide_q8_exact_routes", "wide_q8_many_routes"})
@@ -414,13 +419,22 @@ bool mtp_hc_down_window(const Json& value) {
 #endif
 }
 void validate_mtp_hc_down_window_selection(const Json& value, bool expected) { need(mtp_hc_down_window(value) == expected, "HC down window differs from startup consent"); }
-Json::Object mtp_qsa_sparse_fields(std::array<uint64_t, 2> completed, std::array<uint64_t, 2> request) {
-    constexpr uint64_t decode_bn = TOKSPUR_QSA_SPARSE_DECODE_BN;
-    constexpr uint64_t verify_bn = TOKSPUR_QSA_SPARSE_VERIFY_BN;
+Json::Object mtp_qsa_sparse_fields(std::array<uint64_t, 2> completed, std::array<uint64_t, 2> request,
+    uint32_t decode_bn_arg, uint32_t verify_bn_arg) {
+    const uint64_t decode_bn = decode_bn_arg;
+    const uint64_t verify_bn = verify_bn_arg;
+    const char* decode_kernel = decode_bn == TOKSPUR_QSA_SPARSE_DECODE_BN ? "qsa_sparse_attention"
+        : decode_bn == 16 ? "qsa_sparse_attention_bn16"
+        : decode_bn == 8 ? "qsa_sparse_attention_bn8"
+        : "qsa_sparse_attention_bn32";
+    const char* verify_kernel = verify_bn == TOKSPUR_QSA_SPARSE_VERIFY_BN ? "qsa_sparse_attention_rows"
+        : verify_bn == 16 ? "qsa_sparse_attention_rows_bn16"
+        : verify_bn == 8 ? "qsa_sparse_attention_rows_bn8"
+        : "qsa_sparse_attention_rows_bn32";
     return Json::Object{{"native_qsa_sparse_schema", Json::integer(1)},
         {"native_qsa_sparse_version", Json("qsa-sparse-online-softmax-v1")},
-        {"native_qsa_sparse_decode_kernel", Json("qsa_sparse_attention")},
-        {"native_qsa_sparse_verify_kernel", Json("qsa_sparse_attention_rows")},
+        {"native_qsa_sparse_decode_kernel", Json(decode_kernel)},
+        {"native_qsa_sparse_verify_kernel", Json(verify_kernel)},
         {"native_qsa_sparse_precision", Json("fp32-online-softmax-bf16-kv")},
         {"native_qsa_sparse_decode_bn", Json::integer(decode_bn)},
         {"native_qsa_sparse_verify_bn", Json::integer(verify_bn)},
@@ -445,7 +459,11 @@ bool mtp_qsa_sparse(const Json& value) {
     }
     if (!count) return false;
 #ifdef TOKSPUR_PRIVATE_HTTP_QSA_SPARSE
-    const Json expected(mtp_qsa_sparse_fields());
+    const auto observed_dec_bn = integer(value, "native_qsa_sparse_decode_bn");
+    const auto observed_ver_bn = integer(value, "native_qsa_sparse_verify_bn");
+    const auto valid_bn = [](uint64_t bn) { return bn == 8 || bn == 16 || bn == 32; };
+    need(valid_bn(observed_dec_bn) && valid_bn(observed_ver_bn), "unsupported sparse QSA BN metadata");
+    const Json expected(mtp_qsa_sparse_fields({}, {}, uint32_t(observed_dec_bn), uint32_t(observed_ver_bn)));
     const auto grouped_mode = get(value, "native_prefill_grouped").string();
     const bool grouped_ok = (grouped_mode == "f32" || grouped_mode == "auto" || grouped_mode == "nax");
     const auto dense_mode = get(value, "native_prefill_dense").string();

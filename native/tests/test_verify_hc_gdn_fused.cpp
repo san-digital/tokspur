@@ -324,6 +324,49 @@ void run_parity_suite(const char* metallib, PrefillWeightLayout layout, uint32_t
     }
 }
 
+void test_packed_hc_split(const char* metallib) {
+    MetalGraph g(metallib, 64ull << 20);
+    g.configure_verify_hc_gdn_fused(true);
+    g.prepare_verify_hc_gdn_fused();
+    constexpr uint32_t rank = 256, branches = 4;
+    for (uint32_t tokens : {1u, 4u, 6u, 16u}) {
+        auto input = make_f32_vector(tokens * (rank + branches), tokens, 4.0f);
+        const auto packed = g.upload(std::as_bytes(std::span(input)), "packed HC", false);
+        std::vector<float> low(tokens * rank), logits(tokens * branches), scales(tokens * branches);
+        const auto down = g.zeros(low.size() * sizeof(float), "HC down");
+        const auto raw = g.zeros(logits.size() * sizeof(float), "HC logits");
+        const auto gate = g.zeros(scales.size() * sizeof(float), "HC scales");
+        g.begin();
+        g.verify_fused_hc_split(packed, down, raw, gate, rank, branches, tokens);
+        static_cast<void>(g.submit());
+        g.read(down, std::as_writable_bytes(std::span(low)));
+        g.read(raw, std::as_writable_bytes(std::span(logits)));
+        g.read(gate, std::as_writable_bytes(std::span(scales)));
+        for (uint32_t t = 0; t < tokens; ++t) {
+            for (uint32_t col = 0; col < rank + branches; ++col) {
+                const float value = input[t * (rank + branches) + col];
+                const float x = value / branches;
+                const float sigmoid = 1.0f / (1.0f + std::exp(-x));
+                if (col < rank) {
+                    check(std::abs(low[t * rank + col] - x * sigmoid) < 1e-5f, "packed HC bottleneck mismatch");
+                } else {
+                    const auto at = t * branches + col - rank;
+                    check(logits[at] == value && std::abs(scales[at] - 2.0f * sigmoid) < 1e-6f,
+                        "packed HC injection mismatch");
+                }
+            }
+        }
+        input.back() = std::numeric_limits<float>::quiet_NaN();
+        g.write(packed, std::as_bytes(std::span(input)));
+        rejects([&] {
+            g.begin();
+            g.verify_fused_hc_split(packed, down, raw, gate, rank, branches, tokens);
+            static_cast<void>(g.submit());
+        }, "packed HC split accepted a nonfinite logit");
+        for (const auto view : {gate, raw, down, packed}) g.release(view);
+    }
+}
+
 void test_sticky_nonfinite_guards(const char* metallib) {
     MetalGraph g(metallib, 64ull << 20);
     g.configure_verify_hc_gdn_fused(true);
@@ -449,6 +492,7 @@ int main(int argc, char** argv) {
         run_parity_suite(argv[1], PrefillWeightLayout::gguf, 16u);
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 16u);
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 1u);
+        test_packed_hc_split(argv[1]);
         test_sticky_nonfinite_guards(argv[1]);
         std::cout << "verify_hc_gdn_fused: all layouts, split policies, step widths and non-finite guards passed\n";
         return 0;

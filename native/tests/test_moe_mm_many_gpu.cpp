@@ -178,7 +178,15 @@ void f32_route_scope_control(const char* library,uint32_t n){
         const GpuRowsF32 in{x,n,shape.channels,uint64_t(shape.channels)*4},old_out{baseline,n,shape.channels,uint64_t(shape.channels)*4},new_out{candidate,n,shape.channels,uint64_t(shape.channels)*4};
         const auto ledger=g.memory();g.begin();three_routes_reference(g,w,old,in,old_out,shape);const auto before=g.submit();
         g.begin();encode_moe_mm_many(g,w,current,in,new_out,shape,RouterMode::softmax,true);const auto after=g.submit();
-        need(before.dispatches==after.dispatches+4 && after.dispatches==moe_mm_many_dispatches(g,w,shape,n),"F32 MoE scope did not remove exactly four route/task dispatches");
+        const bool shared_ms = g.can_dense_mm_q8_multiseg({PrefillWeightLayout::gguf, PrefillWeightLayout::gguf}, n);
+        const uint64_t sr_saved = (n >= 2u && g.prefill_batch_shared_router_f32())
+            ? (uint64_t(n) * g.gemv_dispatches(0, shape.channels, 1) - 1ull)
+            : 0ull;
+        const uint64_t expected_saved = 4ull + (g.swiglu_fused_enabled() ? 2ull : 0ull) + (shared_ms ? 1ull : 0ull) +
+            sr_saved +
+            (n >= 2u ? ((g.prefill_batch_top10() ? uint64_t(n - 1u) : 0ull) +
+                        (g.prefill_batch_mixture() ? uint64_t(n - 1u) : 0ull)) : 0ull);
+        need(before.dispatches==after.dispatches+expected_saved && after.dispatches==moe_mm_many_dispatches(g,w,shape,n),"F32 MoE scope dispatch count disagrees with planned schedule");
         need(g.read(baseline)==g.read(candidate),"F32 MoE scope changed output/capacity/canary bytes");
         const auto routebytes=uint64_t(n)*shape.selected*4;
         need(g.read(g.slice(old.rows.indices,0,routebytes))==g.read(g.slice(current.rows.indices,0,routebytes)) && g.read(g.slice(old.rows.weights,0,routebytes))==g.read(g.slice(current.rows.weights,0,routebytes)),"F32 MoE scope changed route IDs/weights");

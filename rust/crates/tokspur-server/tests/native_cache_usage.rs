@@ -221,6 +221,7 @@ fn session_with(lane_parking: bool) -> ServeSession {
         render: Box::new(|request| {
             let messages = get(request, "messages").array().unwrap();
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: get(messages.last().unwrap(), "content")
                     .string()
                     .unwrap()
@@ -453,6 +454,7 @@ fn parked_lanes_preserve_saved_thinking_across_interleaved_conversations() {
             }
             prompt.extend_from_slice(b"<think>");
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt,
                 normalized_messages: Json::Array(Vec::new()),
                 parsed_tool_arguments: 0,
@@ -922,6 +924,7 @@ fn first_output_packet_streams_early_then_switches_to_steady_state_64_packets() 
         render: Box::new(|request| {
             let messages = get(request, "messages").array().unwrap();
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: get(messages.last().unwrap(), "content")
                     .string()
                     .unwrap()
@@ -1200,6 +1203,7 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
         render: Box::new(|request| {
             let messages = get(request, "messages").array().unwrap();
             Ok(RenderedChat {
+                segments: Vec::new(),
                 prompt: get(messages.last().unwrap(), "content")
                     .string()
                     .unwrap()

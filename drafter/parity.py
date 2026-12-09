@@ -15,7 +15,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from drafter import export, gguf, taps, vocab
+from drafter import contract, export, gguf, taps, vocab
 from drafter.model import DraftConfig, DraftModel, TargetRows
 
 
@@ -29,7 +29,7 @@ def load_target(shard: Path, head_rows: int = 0) -> TargetRows:
 
 
 def load_model(checkpoint: Path, emulate_bf16: bool) -> DraftModel:
-    model = DraftModel(DraftConfig())
+    model = DraftModel(DraftConfig.from_checkpoint(contract.read_config(checkpoint)))
     export.load_tensors(model, export.read_checkpoint(checkpoint))
     for layer in model.layers:
         layer.self_attn.emulate_bf16 = emulate_bf16

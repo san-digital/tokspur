@@ -2,6 +2,8 @@
 //!
 //! [`ChatStrings`] are literal DATA read from the pinned model template, not executable template code. The rendering rules are independently authored and reproduce that template: message normalization, tool-argument parsing, system-message hoisting, reasoning history and the Python-`json.dumps`-like [`template_json`]. Every refusal carries the exact C++ `FormatError` text.
 
+pub mod qwen4;
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -606,6 +608,8 @@ pub fn chat_trim(value: &[u8]) -> Result<Vec<u8>, UnicodeError> {
 /// A rendered prompt. `Debug` prints only sizes and counters: the prompt and messages are conversation text.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct RenderedChat {
+    /// End offset and ordinary-text flag for each independently encoded Qwen4 segment.
+    pub segments: Vec<(usize, bool)>,
     pub prompt: Vec<u8>,
     pub normalized_messages: Json,
     pub parsed_tool_arguments: usize,
@@ -623,6 +627,30 @@ impl fmt::Debug for RenderedChat {
             .field("parsed_tool_arguments", &self.parsed_tool_arguments)
             .field("hoisted_system_messages", &self.hoisted_system_messages)
             .finish()
+    }
+}
+
+/// Selects the rendering protocol after the caller has authenticated its template.
+pub enum ModelChatRenderer {
+    FlashNext(ChatRenderer),
+    Qwen4,
+}
+
+impl ModelChatRenderer {
+    pub fn from_template(template: &[u8], qwen4: bool) -> Result<Self, ChatError> {
+        if qwen4 {
+            Ok(Self::Qwen4)
+        } else {
+            Ok(Self::FlashNext(ChatRenderer::new(
+                extract_flash_next_literals(template)?,
+            )?))
+        }
+    }
+    pub fn render(&self, request: &Json) -> Result<RenderedChat, ChatError> {
+        match self {
+            Self::FlashNext(renderer) => renderer.render(request),
+            Self::Qwen4 => qwen4::render(request),
+        }
     }
 }
 

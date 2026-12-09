@@ -925,7 +925,10 @@ fn ready_context_limit(ready: &Json) -> Result<u64> {
         return Ok(65536);
     };
     let ctx = field.unsigned_integer()?;
-    need(ctx == 65536 || ctx == 131072, "MTP context length bound")?;
+    need(
+        matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
+        "MTP context length bound",
+    )?;
     Ok(ctx)
 }
 
