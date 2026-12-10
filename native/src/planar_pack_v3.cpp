@@ -440,9 +440,26 @@ std::string resolve_source_target_revision(const ModelFiles& source) {
     return std::string(derived_pack::target_revision);
 }
 
+std::string qwen4_sidecar_digest(const ModelFiles& sidecar) {
+    require(sidecar.shards().size() == 1, "Qwen4 MTP must be a single GGUF");
+    const auto* mapping = sidecar.shards().front().backing_mapping();
+    require(mapping, "Qwen4 MTP requires the original mapped file");
+    sidecar.assert_unchanged();
+    Sha256 hash;
+    hash.add(mapping->bytes());
+    sidecar.assert_unchanged();
+    return hash.finish();
+}
+
+std::string embedded_qwen4_mtp_digest(const Json& manifest) {
+    const auto* field = manifest.find("mtp_sidecar_sha256");
+    require(field && supported_qwen4_mtp_digest(field->string()), "unrecognised Qwen4 MTP digest in pack v3");
+    return std::string(field->string());
+}
+
 std::string resolve_mtp_sidecar_sha256(const ModelFiles& source, const ModelFiles* mtp_sidecar) {
     if (is_qwen4_source(source)) {
-        return mtp_sidecar ? std::string(qwen4_mtp_sidecar_sha256) : std::string{};
+        return mtp_sidecar ? qwen4_sidecar_digest(*mtp_sidecar) : std::string{};
     }
     return std::string(derived_pack::mtp_sidecar_sha256);
 }
@@ -638,7 +655,9 @@ void reconstruct_cpu_base_plan_v3(
             "pack v3 manifest missing required target or MTP GPU tensors");
 
     if (is_qwen4) {
-        plan.mtp_sidecar_sha256 = synth_mtp.empty() ? std::string{} : std::string(qwen4_mtp_sidecar_sha256);
+        if (synth_mtp.empty()) plan.mtp_sidecar_sha256.clear();
+        else if (mtp_sidecar) plan.mtp_sidecar_sha256 = qwen4_sidecar_digest(*mtp_sidecar);
+        else plan.mtp_sidecar_sha256 = embedded_qwen4_mtp_digest(mjson);
     }
 
     std::vector<std::string> candidate_names;
@@ -1785,7 +1804,7 @@ AdoptedPackV3 adopt_pack_v3_with_plan(
                 src_bytes, pk_bytes, 0, partner_str, {}, {}
             });
         }
-        if (qwen4_source) plan.mtp_sidecar_sha256 = qwen4_mtp_sidecar_sha256;
+        if (qwen4_source) plan.mtp_sidecar_sha256 = embedded_qwen4_mtp_digest(mjson);
         uint64_t relative_offset = 0;
         for (auto& t : plan.tensors) {
             relative_offset = aligned(relative_offset);
@@ -2122,7 +2141,7 @@ void require_full_pack_v3_census(const PackPlanV3& plan) {
     const bool qwen4_with_mtp =
         plan.tensors.size() == expected_qwen4_mtp_gpu_tensors &&
         plan.payload_bytes == expected_qwen4_mtp_payload_bytes &&
-        plan.mtp_sidecar_sha256 == qwen4_mtp_sidecar_sha256;
+        supported_qwen4_mtp_digest(plan.mtp_sidecar_sha256);
     require((qwen4_target_only || qwen4_with_mtp) && plan.target_revision == qwen4_target_revision,
             "pack v3 full census verification failed");
     bool has_output = false, has_output_hc = false, has_gdn = false, has_qsa_l3 = false, has_ple_l1 = false, has_l39_down = false;

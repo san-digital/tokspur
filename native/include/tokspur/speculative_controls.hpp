@@ -2,6 +2,7 @@
 
 #include "tokspur/gguf.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -14,6 +15,7 @@ namespace tokspur {
 enum class DFlash2Precision : uint32_t { q8_0 = 0, bf16 = 1 };
 enum class DFlash2TapDtype : uint32_t { fp32 = 0, bf16 = 1 };
 enum class DFlash2ProposalSchedule : uint32_t { stock = 0, horizon = 1 };
+enum class DFlash2AneMode : uint32_t { off = 0, prime_only = 1, full = 2 };
 
 inline constexpr uint64_t maximum_dflash2_tap_budget_bytes = 256ull << 20;
 
@@ -68,6 +70,22 @@ inline DFlash2ProposalSchedule parse_dflash2_proposal_schedule(std::string_view 
     if (value == "stock") return DFlash2ProposalSchedule::stock;
     if (value == "horizon") return DFlash2ProposalSchedule::horizon;
     throw FormatError("native DFlash2 proposal_schedule must be stock or horizon");
+}
+
+inline DFlash2AneMode parse_dflash2_ane_mode(std::string_view value) {
+    if (value == "off") return DFlash2AneMode::off;
+    if (value == "prime-only") return DFlash2AneMode::prime_only;
+    if (value == "full") return DFlash2AneMode::full;
+    throw FormatError("native DFlash2 ane mode must be off, prime-only or full");
+}
+
+inline constexpr std::string_view dflash2_ane_mode_name(DFlash2AneMode mode) noexcept {
+    switch (mode) {
+    case DFlash2AneMode::off: return "off";
+    case DFlash2AneMode::prime_only: return "prime-only";
+    case DFlash2AneMode::full: return "full";
+    }
+    return "off";
 }
 
 inline uint32_t parse_native_speculative_depth(std::string_view value) {
@@ -149,7 +167,7 @@ inline constexpr uint32_t dflash2_qwen_ordinary_vocab = 248044;
 inline constexpr uint32_t dflash2_qwen_control_end = 248076;
 
 inline bool is_dflash2_vocab_gather_preset(std::string_view value) noexcept {
-    return value == "control32k" || value == "qwen4-98k" || value == "cjk48k" || value == "cjk64k" || value == "cjk80k";
+    return value == "control32k" || value == "qwen4-32k" || value == "qwen4-98k" || value == "cjk48k" || value == "cjk64k" || value == "cjk80k";
 }
 
 inline void admit_dflash2_vocab_gather(std::string_view value, uint32_t vocabulary) {
@@ -245,6 +263,17 @@ inline bool inspect_utf8_cjk(std::string_view bytes, uint32_t& codepoint_count, 
     return true;
 }
 
+inline bool is_printable_ascii_or_ws(std::string_view bytes) noexcept {
+    if (bytes.empty()) return false;
+    for (char ch : bytes) {
+        const auto b = static_cast<unsigned char>(ch);
+        if (!(b == 0x09u || b == 0x0au || b == 0x0du || (b >= 0x20u && b <= 0x7eu))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <typename TokenString>
 inline std::vector<uint32_t> resolve_dflash2_vocab_gather_impl(
     std::string_view value, uint32_t vocabulary, std::span<const TokenString> gguf_tokens) {
@@ -254,6 +283,46 @@ inline std::vector<uint32_t> resolve_dflash2_vocab_gather_impl(
     }
     if (value == "qwen4-98k") {
         return parse_dflash2_vocab_gather("0-98270,248044-248076", vocabulary);
+    }
+    if (value == "qwen4-32k") {
+        constexpr uint32_t kTotalRows = 32768u;
+        constexpr uint32_t kCorePrefix = 16384u;
+        if (gguf_tokens.size() <= dflash2_qwen_control_end || vocabulary <= kTotalRows) {
+            throw FormatError("DFlash2 qwen4-32k vocab_gather preset requires GGUF tokenizer.ggml.tokens covering Qwen4");
+        }
+        std::vector<uint8_t> selected(vocabulary, 0);
+        std::vector<uint32_t> out;
+        out.reserve(kTotalRows);
+        const auto add_id = [&](uint32_t id) {
+            if (!selected[id]) {
+                selected[id] = 1;
+                out.push_back(id);
+            }
+        };
+        for (uint32_t id = 0; id < kCorePrefix; ++id) add_id(id);
+        for (uint32_t id = dflash2_qwen_ordinary_vocab; id <= dflash2_qwen_control_end; ++id) add_id(id);
+
+        std::string raw;
+        raw.reserve(64);
+        const uint32_t scan_end = std::min<uint32_t>(98304u, dflash2_qwen_ordinary_vocab);
+        for (uint32_t id = kCorePrefix; id < scan_end && out.size() < kTotalRows; ++id) {
+            if (decode_gpt2_byte_spelling(gguf_tokens[id], raw) && is_printable_ascii_or_ws(raw)) {
+                add_id(id);
+            }
+        }
+        for (uint32_t id = kCorePrefix; id < dflash2_qwen_ordinary_vocab && out.size() < kTotalRows; ++id) {
+            add_id(id);
+        }
+        std::sort(out.begin(), out.end());
+        if (out.size() != kTotalRows) {
+            throw FormatError("DFlash2 qwen4-32k vocab_gather preset failed to populate exact 32768 rows");
+        }
+        for (size_t i = 1; i < out.size(); ++i) {
+            if (out[i] <= out[i - 1]) {
+                throw FormatError("DFlash2 qwen4-32k vocab_gather preset produced duplicate token IDs");
+            }
+        }
+        return out;
     }
     if (!is_dflash2_vocab_gather_preset(value)) {
         return parse_dflash2_vocab_gather(value, vocabulary);

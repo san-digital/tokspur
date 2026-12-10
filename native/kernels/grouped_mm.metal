@@ -2,13 +2,67 @@
 // Copyright (c) 2023-2026 The ggml authors. MIT notice: ../third_party/llama-cpp/LICENSE.
 // Tokspur owns grouping, layout identity, row views, state and scheduling.
 #include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "simdgroup_gemm_m32.h"
 using namespace metal;
-using namespace mpp::tensor_ops;
 using uint8_t = uchar;
 using uint16_t = ushort;
 using uint32_t = uint;
+
+// Per expert, stable compaction over token order. Each token has at most one
+// slot for an expert. No host counts/readback and no nondeterministic appends.
+kernel void graph_grouped_routes(device const uint* indices [[buffer(0)]],
+    device uint* token_map [[buffer(1)]], device uint* counts [[buffer(2)]],
+    constant uint4& s [[buffer(3)]], device atomic_uint* error [[buffer(7)]],
+    uint expert [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint totals[4]; uint accumulated = 0;
+    for (uint base = 0; base < s.z; base += 128) {
+        const uint token = base + tid; uint slot = UINT_MAX, matches = 0;
+        if (token < s.z) for (uint i = 0; i < s.y; ++i) {
+            const uint id = indices[token*s.y+i];
+            if (id >= s.x) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
+            if (id == expert) { slot = i; ++matches; }
+        }
+        if (matches > 1) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
+        const uint found = matches == 1;
+        const uint prefix = simd_prefix_exclusive_sum(found), total = simd_sum(found);
+        if (!lane) totals[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint before = 0, chunk = 0;
+        for (uint i = 0; i < 4; ++i) { if (i < sg) before += totals[i]; chunk += totals[i]; }
+        if (found) token_map[expert*s.z+accumulated+before+prefix] = token*s.y+slot;
+        accumulated += chunk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!tid) counts[expert] = accumulated;
+}
+
+// Prefix only 512 expert counts, then build a compact list of occupied tiles.
+// The conservative grid is O(routes/tile + experts), not experts*batches/tile.
+kernel void graph_grouped_tasks(device const uint* counts [[buffer(0)]],
+    device uint* tasks [[buffer(1)]], constant uint4& s [[buffer(2)]],
+    device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint offsets[513];
+    const uint bound = s.z*s.y/s.w+s.x;
+    if (!tid) {
+        uint total = 0, routes = 0;
+        for (uint e = 0; e < s.x; ++e) {
+            offsets[e] = total;
+            if (counts[e] > s.z) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
+            total += (min(counts[e],s.z)+s.w-1)/s.w; routes += counts[e];
+        }
+        offsets[s.x] = total; tasks[0] = min(total,bound); tasks[1] = routes;
+        if (total > bound || routes != s.z*s.y) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
+    }
+    for (uint i = tid; i < bound; i += 128) { tasks[2+2*i] = UINT_MAX; tasks[3+2*i] = UINT_MAX; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < s.x; e += 128) {
+        const uint n = (min(counts[e],s.z)+s.w-1)/s.w;
+        for (uint i = 0; i < n; ++i) if (offsets[e]+i < bound) {
+            tasks[2+2*(offsets[e]+i)] = e; tasks[3+2*(offsets[e]+i)] = i*s.w;
+        }
+    }
+}
 struct block_q5_1 { half d, m; uchar qh[4], qs[16]; };
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q4_K { half d, dmin; uchar scales[12], qs[128]; };
@@ -181,16 +235,8 @@ inline void mm_tile(device const uchar* weights, device const float* input, devi
     device const uchar* w=weights+ulong(expert)*a.expert_stride_bytes+ulong(first+ar)*a.row_bytes;
     device const float* x=(device const float*)((device const uchar*)input+ulong(input_row)*a.input_stride_bytes);
     threadgroup half* sa=shared; threadgroup half* sb=shared+2048;
-    auto tA=tensor<threadgroup half,dextents<int32_t,2>,tensor_inline>(sa,dextents<int32_t,2>(NK,NR0));
-    auto tB0=tensor<threadgroup half,dextents<int32_t,2>,tensor_inline>(sb,dextents<int32_t,2>(NK,HALF_ROWS));
-    auto tB1=tensor<threadgroup half,dextents<int32_t,2>,tensor_inline>(sb+HALF_ROWS*NK,dextents<int32_t,2>(NK,HALF_ROWS));
-    constexpr auto descriptor=matmul2d_descriptor(HALF_ROWS,NR0,NK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision, "declared half inputs and FP32 accumulation");
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto c0=op.template get_destination_cooperative_tensor<decltype(tA),decltype(tB0),float>();
-    auto c1=op.template get_destination_cooperative_tensor<decltype(tA),decltype(tB1),float>();
-    for(auto i=c0.begin();i!=c0.end();++i)*i=0;
-    for(auto i=c1.begin();i!=c1.end();++i)*i=0;
+    tokspur_m32::Acc16x16 c0=tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 c1=tokspur_m32::zero_16x16();
     const bool has_hi=n>HALF_ROWS;
     for(uint k=0;k<a.columns;k+=NK) {
         const half4x4 decoded=mm_decode16(w,k/16+ai,a.columns);
@@ -205,17 +251,14 @@ inline void mm_tile(device const uchar* weights, device const float* input, devi
             sb[(tid/4)*NK+bi+i]=h;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left=tA.slice(0,0), low=tB0.slice(0,0);
-        op.run(low,left,c0);
-        if(has_hi) { auto high=tB1.slice(0,0); op.run(high,left,c1); }
+        tokspur_m32::mma_16x64x32_nt_f16_f32(c0,sb,sa,sg,NK,NK);
+        if(has_hi) tokspur_m32::mma_16x64x32_nt_f16_f32(c1,sb+HALF_ROWS*NK,sa,sg,NK,NK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float* sc=(threadgroup float*)shared;
-    auto out0=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(sc,dextents<int32_t,2>(NR0,HALF_ROWS));
-    c0.store(out0);
+    tokspur_m32::store_16x64_f32(c0,sc,sg,NR0);
     if(has_hi) {
-        auto out1=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(sc+HALF_ROWS*NR0,dextents<int32_t,2>(NR0,HALF_ROWS));
-        c1.store(out1);
+        tokspur_m32::store_16x64_f32(c1,sc+HALF_ROWS*NR0,sg,NR0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint j=sg;j<n;j+=4) {

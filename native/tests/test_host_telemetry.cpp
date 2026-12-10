@@ -10,6 +10,7 @@
 #include <string>
 
 #if defined(__APPLE__)
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -168,14 +169,22 @@ void core_deltas() {
     deltas = core_tick_deltas(b, cores_reading(3000, 3020, {CpuTicks{11, 10, 190, 0}, CpuTicks{20, 20, 201, 0}}));
     require(deltas.status == DeltaStatus::valid && deltas.cores[0].status == DeltaStatus::regression && deltas.regressed_cores() == 1 && deltas.cores[1].status == DeltaStatus::valid, "one regressed core");
 
-    const auto t0 = times_reading(1000, 1020, {CoreTimes{100, 50, 1000, 0, 0, 0}, CoreTimes{5, 5, 5000, 0, 0, 0}});
-    const auto t1 = times_reading(2000, 2020, {CoreTimes{150, 60, 1900, 0, 0, 0}, CoreTimes{5, 5, 5000, 0, 0, 0}});
+    const auto t0 = times_reading(1000, 1020, {CoreTimes{100, 50, 1000, 5000, 7000, 900}, CoreTimes{5, 5, 5000, 100, 120, 30}});
+    const auto t1 = times_reading(2000, 2020, {CoreTimes{150, 60, 1900, 8200, 11400, 1450}, CoreTimes{5, 5, 5000, 100, 120, 30}});
     auto times = core_time_deltas(t0, t1);
     require(times.status == DeltaStatus::valid && times.elapsed.nominal_ticks == 1000 && times.cores.size() == 2, "per-core time deltas");
     require(times.cores[0].changed && times.cores[0].user_abstime == 50 && times.cores[0].system_abstime == 10 && times.cores[0].idle_abstime == 900, "per-core time values");
-    require(!times.cores[1].changed && times.cores[1].status == DeltaStatus::valid, "unchanged core time");
-    times = core_time_deltas(t1, times_reading(3000, 3020, {CoreTimes{150, 60, 1899, 0, 0, 0}, CoreTimes{5, 5, 5000, 0, 0, 0}}));
-    require(times.cores[0].status == DeltaStatus::regression && times.cores[0].user_abstime == 0, "per-core time regression");
+    require(times.cores[0].cycles == 3200 && times.cores[0].instructions == 4400 && times.cores[0].energy_nj == 550, "per-core cycles, instructions and energy_nj retained");
+    require(!times.cores[1].changed && times.cores[1].status == DeltaStatus::valid && times.cores[1].cycles == 0 && times.cores[1].energy_nj == 0, "unchanged core time");
+    const auto times_json = tokspur::parse_json(describe(times, apple_silicon));
+    require(times_json.find("cores")->array()[0].find("cycles")->unsigned_integer() == 3200 &&
+            times_json.find("cores")->array()[0].find("instructions")->unsigned_integer() == 4400 &&
+            times_json.find("cores")->array()[0].find("energy_nj")->unsigned_integer() == 550,
+            "per-core cycles, instructions and energy_nj described in JSON");
+    times = core_time_deltas(t1, times_reading(3000, 3020, {CoreTimes{150, 60, 1899, 8200, 11400, 1450}, CoreTimes{5, 5, 5000, 100, 120, 30}}));
+    require(times.cores[0].status == DeltaStatus::regression && times.cores[0].user_abstime == 0 && times.cores[0].cycles == 0, "per-core time regression");
+    times = core_time_deltas(t1, times_reading(3000, 3020, {CoreTimes{160, 65, 1950, 8199, 11400, 1450}, CoreTimes{5, 5, 5000, 100, 120, 30}}));
+    require(times.cores[0].status == DeltaStatus::regression && times.cores[0].energy_nj == 0, "per-core cycles regression");
     require(core_time_deltas(t0, times_reading(2000, 2020, {CoreTimes{}})).status == DeltaStatus::mismatch, "per-core time mismatch");
     require(core_time_deltas(t0, times_reading(2000, 2020, {}, Status::unavailable)).status == DeltaStatus::unavailable, "per-core time unavailable");
 }
@@ -219,10 +228,36 @@ void identities() {
 }
 
 void process_deltas() {
-    const auto a = observation(42, 1000, 1010, Status::observed, ProcessCpuTimes{1000, 500, 100, 7, 3}, 777, 1);
-    const auto b = observation(42, 2000, 2010, Status::observed, ProcessCpuTimes{1300, 600, 150, 9, 3}, 777, 1);
+    ProcessCpuTimes v6_a{1000, 500, 100, 7, 3};
+    v6_a.user_primary_abstime = 900; v6_a.system_primary_abstime = 450;
+    v6_a.user_secondary_abstime = 100; v6_a.system_secondary_abstime = 50;
+    v6_a.user_primary_ns = 37500; v6_a.system_primary_ns = 18750;
+    v6_a.user_secondary_ns = 4166; v6_a.system_secondary_ns = 2083;
+    v6_a.cycles = 200000; v6_a.instructions = 300000;
+    v6_a.primary_cycles = 180000; v6_a.primary_instructions = 275000;
+    v6_a.energy_nj = 120000; v6_a.primary_energy_nj = 110000;
+    v6_a.neural_footprint_bytes = 4096; v6_a.interval_max_neural_footprint_bytes = 8192;
+
+    ProcessCpuTimes v6_b = v6_a;
+    v6_b.user_abstime = 1300; v6_b.system_abstime = 600; v6_b.runnable_abstime = 150;
+    v6_b.user_primary_abstime = 1150; v6_b.system_primary_abstime = 530;
+    v6_b.user_secondary_abstime = 150; v6_b.system_secondary_abstime = 70;
+    v6_b.user_primary_ns = 47916; v6_b.system_primary_ns = 22083;
+    v6_b.user_secondary_ns = 6250; v6_b.system_secondary_ns = 2916;
+    v6_b.cycles = 360000; v6_b.instructions = 520000;
+    v6_b.primary_cycles = 320000; v6_b.primary_instructions = 480000;
+    v6_b.energy_nj = 215000; v6_b.primary_energy_nj = 198000;
+    v6_b.neural_footprint_bytes = 16384; v6_b.interval_max_neural_footprint_bytes = 32768;
+
+    const auto a = observation(42, 1000, 1010, Status::observed, v6_a, 777, 1);
+    const auto b = observation(42, 2000, 2010, Status::observed, v6_b, 777, 1);
     auto delta = process_delta(a, b);
     require(delta.status == DeltaStatus::valid && delta.pid == 42 && delta.user_abstime == 300 && delta.system_abstime == 100 && delta.runnable_abstime == 50, "process delta");
+    require(delta.user_primary_ns == 10416 && delta.system_primary_ns == 3333 &&
+            delta.user_secondary_ns == 2084 && delta.system_secondary_ns == 833, "RUSAGE_INFO_V6 cluster ns deltas");
+    require(delta.primary_cycles == 140000 && delta.primary_instructions == 205000 &&
+            delta.energy_nj == 95000 && delta.primary_energy_nj == 88000, "RUSAGE_INFO_V6 PMC and energy_nj deltas");
+    require(delta.neural_footprint_bytes == 16384 && delta.interval_max_neural_footprint_bytes == 32768, "RUSAGE_INFO_V6 ANE neural footprint");
     require(delta.elapsed.status == DeltaStatus::valid && delta.elapsed.nominal_ticks == 1000, "process elapsed uses the cpu brackets");
     require(delta.earlier_status == Status::observed && delta.later_status == Status::observed, "raw statuses retained");
 
@@ -242,10 +277,14 @@ void process_deltas() {
     require(delta.status == DeltaStatus::unavailable && delta.later_status == Status::not_found, "exited process is unavailable");
     require(process_delta(gone, a).status == DeltaStatus::unavailable, "incomplete earlier observation");
 
-    const auto backwards = observation(42, 2000, 2010, Status::observed, ProcessCpuTimes{999, 500, 100, 7, 3}, 777, 1);
+    ProcessCpuTimes backwards_t = v6_a;
+    backwards_t.user_abstime = 999;
+    const auto backwards = observation(42, 2000, 2010, Status::observed, backwards_t, 777, 1);
     require(process_delta(a, backwards).status == DeltaStatus::regression, "process counter regression");
-    require(process_delta(a, observation(42, 1000, 1010, Status::observed, ProcessCpuTimes{1001, 500, 100, 7, 3}, 777, 1)).status == DeltaStatus::no_elapsed, "process no elapsed");
-    require(process_delta(a, observation(42, 2010, 2000, Status::observed, ProcessCpuTimes{1001, 500, 100, 7, 3}, 777, 1)).status == DeltaStatus::bracket_disorder, "process bracket disorder");
+    ProcessCpuTimes advanced_t = v6_a;
+    advanced_t.user_abstime = 1001;
+    require(process_delta(a, observation(42, 1000, 1010, Status::observed, advanced_t, 777, 1)).status == DeltaStatus::no_elapsed, "process no elapsed");
+    require(process_delta(a, observation(42, 2010, 2000, Status::observed, advanced_t, 777, 1)).status == DeltaStatus::bracket_disorder, "process bracket disorder");
 }
 
 void self_deltas() {
@@ -437,6 +476,25 @@ void live_apple() {
     require(kernel.cpu.observed() ? kernel.identity.value.pid == 0 : !kernel.cpu.detail.empty(), "pid 0 has an explicit state");
 
     require(first.self.observed() && first.self_task.observed() && first.self_task.value.total_user_abstime + first.self_task.value.total_system_abstime > 0, "collector self accounting");
+    require(first.nperflevels >= 1 && first.perflevels.size() == first.nperflevels, "Apple perflevels observed");
+    uint32_t sum_logical = 0;
+    for (const auto& lvl : first.perflevels) {
+        require(!lvl.name.empty() && lvl.physical_cpus > 0 && lvl.logical_cpus >= lvl.physical_cpus, "perflevel fields valid");
+        sum_logical += lvl.logical_cpus;
+    }
+    require(sum_logical == first.logical_cpus, "perflevel logical CPUs sum to hw.logicalcpu");
+    if (first.nperflevels >= 2) {
+        const auto& p0 = first.perflevels[0].name;
+        const auto& p1 = first.perflevels[1].name;
+        const bool m5_clusters = (p0 == "Super" && p1 == "Performance");
+        const bool m1_m4_clusters = (p0 == "Performance" && p1 == "Efficiency");
+        require(m5_clusters || m1_m4_clusters, "recognised Apple Silicon cluster naming");
+    }
+
+    // Perform a bounded spin so live RUSAGE_INFO_V6 cycle and energy_nj deltas advance measurably.
+    volatile uint64_t burn = 1;
+    for (uint32_t iter = 0; iter < 15'000'000u; ++iter) burn += (iter ^ (burn >> 1));
+    require(burn != 0, "bounded telemetry spin");
 
     const auto second = collector.sample();
     const auto aggregate = tick_delta(first.aggregate, second.aggregate);
@@ -445,6 +503,18 @@ void live_apple() {
     require(cores.status == DeltaStatus::valid && cores.regressed_cores() == 0, "live per-core delta");
     const auto own = process_delta(first.processes[0], second.processes[0]);
     require(own.status == DeltaStatus::valid, "live own process delta");
+    int hv_vmm_present = 0;
+    size_t hv_vmm_len = sizeof(hv_vmm_present);
+    const bool virtualised_guest =
+        sysctlbyname("kern.hv_vmm_present", &hv_vmm_present, &hv_vmm_len, nullptr, 0) == 0 &&
+        hv_vmm_present != 0;
+    if (!virtualised_guest) {
+        require(own.cycles > 0 && own.instructions > 0 && own.energy_nj > 0, "live RUSAGE_INFO_V6 PMC and energy_nj observed");
+        require((own.user_primary_ns + own.system_primary_ns + own.user_secondary_ns + own.system_secondary_ns) > 0,
+                "live RUSAGE_INFO_V6 cluster nanoseconds observed");
+    } else {
+        require(own.user_abstime + own.system_abstime > 0, "live guest VM process abstime observed");
+    }
     const auto overhead = self_delta(first.self, second.self);
     require(overhead.status == DeltaStatus::valid, "live self delta");
     const auto result = attribute(aggregate, {own}, overhead, first.timebase, first.tick_hz, first.logical_cpus);
@@ -452,6 +522,8 @@ void live_apple() {
     require(near(result.tick_quantisation_seconds.value_or(-1), double(first.logical_cpus) / double(first.tick_hz)), "live quantisation bound");
     const auto parsed = tokspur::parse_json(describe(first));
     require(parsed.find("aggregate_scheduler_ticks")->find("status")->string() == "observed" && parsed.find("processes")->array().size() == 4, "live sample describes as JSON");
+    require(parsed.find("nperflevels")->unsigned_integer() == first.nperflevels &&
+            parsed.find("perflevels")->array().size() == first.nperflevels, "perflevels described in JSON");
 
     // A reaped child becomes not_found; its identity anchor never yields a false match.
     const pid_t child = fork();
@@ -468,8 +540,17 @@ void live_apple() {
     require(gone.processes[0].identity.status == Status::not_found && gone.processes[0].cpu.status == Status::not_found, "reaped child is not_found");
     const auto child_delta = process_delta(alive.processes[0], gone.processes[0]);
     require(child_delta.status == DeltaStatus::unavailable && child_delta.later_status == Status::not_found, "reaped child delta is unavailable");
+    const uint64_t p_ns = own.user_primary_ns + own.system_primary_ns;
+    const double ghz = p_ns > 0 ? (double(own.primary_cycles) / double(p_ns)) : 0.0;
     std::cout << "Live Apple states: core_times=" << status_name(first.core_times.status) << " pid1_cpu=" << status_name(launchd.cpu.status)
-              << " pid0_cpu=" << status_name(kernel.cpu.status) << " aggregate_changed_between_adjacent_samples=" << (aggregate.changed ? "true" : "false") << '\n';
+              << " pid0_cpu=" << status_name(kernel.cpu.status) << " aggregate_changed_between_adjacent_samples=" << (aggregate.changed ? "true" : "false")
+              << " clusters=";
+    for (size_t l = 0; l < first.perflevels.size(); ++l) {
+        if (l) std::cout << '/';
+        std::cout << first.perflevels[l].name << '(' << first.perflevels[l].logical_cpus << ')';
+    }
+    std::cout << " delta_energy_nj=" << own.energy_nj << " delta_primary_cycles=" << own.primary_cycles
+              << " achieved_primary_ghz=" << ghz << '\n';
 }
 #endif
 } // namespace

@@ -3,10 +3,8 @@
 // Grid band ordering follows m5-max-kernels a6d92a3bdd7c784fde2e3e86b303d533354f4603 (MIT, Copyright (c) 2026 m5-max-kernels contributors). The untraced multi-segment kernels are removed.
 // Tokspur retains the graph, views, scheduling and original raw GGUF Q8_0 representation.
 #include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "simdgroup_gemm_m32.h"
 using namespace metal;
-using namespace mpp::tensor_ops;
 
 struct DenseQ8StagedBlock { half d; char qs[32]; };
 static_assert(sizeof(DenseQ8StagedBlock) == 34, "original GGUF Q8_0 bytes");
@@ -62,17 +60,8 @@ inline void dense_q8_staged_tile32(device const uchar* weights, device const flo
     const uint active_rows = min(Rows, shape.y - first_row), active_tokens = min(Tokens, shape.w - first_token);
     const uint local_row = tid / 2, half_block = tid % 2, local_token = tid / 4, input_column = 8 * (tid % 4);
     threadgroup float* a = shared; threadgroup float* b = shared + Rows * K;
-    auto tA = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(K, Rows));
-    auto tB0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(K, HalfTokens));
-    auto tB1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b + HalfTokens * K, dextents<int32_t, 2>(K, HalfTokens));
-    static_assert(is_same_v<typename decltype(tA)::value_type, float> && is_same_v<typename decltype(tB0)::value_type, float> && is_same_v<typename decltype(tB1)::value_type, float>, "full FP32 staging");
-    constexpr auto descriptor = matmul2d_descriptor(HalfTokens, Rows, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision, "full FP32 TensorOps precision");
-    matmul2d<descriptor, execution_simdgroups<4>> operation;
-    auto low = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
-    auto high = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
-    for (auto i = low.begin(); i != low.end(); ++i) *i = 0;
-    for (auto i = high.begin(); i != high.end(); ++i) *i = 0;
+    tokspur_m32::Acc16x16 low = tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 high = tokspur_m32::zero_16x16();
     const float input_bound = 0x1.fffffep127f / (8.0f * float(shape.x) * 8388608.0f);
     for (uint at = 0; at < shape.x; at += K) {
         const float4x4 decoded = local_row < active_rows
@@ -89,13 +78,13 @@ inline void dense_q8_staged_tile32(device const uchar* weights, device const flo
             b[local_token * K + input_column + i] = value;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left = tA.slice(0, 0), lower = tB0.slice(0, 0); operation.run(lower, left, low);
-        if (active_tokens > HalfTokens) { auto upper = tB1.slice(0, 0); operation.run(upper, left, high); }
+        tokspur_m32::mma_16x64x32_nt_f32(low, b, a, sg, K, K);
+        if (active_tokens > HalfTokens) tokspur_m32::mma_16x64x32_nt_f32(high, b + HalfTokens * K, a, sg, K, K);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    auto out0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared, dextents<int32_t, 2>(Rows, HalfTokens)); low.store(out0);
+    tokspur_m32::store_16x64_f32(low, shared, sg, Rows);
     if (active_tokens > HalfTokens) {
-        auto out1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared + HalfTokens * Rows, dextents<int32_t, 2>(Rows, HalfTokens)); high.store(out1);
+        tokspur_m32::store_16x64_f32(high, shared + HalfTokens * Rows, sg, Rows);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint token = sg; token < active_tokens; token += 4) for (uint row = lane; row < active_rows; row += 32) {
@@ -114,22 +103,10 @@ inline void dense_q8_staged_tile64(device const uchar* weights, device const flo
     const uint active_rows = min(Rows, shape.y - first_row), active_tokens = min(Tokens, shape.w - first_token);
     const uint local_row = tid / 2, half_block = tid % 2, local_token = tid / 2, input_column = 16 * (tid % 2);
     threadgroup float* a = shared; threadgroup float* b = shared + Rows * K;
-    auto tA = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(K, Rows));
-    auto tB0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(K, SubTokens));
-    auto tB1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b + SubTokens * K, dextents<int32_t, 2>(K, SubTokens));
-    auto tB2 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b + 2 * SubTokens * K, dextents<int32_t, 2>(K, SubTokens));
-    auto tB3 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(b + 3 * SubTokens * K, dextents<int32_t, 2>(K, SubTokens));
-    constexpr auto descriptor = matmul2d_descriptor(SubTokens, Rows, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision, "full FP32 TensorOps precision");
-    matmul2d<descriptor, execution_simdgroups<4>> operation;
-    auto c0 = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
-    auto c1 = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
-    auto c2 = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB2), float>();
-    auto c3 = operation.template get_destination_cooperative_tensor<decltype(tA), decltype(tB3), float>();
-    for (auto i = c0.begin(); i != c0.end(); ++i) *i = 0;
-    for (auto i = c1.begin(); i != c1.end(); ++i) *i = 0;
-    for (auto i = c2.begin(); i != c2.end(); ++i) *i = 0;
-    for (auto i = c3.begin(); i != c3.end(); ++i) *i = 0;
+    tokspur_m32::Acc16x16 c0 = tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 c1 = tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 c2 = tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 c3 = tokspur_m32::zero_16x16();
     const float input_bound = 0x1.fffffep127f / (8.0f * float(shape.x) * 8388608.0f);
     for (uint at = 0; at < shape.x; at += K) {
         const float4x4 decoded = local_row < active_rows
@@ -146,23 +123,16 @@ inline void dense_q8_staged_tile64(device const uchar* weights, device const flo
             b[local_token * K + input_column + i] = value;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left = tA.slice(0, 0);
-        auto b0 = tB0.slice(0, 0); operation.run(b0, left, c0);
-        if (active_tokens > 16) { auto b1 = tB1.slice(0, 0); operation.run(b1, left, c1); }
-        if (active_tokens > 32) { auto b2 = tB2.slice(0, 0); operation.run(b2, left, c2); }
-        if (active_tokens > 48) { auto b3 = tB3.slice(0, 0); operation.run(b3, left, c3); }
+        tokspur_m32::mma_16x64x32_nt_f32(c0, b, a, sg, K, K);
+        if (active_tokens > 16) tokspur_m32::mma_16x64x32_nt_f32(c1, b + SubTokens * K, a, sg, K, K);
+        if (active_tokens > 32) tokspur_m32::mma_16x64x32_nt_f32(c2, b + 2 * SubTokens * K, a, sg, K, K);
+        if (active_tokens > 48) tokspur_m32::mma_16x64x32_nt_f32(c3, b + 3 * SubTokens * K, a, sg, K, K);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    auto out0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared, dextents<int32_t, 2>(Rows, SubTokens)); c0.store(out0);
-    if (active_tokens > 16) {
-        auto out1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared + SubTokens * Rows, dextents<int32_t, 2>(Rows, SubTokens)); c1.store(out1);
-    }
-    if (active_tokens > 32) {
-        auto out2 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared + 2 * SubTokens * Rows, dextents<int32_t, 2>(Rows, SubTokens)); c2.store(out2);
-    }
-    if (active_tokens > 48) {
-        auto out3 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(shared + 3 * SubTokens * Rows, dextents<int32_t, 2>(Rows, SubTokens)); c3.store(out3);
-    }
+    tokspur_m32::store_16x64_f32(c0, shared, sg, Rows);
+    if (active_tokens > 16) tokspur_m32::store_16x64_f32(c1, shared + SubTokens * Rows, sg, Rows);
+    if (active_tokens > 32) tokspur_m32::store_16x64_f32(c2, shared + 2 * SubTokens * Rows, sg, Rows);
+    if (active_tokens > 48) tokspur_m32::store_16x64_f32(c3, shared + 3 * SubTokens * Rows, sg, Rows);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint token = sg; token < active_tokens; token += 4) for (uint row = lane; row < active_rows; row += 32) {
         const float value = shared[token * Rows + row];

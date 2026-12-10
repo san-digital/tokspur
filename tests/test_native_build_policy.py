@@ -107,7 +107,48 @@ def test_prefill_shader_and_library_follow_same_timestamp_policy_changes(tmp_pat
         subprocess.run([*make, str(library)], check=True, env=env)
         compiled = shader.read_text()
         assert library.read_text() == compiled
+        assert "-std=metal3.2 -mmacosx-version-min=15.0" in compiled
         assert ("-DTOKSPUR_PRIVATE_PREFILL_BATCH_TOP10=1" in compiled) == (top10 != 0)
         assert ("-DTOKSPUR_PRIVATE_PREFILL_BATCH_MIXTURE=1" in compiled) == (
             mixture != 0
         )
+
+
+def test_nax_shader_and_library_follow_same_timestamp_policy_changes(tmp_path):
+    native = Path(__file__).resolve().parents[1] / "native"
+    shader = tmp_path / "planar_moe_v3_nax.air"
+    library = tmp_path / "tokspur-nax.metallib"
+    stamp = tmp_path / ".metalflags"
+    xcrun = tmp_path / "xcrun"
+    xcrun.write_text(
+        '#!/bin/sh\nfor output in "$@"; do :; done\n'
+        'if [ "$1" = metal ]; then echo "$*" > "$output"; else cp "$2" "$output"; fi\n'
+    )
+    xcrun.chmod(0o755)
+    for narrow in (None, 0, 1, 0, None):
+        make = [
+            "make",
+            "-s",
+            "-C",
+            str(native),
+            "ENABLE_METAL=1",
+            f"BUILD={tmp_path}",
+            f"NAX_AIR={shader}",
+        ]
+        if narrow is not None:
+            make.append(f"VERIFY_NARROW_ROWS={narrow}")
+        env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+        env.pop("VERIFY_NARROW_ROWS", None)
+        subprocess.run([*make, str(stamp)], check=True, env=env)
+        if shader.exists():
+            timestamp = stamp.stat().st_mtime_ns
+            os.utime(shader, ns=(timestamp, timestamp))
+        subprocess.run([*make, str(shader)], check=True, env=env)
+        if library.exists():
+            timestamp = shader.stat().st_mtime_ns
+            os.utime(library, ns=(timestamp, timestamp))
+        subprocess.run([*make, str(library)], check=True, env=env)
+        compiled = shader.read_text()
+        assert library.read_text() == compiled
+        assert "-std=metal4.0 -mmacosx-version-min=27.0" in compiled
+        assert ("-DTOKSPUR_PRIVATE_VERIFY_NARROW_ROWS=1" in compiled) == (narrow == 1)

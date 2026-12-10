@@ -287,6 +287,48 @@ kernel void gdn_chunk_proj_gates_f32(device const float* w_alpha[[buffer(0)]],de
     }
 }
 
+inline float checked_bf16_gdn(ushort bits,device atomic_uint* e){
+    if((uint(bits)&0x7f80u)==0x7f80u)bad_gdn(e);
+    return as_type<float>(uint(bits)<<16u);
+}
+
+kernel void gdn_chunk_proj_gates_bf16(device const ushort* w_alpha[[buffer(0)]],device const ushort* w_beta[[buffer(1)]],device const float* x[[buffer(2)]],device const float* rate[[buffer(3)]],device const float* bias[[buffer(4)]],device float* logg[[buffer(5)]],device float* beta[[buffer(6)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint2 g[[threadgroup_position_in_grid]],ushort tid[[thread_index_in_threadgroup]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    const uint h=g.x*4+sg,first=g.y*4;
+    threadgroup float sx[4][256];
+    float asums[4]={0,0,0,0},bsums[4]={0,0,0,0};
+    for(uint k0=0;k0<p.columns;k0+=256){
+        const uint cnt=min(256u,p.columns-k0);
+        for(uint j=0;j<4;++j){
+            if(first+j<p.rows){
+                device const float* x_row=grow(x,first+j,p.input_stride)+k0;
+                if(tid<cnt)sx[j][tid]=checked_gdn(x_row[tid],e);
+                if(uint(tid)+128u<cnt)sx[j][uint(tid)+128u]=checked_gdn(x_row[uint(tid)+128u],e);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(h<p.heads){
+            for(uint kk=lane;kk<cnt;kk+=32){
+                const float wa=checked_bf16_gdn(w_alpha[ulong(h)*p.columns+k0+kk],e);
+                const float wb=checked_bf16_gdn(w_beta[ulong(h)*p.columns+k0+kk],e);
+                for(uint j=0;j<4;++j)if(first+j<p.rows){asums[j]+=wa*sx[j][kk];bsums[j]+=wb*sx[j][kk];}
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(h>=p.heads)return;
+    const float r=checked_gdn(rate[h],e),d=checked_gdn(bias[h],e);
+    for(uint j=0;j<4;++j){
+        const float asum=simd_sum(asums[j]),bsum=simd_sum(bsums[j]);
+        if(!lane && first+j<p.rows){
+            const float a=checked_gdn(asum,e),b=checked_gdn(bsum,e),sum=a+d;
+            if(r>0||!isfinite(sum)){bad_gdn(e);}else{
+                put_gdn(grow(logg,first+j,p.gate_stride),h,r*softplus_gdn(sum),e);
+                put_gdn(grow(beta,first+j,p.gate_stride),h,sigmoid_gdn(b),e);
+            }
+        }
+    }
+}
+
 inline float gdn_conv4_silu_fast(device const float* history,device const float* x,device const float* w,device float* next,uint rows,uint raw_cols,ulong in_stride,uint t,uint c,thread uint& bad){
     float a[4];
     #pragma unroll

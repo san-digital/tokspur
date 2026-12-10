@@ -446,3 +446,73 @@ fn flock_pread_pwrite_statvfs_host_and_port_primitives_behave_as_specified() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn metal_sdk_headers_match_declared_gpu_families_and_host_probe() {
+    let dir = temp_dir("metal-sdk-bindings");
+    let source = dir.join("probe.m");
+    let binary = dir.join("probe");
+
+    let objc_program = r#"
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdio.h>
+
+int main(void) {
+    @autoreleasepool {
+        printf("MTL_GPU_FAMILY_APPLE10=%ld\n", (long)MTLGPUFamilyApple10);
+        printf("MTL_GPU_FAMILY_METAL4=%ld\n", (long)MTLGPUFamilyMetal4);
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        int has_m4 = (dev != nil && [dev supportsFamily:MTLGPUFamilyMetal4] && [dev supportsFamily:MTLGPUFamilyApple10]) ? 1 : 0;
+        printf("HOST_SUPPORTS_METAL4=%d\n", has_m4);
+    }
+    return 0;
+}
+"#;
+    fs::write(&source, objc_program).unwrap();
+    let output = {
+        let _guard = SUBPROCESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let status = Command::new("/usr/bin/xcrun")
+            .args([
+                "clang",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(status.success(), "xcrun clang Metal probe failed");
+        Command::new(&binary).output().unwrap()
+    };
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut sdk = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let (key, val) = line.split_once('=').unwrap();
+        sdk.insert(key.to_owned(), val.parse::<i64>().unwrap());
+    }
+    assert_eq!(
+        sdk_layout::MTL_GPU_FAMILY_APPLE10 as i64,
+        sdk["MTL_GPU_FAMILY_APPLE10"]
+    );
+    assert_eq!(
+        sdk_layout::MTL_GPU_FAMILY_METAL4 as i64,
+        sdk["MTL_GPU_FAMILY_METAL4"]
+    );
+    if std::env::var_os("TOKSPUR_FORCE_METAL32").is_none_or(|v| v != "1") {
+        assert_eq!(
+            i64::from(host::host_supports_metal4()),
+            sdk["HOST_SUPPORTS_METAL4"]
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -334,6 +334,7 @@ def test_automatic_updates_can_be_turned_off(host):
         "installed: v0.1.0",
         "latest:    v0.2.0",
         "automatic updates: off",
+        "release count: off",
     ]
     assert host.tokspur("update", "--on").returncode == 0
     assert not (host.base / "auto-update-off").exists()
@@ -541,9 +542,10 @@ def test_release_check_reporting_and_opt_out_and_offline_fallback(host):
     check_url = f"{base_origin}/check/releases/latest"
 
     # By default with custom TOKSPUR_RELEASES_URL and no TOKSPUR_CHECK_URL, nothing pings tokspur.com.
-    assert (
-        host.install(TOKSPUR_ANALYTICS="0", TOKSPUR_CHECK_URL=check_url).returncode == 0
-    )
+    opted_out = host.install(TOKSPUR_ANALYTICS="0", TOKSPUR_CHECK_URL=check_url)
+    assert opted_out.returncode == 0
+    assert "count:    off (tokspur update --count-on" in opted_out.stdout
+    assert (host.base / "release-count-off").exists()
     assert Releases.release_check_pings == []
     # Persisted TOKSPUR_ANALYTICS=0 keeps future `tokspur update` opted out too.
     publish("v0.2.0")
@@ -630,10 +632,70 @@ def test_update_check_does_not_wait_for_the_release_count(host):
     assert elapsed < 3, elapsed
 
 
+def test_the_release_count_is_announced_and_can_be_turned_off(host):
+    base_origin = host.env["TOKSPUR_RELEASES_URL"].removesuffix("/releases")
+    check_url = f"{base_origin}/check/releases/latest"
+    marker = host.base / "release-count-off"
+
+    # A release server other than the public one gets no count, so there is nothing to announce.
+    quiet = host.install()
+    assert quiet.returncode == 0, quiet.stderr
+    assert "count:" not in quiet.stdout
+    assert host.install("--uninstall", "--purge-data").returncode == 0
+
+    counted = host.install(TOKSPUR_CHECK_URL=check_url)
+    assert counted.returncode == 0, counted.stderr
+    assert "counts release checks by mode and version only" in counted.stdout
+    assert "tokspur update --count-off" in counted.stdout
+    sent = [("install", "none")]
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
+
+    off = host.tokspur("update", "--count-off", TOKSPUR_AUTO_UPDATE="0")
+    assert off.returncode == 0 and "off" in off.stdout
+    assert marker.exists()
+    status = host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0")
+    assert status.stdout.splitlines()[-1] == "release count: off"
+    publish("v0.2.0")
+    assert host.tokspur("update", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+
+    on = host.tokspur("update", "--count-on", TOKSPUR_AUTO_UPDATE="0")
+    assert on.returncode == 0 and "is on" in on.stdout
+    assert not marker.exists()
+    status = host.tokspur("update", "--check", TOKSPUR_AUTO_UPDATE="0")
+    assert status.stdout.splitlines()[-1] == "release count: on"
+    # Nothing was sent while the count was off.
+    sent.append(("check", "v0.2.0"))
+    assert eventually(lambda: Releases.release_check_pings == sent), (
+        Releases.release_check_pings
+    )
+
+    kept_off = host.tokspur(
+        "update", "--count-on", TOKSPUR_AUTO_UPDATE="0", TOKSPUR_ANALYTICS="0"
+    )
+    assert kept_off.returncode == 0 and "stays off" in kept_off.stdout
+    assert host.tokspur("update", "--bogus", TOKSPUR_AUTO_UPDATE="0").returncode == 2
+
+    # The marker goes with an uninstall, so the install directory can be removed.
+    assert (
+        host.tokspur("update", "--count-off", TOKSPUR_AUTO_UPDATE="0").returncode == 0
+    )
+    purged = host.tokspur("uninstall", "--purge-data", TOKSPUR_AUTO_UPDATE="0")
+    assert purged.returncode == 0, purged.stderr
+    assert not host.base.exists()
+
+
 def test_ram_aware_post_install_guidance(host):
     res_64 = host.install(FAKE_MEM_GIB="64")
     assert res_64.returncode == 0, res_64.stderr
     assert "Next (64 GB Mac): tokspur --model qwen4 pull --dflash2" in res_64.stdout
+    assert (
+        "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
+        in res_64.stdout
+    )
+    assert "tokspur --model qwen4 serve --speed-preset" not in res_64.stdout
+    assert "not yet tested on Macs with less memory" in res_64.stdout
     assert "API key:  tokspur key" in res_64.stdout
 
     res_128 = host.install(FAKE_MEM_GIB="128")

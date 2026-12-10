@@ -294,16 +294,27 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
                 }
                 const size_t span_bytes = static_cast<size_t>(win_hi - win_lo);
                 pread_exact(pread_source, win_lo, std::span<std::byte>(io_buf.data(), span_bytes));
+                thread_local std::vector<DequantizeRowSlice> pread_slices;
+                pread_slices.clear();
+                pread_slices.reserve(j - i);
                 for (size_t k = i; k < j;) {
                     const uint64_t row = scratch.pairs[k].first;
                     const uint32_t first_slot = scratch.pairs[k].second;
-                    auto first_out = destination.subspan(uint64_t(first_slot) * row_width, row_width);
                     const size_t rel = static_cast<size_t>(row * row_bytes - win_lo);
-                    dequantize(encoding_type, std::span<const std::byte>(io_buf.data() + rel, static_cast<size_t>(row_bytes)), first_out);
+                    pread_slices.push_back(DequantizeRowSlice{
+                        io_buf.data() + rel,
+                        destination.data() + uint64_t(first_slot) * row_width});
+                    ++k;
+                    while (k < j && scratch.pairs[k].first == row) ++k;
+                }
+                dequantize_batch_contiguous_rows(encoding_type, static_cast<size_t>(row_bytes), row_width, pread_slices);
+                for (size_t k = i; k < j;) {
+                    const uint64_t row = scratch.pairs[k].first;
+                    const float* first_out = destination.data() + uint64_t(scratch.pairs[k].second) * row_width;
                     ++k;
                     while (k < j && scratch.pairs[k].first == row) {
                         const uint32_t dup_slot = scratch.pairs[k].second;
-                        std::memcpy(destination.data() + uint64_t(dup_slot) * row_width, first_out.data(), row_width * sizeof(float));
+                        std::memcpy(destination.data() + uint64_t(dup_slot) * row_width, first_out, row_width * sizeof(float));
                         ++k;
                     }
                 }
@@ -325,15 +336,26 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
             }
             if (active) advise_willneed_bounded(source, win_lo, win_hi);
         }
+        thread_local std::vector<DequantizeRowSlice> batch_slices;
+        batch_slices.clear();
+        batch_slices.reserve(end - begin);
         for (size_t i = begin; i < end;) {
             const uint64_t row = scratch.pairs[i].first;
             const uint32_t first_slot = scratch.pairs[i].second;
-            auto first_out = destination.subspan(uint64_t(first_slot) * row_width, row_width);
-            dequantize(encoding_type, source.subspan(row * row_bytes, row_bytes), first_out);
+            batch_slices.push_back(DequantizeRowSlice{
+                source.data() + row * row_bytes,
+                destination.data() + uint64_t(first_slot) * row_width});
+            ++i;
+            while (i < end && scratch.pairs[i].first == row) ++i;
+        }
+        dequantize_batch_contiguous_rows(encoding_type, static_cast<size_t>(row_bytes), row_width, batch_slices);
+        for (size_t i = begin; i < end;) {
+            const uint64_t row = scratch.pairs[i].first;
+            const float* first_out = destination.data() + uint64_t(scratch.pairs[i].second) * row_width;
             ++i;
             while (i < end && scratch.pairs[i].first == row) {
                 const uint32_t dup_slot = scratch.pairs[i].second;
-                std::memcpy(destination.data() + uint64_t(dup_slot) * row_width, first_out.data(), row_width * sizeof(float));
+                std::memcpy(destination.data() + uint64_t(dup_slot) * row_width, first_out, row_width * sizeof(float));
                 ++i;
             }
         }

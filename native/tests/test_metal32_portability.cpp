@@ -1,0 +1,1829 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Metal 3.2 portability and dual-metallib fallback GPU verification.
+// Exercises pure tokspur-owned.metallib (zero tokspur-nax.metallib present) across
+// dense_q8_staged_f32, dense_mm_q8, grouped_mm, grouped_mm_f32, moe_router_f32_batch,
+// qsa_prefill_bf16_project, planar_grouped_moe_*_v3_m32, dflash2 (causal Qwen4 and
+// non-causal Flash-Next attention, dense_q8, bf16in), and an end-to-end synthetic
+// TextStack + DFlash2Drafter speculative round against CPU and Metal 4 NAX references.
+
+#include "grouped_mm_fixture.hpp"
+#include "tokspur/attention.hpp"
+#include "tokspur/dflash2_drafter.hpp"
+#include "tokspur/expert_lanes.hpp"
+#include "tokspur/gdn_chunk.hpp"
+#include "tokspur/gguf.hpp"
+#include "tokspur/graph.hpp"
+#include "tokspur/grouped_mm.hpp"
+#include "tokspur/grouped_mm_f32.hpp"
+#include "tokspur/moe_mm_many.hpp"
+#include "tokspur/numeric.hpp"
+#include "tokspur/planar_pack_v3.hpp"
+#include "tokspur/qsa_prefill.hpp"
+#include "tokspur/sampled_path.hpp"
+#include "tokspur/sampling.hpp"
+#include "tokspur/stack.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <random>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+using namespace tokspur;
+using namespace tokspur::planar_v3;
+
+namespace {
+
+size_t total_checks = 0;
+
+void need(bool ok, const char* why) {
+    ++total_checks;
+    if (!ok) throw FormatError(why);
+}
+
+template <typename F>
+void refuses(F&& fn, const char* why) {
+    ++total_checks;
+    try {
+        fn();
+    } catch (const FormatError&) {
+        return;
+    }
+    throw FormatError(why);
+}
+
+uint16_t f32_to_bf16(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        if ((bits & 0x007fffffu) != 0u) return uint16_t((bits >> 16) | 0x0040u);
+        return uint16_t(bits >> 16);
+    }
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return uint16_t(bits >> 16);
+}
+
+float bf16_to_f32(uint16_t raw) {
+    const uint32_t bits = uint32_t(raw) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+float silu_f32(float x) {
+    return x / (1.0f + std::exp(-x));
+}
+
+double nmse_f32(std::span<const float> got, std::span<const float> ref) {
+    need(got.size() == ref.size() && !got.empty(), "NMSE span size mismatch");
+    double err = 0.0, sig = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        need(std::isfinite(got[i]) && std::isfinite(ref[i]), "nonfinite output in Metal 3.2 portability test");
+        const double d = double(got[i]) - double(ref[i]);
+        err += d * d;
+        sig += double(ref[i]) * double(ref[i]);
+    }
+    need(sig > 0.0, "zero reference signal in Metal 3.2 portability test");
+    return err / sig;
+}
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(std::string_view prefix) {
+        const auto base = std::filesystem::canonical(std::filesystem::temp_directory_path());
+        path = base / (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" + std::to_string(::arc4random()));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct Arena {
+    MetalGraph& g;
+    std::vector<GpuView> views;
+    explicit Arena(MetalGraph& graph) : g(graph) {}
+    ~Arena() {
+        try { g.abort(); } catch (...) {}
+        for (auto it = views.rbegin(); it != views.rend(); ++it) {
+            try { g.release(*it); } catch (...) {}
+        }
+    }
+    GpuView upload(std::span<const std::byte> data, bool immutable = true) {
+        auto v = g.upload(data, "metal32 portability fixture", immutable);
+        views.push_back(v);
+        return v;
+    }
+    GpuView floats(std::span<const float> data, bool immutable = true) {
+        return upload(std::as_bytes(data), immutable);
+    }
+    GpuView zeros(uint64_t bytes) {
+        auto v = g.zeros(bytes, "metal32 portability scratch");
+        views.push_back(v);
+        return v;
+    }
+};
+
+void write_all_fd(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) throw FormatError("failed to create temporary test file");
+    for (size_t at = 0; at < bytes.size();) {
+        const ssize_t n = ::write(fd, bytes.data() + at, bytes.size() - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ::close(fd);
+            throw FormatError("failed to write temporary test file");
+        }
+        at += size_t(n);
+    }
+    ::close(fd);
+}
+
+struct ColocPlanarFixture {
+    std::vector<std::byte> pair_lo;
+    std::vector<std::byte> pair_hi;
+    std::vector<std::byte> down;
+    std::vector<float> gate_ref;
+    std::vector<float> up_ref;
+    std::vector<float> down_ref;
+    PlanarKind gate_kind = PlanarKind::plain;
+    PlanarKind up_kind = PlanarKind::plain;
+    PlanarKind down_kind = PlanarKind::plain;
+};
+
+std::pair<PlanarKind, PlanarKind> coloc_kinds(uint32_t gu_type) {
+    switch (gu_type) {
+        case 12u: return {PlanarKind::q4k_coloc_gate_v3, PlanarKind::q4k_coloc_up_v3};
+        case 13u: return {PlanarKind::q5k_coloc_gate_v3, PlanarKind::q5k_coloc_up_v3};
+        case 8u: return {PlanarKind::q8_coloc_gate_v3, PlanarKind::q8_coloc_up_v3};
+        default: throw FormatError("unsupported gate/up encoding in planar fixture");
+    }
+}
+
+PlanarKind down_planar_kind(uint32_t dn_type) {
+    switch (dn_type) {
+        case 7u: return PlanarKind::q51_planar_v3;
+        case 8u: return PlanarKind::q8_planar_v3;
+        case 12u: return PlanarKind::q4k_planar_v3;
+        default: throw FormatError("unsupported down encoding in planar fixture");
+    }
+}
+
+ColocPlanarFixture make_coloc_planar_fixture(uint32_t gu_type, uint32_t dn_type,
+                                             uint32_t channels, uint32_t hidden, uint32_t experts) {
+    need(experts >= 2u && (experts % 2u) == 0u, "co-located planar fixture requires an even expert count");
+    ColocPlanarFixture fx;
+    std::tie(fx.gate_kind, fx.up_kind) = coloc_kinds(gu_type);
+    fx.down_kind = down_planar_kind(dn_type);
+
+    const auto gu_spec = make_expert_spec(gu_type, channels, hidden);
+    const auto dn_spec = make_expert_spec(dn_type, hidden, channels);
+
+    auto gate_raw = grouped_fixture::weights({gu_type, channels, hidden, experts, 1u, 1u, true});
+    auto up_raw = grouped_fixture::weights({gu_type, channels, hidden, experts, 1u, 1u, true});
+    //Perturb up_raw deterministically so gate and up are distinct matrices.
+    const auto& gu_enc = encoding(gu_type);
+    for (size_t at = 0; at < up_raw.size(); at += gu_enc.bytes_per_block) {
+        const size_t q_off = gu_type == 8u ? 2u : 16u;
+        for (size_t j = q_off; j < gu_enc.bytes_per_block; ++j) {
+            up_raw[at + j] = std::byte(std::to_integer<uint8_t>(up_raw[at + j]) ^ uint8_t(0x5au + (j & 7u)));
+        }
+    }
+    const auto dn_raw = grouped_fixture::weights({dn_type, hidden, channels, experts, 1u, 1u, true});
+
+    fx.gate_ref.resize(uint64_t(channels) * hidden * experts);
+    fx.up_ref.resize(uint64_t(channels) * hidden * experts);
+    fx.down_ref.resize(uint64_t(hidden) * channels * experts);
+    dequantize(gu_type, gate_raw, fx.gate_ref);
+    dequantize(gu_type, up_raw, fx.up_ref);
+    dequantize(dn_type, dn_raw, fx.down_ref);
+
+    const uint32_t half_e = experts / 2u;
+    const uint64_t pair_stride = 2ull * gu_spec.planar_expert_bytes;
+    fx.pair_lo.resize(half_e * pair_stride);
+    fx.pair_hi.resize(half_e * pair_stride);
+    fx.down.resize(uint64_t(experts) * dn_spec.planar_expert_bytes);
+
+    for (uint32_t e = 0; e < experts; ++e) {
+        auto& dst_pair = (e < half_e) ? fx.pair_lo : fx.pair_hi;
+        const uint32_t local_e = (e < half_e) ? e : (e - half_e);
+        const uint64_t base = uint64_t(local_e) * pair_stride;
+        pack_expert_planar_v3(
+            gu_spec,
+            std::span<const std::byte>(gate_raw).subspan(uint64_t(e) * gu_spec.source_expert_bytes, gu_spec.source_expert_bytes),
+            std::span<std::byte>(dst_pair).subspan(base, gu_spec.planar_expert_bytes));
+        pack_expert_planar_v3(
+            gu_spec,
+            std::span<const std::byte>(up_raw).subspan(uint64_t(e) * gu_spec.source_expert_bytes, gu_spec.source_expert_bytes),
+            std::span<std::byte>(dst_pair).subspan(base + gu_spec.planar_expert_bytes, gu_spec.planar_expert_bytes));
+        pack_expert_planar_v3(
+            dn_spec,
+            std::span<const std::byte>(dn_raw).subspan(uint64_t(e) * dn_spec.source_expert_bytes, dn_spec.source_expert_bytes),
+            std::span<std::byte>(fx.down).subspan(uint64_t(e) * dn_spec.planar_expert_bytes, dn_spec.planar_expert_bytes));
+    }
+    return fx;
+}
+
+// 1. Verify isolated tokspur-owned.metallib (zero sibling tokspur-nax.metallib) and
+//    set_allow_metal4_for_test(false) cleanly disable Metal 4 NAX and refuse NAX-only opt-ins.
+void test_isolated_library_and_capability_gating(const std::filesystem::path& full_owned,
+                                                 const std::filesystem::path& isolated_owned,
+                                                 bool host_nax) {
+    need(!std::filesystem::exists(isolated_owned.parent_path() / "tokspur-nax.metallib"),
+         "isolated Metal 3.2 directory must not contain tokspur-nax.metallib");
+
+    const auto check_refusals = [](MetalGraph& g) {
+        need(!g.supports_metal4(), "Metal 3.2 graph must report supports_metal4() == false");
+        refuses([&] { g.configure_verify_nax(true); }, "configure_verify_nax(true) must refuse without Metal 4");
+        refuses([&] { g.configure_verify_nax_m8(true); }, "configure_verify_nax_m8(true) must refuse without Metal 4");
+        refuses([&] { g.configure_prefill_dense_nax(true); }, "configure_prefill_dense_nax(true) must refuse without Metal 4");
+        refuses([&] { g.configure_prefill_grouped_nax(true); }, "configure_prefill_grouped_nax(true) must refuse without Metal 4");
+        refuses([&] { g.prepare_q8_mpp(); }, "prepare_q8_mpp() must refuse without Metal 4");
+        refuses([&] { g.prepare_routed_matmul_many(8u, 32u); }, "prepare_routed_matmul_many() must refuse without Metal 4");
+    };
+
+    {
+        MetalGraph g_iso(isolated_owned, 64ull << 20);
+        check_refusals(g_iso);
+    }
+    {
+        MetalGraph g_toggle(full_owned, 64ull << 20);
+        need(g_toggle.supports_metal4() == host_nax, "unexpected supports_metal4() state on full metallib");
+        g_toggle.set_allow_metal4_for_test(false);
+        check_refusals(g_toggle);
+        if (host_nax) {
+            g_toggle.set_allow_metal4_for_test(true);
+            need(g_toggle.supports_metal4(), "re-enabling allow_metal4 on NAX host must restore supports_metal4()");
+        }
+    }
+    std::cout << "PASS Metal 3.2 isolated metallib loading and NAX capability gating refusals\n";
+}
+
+// 2. Verify dense_q8_staged_f32 (M32 & M64, GGUF & q8_lanes_v1, swizzle off/on) and dense_mm_q8.
+void test_dense_q8_kernels(const std::filesystem::path& full_owned,
+                           const std::filesystem::path& isolated_owned,
+                           bool host_nax) {
+    constexpr uint32_t cols = 256u, rows = 96u;
+    const auto gguf_w = grouped_fixture::weights({8u, cols, rows, 1u, 1u, 1u, true});
+    std::vector<float> w_ref(uint64_t(cols) * rows);
+    dequantize(8u, gguf_w, w_ref);
+    std::vector<std::byte> lane_w(gguf_w.size());
+    lanes::pack_rows(lanes::row_layout(8u, cols), gguf_w, lane_w);
+
+    for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1}) {
+        const auto& payload = (layout == PrefillWeightLayout::q8_lanes_v1) ? lane_w : gguf_w;
+        for (const bool m64 : {false, true}) {
+            for (const bool swizzle : {false, true}) {
+                MetalGraph g_m32(isolated_owned, 128ull << 20);
+                need(!g_m32.supports_metal4(), "g_m32 must not enable Metal 4");
+                g_m32.configure_prefill_m64(m64 ? PrefillM64Mode::on : PrefillM64Mode::off);
+                g_m32.configure_prefill_swizzle(swizzle);
+                g_m32.prepare_dense_q8_staged(false);
+                g_m32.prepare_dense_q8_staged(true);
+                Arena a32(g_m32);
+                const auto w32 = a32.upload(payload);
+                if (layout == PrefillWeightLayout::q8_lanes_v1) {
+                    g_m32.register_lane_matrix(w32, {8u, cols, rows, 1u});
+                }
+
+                for (const uint32_t batches : {1u, 7u, 33u, 64u, 67u}) {
+                    std::vector<float> x_h(uint64_t(batches) * cols);
+                    for (size_t i = 0; i < x_h.size(); ++i) {
+                        x_h[i] = float(int((i * 19 + 7) % 127) - 63) / 64.0f;
+                    }
+                    std::vector<float> ref_y(uint64_t(batches) * rows, 0.0f);
+                    for (uint32_t b = 0; b < batches; ++b) {
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            double acc = 0.0;
+                            for (uint32_t c = 0; c < cols; ++c) {
+                                acc += double(x_h[uint64_t(b) * cols + c]) * double(w_ref[uint64_t(r) * cols + c]);
+                            }
+                            ref_y[uint64_t(b) * rows + r] = float(acc);
+                        }
+                    }
+
+                    const auto vx = a32.floats(x_h);
+                    const auto vy_f32 = a32.zeros(ref_y.size() * sizeof(float));
+                    const auto vy_f16 = a32.zeros(ref_y.size() * sizeof(float));
+                    g_m32.begin();
+                    g_m32.dense_q8_staged(w32, vx, vy_f32, cols, rows, batches, false, layout);
+                    if (layout == PrefillWeightLayout::gguf) {
+                        g_m32.dense_q8_staged(w32, vx, vy_f16, cols, rows, batches, true, layout);
+                    }
+                    need(g_m32.submit().dispatches == (layout == PrefillWeightLayout::gguf ? 2u : 1u),
+                         "dense_q8_staged dispatch count mismatch");
+
+                    std::vector<float> got_f32(ref_y.size());
+                    g_m32.read(vy_f32, std::as_writable_bytes(std::span(got_f32)));
+                    need(nmse_f32(got_f32, ref_y) <= 1e-10, "dense_q8_staged_f32 NMSE exceeded 1e-10 vs CPU FP64");
+                    if (layout == PrefillWeightLayout::gguf) {
+                        std::vector<float> got_f16(ref_y.size());
+                        g_m32.read(vy_f16, std::as_writable_bytes(std::span(got_f16)));
+                        need(nmse_f32(got_f16, ref_y) <= 1e-5, "dense_q8_staged half NMSE exceeded 1e-5 vs CPU FP64");
+                    }
+                }
+                if (m64) need(g_m32.prefill_m64_calls() > 0u, "PrefillM64Mode::on did not dispatch M64 Metal 3.2 kernel");
+            }
+        }
+
+        // Strided dense_mm_q8 (graph_dense_mm_q8 on Metal 3.2 vs NAX dense on Metal 4).
+        constexpr uint32_t batches = 35u;
+        constexpr uint32_t in_stride = cols + 4u, out_stride = rows + 8u;
+        constexpr float sentinel = -7654.5f;
+        std::vector<float> x_strided(uint64_t(batches) * in_stride, sentinel);
+        for (uint32_t b = 0; b < batches; ++b) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                x_strided[uint64_t(b) * in_stride + c] = float(int((b * 31 + c * 11) % 113) - 56) / 64.0f;
+            }
+        }
+        std::vector<float> ref_y(uint64_t(batches) * rows, 0.0f);
+        for (uint32_t b = 0; b < batches; ++b) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    acc += double(x_strided[uint64_t(b) * in_stride + c]) * double(w_ref[uint64_t(r) * cols + c]);
+                }
+                ref_y[uint64_t(b) * rows + r] = float(acc);
+            }
+        }
+
+        const auto run_dense_mm = [&](const std::filesystem::path& lib, bool use_nax) {
+            MetalGraph g(lib, 128ull << 20);
+            need(g.supports_metal4() == use_nax, "dense_mm_q8 graph capability mismatch");
+            if (use_nax) {
+                g.configure_prefill_dense_f32(true);
+                g.configure_prefill_dense_nax(true);
+            }
+            g.prepare_dense_mm_q8(layout);
+            Arena a(g);
+            const auto w = a.upload(payload);
+            if (layout == PrefillWeightLayout::q8_lanes_v1) g.register_lane_matrix(w, {8u, cols, rows, 1u});
+            const auto vx = a.floats(x_strided);
+            const std::vector<float> poison(uint64_t(batches) * out_stride, sentinel);
+            const auto vy = a.floats(poison, false);
+            g.begin();
+            g.dense_mm_q8(layout, w,
+                {vx, batches, cols, uint64_t(in_stride) * sizeof(float)},
+                {vy, batches, rows, uint64_t(out_stride) * sizeof(float)});
+            static_cast<void>(g.submit());
+            std::vector<float> raw_out(poison.size());
+            g.read(vy, std::as_writable_bytes(std::span(raw_out)));
+            std::vector<float> compact(uint64_t(batches) * rows);
+            for (uint32_t b = 0; b < batches; ++b) {
+                for (uint32_t r = 0; r < out_stride; ++r) {
+                    const float val = raw_out[uint64_t(b) * out_stride + r];
+                    if (r < rows) compact[uint64_t(b) * rows + r] = val;
+                    else need(val == sentinel, "dense_mm_q8 overwrote output stride padding");
+                }
+            }
+            return compact;
+        };
+
+        const auto got_m32 = run_dense_mm(isolated_owned, false);
+        need(nmse_f32(got_m32, ref_y) <= 1e-5, "Metal 3.2 graph_dense_mm_q8 NMSE exceeded 1e-5");
+        if (host_nax) {
+            const auto got_nax = run_dense_mm(full_owned, true);
+            need(nmse_f32(got_m32, got_nax) <= 2e-4, "Metal 3.2 graph_dense_mm_q8 diverged from Metal 4 NAX");
+        }
+    }
+    std::cout << "PASS Metal 3.2 dense_q8_staged_f32 (M32/M64/swizzle/lanes) and graph_dense_mm_q8\n";
+}
+
+// 3. Verify grouped_mm, grouped_mm_f32 (project + gate_up_swiglu), and moe_router_f32_batch.
+void test_grouped_mm_and_router_kernels(const std::filesystem::path& full_owned,
+                                        const std::filesystem::path& isolated_owned,
+                                        bool host_nax) {
+    struct Case {
+        uint32_t type;
+        uint32_t cols;
+        PrefillWeightLayout layout;
+        bool broadcast;
+    };
+    const std::array<Case, 5> cases{{
+        {12u, 256u, PrefillWeightLayout::gguf, true},
+        {13u, 256u, PrefillWeightLayout::gguf, true},
+        {7u, 256u, PrefillWeightLayout::gguf, false},
+        {7u, 640u, PrefillWeightLayout::q51_lanes_v1, false},
+        {8u, 256u, PrefillWeightLayout::gguf, false},
+    }};
+
+    constexpr uint32_t rows = 64u, experts = 6u, selected = 2u, tokens = 35u;
+    constexpr uint32_t out_stride = rows + 8u;
+    constexpr float sentinel = -4321.25f;
+
+    std::vector<uint32_t> ids(tokens * selected);
+    for (uint32_t t = 0; t < tokens; ++t) {
+        ids[t * selected + 0u] = (t * 3u) % experts;
+        ids[t * selected + 1u] = (ids[t * selected + 0u] + 1u + (t % (experts - 1u))) % experts;
+    }
+
+    for (const auto& c : cases) {
+        const uint32_t cols = c.cols;
+        const uint32_t in_stride = cols + 4u;
+        const uint32_t in_rows = c.broadcast ? tokens : (tokens * selected);
+        const auto raw_w = grouped_fixture::weights({c.type, cols, rows, experts, selected, tokens, c.broadcast});
+        std::vector<float> w_ref(uint64_t(cols) * rows * experts);
+        dequantize(c.type, raw_w, w_ref);
+        std::vector<std::byte> payload = raw_w;
+        if (c.layout != PrefillWeightLayout::gguf) {
+            lanes::pack_rows(lanes::row_layout(c.type, cols), raw_w, payload);
+        }
+
+        std::vector<float> x_h(uint64_t(in_rows) * in_stride, sentinel);
+        for (uint32_t r = 0; r < in_rows; ++r) {
+            for (uint32_t k = 0; k < cols; ++k) {
+                x_h[uint64_t(r) * in_stride + k] = float(int((r * 23 + k * 13) % 109) - 54) / 64.0f;
+            }
+        }
+
+        std::vector<float> ref_y(uint64_t(tokens * selected) * rows, 0.0f);
+        for (uint32_t rid = 0; rid < tokens * selected; ++rid) {
+            const uint32_t tok = rid / selected;
+            const uint32_t exp = ids[rid];
+            const uint32_t src_row = c.broadcast ? tok : rid;
+            for (uint32_t r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < cols; ++k) {
+                    acc += double(x_h[uint64_t(src_row) * in_stride + k]) *
+                           double(w_ref[(uint64_t(exp) * rows + r) * cols + k]);
+                }
+                ref_y[uint64_t(rid) * rows + r] = float(acc);
+            }
+        }
+
+        const uint32_t max_tasks = (tokens * selected) / 32u + experts;
+        const auto run_grouped = [&](const std::filesystem::path& lib, bool f32_mode, bool use_nax) {
+            MetalGraph g(lib, 512ull << 20);
+            need(g.supports_metal4() == use_nax, "grouped_mm graph capability mismatch");
+            if (use_nax) {
+                g.configure_prefill_grouped_f32(true);
+                g.configure_prefill_grouped_nax(true);
+            } else if (f32_mode) {
+                g.configure_prefill_grouped_f32(true);
+            }
+            g.prepare_grouped_mm(c.type, c.layout);
+            Arena a(g);
+            const auto vw = a.upload(payload);
+            if (c.layout != PrefillWeightLayout::gguf) g.register_lane_matrix(vw, {c.type, cols, rows, experts});
+            const auto vix = a.upload(std::as_bytes(std::span(ids)));
+            const auto vx = a.floats(x_h);
+            const std::vector<float> poison(uint64_t(tokens * selected) * out_stride, sentinel);
+            const auto vy = a.floats(poison, false);
+            const auto vmap = a.zeros(uint64_t(experts) * tokens * sizeof(uint32_t));
+            const auto vcnt = a.zeros(uint64_t(experts) * sizeof(uint32_t));
+            const auto vtsk = a.zeros(uint64_t(2u + max_tasks * 2u) * sizeof(uint32_t));
+
+            g.begin();
+            if (f32_mode && !use_nax) {
+                const auto routes = g.grouped_mm_routes(vix, vmap, vcnt, vtsk, experts, selected, tokens);
+                g.grouped_mm_project(c.type, c.layout, vw, routes,
+                    {vx, in_rows, cols, uint64_t(in_stride) * sizeof(float)},
+                    {vy, tokens * selected, rows, uint64_t(out_stride) * sizeof(float)},
+                    c.broadcast);
+                g.end_grouped_mm_routes(routes);
+            } else {
+                g.grouped_mm(c.type, c.layout, vw, vix,
+                    {vx, in_rows, cols, uint64_t(in_stride) * sizeof(float)},
+                    {vy, tokens * selected, rows, uint64_t(out_stride) * sizeof(float)},
+                    vmap, vcnt, vtsk, experts, selected, c.broadcast);
+            }
+            static_cast<void>(g.submit());
+
+            std::vector<float> raw_out(poison.size());
+            g.read(vy, std::as_writable_bytes(std::span(raw_out)));
+            std::vector<float> compact(ref_y.size());
+            for (uint32_t rid = 0; rid < tokens * selected; ++rid) {
+                for (uint32_t r = 0; r < out_stride; ++r) {
+                    const float val = raw_out[uint64_t(rid) * out_stride + r];
+                    if (r < rows) compact[uint64_t(rid) * rows + r] = val;
+                    else need(val == sentinel, "grouped_mm overwrote output stride padding");
+                }
+            }
+            return compact;
+        };
+
+        const auto got_half = run_grouped(isolated_owned, false, false);
+        const auto got_f32 = run_grouped(isolated_owned, true, false);
+        need(nmse_f32(got_half, ref_y) <= 1e-5, "Metal 3.2 graph_grouped_mm NMSE exceeded 1e-5");
+        need(nmse_f32(got_f32, ref_y) <= 1e-10, "Metal 3.2 graph_grouped_mm_f32 NMSE exceeded 1e-10");
+        if (host_nax) {
+            const auto got_nax = run_grouped(full_owned, false, true);
+            need(nmse_f32(got_f32, got_nax) <= 3e-4, "Metal 3.2 grouped_mm_f32 diverged from Metal 4 NAX");
+        }
+    }
+
+    // Fused grouped_mm_gate_up_swiglu in Metal 3.2 FP32 mode + moe_router_f32_batch.
+    {
+        constexpr uint32_t cols = 256u;
+        MetalGraph g_m32(isolated_owned, 128ull << 20);
+        g_m32.configure_prefill_grouped_f32(true);
+        g_m32.prepare_grouped_mm(12u, PrefillWeightLayout::gguf);
+        g_m32.configure_moe_router_f32_batch(true);
+        g_m32.prepare_moe_router_f32_batch();
+        Arena a(g_m32);
+
+        const auto gate_raw = grouped_fixture::weights({12u, cols, rows, experts, selected, tokens, true});
+        auto up_raw = grouped_fixture::weights({12u, cols, rows, experts, selected, tokens, true});
+        for (size_t i = 16; i < up_raw.size(); i += 144) up_raw[i] = std::byte(std::to_integer<uint8_t>(up_raw[i]) ^ 0x33u);
+        std::vector<float> gate_ref(uint64_t(cols) * rows * experts), up_ref(uint64_t(cols) * rows * experts);
+        dequantize(12u, gate_raw, gate_ref);
+        dequantize(12u, up_raw, up_ref);
+
+        constexpr uint32_t router_cols = 2560u, router_experts = 512u;
+        std::vector<float> x_h(uint64_t(tokens) * cols);
+        for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = float(int((i * 17 + 5) % 97) - 48) / 64.0f;
+        std::vector<float> rx_h(uint64_t(tokens) * router_cols);
+        for (size_t i = 0; i < rx_h.size(); ++i) rx_h[i] = float(int((i * 17 + 5) % 97) - 48) / 64.0f;
+        std::vector<float> router_w(uint64_t(router_experts) * router_cols);
+        for (size_t i = 0; i < router_w.size(); ++i) router_w[i] = float(int((i * 29 + 11) % 89) - 44) / 128.0f;
+
+        const auto v_gate = a.upload(gate_raw);
+        const auto v_up = a.upload(up_raw);
+        const auto v_ix = a.upload(std::as_bytes(std::span(ids)));
+        const auto v_x = a.floats(x_h);
+        const auto v_rx = a.floats(rx_h);
+        const auto v_rw = a.floats(router_w);
+        const auto v_rlogits = a.zeros(uint64_t(tokens) * router_experts * sizeof(float));
+        const auto v_gate_out = a.zeros(uint64_t(tokens * selected) * rows * sizeof(float));
+        const auto v_up_out = a.zeros(uint64_t(tokens * selected) * rows * sizeof(float));
+        const auto v_swiglu = a.zeros(uint64_t(tokens * selected) * rows * sizeof(float));
+        const uint32_t max_tasks = (tokens * selected) / 32u + experts;
+        const auto vmap = a.zeros(uint64_t(experts) * tokens * sizeof(uint32_t));
+        const auto vcnt = a.zeros(uint64_t(experts) * sizeof(uint32_t));
+        const auto vtsk = a.zeros(uint64_t(2u + max_tasks * 2u) * sizeof(uint32_t));
+
+        g_m32.begin();
+        g_m32.moe_router_f32_batch(v_rw,
+            {v_rx, tokens, router_cols, uint64_t(router_cols) * sizeof(float)},
+            {v_rlogits, tokens, router_experts, uint64_t(router_experts) * sizeof(float)});
+        const auto routes = g_m32.grouped_mm_routes(v_ix, vmap, vcnt, vtsk, experts, selected, tokens);
+        g_m32.grouped_mm_project(12u, PrefillWeightLayout::gguf, v_gate, routes,
+            {v_x, tokens, cols, uint64_t(cols) * sizeof(float)},
+            {v_gate_out, tokens * selected, rows, uint64_t(rows) * sizeof(float)}, true);
+        g_m32.grouped_mm_project(12u, PrefillWeightLayout::gguf, v_up, routes,
+            {v_x, tokens, cols, uint64_t(cols) * sizeof(float)},
+            {v_up_out, tokens * selected, rows, uint64_t(rows) * sizeof(float)}, true);
+        g_m32.end_grouped_mm_routes(routes);
+        g_m32.swiglu(v_gate_out, v_up_out, v_swiglu);
+        static_cast<void>(g_m32.submit());
+
+        std::vector<float> got_router(uint64_t(tokens) * router_experts), ref_router(uint64_t(tokens) * router_experts);
+        g_m32.read(v_rlogits, std::as_writable_bytes(std::span(got_router)));
+        for (uint32_t t = 0; t < tokens; ++t) {
+            for (uint32_t e = 0; e < router_experts; ++e) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < router_cols; ++c) {
+                    acc += double(rx_h[uint64_t(t) * router_cols + c]) * double(router_w[uint64_t(e) * router_cols + c]);
+                }
+                ref_router[uint64_t(t) * router_experts + e] = float(acc);
+            }
+        }
+        need(nmse_f32(got_router, ref_router) <= 1e-10, "Metal 3.2 graph_moe_router_f32_batch NMSE exceeded 1e-10");
+
+        std::vector<float> got_sw(uint64_t(tokens * selected) * rows), ref_sw(uint64_t(tokens * selected) * rows);
+        g_m32.read(v_swiglu, std::as_writable_bytes(std::span(got_sw)));
+        for (uint32_t rid = 0; rid < tokens * selected; ++rid) {
+            const uint32_t tok = rid / selected;
+            const uint32_t exp = ids[rid];
+            for (uint32_t r = 0; r < rows; ++r) {
+                double g_acc = 0.0, u_acc = 0.0;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const double xv = x_h[uint64_t(tok) * cols + c];
+                    g_acc += xv * double(gate_ref[(uint64_t(exp) * rows + r) * cols + c]);
+                    u_acc += xv * double(up_ref[(uint64_t(exp) * rows + r) * cols + c]);
+                }
+                ref_sw[uint64_t(rid) * rows + r] = silu_f32(float(g_acc)) * float(u_acc);
+            }
+        }
+        need(nmse_f32(got_sw, ref_sw) <= 1e-9, "Metal 3.2 grouped_mm_gate_up_swiglu NMSE exceeded 1e-9");
+    }
+    std::cout << "PASS Metal 3.2 grouped_mm, grouped_mm_f32 (project + SwiGLU) and moe_router_f32_batch\n";
+}
+
+// 4. Verify qsa_prefill_bf16_project and full QSA prefill projected pipeline on Metal 3.2 vs Metal 4 NAX.
+void test_qsa_prefill_kernels(const std::filesystem::path& full_owned,
+                              const std::filesystem::path& isolated_owned,
+                              bool host_nax) {
+    const QsaShape shape{69u, 4u, 2u, 16u, 4u, 32u, 8u, 4u, 16u, 512u};
+    constexpr uint32_t base = 24u, n = 35u, in_stride = 73u;
+    const QsaPolicy policy{QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f};
+
+    std::mt19937 rng(0x51534133u);
+    std::vector<uint16_t> iq_bf16(uint64_t(shape.index_heads * shape.index_width) * shape.channels);
+    std::vector<uint16_t> ik_bf16(uint64_t(shape.index_width) * shape.channels);
+    for (auto& v : iq_bf16) v = f32_to_bf16(float(int(rng() % 31) - 15) * 0.03125f);
+    for (auto& v : ik_bf16) v = f32_to_bf16(float(int(rng() % 31) - 15) * 0.03125f);
+
+    std::vector<float> x_h(uint64_t(n) * in_stride, 0.0f);
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t c = 0; c < shape.channels; ++c) {
+            x_h[uint64_t(r) * in_stride + c] = float(int(rng() % 41) - 20) * 0.03125f;
+        }
+    }
+
+    const uint32_t q_dim = shape.query_heads * shape.head_width;
+    const uint32_t kv_dim = shape.kv_heads * shape.head_width;
+    std::vector<float> raw_packed(uint64_t(n) * q_dim * 2u), raw_k(uint64_t(n) * kv_dim), raw_v(uint64_t(n) * kv_dim);
+    for (auto* vec : {&raw_packed, &raw_k, &raw_v}) {
+        for (auto& val : *vec) val = float(int(rng() % 31) - 15) * 0.03125f;
+    }
+    std::vector<uint16_t> init_k(uint64_t(base) * kv_dim), init_v(uint64_t(base) * kv_dim), init_i(uint64_t(base / 4u) * shape.index_width);
+    for (auto* vec : {&init_k, &init_v, &init_i}) {
+        for (auto& val : *vec) val = f32_to_bf16(float(int(rng() % 29) - 14) * 0.03125f);
+    }
+
+    struct QsaRunOut {
+        std::vector<float> iq;
+        std::vector<float> ik;
+        std::vector<float> attn;
+    };
+
+    const auto run_qsa = [&](const std::filesystem::path& lib, bool expect_nax) -> QsaRunOut {
+        MetalGraph g(lib, 128ull << 20);
+        need(g.supports_metal4() == expect_nax, "QSA graph capability mismatch");
+        g.prepare_gdn_chunk();
+        g.prepare_qsa_prefill();
+        Arena a(g);
+        auto scratch = allocate_qsa_prefill_scratch(g, shape, n);
+        auto cache = allocate_qsa_cache(g, shape);
+        struct Guard {
+            MetalGraph& g;
+            QsaPrefillScratch s;
+            QsaCache c;
+            ~Guard() {
+                release_qsa_cache(g, c);
+                release_qsa_prefill_scratch(g, s);
+            }
+        } guard{g, scratch, cache};
+
+        QsaWeights w{};
+        w.index_query = {a.upload(std::as_bytes(std::span(iq_bf16))), 30u};
+        w.index_key = {a.upload(std::as_bytes(std::span(ik_bf16))), 30u};
+        w.query_gains = a.floats(std::vector<float>(shape.head_width, 1.0f));
+        w.key_gains = w.query_gains;
+        w.index_query_gains = a.floats(std::vector<float>(shape.index_width, 1.0f));
+        w.index_key_gains = w.index_query_gains;
+        w.frequencies = a.floats(rotary_frequencies(shape.rotary_width, 10000.0f));
+
+        const auto vx = a.floats(x_h);
+        g.begin();
+        encode_qsa_prefill_indexers(g, w, scratch, {vx, n, shape.channels, uint64_t(in_stride) * sizeof(float)}, shape);
+        need(g.submit().dispatches == 2u, "QSA indexer dispatch count mismatch");
+
+        g.write_bytes(cache.keys, 0, std::as_bytes(std::span(init_k)));
+        g.write_bytes(cache.values, 0, std::as_bytes(std::span(init_v)));
+        g.write_bytes(cache.index_keys, 0, std::as_bytes(std::span(init_i)));
+        g.write(scratch.projected.packed.view, std::as_bytes(std::span(raw_packed)));
+        g.write(scratch.projected.key.view, std::as_bytes(std::span(raw_k)));
+        g.write(scratch.projected.value.view, std::as_bytes(std::span(raw_v)));
+
+        const auto accepted = a.zeros(uint64_t(shape.index_width) * sizeof(float));
+        const auto candidate = a.zeros(uint64_t(shape.index_width) * sizeof(float));
+        g.begin();
+        const auto out = encode_qsa_prefill_projected(g, w, scratch, cache, accepted, candidate, base, n, shape, policy);
+        static_cast<void>(g.submit());
+
+        QsaRunOut res;
+        res.iq.resize(scratch.projected.index_query.view.bytes / sizeof(float));
+        res.ik.resize(scratch.projected.index_key.view.bytes / sizeof(float));
+        res.attn.resize(uint64_t(n) * q_dim);
+        g.read(scratch.projected.index_query.view, std::as_writable_bytes(std::span(res.iq)));
+        g.read(scratch.projected.index_key.view, std::as_writable_bytes(std::span(res.ik)));
+        g.read(g.slice(out.view, 0, uint64_t(n) * q_dim * sizeof(float)), std::as_writable_bytes(std::span(res.attn)));
+        return res;
+    };
+
+    const auto m32 = run_qsa(isolated_owned, false);
+    const uint32_t iq_cols = shape.index_heads * shape.index_width;
+    std::vector<float> ref_iq(uint64_t(n) * iq_cols), ref_ik(uint64_t(n) * shape.index_width);
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t o = 0; o < iq_cols; ++o) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < shape.channels; ++c) {
+                acc += double(x_h[uint64_t(r) * in_stride + c]) * double(bf16_to_f32(iq_bf16[uint64_t(o) * shape.channels + c]));
+            }
+            ref_iq[uint64_t(r) * iq_cols + o] = float(acc);
+        }
+        for (uint32_t o = 0; o < shape.index_width; ++o) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < shape.channels; ++c) {
+                acc += double(x_h[uint64_t(r) * in_stride + c]) * double(bf16_to_f32(ik_bf16[uint64_t(o) * shape.channels + c]));
+            }
+            ref_ik[uint64_t(r) * shape.index_width + o] = float(acc);
+        }
+    }
+    need(nmse_f32(m32.iq, ref_iq) <= 1e-10, "Metal 3.2 qsa_prefill_bf16_project index_query NMSE exceeded 1e-10");
+    need(nmse_f32(m32.ik, ref_ik) <= 1e-10, "Metal 3.2 qsa_prefill_bf16_project index_key NMSE exceeded 1e-10");
+
+    if (host_nax) {
+        const auto nax = run_qsa(full_owned, true);
+        need(nmse_f32(m32.iq, nax.iq) <= 1e-9, "Metal 3.2 qsa_prefill_bf16_project diverged from NAX index_query");
+        need(nmse_f32(m32.ik, nax.ik) <= 1e-9, "Metal 3.2 qsa_prefill_bf16_project diverged from NAX index_key");
+        need(nmse_f32(m32.attn, nax.attn) <= 1e-8, "Metal 3.2 QSA prefill attention diverged from Metal 4 NAX");
+    }
+    std::cout << "PASS Metal 3.2 qsa_prefill_bf16_project and QSA prefill projected pipeline\n";
+}
+
+// 5. Verify planar_grouped_moe_gate_up_swiglu_v3_m32, planar_grouped_moe_down_v3_m32, and encode_moe_mm_many.
+void test_planar_grouped_moe_m32(const std::filesystem::path& full_owned,
+                                 const std::filesystem::path& isolated_owned,
+                                 bool host_nax) {
+    constexpr uint32_t experts = 4u, selected = 2u;
+    constexpr float sentinel = -9876.5f;
+    const std::array<std::pair<uint32_t, uint32_t>, 4> formats{{{12u, 7u}, {13u, 7u}, {8u, 8u}, {12u, 12u}}};
+
+    for (const auto [gu_type, dn_type] : formats) {
+        const uint32_t channels = 256u;
+        const uint32_t hidden = (dn_type == 12u) ? 256u : 96u;
+        constexpr uint32_t capacity = 65u;
+        const uint32_t in_stride = channels + 4u, out_stride = channels + 8u;
+        const auto fx = make_coloc_planar_fixture(gu_type, dn_type, channels, hidden, experts);
+
+        std::vector<float> input(uint64_t(capacity) * in_stride, sentinel);
+        uint32_t rng = 0x2468ace1u + gu_type * 31u + dn_type;
+        for (uint32_t r = 0; r < capacity; ++r) {
+            for (uint32_t c = 0; c < channels; ++c) {
+                rng = rng * 1664525u + 1013904223u;
+                input[uint64_t(r) * in_stride + c] = float(int(rng % 1993u) - 996) / 4096.0f;
+            }
+        }
+        std::vector<uint32_t> ids(capacity * selected);
+        for (uint32_t r = 0; r < capacity; ++r) {
+            ids[r * selected + 0u] = (r * 3u) % experts;
+            ids[r * selected + 1u] = ((r * 3u) + 2u) % experts;
+        }
+
+        const auto run_planar = [&](const std::filesystem::path& lib, bool use_nax, uint32_t rows) {
+            MetalGraph g(lib, 256ull << 20);
+            need(g.supports_metal4() == use_nax, "planar grouped MoE graph capability mismatch");
+            g.prepare_planar_moe_v3(gu_type, dn_type, true, capacity, experts, selected, channels, hidden);
+            Arena a(g);
+            const auto lo = a.upload(fx.pair_lo), hi = a.upload(fx.pair_hi), dn = a.upload(fx.down);
+            g.register_planar_matrix(lo, {gu_type, uint32_t(fx.gate_kind), channels, hidden, experts});
+            g.register_planar_matrix(hi, {gu_type, uint32_t(fx.up_kind), channels, hidden, experts});
+            g.register_planar_matrix(dn, {dn_type, uint32_t(fx.down_kind), hidden, channels, experts});
+
+            const auto vx = a.floats(std::span<const float>(input).first(uint64_t(rows) * in_stride));
+            const auto vix = a.upload(std::as_bytes(std::span<const uint32_t>(ids).first(rows * selected)));
+            const std::vector<float> poison(uint64_t(rows * selected) * out_stride, sentinel);
+            const auto vy = a.floats(poison, false);
+            const uint32_t max_tasks = (rows * selected) / 32u + experts;
+            const auto vmap = a.zeros(uint64_t(experts) * rows * sizeof(uint32_t));
+            const auto vcnt = a.zeros(uint64_t(experts) * sizeof(uint32_t));
+            const auto vtsk = a.zeros(uint64_t(2u + max_tasks * 2u) * sizeof(uint32_t));
+
+            g.begin();
+            g.planar_nax_grouped_moe(lo, hi, dn, vix,
+                {vx, rows, channels, uint64_t(in_stride) * sizeof(float)},
+                {vy, rows * selected, channels, uint64_t(out_stride) * sizeof(float)},
+                vmap, vcnt, vtsk, experts, selected);
+            const auto batch = g.submit();
+            need(batch.dispatches == (use_nax ? 5u : 4u), "planar grouped MoE dispatch count mismatch");
+
+            std::vector<float> raw_out(poison.size());
+            g.read(vy, std::as_writable_bytes(std::span(raw_out)));
+            std::vector<float> compact(uint64_t(rows * selected) * channels);
+            for (uint32_t rid = 0; rid < rows * selected; ++rid) {
+                for (uint32_t c = 0; c < out_stride; ++c) {
+                    const float val = raw_out[uint64_t(rid) * out_stride + c];
+                    if (c < channels) compact[uint64_t(rid) * channels + c] = val;
+                    else need(val == sentinel, "planar grouped MoE overwrote output stride padding");
+                }
+            }
+            return compact;
+        };
+
+        for (const uint32_t rows : {1u, 2u, 7u, 16u, 33u, 65u}) {
+            std::vector<float> ref_y(uint64_t(rows * selected) * channels);
+            for (uint32_t rid = 0; rid < rows * selected; ++rid) {
+                const uint32_t tok = rid / selected;
+                const uint32_t exp = ids[rid];
+                std::vector<float> h(hidden);
+                for (uint32_t r = 0; r < hidden; ++r) {
+                    double gs = 0.0, us = 0.0;
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        const double xv = input[uint64_t(tok) * in_stride + c];
+                        gs += xv * double(fx.gate_ref[(uint64_t(exp) * hidden + r) * channels + c]);
+                        us += xv * double(fx.up_ref[(uint64_t(exp) * hidden + r) * channels + c]);
+                    }
+                    h[r] = silu_f32(float(gs)) * float(us);
+                }
+                for (uint32_t r = 0; r < channels; ++r) {
+                    double ds = 0.0;
+                    for (uint32_t c = 0; c < hidden; ++c) {
+                        ds += double(h[c]) * double(fx.down_ref[(uint64_t(exp) * channels + r) * hidden + c]);
+                    }
+                    ref_y[uint64_t(rid) * channels + r] = float(ds);
+                }
+            }
+
+            const auto got_m32 = run_planar(isolated_owned, false, rows);
+            need(nmse_f32(got_m32, ref_y) <= 2e-5, "Metal 3.2 planar_grouped_moe_*_v3_m32 NMSE exceeded 2e-5");
+            if (host_nax) {
+                const auto got_nax = run_planar(full_owned, true, rows);
+                need(nmse_f32(got_m32, got_nax) <= 2e-3, "Metal 3.2 planar_grouped_moe_*_v3_m32 diverged from NAX");
+            }
+        }
+
+        // Sticky non-finite activation contract on Metal 3.2 grouped planar kernels: NaN must propagate unmasked.
+        {
+            MetalGraph g_m32(isolated_owned, 128ull << 20);
+            g_m32.prepare_planar_moe_v3(gu_type, dn_type, true, 16u, experts, selected, channels, hidden);
+            Arena a(g_m32);
+            const auto lo = a.upload(fx.pair_lo), hi = a.upload(fx.pair_hi), dn = a.upload(fx.down);
+            g_m32.register_planar_matrix(lo, {gu_type, uint32_t(fx.gate_kind), channels, hidden, experts});
+            g_m32.register_planar_matrix(hi, {gu_type, uint32_t(fx.up_kind), channels, hidden, experts});
+            g_m32.register_planar_matrix(dn, {dn_type, uint32_t(fx.down_kind), hidden, channels, experts});
+            std::vector<float> bad_x(4u * channels, 0.25f);
+            bad_x[11] = std::numeric_limits<float>::quiet_NaN();
+            const auto vx = a.floats(bad_x);
+            const auto vix = a.upload(std::as_bytes(std::span<const uint32_t>(ids).first(4u * selected)));
+            const auto vy = a.zeros(4ull * selected * channels * sizeof(float));
+            const auto vmap = a.zeros(uint64_t(experts) * 4u * sizeof(uint32_t));
+            const auto vcnt = a.zeros(uint64_t(experts) * sizeof(uint32_t));
+            const auto vtsk = a.zeros(uint64_t(2u + 8u * 2u) * sizeof(uint32_t));
+            g_m32.begin();
+            g_m32.planar_nax_grouped_moe(lo, hi, dn, vix,
+                {vx, 4u, channels, uint64_t(channels) * sizeof(float)},
+                {vy, 4u * selected, channels, uint64_t(channels) * sizeof(float)},
+                vmap, vcnt, vtsk, experts, selected);
+            static_cast<void>(g_m32.submit());
+            std::vector<float> got_bad(4u * selected * channels);
+            g_m32.read(vy, std::as_writable_bytes(std::span(got_bad)));
+            need(std::any_of(got_bad.begin(), got_bad.end(), [](float v) { return !std::isfinite(v); }),
+                 "Metal 3.2 planar_grouped_moe_*_v3_m32 must propagate non-finite activations without zero masking");
+        }
+    }
+
+    // Also exercise encode_moe_mm_many with planar v3 across n = 8, 16 (routed cap 16 on Metal 3.2), and 35 (> 16 grouped).
+    {
+        const MoeShape shape{256u, 64u, 8u, 2u};
+        const auto fx = make_coloc_planar_fixture(12u, 7u, shape.channels, shape.hidden, shape.experts);
+        const auto sg_raw = grouped_fixture::weights({8u, shape.channels, shape.hidden, 1u, 1u, 1u, true});
+        const auto su_raw = grouped_fixture::weights({8u, shape.channels, shape.hidden, 1u, 1u, 1u, true});
+        const auto sd_raw = grouped_fixture::weights({8u, shape.hidden, shape.channels, 1u, 1u, 1u, true});
+        std::vector<float> router_h(uint64_t(shape.channels) * shape.experts), srouter_h(shape.channels);
+        for (size_t i = 0; i < router_h.size(); ++i) router_h[i] = float(int((i * 13 + 7) % 61) - 30) / 128.0f;
+        for (size_t i = 0; i < srouter_h.size(); ++i) srouter_h[i] = float(int((i * 7 + 3) % 41) - 20) / 128.0f;
+        std::vector<float> x_all(35ull * shape.channels);
+        for (size_t i = 0; i < x_all.size(); ++i) x_all[i] = float(int((i * 19 + 5) % 83) - 41) / 64.0f;
+
+        const auto run_moe_many = [&](const std::filesystem::path& lib, bool use_nax, uint32_t n) {
+            MetalGraph g(lib, 512ull << 20);
+            need(g.supports_metal4() == use_nax, "encode_moe_mm_many graph capability mismatch");
+            g.configure_prefill_dense_f32(true);
+            g.configure_prefill_grouped_f32(true);
+            if (use_nax) {
+                g.configure_prefill_dense_nax(true);
+                g.configure_prefill_grouped_nax(true);
+            } else {
+                g.configure_prefill_dense_staged_f32(true);
+            }
+            Arena a(g);
+            MoeWeights w{};
+            w.router = {a.floats(router_h), 0u};
+            w.gate = {a.upload(fx.pair_lo), 12u};
+            w.up = {a.upload(fx.pair_hi), 12u};
+            w.down = {a.upload(fx.down), 7u};
+            g.register_planar_matrix(w.gate.view, {12u, uint32_t(fx.gate_kind), shape.channels, shape.hidden, shape.experts});
+            g.register_planar_matrix(w.up.view, {12u, uint32_t(fx.up_kind), shape.channels, shape.hidden, shape.experts});
+            g.register_planar_matrix(w.down.view, {7u, uint32_t(fx.down_kind), shape.hidden, shape.channels, shape.experts});
+            w.shared_gate = {a.upload(sg_raw), 8u};
+            w.shared_up = {a.upload(su_raw), 8u};
+            w.shared_down = {a.upload(sd_raw), 8u};
+            w.shared_router = {a.floats(srouter_h), 0u};
+
+            prepare_moe_mm_many(g, w, shape);
+            auto scratch = allocate_moe_mm_many_scratch(g, shape, 64u, use_nax);
+            struct ScratchGuard {
+                MetalGraph& g;
+                MoeMmManyScratch s;
+                ~ScratchGuard() { release_moe_mm_many_scratch(g, s); }
+            } sg{g, scratch};
+
+            const auto vx = a.floats(std::span<const float>(x_all).first(uint64_t(n) * shape.channels));
+            const auto vy = a.zeros(uint64_t(n) * shape.channels * sizeof(float));
+            const uint64_t expected_dispatches = moe_mm_many_dispatches(g, w, shape, n);
+            g.begin();
+            encode_moe_mm_many(g, w, scratch,
+                {vx, n, shape.channels, uint64_t(shape.channels) * sizeof(float)},
+                {vy, n, shape.channels, uint64_t(shape.channels) * sizeof(float)},
+                shape, RouterMode::softmax, true);
+            const auto batch = g.submit();
+            need(batch.dispatches == expected_dispatches, "moe_mm_many_dispatches mismatch against executed batch");
+            std::vector<float> out(uint64_t(n) * shape.channels);
+            g.read(vy, std::as_writable_bytes(std::span(out)));
+            return out;
+        };
+
+        for (const uint32_t n : {8u, 16u, 35u}) {
+            const auto got_m32 = run_moe_many(isolated_owned, false, n);
+            for (float v : got_m32) need(std::isfinite(v), "nonfinite output from Metal 3.2 encode_moe_mm_many");
+            if (host_nax) {
+                const auto got_nax = run_moe_many(full_owned, true, n);
+                need(nmse_f32(got_m32, got_nax) <= 2e-3, "Metal 3.2 encode_moe_mm_many diverged from Metal 4 NAX");
+            }
+        }
+    }
+    std::cout << "PASS Metal 3.2 planar_grouped_moe_*_v3_m32 (all 4 format pairs, padding, NaN) and encode_moe_mm_many\n";
+}
+
+// 6. Verify dflash2 kernels on Metal 3.2 (non-causal Flash-Next & causal Qwen4 attention at rows 8 and 16,
+//    dflash2_dense_q8, dflash2_dense_q8_bf16in + NaN refusal, and dflash2_gate_up_swiglu) vs CPU & Metal 4 NAX.
+void test_dflash2_kernels(const std::filesystem::path& full_owned,
+                          const std::filesystem::path& isolated_owned,
+                          bool host_nax) {
+    constexpr uint32_t dim = 128u, window = 2048u;
+    constexpr float scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    // 6A. Both non-causal Flash-Next (kv_heads=8, q_heads=32, rows=8 and 16) and causal Qwen4 (kv_heads=2, q_heads=16, rows=8, 12, 16).
+    struct AttnCase {
+        uint32_t kv_heads;
+        uint32_t q_heads;
+        uint32_t rows;
+        uint32_t cache_len;
+        bool causal;
+    };
+    const std::array<AttnCase, 5> attn_cases{{
+        {8u, 32u, 8u, 37u, false},
+        {8u, 32u, 16u, 53u, false},
+        {2u, 16u, 8u, 300u, true},
+        {2u, 16u, 12u, 41u, true},
+        {2u, 16u, 16u, 33u, true},
+    }};
+
+    for (const auto& ac : attn_cases) {
+        const uint32_t q_width = ac.q_heads * dim;
+        const uint32_t kv_width = ac.kv_heads * dim;
+        std::mt19937 rng(0xdf1a5200u + ac.kv_heads * 100u + ac.rows * 7u + ac.cache_len);
+
+        std::vector<float> ctx_kv(uint64_t(ac.cache_len) * 2u * kv_width);
+        for (auto& v : ctx_kv) v = float(int(rng() % 41) - 20) * 0.0625f;
+        std::vector<float> prop_qkv(uint64_t(ac.rows) * (q_width + 2u * kv_width));
+        for (auto& v : prop_qkv) v = float(int(rng() % 37) - 18) * 0.0625f;
+
+        std::array<float, 320> qk_norm_freq{};
+        for (uint32_t i = 0; i < 256u; ++i) qk_norm_freq[i] = 1.0f + float(int(i % 5u) - 2) * 0.0625f;
+        for (uint32_t p = 0; p < 64u; ++p) qk_norm_freq[256u + p] = float(std::pow(10000.0, -2.0 * double(p) / 128.0));
+
+        struct AttnOut {
+            std::vector<float> out;
+            std::vector<uint16_t> q_bf16, rk_bf16, rv_bf16, qk_bf16, qv_bf16;
+            uint64_t attn_dispatches = 0;
+        };
+        const auto run_attn = [&](const std::filesystem::path& lib, bool expect_nax) -> AttnOut {
+            MetalGraph g(lib, 128ull << 20);
+            need(g.supports_metal4() == expect_nax, "dflash2 attention graph capability mismatch");
+            g.prepare_dflash2();
+            Arena a(g);
+            const auto v_ctx = a.floats(ctx_kv);
+            const auto v_prop = a.floats(prop_qkv);
+            const auto v_norm = a.floats(qk_norm_freq);
+            const auto ring_k = a.zeros(uint64_t(ac.kv_heads) * window * dim * sizeof(uint16_t));
+            const auto ring_v = a.zeros(uint64_t(ac.kv_heads) * window * dim * sizeof(uint16_t));
+            const auto q = a.zeros(uint64_t(ac.q_heads) * ac.rows * dim * sizeof(uint16_t));
+            const auto qk = a.zeros(uint64_t(ac.kv_heads) * ac.rows * dim * sizeof(uint16_t));
+            const auto qv = a.zeros(uint64_t(ac.kv_heads) * ac.rows * dim * sizeof(uint16_t));
+            const auto partials = a.zeros(uint64_t(ac.rows) * 16ull * (q_width + 2u * ac.q_heads) * sizeof(float));
+            const auto out = a.zeros(uint64_t(ac.rows) * q_width * sizeof(float));
+
+            g.begin();
+            g.set_dflash2_scope(true);
+            g.dflash2_context_kv_write(v_ctx, v_norm, ring_k, ring_v, ac.cache_len, 0u, window, 1e-6f, ac.kv_heads);
+            g.dflash2_qkv_prepare(v_prop, v_norm, q, qk, qv, ac.cache_len, ac.rows, 1e-6f, ac.kv_heads);
+            g.set_dflash2_scope(false);
+            static_cast<void>(g.submit());
+
+            g.begin();
+            g.set_dflash2_scope(true);
+            g.dflash2_attention(q, ring_k, ring_v, qk, qv, partials, out, ac.cache_len, window, ac.rows, ac.kv_heads);
+            g.set_dflash2_scope(false);
+            const auto batch = g.submit();
+
+            AttnOut res;
+            res.attn_dispatches = batch.dispatches;
+            res.out.resize(uint64_t(ac.rows) * q_width);
+            res.q_bf16.resize(uint64_t(ac.q_heads) * ac.rows * dim);
+            res.rk_bf16.resize(uint64_t(ac.kv_heads) * window * dim);
+            res.rv_bf16.resize(uint64_t(ac.kv_heads) * window * dim);
+            res.qk_bf16.resize(uint64_t(ac.kv_heads) * ac.rows * dim);
+            res.qv_bf16.resize(uint64_t(ac.kv_heads) * ac.rows * dim);
+            g.read(out, std::as_writable_bytes(std::span(res.out)));
+            g.read(q, std::as_writable_bytes(std::span(res.q_bf16)));
+            g.read(ring_k, std::as_writable_bytes(std::span(res.rk_bf16)));
+            g.read(ring_v, std::as_writable_bytes(std::span(res.rv_bf16)));
+            g.read(qk, std::as_writable_bytes(std::span(res.qk_bf16)));
+            g.read(qv, std::as_writable_bytes(std::span(res.qv_bf16)));
+            return res;
+        };
+
+        const auto m32 = run_attn(isolated_owned, false);
+        need(m32.attn_dispatches == 1u, "Metal 3.2 dflash2 attention fallback must execute in 1 dispatch");
+
+        // Exact CPU online-softmax reference over stored BF16 Q, ring_k, transposed ring_v, query_keys, and transposed query_values.
+        const uint32_t group_ratio = ac.q_heads / ac.kv_heads;
+        std::vector<float> ref_out(uint64_t(ac.rows) * q_width, 0.0f);
+        for (uint32_t r = 0; r < ac.rows; ++r) {
+            const uint32_t total = ac.causal ? (ac.cache_len + r + 1u) : (ac.cache_len + ac.rows);
+            for (uint32_t qh = 0; qh < ac.q_heads; ++qh) {
+                const uint32_t kvh = qh / group_ratio;
+                const uint16_t* q_vec = m32.q_bf16.data() + (uint64_t(qh) * ac.rows + r) * dim;
+                std::vector<double> scores(total);
+                double max_s = -std::numeric_limits<double>::infinity();
+                for (uint32_t t = 0; t < total; ++t) {
+                    const uint16_t* k_vec = (t < ac.cache_len)
+                        ? (m32.rk_bf16.data() + (uint64_t(kvh) * window + t) * dim)
+                        : (m32.qk_bf16.data() + (uint64_t(kvh) * ac.rows + (t - ac.cache_len)) * dim);
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < dim; ++d) {
+                        dot += double(bf16_to_f32(q_vec[d])) * double(bf16_to_f32(k_vec[d]));
+                    }
+                    scores[t] = dot * double(scale);
+                    max_s = std::max(max_s, scores[t]);
+                }
+                double denom = 0.0;
+                std::vector<double> probs(total);
+                for (uint32_t t = 0; t < total; ++t) {
+                    probs[t] = std::exp(scores[t] - max_s);
+                    denom += probs[t];
+                }
+                for (uint32_t d = 0; d < dim; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < total; ++t) {
+                        uint16_t v_bits = 0;
+                        if (ac.kv_heads == 2u) {
+                            v_bits = (t < ac.cache_len)
+                                ? m32.rv_bf16[(uint64_t(kvh) * window + t) * dim + d]
+                                : m32.qv_bf16[(uint64_t(kvh) * ac.rows + (t - ac.cache_len)) * dim + d];
+                        } else {
+                            v_bits = (t < ac.cache_len)
+                                ? m32.rv_bf16[(uint64_t(kvh) * dim + d) * window + t]
+                                : m32.qv_bf16[(uint64_t(kvh) * dim + d) * ac.rows + (t - ac.cache_len)];
+                        }
+                        acc += probs[t] * double(bf16_to_f32(v_bits));
+                    }
+                    ref_out[(uint64_t(r) * ac.q_heads + qh) * dim + d] = float(acc / denom);
+                }
+            }
+        }
+        need(nmse_f32(m32.out, ref_out) <= 1e-9, "Metal 3.2 dflash2 attention differed from CPU softmax reference");
+
+        if (host_nax) {
+            const auto nax = run_attn(full_owned, true);
+            const uint64_t expected_nax_dispatches =
+                (ac.kv_heads == 8u || (ac.kv_heads == 2u && ac.rows == 8u && ac.cache_len >= 256u)) ? 2u : 1u;
+            need(nax.attn_dispatches == expected_nax_dispatches, "Metal 4 NAX dflash2 attention dispatch count mismatch");
+            need(m32.q_bf16 == nax.q_bf16 && m32.rk_bf16 == nax.rk_bf16 && m32.rv_bf16 == nax.rv_bf16,
+                 "Metal 3.2 ushort BF16 bit-cast helpers produced different BF16 bits from Metal 4");
+            need(nmse_f32(m32.out, nax.out) <= 1e-7, "Metal 3.2 dflash2 attention diverged from Metal 4 NAX");
+        }
+    }
+
+    // NaN propagation check on Metal 3.2 non-causal dflash2_noncausal_attention (both rows=8 and rows=16).
+    for (const uint32_t rows : {8u, 16u}) {
+        MetalGraph g_m32(isolated_owned, 64ull << 20);
+        g_m32.prepare_dflash2();
+        Arena a(g_m32);
+        std::vector<uint16_t> q_nan(32ull * rows * dim, f32_to_bf16(0.5f));
+        q_nan[0] = 0x7fc0u;
+        const auto q = a.upload(std::as_bytes(std::span(q_nan)));
+        const auto rk = a.zeros(8ull * window * dim * sizeof(uint16_t));
+        const auto rv = a.zeros(8ull * window * dim * sizeof(uint16_t));
+        const auto qk = a.zeros(8ull * rows * dim * sizeof(uint16_t));
+        const auto qv = a.zeros(8ull * rows * dim * sizeof(uint16_t));
+        const auto partials = a.zeros(uint64_t(rows) * 16ull * (32ull * 128ull + 64ull) * sizeof(float));
+        const auto out = a.zeros(uint64_t(rows) * 4096ull * sizeof(float));
+        g_m32.begin();
+        g_m32.set_dflash2_scope(true);
+        g_m32.dflash2_attention(q, rk, rv, qk, qv, partials, out, 4u, window, rows, 8u);
+        g_m32.set_dflash2_scope(false);
+        static_cast<void>(g_m32.submit());
+        std::vector<float> got(uint64_t(rows) * 4096ull);
+        g_m32.read(out, std::as_writable_bytes(std::span(got)));
+        need(std::isnan(got[0]), "dflash2_noncausal_attention must propagate NaN without collapsing to 0.0f");
+    }
+
+    // 6B. dflash2_dense_q8, dflash2_dense_q8_bf16in (+ BF16 NaN refusal), and dflash2_gate_up_swiglu on Metal 3.2 vs NAX.
+    {
+        constexpr uint32_t cols = 256u, rows = 64u;
+        const auto gguf_gate = grouped_fixture::weights({8u, cols, rows, 1u, 1u, 1u, true});
+        auto gguf_up = grouped_fixture::weights({8u, cols, rows, 1u, 1u, 1u, true});
+        for (size_t i = 2; i < gguf_up.size(); i += 34) gguf_up[i] = std::byte(std::to_integer<uint8_t>(gguf_up[i]) ^ 0x1fu);
+        std::vector<float> gate_ref(uint64_t(cols) * rows), up_ref(uint64_t(cols) * rows);
+        dequantize(8u, gguf_gate, gate_ref);
+        dequantize(8u, gguf_up, up_ref);
+        std::vector<std::byte> lane_gate(gguf_gate.size()), lane_up(gguf_up.size());
+        lanes::pack_rows(lanes::row_layout(8u, cols), gguf_gate, lane_gate);
+        lanes::pack_rows(lanes::row_layout(8u, cols), gguf_up, lane_up);
+
+        for (const uint32_t tokens : {1u, 8u, 16u}) {
+            std::vector<uint16_t> x_bf16(uint64_t(tokens) * cols);
+            std::vector<float> x_f32(uint64_t(tokens) * cols);
+            for (size_t i = 0; i < x_f32.size(); ++i) {
+                x_bf16[i] = f32_to_bf16(float(int((i * 11 + 3) % 43) - 21) * 0.125f);
+                x_f32[i] = bf16_to_f32(x_bf16[i]);
+            }
+
+            std::vector<float> ref_lin(uint64_t(tokens) * rows), ref_sw(uint64_t(tokens) * rows);
+            for (uint32_t t = 0; t < tokens; ++t) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    double gs = 0.0, us = 0.0;
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        const double xv = x_f32[uint64_t(t) * cols + c];
+                        gs += xv * double(gate_ref[uint64_t(r) * cols + c]);
+                        us += xv * double(up_ref[uint64_t(r) * cols + c]);
+                    }
+                    ref_lin[uint64_t(t) * rows + r] = float(gs);
+                    ref_sw[uint64_t(t) * rows + r] = silu_f32(float(gs)) * float(us);
+                }
+            }
+
+            const auto run_dflash_dense = [&](const std::filesystem::path& lib, bool use_nax) {
+                MetalGraph g(lib, 512ull << 20);
+                need(g.supports_metal4() == use_nax, "dflash2 dense Q8 graph capability mismatch");
+                if (use_nax) {
+                    g.configure_verify_nax(true);
+                    g.configure_verify_nax_m8(true);
+                }
+                g.prepare_dflash2();
+                Arena a(g);
+                const auto w_gate = a.upload(lane_gate);
+                const auto w_up = a.upload(lane_up);
+                g.register_lane_matrix(w_gate, {8u, cols, rows, 1u});
+                g.register_lane_matrix(w_up, {8u, cols, rows, 1u});
+                const auto vx_f32 = a.floats(x_f32);
+                const auto vx_bf16 = a.upload(std::as_bytes(std::span(x_bf16)), false);
+                const auto vy_q8 = a.zeros(ref_lin.size() * sizeof(float));
+                const auto vy_bf16in = a.zeros(ref_lin.size() * sizeof(float));
+                const auto vy_sw = a.zeros(ref_sw.size() * sizeof(float));
+
+                g.begin();
+                g.set_dflash2_scope(true);
+                g.dflash2_dense_q8(w_gate,
+                    {vx_f32, tokens, cols, uint64_t(cols) * sizeof(float)},
+                    {vy_q8, tokens, rows, uint64_t(rows) * sizeof(float)}, false);
+                g.dflash2_dense_q8_bf16in(w_gate,
+                    {vx_bf16, tokens, cols, uint64_t(cols) * sizeof(uint16_t)},
+                    {vy_bf16in, tokens, rows, uint64_t(rows) * sizeof(float)}, false);
+                g.dflash2_gate_up_swiglu(w_gate, w_up,
+                    {vx_f32, tokens, cols, uint64_t(cols) * sizeof(float)},
+                    {vy_sw, tokens, rows, uint64_t(rows) * sizeof(float)}, false);
+                g.set_dflash2_scope(false);
+                static_cast<void>(g.submit());
+
+                std::vector<float> got_q8(ref_lin.size()), got_bf16in(ref_lin.size()), got_sw(ref_sw.size());
+                g.read(vy_q8, std::as_writable_bytes(std::span(got_q8)));
+                g.read(vy_bf16in, std::as_writable_bytes(std::span(got_bf16in)));
+                g.read(vy_sw, std::as_writable_bytes(std::span(got_sw)));
+
+                if (!use_nax) {
+                    // Verify Metal 3.2 dflash2_dense_q8_bf16in refuses non-finite BF16 input via GPU error flag.
+                    auto bad_bf16 = x_bf16;
+                    bad_bf16[cols / 2u] = 0x7fc0u;
+                    g.write(vx_bf16, std::as_bytes(std::span(bad_bf16)));
+                    refuses([&] {
+                        struct ScopeGuard {
+                            MetalGraph& graph;
+                            ~ScopeGuard() { try { graph.set_dflash2_scope(false); } catch (...) {} }
+                        } sg{g};
+                        g.begin();
+                        g.set_dflash2_scope(true);
+                        g.dflash2_dense_q8_bf16in(w_gate,
+                            {vx_bf16, tokens, cols, uint64_t(cols) * sizeof(uint16_t)},
+                            {vy_bf16in, tokens, rows, uint64_t(rows) * sizeof(float)}, false);
+                        static_cast<void>(g.submit());
+                    }, "Metal 3.2 dflash2_dense_q8_bf16in must refuse non-finite BF16 input");
+                }
+                return std::tuple{std::move(got_q8), std::move(got_bf16in), std::move(got_sw)};
+            };
+
+            const auto [m32_q8, m32_bf16in, m32_sw] = run_dflash_dense(isolated_owned, false);
+            need(nmse_f32(m32_q8, ref_lin) <= 1e-10, "Metal 3.2 dflash2_dense_q8 NMSE exceeded 1e-10");
+            need(nmse_f32(m32_bf16in, ref_lin) <= 1e-10, "Metal 3.2 dflash2_dense_q8_bf16in NMSE exceeded 1e-10");
+            need(m32_q8 == m32_bf16in, "Metal 3.2 dflash2_dense_q8_bf16in differed from exact BF16-as-F32 dflash2_dense_q8");
+            need(nmse_f32(m32_sw, ref_sw) <= 1e-9, "Metal 3.2 dflash2_gate_up_swiglu NMSE exceeded 1e-9");
+
+            if (host_nax) {
+                const auto [nax_q8, nax_bf16in, nax_sw] = run_dflash_dense(full_owned, true);
+                need(nmse_f32(m32_q8, nax_q8) <= 2e-4, "Metal 3.2 dflash2_dense_q8 diverged from Metal 4 NAX");
+                need(nmse_f32(m32_bf16in, nax_bf16in) <= 2e-4, "Metal 3.2 dflash2_dense_q8_bf16in diverged from Metal 4 NAX");
+                need(nmse_f32(m32_sw, nax_sw) <= 3e-4, "Metal 3.2 dflash2_gate_up_swiglu diverged from Metal 4 NAX");
+            }
+        }
+    }
+    std::cout << "PASS Metal 3.2 dflash2 (causal Qwen4 & non-causal Flash-Next attention, dense_q8, bf16in, SwiGLU)\n";
+}
+
+// Helper to write a compact synthetic DFlash2DraftModel directory (config.json + model.safetensors)
+// supporting either Qwen4 causal (2048/6144/16/2) or Flash-Next non-causal (2560/7680/32/8).
+void write_synthetic_dflash2_checkpoint(const std::filesystem::path& dir, bool qwen4_causal) {
+    const uint32_t hidden = qwen4_causal ? 2048u : 2560u;
+    const uint32_t inter = qwen4_causal ? 6144u : 7680u;
+    const uint32_t q_heads = qwen4_causal ? 16u : 32u;
+    const uint32_t kv_heads = qwen4_causal ? 2u : 8u;
+    const char* layers_json = qwen4_causal ? "[19, 23, 27, 31, 35]" : "[5, 15, 25, 35, 45]";
+
+    std::ostringstream cfg;
+    cfg << "{\n"
+        << "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+        << "  \"is_causal\": " << (qwen4_causal ? "true" : "false") << ",\n"
+        << "  \"attention_bias\": false,\n"
+        << "  \"hidden_act\": \"silu\",\n"
+        << "  \"hidden_size\": " << hidden << ",\n"
+        << "  \"intermediate_size\": " << inter << ",\n"
+        << "  \"num_hidden_layers\": 5,\n"
+        << "  \"num_attention_heads\": " << q_heads << ",\n"
+        << "  \"num_key_value_heads\": " << kv_heads << ",\n"
+        << "  \"head_dim\": 128,\n"
+        << "  \"sliding_window\": 2048,\n"
+        << "  \"vocab_size\": 248320,\n"
+        << "  \"rms_norm_eps\": 1e-6,\n"
+        << "  \"rope_parameters\": {\"rope_theta\": 10000.0},\n"
+        << "  \"dflash_config\": {\n"
+        << "    \"block_size\": 8,\n"
+        << "    \"conv_group_size\": 16,\n"
+        << "    \"conv_kernel_size\": 2,\n"
+        << "    \"selector_rank\": 256,\n"
+        << "    \"selector_top_k\": 16,\n"
+        << "    \"mask_token_id\": 248077,\n"
+        << "    \"target_layer_ids\": " << layers_json << "\n"
+        << "  }\n"
+        << "}\n";
+    const std::string cfg_s = cfg.str();
+    write_all_fd(dir / "config.json", std::as_bytes(std::span(cfg_s)));
+
+    // Compact shared-arena safetensors payload:
+    // [0, 65536) holds positive norm gains around 1.0f; [65536, total_bytes) holds deterministic small zero-mean BF16 weights.
+    constexpr uint64_t norm_region_bytes = 65536ull;
+    constexpr uint64_t weight_arena_bytes = 132ull << 20; // Covers 248320*256*2 = 127.14 MiB + per-tensor shifts.
+    const uint64_t total_payload_bytes = norm_region_bytes + weight_arena_bytes;
+    std::vector<uint16_t> payload(total_payload_bytes / sizeof(uint16_t));
+    for (size_t i = 0; i < norm_region_bytes / 2u; ++i) {
+        payload[i] = f32_to_bf16(1.0f + float(int(i % 7u) - 3) * 0.03125f);
+    }
+    uint32_t rng = qwen4_causal ? 0x13579bdfu : 0x2468ace0u;
+    for (size_t i = norm_region_bytes / 2u; i < payload.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        payload[i] = f32_to_bf16(float(int((rng >> 18) % 31u) - 15) * (1.0f / 256.0f));
+    }
+
+    struct Entry {
+        std::string name;
+        std::vector<uint64_t> shape;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+    };
+    std::vector<Entry> entries;
+    uint64_t norm_cursor = 0;
+    uint64_t weight_idx = 0;
+    const auto add_norm = [&](std::string name, std::initializer_list<uint64_t> shape) {
+        uint64_t elems = 1;
+        for (uint64_t d : shape) elems *= d;
+        const uint64_t bytes = elems * 2ull;
+        const uint64_t begin = norm_cursor;
+        norm_cursor += bytes;
+        need(norm_cursor <= norm_region_bytes, "norm region overflow in synthetic DFlash2 checkpoint");
+        entries.push_back({std::move(name), std::vector<uint64_t>(shape), begin, begin + bytes});
+    };
+    const auto add_weight = [&](std::string name, std::initializer_list<uint64_t> shape) {
+        uint64_t elems = 1;
+        for (uint64_t d : shape) elems *= d;
+        const uint64_t bytes = elems * 2ull;
+        const uint64_t begin = norm_region_bytes + (weight_idx * 4096ull);
+        ++weight_idx;
+        need(begin + bytes <= total_payload_bytes, "weight arena overflow in synthetic DFlash2 checkpoint");
+        entries.push_back({std::move(name), std::vector<uint64_t>(shape), begin, begin + bytes});
+    };
+
+    add_weight("fc.weight", {hidden, 5ull * hidden});
+    add_norm("hidden_norm.weight", {hidden});
+    add_norm("norm.weight", {hidden});
+    add_weight("candidate_selector.hidden_projection.weight", {256ull, hidden});
+    add_weight("candidate_selector.predecessor_codebook", {248320ull, 256ull});
+    add_weight("candidate_selector.successor_codebook", {248320ull, 256ull});
+    for (uint32_t l = 0; l < 5u; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        add_norm(p + "input_layernorm.weight", {hidden});
+        add_weight(p + "attention_conv.base_kernel", {2ull, 2ull, hidden});
+        add_weight(p + "attention_conv.kernel_projection.weight", {hidden / 4u, hidden});
+        add_weight(p + "self_attn.q_proj.weight", {uint64_t(q_heads) * 128ull, hidden});
+        add_weight(p + "self_attn.k_proj.weight", {uint64_t(kv_heads) * 128ull, hidden});
+        add_weight(p + "self_attn.v_proj.weight", {uint64_t(kv_heads) * 128ull, hidden});
+        add_norm(p + "self_attn.q_norm.weight", {128ull});
+        add_norm(p + "self_attn.k_norm.weight", {128ull});
+        add_weight(p + "self_attn.o_proj.weight", {hidden, uint64_t(q_heads) * 128ull});
+        add_norm(p + "post_attention_layernorm.weight", {hidden});
+        add_weight(p + "mlp_conv.base_kernel", {2ull, 2ull, hidden});
+        add_weight(p + "mlp_conv.kernel_projection.weight", {hidden / 4u, hidden});
+        add_weight(p + "mlp.gate_proj.weight", {inter, hidden});
+        add_weight(p + "mlp.up_proj.weight", {inter, hidden});
+        add_weight(p + "mlp.down_proj.weight", {hidden, inter});
+    }
+
+    std::ostringstream hdr;
+    hdr << "{";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i) hdr << ",";
+        hdr << "\"" << entries[i].name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < entries[i].shape.size(); ++d) {
+            if (d) hdr << ",";
+            hdr << entries[i].shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << entries[i].begin << "," << entries[i].end << "]}";
+    }
+    hdr << "}";
+    std::string hdr_s = hdr.str();
+    while ((hdr_s.size() % 8u) != 0u) hdr_s.push_back(' ');
+
+    const auto st_path = dir / "model.safetensors";
+    const int fd = ::open(st_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) throw FormatError("failed to create synthetic model.safetensors");
+    const uint64_t hdr_len = hdr_s.size();
+    const auto write_span = [&](const void* ptr, size_t len) {
+        const auto* p = static_cast<const std::byte*>(ptr);
+        for (size_t at = 0; at < len;) {
+            const ssize_t n = ::write(fd, p + at, len - at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                ::close(fd);
+                throw FormatError("failed writing synthetic model.safetensors");
+            }
+            at += size_t(n);
+        }
+    };
+    write_span(&hdr_len, sizeof(hdr_len));
+    write_span(hdr_s.data(), hdr_s.size());
+    write_span(payload.data(), payload.size() * sizeof(uint16_t));
+    ::close(fd);
+}
+
+// 7A. End-to-end synthetic DFlash2Drafter round (both Qwen4 causal and Flash-Next non-causal)
+//     comparing pure Metal 3.2 (isolated tokspur-owned.metallib) against Metal 4 NAX.
+void test_end_to_end_dflash2_drafter(const std::filesystem::path& full_owned,
+                                     const std::filesystem::path& isolated_owned,
+                                     bool host_nax) {
+    for (const bool qwen4_causal : {true, false}) {
+        TempDir dir(qwen4_causal ? "tokspur_m32_dflash2_qwen4" : "tokspur_m32_dflash2_flash");
+        write_synthetic_dflash2_checkpoint(dir.path, qwen4_causal);
+
+        const uint32_t hidden = qwen4_causal ? 2048u : 2560u;
+        constexpr uint32_t vocab = 248320u, slice_vocab = 256u, context_rows = 20u;
+        const uint64_t row_bytes = uint64_t(hidden / 32u) * 34ull;
+        // Populate the active 256-token slice with independent LCG Q8_0 rows and 8 higher-gain candidate rows
+        // (mimicking a trained output head with separated plausible tokens rather than 256 near-tied white-noise rows).
+        std::vector<std::byte> first_256_q8(uint64_t(slice_vocab) * row_bytes);
+        for (uint32_t tok = 0; tok < slice_vocab; ++tok) {
+            const uint16_t scale_f16 = ((tok % 31u) == 13u) ? 0x2100u : 0x1c00u;
+            uint32_t wrng = 0x9e3779b9u ^ (tok * 2654435761u);
+            for (uint32_t b = 0; b < hidden / 32u; ++b) {
+                std::byte* blk = first_256_q8.data() + uint64_t(tok) * row_bytes + uint64_t(b) * 34ull;
+                std::memcpy(blk, &scale_f16, 2);
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    wrng = wrng * 1664525u + 1013904223u;
+                    const int8_t q = int8_t(int((wrng >> 20) % 199u) - 99);
+                    blk[2u + j] = static_cast<std::byte>(q);
+                }
+            }
+        }
+
+        std::vector<uint16_t> tap_bf16(uint64_t(context_rows) * 5ull * hidden);
+        for (size_t i = 0; i < tap_bf16.size(); ++i) {
+            tap_bf16[i] = f32_to_bf16(float(int((i * 17 + 9) % 53) - 26) * 0.03125f);
+        }
+        std::vector<float> anchor_row(hidden);
+        for (uint32_t c = 0; c < hidden; ++c) anchor_row[c] = float(int((c * 11 + 5) % 37) - 18) * 0.0625f;
+
+        const auto embed_fn = [hidden](uint32_t token_id, std::span<float> dst) {
+            for (uint32_t c = 0; c < hidden; ++c) {
+                dst[c] = float(int(((token_id * 19u + c * 7u) % 43u)) - 21) * 0.03125f;
+            }
+        };
+
+        const auto run_drafter = [&](const std::filesystem::path& lib, bool use_nax, bool use_m8) -> DFlash2DraftResult {
+            MetalGraph g(lib, 2ull << 30);
+            need(g.supports_metal4() == use_nax, "DFlash2Drafter graph capability mismatch");
+            g.configure_q8_tile64_cache(false);
+            g.configure_prefill_dense_f32(true);
+            g.configure_prefill_grouped_f32(true);
+            if (use_nax) {
+                if (use_m8) {
+                    g.configure_prefill_dense_nax(true);
+                    g.configure_verify_nax(true, qwen4_causal);
+                    g.configure_verify_nax_m8(true);
+                } else {
+                    g.configure_prefill_dense_staged_f32(true);
+                }
+            } else {
+                g.configure_prefill_dense_staged_f32(true);
+            }
+            std::vector<std::byte> full_out_q8(uint64_t(vocab) * row_bytes, std::byte{0});
+            std::memcpy(full_out_q8.data(), first_256_q8.data(), first_256_q8.size());
+            const auto borrowed_out = g.upload(full_out_q8, "synthetic dflash2 borrowed output", /*immutable=*/true);
+            full_out_q8.clear();
+            full_out_q8.shrink_to_fit();
+            g.register_q8_matrix(borrowed_out, hidden, vocab);
+
+            const auto tap_gpu = g.upload(std::as_bytes(std::span(tap_bf16)), "synthetic dflash2 bf16 tap");
+            DFlash2DraftResult draft{};
+            {
+                DFlash2Drafter drafter(g, dir.path, borrowed_out, 512u, embed_fn,
+                                       DFlash2Precision::q8_0, /*defer_context=*/false,
+                                       /*bind_checkpoint_identity=*/false, 8192u,
+                                       DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
+                drafter.configure_draft_vocab_slice(slice_vocab);
+                const auto commit_batch = drafter.commit_context(tap_gpu, context_rows, 0u);
+                need(commit_batch.dispatches > 0u && drafter.context_len() == context_rows,
+                     "DFlash2Drafter commit_context failed to advance context_len");
+                SamplingPolicy greedy{};
+                greedy.temperature = 0.0;
+                SamplingRng rng(0x123456789abcdef0ull);
+                draft = drafter.draft_block(7u, context_rows, 3u, anchor_row, greedy, rng, /*adaptive_budget=*/false, 8u);
+            }
+            g.release(tap_gpu);
+            g.release(borrowed_out);
+            return draft;
+        };
+
+        const auto draft_m32 = run_drafter(isolated_owned, false, false);
+        need(draft_m32.count == 7u && draft_m32.batch.dispatches > 0u, "Metal 3.2 DFlash2Drafter did not produce 7 proposals");
+        for (uint32_t i = 0; i < 7u; ++i) {
+            need(draft_m32.proposals[i].selected < slice_vocab, "Metal 3.2 DFlash2Drafter proposed token outside slice");
+            need(std::isfinite(draft_m32.confidences[i]) && draft_m32.confidences[i] >= 0.0f && draft_m32.confidences[i] <= 1.0f,
+                 "Metal 3.2 DFlash2Drafter produced invalid confidence");
+        }
+        if (host_nax) {
+            const auto draft_nax_fp32_dense = run_drafter(full_owned, true, false);
+            const auto draft_nax_m8 = run_drafter(full_owned, true, true);
+            need(draft_nax_fp32_dense.count == 7u && draft_nax_m8.count == 7u,
+                 "Metal 4 NAX DFlash2Drafter did not produce 7 proposals");
+            for (uint32_t i = 0; i < 7u; ++i) {
+                need(draft_m32.proposals[i].selected == draft_nax_fp32_dense.proposals[i].selected,
+                     "Metal 3.2 DFlash2Drafter greedy proposal diverged from Metal 4 NAX attention");
+                need(std::fabs(draft_m32.confidences[i] - draft_nax_fp32_dense.confidences[i]) <= 2e-2f,
+                     "Metal 3.2 DFlash2Drafter confidence diverged from Metal 4 NAX attention");
+                need(draft_m32.proposals[i].selected == draft_nax_m8.proposals[i].selected,
+                     "Metal 3.2 DFlash2Drafter greedy proposal diverged from Metal 4 NAX M8 dense");
+                need(std::fabs(draft_m32.confidences[i] - draft_nax_m8.confidences[i]) <= 0.30f,
+                     "Metal 3.2 DFlash2Drafter confidence diverged from Metal 4 NAX M8 dense");
+            }
+        }
+    }
+    std::cout << "PASS Metal 3.2 end-to-end DFlash2Drafter (Qwen4 causal & Flash-Next non-causal) parity vs Metal 4 NAX\n";
+}
+
+// 7B. End-to-end synthetic TextStack (chunked prefill + planar v3 MoE + QSA + GDN + BF16 DFlash2 tap +
+//     DFlash2ContextStage + verify_sampled8 with partial rollback + continuation decode) Metal 3.2 vs Metal 4 NAX.
+void test_end_to_end_text_stack_speculative_round(const std::filesystem::path& full_owned,
+                                                  const std::filesystem::path& isolated_owned,
+                                                  bool host_nax) {
+    const StackShape shape{
+        {4u, 256u, 32u},
+        {256u, 1u, 2u, 128u, 32u, 4u},
+        {256u, 4u, 2u, 32u, 2u, 32u, 32u, 4u, 16u, 1024u},
+        {256u, 64u, 8u, 2u},
+        {4u, 256u, 4u, 4u, 3u},
+        64u,
+        1u,
+    };
+    const NgramSpec ngram{3u, 2u, 1u, 64u, 11u, 12u, {3u, 5u, 7u}, {0u, 7u, 18u, 31u}, {7u, 11u, 13u, 17u}};
+    const StackPolicy policy{
+        {0.08838835f, 1e-6f, L2Mode::add_squared_epsilon, 1e-6f},
+        {QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f},
+        RouterMode::softmax,
+        true,
+        {HashOrder::newest_first, NgramBoundary(0), true},
+    };
+
+    // Deterministic host weight payloads shared identically across Metal 3.2 and Metal 4 NAX runs.
+    std::mt19937 rng(0x57ac4032u);
+    const auto make_f32 = [&](size_t n, float bias = 0.0f) {
+        std::vector<float> out(n);
+        for (auto& x : out) x = float(int(rng() % 2001) - 1000) / 50000.0f + bias;
+        return out;
+    };
+    const auto make_q8 = [&](uint32_t cols, uint32_t rows) {
+        std::vector<std::byte> data(uint64_t(cols / 32u) * rows * 34ull);
+        for (uint64_t b = 0; b < data.size() / 34ull; ++b) {
+            const uint16_t d = 0x1400u;
+            std::memcpy(data.data() + b * 34ull, &d, 2);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const int8_t q = int8_t(int((b * 17u + j * 11u + (rng() % 5u)) % 15u) - 7);
+                data[b * 34ull + 2ull + j] = static_cast<std::byte>(q);
+            }
+        }
+        return data;
+    };
+    const auto make_bf16 = [&](size_t n) {
+        std::vector<uint16_t> out(n);
+        for (auto& x : out) x = f32_to_bf16(float(int(rng() % 31) - 15) * 0.015625f);
+        return out;
+    };
+
+    struct LayerHost {
+        bool is_attention = false;
+        std::vector<float> r1_gain, r1_inj, r2_gain, r2_inj, router, srouter;
+        std::vector<std::byte> r1_down, r1_up, r2_down, r2_up, sg, su, sd;
+        ColocPlanarFixture moe_planar;
+        // Recurrent
+        std::vector<std::byte> gdn_qkv, gdn_gate, gdn_out;
+        std::vector<float> gdn_alpha, gdn_beta, gdn_conv, gdn_rates, gdn_dt, gdn_gain;
+        // Attention
+        std::vector<std::byte> qsa_qg, qsa_k, qsa_v, qsa_out;
+        std::vector<uint16_t> qsa_iq, qsa_ik;
+        std::vector<float> qsa_qn, qsa_kn, qsa_iqn, qsa_ikn, qsa_freq;
+    };
+
+    const uint32_t res_width = shape.residual.branches * shape.residual.channels; // 1024
+    std::vector<LayerHost> host_layers(5);
+    for (uint32_t i = 0; i < 5u; ++i) {
+        auto& L = host_layers[i];
+        L.is_attention = (i == 1u || i == 3u);
+        L.r1_gain = make_f32(res_width, 1.0f);
+        L.r1_down = make_q8(res_width, shape.residual.rank);
+        L.r1_up = make_q8(shape.residual.rank, res_width);
+        L.r1_inj = make_f32(res_width * shape.residual.branches);
+        L.r2_gain = make_f32(res_width, 1.0f);
+        L.r2_down = make_q8(res_width, shape.residual.rank);
+        L.r2_up = make_q8(shape.residual.rank, res_width);
+        L.r2_inj = make_f32(res_width * shape.residual.branches);
+        L.router = make_f32(shape.experts.channels * shape.experts.experts);
+        L.srouter = make_f32(shape.experts.channels);
+        L.moe_planar = make_coloc_planar_fixture(12u, 7u, shape.experts.channels, shape.experts.hidden, shape.experts.experts);
+        L.sg = make_q8(shape.experts.channels, shape.experts.hidden);
+        L.su = make_q8(shape.experts.channels, shape.experts.hidden);
+        L.sd = make_q8(shape.experts.hidden, shape.experts.channels);
+        if (!L.is_attention) {
+            const uint32_t qkv_rows = uint32_t(gdn_qkv_count(shape.recurrent));
+            const uint32_t val_dim = shape.recurrent.value_heads * shape.recurrent.value_width;
+            L.gdn_qkv = make_q8(shape.recurrent.channels, qkv_rows);
+            L.gdn_gate = make_q8(shape.recurrent.channels, val_dim);
+            L.gdn_alpha = make_f32(shape.recurrent.channels * shape.recurrent.value_heads);
+            L.gdn_beta = make_f32(shape.recurrent.channels * shape.recurrent.value_heads);
+            L.gdn_out = make_q8(val_dim, shape.recurrent.channels);
+            L.gdn_conv = make_f32(qkv_rows * shape.recurrent.kernel);
+            L.gdn_rates = make_f32(shape.recurrent.value_heads, -1.0f);
+            L.gdn_dt = make_f32(shape.recurrent.value_heads);
+            L.gdn_gain = make_f32(shape.recurrent.value_width, 1.0f);
+        } else {
+            L.qsa_qg = make_q8(shape.attention.channels, shape.attention.query_heads * shape.attention.head_width * 2u);
+            L.qsa_k = make_q8(shape.attention.channels, shape.attention.kv_heads * shape.attention.head_width);
+            L.qsa_v = make_q8(shape.attention.channels, shape.attention.kv_heads * shape.attention.head_width);
+            L.qsa_out = make_q8(shape.attention.query_heads * shape.attention.head_width, shape.attention.channels);
+            L.qsa_iq = make_bf16(uint64_t(shape.attention.index_heads * shape.attention.index_width) * shape.attention.channels);
+            L.qsa_ik = make_bf16(uint64_t(shape.attention.index_width) * shape.attention.channels);
+            L.qsa_qn = make_f32(shape.attention.head_width, 1.0f);
+            L.qsa_kn = make_f32(shape.attention.head_width, 1.0f);
+            L.qsa_iqn = make_f32(shape.attention.index_width, 1.0f);
+            L.qsa_ikn = make_f32(shape.attention.index_width, 1.0f);
+            L.qsa_freq = rotary_frequencies(shape.attention.rotary_width, 10000000.0f);
+        }
+    }
+    const auto ple_key = make_f32(shape.memory.embedding * res_width);
+    const auto ple_val = make_f32(shape.memory.embedding * shape.memory.channels);
+    const auto ple_kn = make_f32(res_width, 1.0f), ple_qn = make_f32(res_width, 1.0f), ple_cn = make_f32(res_width, 1.0f);
+    const auto ple_conv = make_f32(res_width * shape.memory.kernel);
+    const auto mix_norm = make_f32(res_width, 1.0f), mix_down = make_f32(res_width * shape.residual.rank), mix_up = make_f32(shape.residual.rank * res_width);
+    const auto out_q8 = make_q8(shape.residual.channels, shape.vocabulary);
+
+    constexpr uint32_t total_tokens = 44u, prefill_n = 35u, verify_n = 8u;
+    std::vector<uint32_t> tokens(total_tokens);
+    std::vector<float> token_rows(uint64_t(total_tokens) * 256u);
+    for (uint32_t t = 0; t < total_tokens; ++t) {
+        tokens[t] = (t * 7u + 3u) % shape.vocabulary;
+        for (uint32_t c = 0; c < 256u; ++c) {
+            token_rows[uint64_t(t) * 256u + c] = float(int((t * 17u + c * 11u) % 131u) - 65) / 512.0f;
+        }
+    }
+    const auto memory_for_rows = [](std::span<const uint64_t> row_ids) {
+        std::vector<float> mem(4u);
+        for (uint32_t j = 0; j < 4u; ++j) mem[j] = float(int(row_ids[j] % 17u) - 8) / 32.0f;
+        return mem;
+    };
+
+    struct StackRoundOut {
+        std::vector<float> prefill_logits;
+        std::vector<uint16_t> prefill_tap_bf16;
+        std::vector<float> verify_eval_logits;
+        std::vector<float> verify_committed_logits;
+        std::vector<uint16_t> staged_pending_tap;
+        std::vector<float> continuation_logits;
+    };
+
+    const auto run_stack_round = [&](const std::filesystem::path& lib, bool use_nax) -> StackRoundOut {
+        MetalGraph g(lib, 1024ull << 20);
+        need(g.supports_metal4() == use_nax, "TextStack graph capability mismatch");
+        g.configure_small_gemv(16u);
+        g.configure_block_gemv(3u);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (use_nax) {
+            g.configure_prefill_dense_nax(true);
+            g.configure_prefill_grouped_nax(true);
+            g.configure_verify_nax(true);
+        } else {
+            g.configure_prefill_dense_staged_f32(true);
+        }
+        Arena a(g);
+        StackWeights sw{};
+        for (const auto& L : host_layers) {
+            ResidualWeights r1{a.floats(L.r1_gain), {a.upload(L.r1_down), 8u}, {a.upload(L.r1_up), 8u}, {a.floats(L.r1_inj), 0u}};
+            ResidualWeights r2{a.floats(L.r2_gain), {a.upload(L.r2_down), 8u}, {a.upload(L.r2_up), 8u}, {a.floats(L.r2_inj), 0u}};
+            MoeWeights mw{
+                {a.floats(L.router), 0u},
+                {a.upload(L.moe_planar.pair_lo), 12u},
+                {a.upload(L.moe_planar.pair_hi), 12u},
+                {a.upload(L.moe_planar.down), 7u},
+                {a.upload(L.sg), 8u},
+                {a.upload(L.su), 8u},
+                {a.upload(L.sd), 8u},
+                {a.floats(L.srouter), 0u},
+            };
+            g.register_planar_matrix(mw.gate.view, {12u, uint32_t(L.moe_planar.gate_kind), shape.experts.channels, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(mw.up.view, {12u, uint32_t(L.moe_planar.up_kind), shape.experts.channels, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(mw.down.view, {7u, uint32_t(L.moe_planar.down_kind), shape.experts.hidden, shape.experts.channels, shape.experts.experts});
+            if (!L.is_attention) {
+                GdnWeights gw{
+                    {a.upload(L.gdn_qkv), 8u}, {a.upload(L.gdn_gate), 8u},
+                    {a.floats(L.gdn_alpha), 0u}, {a.floats(L.gdn_beta), 0u},
+                    {a.upload(L.gdn_out), 8u},
+                    a.floats(L.gdn_conv), a.floats(L.gdn_rates), a.floats(L.gdn_dt), a.floats(L.gdn_gain),
+                };
+                sw.layers.emplace_back(RecurrentWeights{r1, r2, gw, mw});
+            } else {
+                QsaWeights qw{
+                    {a.upload(L.qsa_qg), 8u}, {a.upload(L.qsa_k), 8u}, {a.upload(L.qsa_v), 8u}, {a.upload(L.qsa_out), 8u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_iq))), 30u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_ik))), 30u},
+                    a.floats(L.qsa_qn), a.floats(L.qsa_kn), a.floats(L.qsa_iqn), a.floats(L.qsa_ikn), a.floats(L.qsa_freq),
+                };
+                sw.layers.emplace_back(AttentionLayerWeights{r1, r2, qw, mw});
+            }
+        }
+        sw.memory = {{a.floats(ple_key), 0u}, {a.floats(ple_val), 0u}, a.floats(ple_kn), a.floats(ple_qn), a.floats(ple_cn), a.floats(ple_conv)};
+        sw.mixer = {a.floats(mix_norm), {a.floats(mix_down), 0u}, {a.floats(mix_up), 0u}};
+        sw.output = {a.upload(out_q8), 8u};
+
+        TextStack stack(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+        stack.prepare_chunked_prefill(GdnChunkMode::cs64, 256ull << 20);
+        stack.prepare_final_hc_tap(maximum_stack_final_hc_tap_budget);
+        const std::array<uint32_t, 5> tap_layers{0u, 1u, 2u, 3u, 4u};
+        stack.prepare_dflash_tap(tap_layers, 32ull << 20, 8u, DFlash2TapDtype::bf16);
+        stack.prepare_sampled_verification2(maximum_stack_verification_budget);
+
+        std::vector<float> prefill_mem;
+        auto hist = empty_ngram_history(ngram);
+        for (uint32_t t = 0; t < prefill_n; ++t) {
+            const auto step_ids = ngram_step(ngram, policy.ngram, hist, tokens[t]);
+            hist = step_ids.next;
+            const auto m = memory_for_rows(step_ids.rows);
+            prefill_mem.insert(prefill_mem.end(), m.begin(), m.end());
+        }
+
+        StackRoundOut res;
+        const auto prefill_res = stack.step_known(
+            std::span<const uint32_t>(tokens).first(prefill_n),
+            std::span<const float>(token_rows).first(uint64_t(prefill_n) * 256u),
+            prefill_mem);
+        need(stack.position() == prefill_n && prefill_res.logits.size() == shape.vocabulary, "TextStack prefill position mismatch");
+        res.prefill_logits = prefill_res.logits;
+
+        const auto prefill_cap = stack.last_dflash_capture();
+        need(prefill_cap.count == prefill_n && prefill_cap.slot_count == 5u && prefill_cap.slot_width == 256u,
+             "TextStack DFlash2 prefill capture geometry mismatch");
+        res.prefill_tap_bf16.resize(uint64_t(prefill_n) * 5u * 256u);
+        g.read_bytes(prefill_cap.rows, 0, std::as_writable_bytes(std::span(res.prefill_tap_bf16)));
+
+        // Verify 8 proposed tokens with partial acceptance (commit 5, rollback 3) and stage accepted BF16 tap rows into DFlash2ContextStage.
+        const auto prop_ids = std::span<const uint32_t>(tokens).subspan(prefill_n, verify_n);
+        const auto lookups = stack.sampled_verification8_lookups(prop_ids);
+        std::vector<float> verify_mem;
+        for (uint32_t t = 0; t < verify_n; ++t) {
+            const auto m = memory_for_rows(lookups[t].rows);
+            verify_mem.insert(verify_mem.end(), m.begin(), m.end());
+        }
+        struct Capture8 {
+            std::vector<float>* eval_out = nullptr;
+            static uint32_t choose(void* ctx, const StackSampledVerificationRows& rows) {
+                auto& self = *static_cast<Capture8*>(ctx);
+                need(rows.count == 8u, "verify_sampled8 expected 8 evaluated rows");
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    self.eval_out->insert(self.eval_out->end(), rows.logits[r].begin(), rows.logits[r].end());
+                }
+                return 5u;
+            }
+        } selector{&res.verify_eval_logits};
+
+        const auto verified = stack.verify_sampled8(
+            prop_ids,
+            std::span<const float>(token_rows).subspan(uint64_t(prefill_n) * 256u, uint64_t(verify_n) * 256u),
+            verify_mem, prefill_n, {Capture8::choose, &selector});
+        need(verified.committed == 5u && stack.position() == prefill_n + 5u, "verify_sampled8 partial commit mismatch");
+        res.verify_committed_logits.assign(verified.logits.begin(), verified.logits.end());
+
+        const auto verify_cap = stack.last_dflash_capture();
+        need(verify_cap.count == 5u, "DFlash2 tap capture count after partial commit must equal committed rows");
+        DFlash2ContextStage stage;
+        const auto pending_buf = a.zeros(8ull * 5ull * 256ull * sizeof(uint16_t));
+        stage.prepare(pending_buf, 5u * 256u, 8u, DFlash2TapDtype::bf16);
+        stage.stage(g, verify_cap.rows, verify_cap.count, prefill_n);
+        res.staged_pending_tap.resize(uint64_t(verify_cap.count) * 5u * 256u);
+        g.read_bytes(stage.storage(), 0, std::as_writable_bytes(std::span(res.staged_pending_tap)));
+
+        // Continuation single-token decode step after speculative rollback.
+        const uint32_t next_tok = tokens[prefill_n + 5u];
+        const auto next_lookup = stack.lookup(next_tok);
+        const auto next_mem = memory_for_rows(next_lookup.rows);
+        const auto cont = stack.step(next_tok,
+            std::span<const float>(token_rows).subspan(uint64_t(prefill_n + 5u) * 256u, 256u),
+            next_mem);
+        res.continuation_logits = cont.logits;
+        return res;
+    };
+
+    std::optional<StackRoundOut> nax_opt;
+    if (host_nax) {
+        nax_opt = run_stack_round(full_owned, true);
+    }
+
+    const auto m32 = run_stack_round(isolated_owned, false);
+    for (float v : m32.prefill_logits) need(std::isfinite(v), "nonfinite Metal 3.2 TextStack prefill logit");
+    for (float v : m32.verify_eval_logits) need(std::isfinite(v), "nonfinite Metal 3.2 TextStack verify_sampled8 logit");
+    for (float v : m32.continuation_logits) need(std::isfinite(v), "nonfinite Metal 3.2 TextStack continuation logit");
+
+    if (nax_opt.has_value()) {
+        const auto& nax = *nax_opt;
+        need(nmse_f32(m32.prefill_logits, nax.prefill_logits) <= 2e-4,
+             "Metal 3.2 TextStack chunked prefill logits diverged from Metal 4 NAX");
+        need(nmse_f32(m32.verify_eval_logits, nax.verify_eval_logits) <= 2e-4,
+             "Metal 3.2 TextStack verify_sampled8 evaluated logits diverged from Metal 4 NAX");
+        need(nmse_f32(m32.verify_committed_logits, nax.verify_committed_logits) <= 2e-4,
+             "Metal 3.2 TextStack verify_sampled8 committed logits diverged from Metal 4 NAX");
+        need(nmse_f32(m32.continuation_logits, nax.continuation_logits) <= 2e-4,
+             "Metal 3.2 TextStack post-rollback continuation logits diverged from Metal 4 NAX");
+
+        std::vector<float> tap_m32(m32.staged_pending_tap.size()), tap_nax(nax.staged_pending_tap.size());
+        for (size_t i = 0; i < tap_m32.size(); ++i) {
+            tap_m32[i] = bf16_to_f32(m32.staged_pending_tap[i]);
+            tap_nax[i] = bf16_to_f32(nax.staged_pending_tap[i]);
+        }
+        need(nmse_f32(tap_m32, tap_nax) <= 2e-4,
+             "Metal 3.2 TextStack staged BF16 DFlash2 tap rows diverged from Metal 4 NAX");
+    }
+    std::cout << "PASS Metal 3.2 end-to-end TextStack + DFlash2 BF16 tap + verify_sampled8 speculative round\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc != 2) {
+            std::cerr << "usage: test-metal32_portability <tokspur-owned.metallib>\n";
+            return 2;
+        }
+        const std::filesystem::path full_owned(argv[1]);
+        bool host_nax = false;
+        {
+            MetalGraph probe(full_owned, 64ull << 20);
+            host_nax = probe.supports_metal4();
+        }
+
+        // Copy ONLY tokspur-owned.metallib into an isolated directory with zero tokspur-nax.metallib.
+        TempDir isolated_dir("tokspur_m32_only_lib");
+        const auto isolated_owned = isolated_dir.path / "tokspur-owned.metallib";
+        std::filesystem::copy_file(full_owned, isolated_owned);
+
+        test_isolated_library_and_capability_gating(full_owned, isolated_owned, host_nax);
+        test_dense_q8_kernels(full_owned, isolated_owned, host_nax);
+        test_grouped_mm_and_router_kernels(full_owned, isolated_owned, host_nax);
+        test_qsa_prefill_kernels(full_owned, isolated_owned, host_nax);
+        test_planar_grouped_moe_m32(full_owned, isolated_owned, host_nax);
+        test_dflash2_kernels(full_owned, isolated_owned, host_nax);
+        test_end_to_end_dflash2_drafter(full_owned, isolated_owned, host_nax);
+        test_end_to_end_text_stack_speculative_round(full_owned, isolated_owned, host_nax);
+
+        std::cout << "PASS test-metal32_portability (" << total_checks << " checks; host_metal4_nax="
+                  << (host_nax ? "true" : "false") << ")\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL test-metal32_portability: " << error.what() << '\n';
+        return 1;
+    }
+}

@@ -67,9 +67,12 @@ METAL_SUITES = tuple(
         "recurrent_tile graph_replay hc_q8_gemv q8_split_gemv"
     ).split()
 )
-ARTIFACT_NAMES = ("tokspur-native", "tokspur-server", "tokspur-owned.metallib") + tuple(
-    "test-" + name for name in CPU_SUITES + METAL_SUITES
-)
+ARTIFACT_NAMES = (
+    "tokspur-native",
+    "tokspur-server",
+    "tokspur-owned.metallib",
+    "tokspur-nax.metallib",
+) + tuple("test-" + name for name in CPU_SUITES + METAL_SUITES)
 LINK_COMMAND_INDICES = (3, 4)
 PROTOCOL_COMMAND_INDEX = 5
 BASE_PROTOCOL_CHECKS, STACK_PROTOCOL_CHECKS = 245, 76
@@ -199,14 +202,22 @@ def main(argv: list[str] | tuple[str, ...] = ()) -> int:
                     raise RuntimeError(
                         "Missing or non-system Rust executable dependency"
                     )
-            metallib = build / "tokspur-owned.metallib"
-            if metallib.read_bytes()[:4] != b"MTLB":
-                raise RuntimeError("tokspur-owned.metallib lacks MTLB magic")
-            objdump = run(
-                ["/usr/bin/xcrun", "metal-objdump", "--function-list", str(metallib)]
-            )
-            if not [ln for ln in objdump.splitlines() if ln.strip()]:
-                raise RuntimeError("Empty metal-objdump kernel inventory")
+            for ml_name in ("tokspur-owned.metallib", "tokspur-nax.metallib"):
+                metallib = build / ml_name
+                if metallib.read_bytes()[:4] != b"MTLB":
+                    raise RuntimeError(f"{ml_name} lacks MTLB magic")
+                objdump = run(
+                    [
+                        "/usr/bin/xcrun",
+                        "metal-objdump",
+                        "--function-list",
+                        str(metallib),
+                    ]
+                )
+                if not [ln for ln in objdump.splitlines() if ln.strip()]:
+                    raise RuntimeError(
+                        f"Empty metal-objdump kernel inventory in {ml_name}"
+                    )
         receipt["system_only_component_link_check"] = True
         if (
             sources() != receipt["native_sources"]

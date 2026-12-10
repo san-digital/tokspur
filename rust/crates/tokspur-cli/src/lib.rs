@@ -250,12 +250,12 @@ commands:
   pack build        Stream and seal a lossless pack with byte-exact inverse proof
 
 packaged install commands (via ~/.local/bin/tokspur):
-  update            Update to the latest signed release (--check, --off, --on)
+  update            Update to the latest signed release (--check, --off, --on, --count-off, --count-on)
   uninstall         Remove installed tokspur binaries (keeps weights unless --purge-data)
 ";
 
 const PULL_HELP_TEXT: &str = "\
-usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-dir <dir>] [--port <port>] [--allow-unsupported-host] [--skip-disk-check]
+usage: tokspur [--state-root <abs-path>] pull [<dir>] [--dir <dir>] [--mtp] [--dflash2] [--dflash2-variant <name>] [--dflash2-dir <dir>] [--port <port>] [--allow-unsupported-host] [--skip-disk-check]
 
 Download and verify pinned weights from Hugging Face over HTTPS without sending tokens, then configure local state.
 
@@ -264,6 +264,7 @@ options:
   --mtp                       Also download the optional Qwen4 MTP head
   --dflash2                   Also download the pinned DFlash2 speculative drafter checkpoint
   --all                       Download all pinned target and drafter weights
+  --dflash2-variant <name>    Download a pinned DFlash2 drafter variant in place of the default one, into its own directory (implies --dflash2; for example japanese with --model qwen4)
   --dflash2-dir <dir>         Custom DFlash2 checkpoint destination directory (implies --dflash2)
   --port <port>               Unprivileged local TCP port to record in configured.json (1024..65535)
   --allow-unsupported-host    Download and stage weights even if this Mac has less RAM than required to serve
@@ -375,7 +376,7 @@ options:
                                               Opt-in DFlash2 verify row budget (default: all; auto or budget without anchor gate)
   --dflash2-max-drafts <1..15>                Opt-in DFlash2 maximum drafted proposals per round
   --dflash2-vocab-slice <n>                   Opt-in DFlash2 draft vocabulary slice (0 or multiple of 32)
-  --dflash2-vocab-gather <spec>               Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)
+  --dflash2-vocab-gather <spec>               Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)
   --mtp-draft-slice, --no-mtp-draft-slice     Opt-in top-32K MTP draft vocabulary slice (default: off)
   --native-mtp-draft-slice {off,on}           Explicit native top-32K MTP draft vocabulary slice (default: off)
   --verify-nax, --no-verify-nax               Opt-in Metal 4 NAX batched speculative verification (default: off)
@@ -388,9 +389,11 @@ options:
   --mtp-depth {2,3}                           Opt-in MTP speculative lookahead depth (default: 2)
   --drafter {off,mtp,dflash2}                 Drafter (default: mtp for Flash-Next, off for Qwen4)
   --dflash2-dir <dir>                         Opt-in DFlash2 safetensors checkpoint directory
+  --dflash2-variant <name>                    Serve a pinned DFlash2 drafter variant downloaded with 'pull --dflash2-variant <name>' (default returns to the default drafter)
   --dflash2-precision {q8_0,bf16}             Opt-in DFlash2 dense projection precision (default: q8_0)
   --dflash2-tap-dtype {fp32,bf16}             Opt-in DFlash2 context tap staging dtype (default: fp32; bf16 with --speed-preset)
   --dflash2-proposal-schedule {stock,horizon} Opt-in DFlash2 lossless proposal schedule (default: stock; horizon with --speed-preset)
+  --dflash2-ane {off,prime-only,full}         Opt-in DFlash2 Apple Neural Engine offload mode (default: off)
   --concurrent-dispatch, --no-concurrent-dispatch Metal concurrent compute dispatch (default: on)
   --q8-gemv-rg4 {off,on,wide}                 Retired Q8 GEMV experiment (default: off)
   --q8-three-msg {off,on,wide}                Retired multi-SG Q8 experiment (default: off)
@@ -468,7 +471,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--mtp-depth 2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter; --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
@@ -478,6 +481,14 @@ impl HelpTopic {
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    parse_args_with_metal4(args, tokspur_sys::host::host_supports_metal4())
+}
+
+pub fn parse_args_with_metal4<I, S>(args: I, host_metal4: bool) -> Result<CliArgs, CliError>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -736,6 +747,16 @@ where
                         opts.dflash2 = true;
                         opts.dflash2_dir = Some(PathBuf::from(val));
                     }
+                    "--dflash2-variant" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires a variant name")?;
+                        if val.is_empty() {
+                            return Err(CliError::Usage(
+                                "--dflash2-variant cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.dflash2 = true;
+                        opts.dflash2_variant = Some(val);
+                    }
                     "--port" => {
                         let val = take_val(flag, inline_val, &mut i, "requires an integer")?;
                         let parsed = val.parse::<u32>().map_err(|_| {
@@ -989,6 +1010,12 @@ where
                             | "--native-q8-tile64-cache"
                             | "--native-verify-early-commit"
                             | "--verify-early-commit"
+                            | "--verify-nax"
+                            | "--no-verify-nax"
+                            | "--native-verify-nax"
+                            | "--verify-nax-m8"
+                            | "--no-verify-nax-m8"
+                            | "--native-verify-nax-m8"
                             | "--native-memory-gib"
                             | "--memory-budget-gib"
                             | "--request-timeout-seconds"
@@ -1003,7 +1030,10 @@ where
                             | "--prompt-lookup"
                             | "--dflash2-max-drafts"
                             | "--dflash2-dir"
+                            | "--dflash2-variant"
                             | "--dflash2-proposal-schedule"
+                            | "--dflash2-ane"
+                            | "--native-dflash2-ane"
                             | "--dflash2-vocab-slice"
                             | "--dflash2-vocab-gather"
                             | "--dflash2-lookup"
@@ -1370,13 +1400,24 @@ where
                         opts.native_memory_gib = Some(mem_gib);
                     }
                     "--mtp-depth" => {
-                        let val = take_val(flag, inline_val, &mut i, "requires 2 or 3")?;
+                        let expected = if model == layout::ModelProfile::Qwen4 {
+                            "1, 2 or 3"
+                        } else {
+                            "2 or 3"
+                        };
+                        let val =
+                            take_val(flag, inline_val, &mut i, &format!("requires {expected}"))?;
                         let depth = val.parse::<u32>().map_err(|_| {
                             CliError::Usage(format!("invalid --mtp-depth integer: {val}"))
                         })?;
-                        if !matches!(depth, 2 | 3) {
+                        let depth_ok = if model == layout::ModelProfile::Qwen4 {
+                            matches!(depth, 1..=3)
+                        } else {
+                            matches!(depth, 2 | 3)
+                        };
+                        if !depth_ok {
                             return Err(CliError::Usage(format!(
-                                "invalid --mtp-depth '{depth}' (expected 2 or 3)"
+                                "invalid --mtp-depth '{depth}' (expected {expected})"
                             )));
                         }
                         opts.mtp_depth = Some(depth);
@@ -1406,6 +1447,15 @@ where
                         }
                         opts.dflash2_dir = Some(PathBuf::from(val));
                     }
+                    "--dflash2-variant" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires a variant name")?;
+                        if val.is_empty() {
+                            return Err(CliError::Usage(
+                                "--dflash2-variant cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.dflash2_variant = Some(val);
+                    }
                     "--dflash2-precision" => {
                         let val = take_val(flag, inline_val, &mut i, "requires q8_0 or bf16")?;
                         if !matches!(val.as_str(), "q8_0" | "bf16") {
@@ -1432,6 +1482,16 @@ where
                             )));
                         }
                         opts.dflash2_proposal_schedule = Some(val);
+                    }
+                    "--dflash2-ane" | "--native-dflash2-ane" => {
+                        let val =
+                            take_val(flag, inline_val, &mut i, "requires off, prime-only or full")?;
+                        if !matches!(val.as_str(), "off" | "prime-only" | "full") {
+                            return Err(CliError::Usage(format!(
+                                "invalid {flag} '{val}' (expected off, prime-only or full)"
+                            )));
+                        }
+                        opts.dflash2_ane = Some(val);
                     }
                     "--dflash2-max-drafts" | "--native-dflash2-max-drafts" => {
                         let val = take_val(flag, inline_val, &mut i, "requires 1..15")?;
@@ -1471,11 +1531,11 @@ where
                             flag,
                             inline_val,
                             &mut i,
-                            "requires control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges",
+                            "requires control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges",
                         )?;
                         if !serve::is_valid_dflash2_vocab_gather(&val, 248_320) {
                             return Err(CliError::Usage(format!(
-                                "invalid {flag} '{val}' (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                                "invalid {flag} '{val}' (expected control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
                             )));
                         }
                         opts.dflash2_vocab_gather = Some(val);
@@ -1753,13 +1813,17 @@ where
                     }
                 }
                 if !prefill_dense_explicit {
-                    opts.prefill_dense = "nax".to_owned();
+                    opts.prefill_dense = if host_metal4 { "nax" } else { "f32-staged" }.to_owned();
                 }
                 if !prefill_grouped_explicit {
-                    opts.prefill_grouped = "nax".to_owned();
+                    opts.prefill_grouped = if model == layout::ModelProfile::Qwen4 || !host_metal4 {
+                        "f32".to_owned()
+                    } else {
+                        "nax".to_owned()
+                    };
                 }
                 if !verify_nax_explicit {
-                    opts.verify_nax = true;
+                    opts.verify_nax = host_metal4;
                 }
                 if opts.verify_hc_gdn_fused.is_none() && (opts.verify_nax || opts.verify_nax_m8) {
                     opts.verify_hc_gdn_fused = Some(true);
@@ -2455,13 +2519,25 @@ mod tests {
             let Command::Serve(opts) = parsed.command else {
                 panic!("expected serve")
             };
-            let flags = serve::build_carrier_flags(&opts, asset, path).unwrap();
+            let flags = serve::build_carrier_flags_with_metal4(&opts, asset, path, true).unwrap();
             assert!(flags.windows(2).any(|pair| pair == [option, "/verified"]));
             assert!(
                 flags
                     .windows(2)
                     .any(|pair| pair == ["--native-verify-nax", verifier])
             );
+            for (flag, value) in [
+                ("--native-prefill-input512", "on"),
+                ("--native-known-token-capacity", "512"),
+                ("--native-prefill-dense", "nax"),
+                ("--native-prefill-grouped", "f32"),
+                ("--native-prefill-final-logits", "on"),
+                ("--native-prefill-hc-rows", "on"),
+                ("--native-hc-consumer-fused", "on"),
+                ("--native-ple-overlap", "on"),
+            ] {
+                assert!(flags.windows(2).any(|pair| pair == [flag, value]));
+            }
             if name == "dflash2" {
                 for (flag, value) in [
                     ("--native-verify-nax-m8", "on"),
@@ -3184,6 +3260,7 @@ mod tests {
             "--mtp-lookup-match",
             "--dflash2-lookup",
             "--dflash2-lookup-match",
+            "--dflash2-variant",
             "--tool-enum-validation",
             "--private-prefix-trace",
             "--telemetry-stdout",
@@ -3544,7 +3621,9 @@ mod tests {
                 .any(|pair| pair == ["--native-mtp-depth", "3"])
         );
 
-        let Command::Serve(preset) = parse_args(["serve", "--speed-preset"]).unwrap().command
+        let Command::Serve(preset) = parse_args_with_metal4(["serve", "--speed-preset"], true)
+            .unwrap()
+            .command
         else {
             panic!("expected Serve");
         };
@@ -3569,13 +3648,32 @@ mod tests {
         assert_eq!(preset.first_output_packet, Some(8));
         assert_eq!(preset.parked_lanes_mib, SPEED_PRESET_PARKED_LANES_MIB);
 
-        let Command::Serve(preset_fast_off) = parse_args([
-            "serve",
-            "--speed-preset",
-            "--native-mtp-fast-round",
-            "off",
-            "--no-verify-nax-m8",
-        ])
+        let Command::Serve(preset_m32) = parse_args_with_metal4(["serve", "--speed-preset"], false)
+            .unwrap()
+            .command
+        else {
+            panic!("expected Serve");
+        };
+        assert_eq!(preset_m32.prefill_dense, "f32-staged");
+        assert_eq!(preset_m32.prefill_grouped, "f32");
+        assert!(!preset_m32.verify_nax);
+        assert!(!preset_m32.verify_nax_m8);
+        assert_eq!(preset_m32.verify_hc_gdn_fused, None);
+        assert_eq!(preset_m32.mtp_depth, Some(3));
+        assert!(preset_m32.mtp_draft_slice);
+        assert_eq!(preset_m32.output_packet, 64);
+        assert_eq!(preset_m32.first_output_packet, Some(8));
+
+        let Command::Serve(preset_fast_off) = parse_args_with_metal4(
+            [
+                "serve",
+                "--speed-preset",
+                "--native-mtp-fast-round",
+                "off",
+                "--no-verify-nax-m8",
+            ],
+            true,
+        )
         .unwrap()
         .command
         else {
@@ -3586,17 +3684,20 @@ mod tests {
         assert!(!preset_fast_off.verify_nax_m8);
         assert_eq!(preset_fast_off.verify_nax_m8_selection, Some(false));
 
-        let Command::Serve(preset_overrides) = parse_args([
-            "serve",
-            "--speed-preset",
-            "--mtp-depth",
-            "2",
-            "--no-verify-nax",
-            "--tool-enum-validation",
-            "strict",
-            "--tool-arg-validation",
-            "strict",
-        ])
+        let Command::Serve(preset_overrides) = parse_args_with_metal4(
+            [
+                "serve",
+                "--speed-preset",
+                "--mtp-depth",
+                "2",
+                "--no-verify-nax",
+                "--tool-enum-validation",
+                "strict",
+                "--tool-arg-validation",
+                "strict",
+            ],
+            true,
+        )
         .unwrap()
         .command
         else {
@@ -3609,14 +3710,17 @@ mod tests {
         assert_eq!(preset_overrides.tool_enum_validation, "strict");
         assert_eq!(preset_overrides.tool_arg_validation, "strict");
 
-        let Command::Serve(preset_df) = parse_args([
-            "serve",
-            "--speed-preset",
-            "--drafter",
-            "dflash2",
-            "--dflash2-dir",
-            "/tmp/dflash2",
-        ])
+        let Command::Serve(preset_df) = parse_args_with_metal4(
+            [
+                "serve",
+                "--speed-preset",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
+            true,
+        )
         .unwrap()
         .command
         else {
@@ -3641,6 +3745,8 @@ mod tests {
 
         for gather in [
             "control32k",
+            "qwen4-32k",
+            "qwen4-98k",
             "cjk48k",
             "cjk64k",
             "cjk80k",
@@ -3749,6 +3855,45 @@ mod tests {
 
         assert!(parse_args(["serve", "--dflash2-tap-dtype", "fp16"]).is_err());
         assert!(parse_args(["serve", "--dflash2-proposal-schedule", "conf_only"]).is_err());
+        assert!(parse_args(["serve", "--dflash2-ane", "hybrid"]).is_err());
+        for mode in ["off", "prime-only", "full"] {
+            let Command::Serve(ane_df) = parse_args([
+                "--model",
+                "qwen4",
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+                "--dflash2-ane",
+                mode,
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!("expected Serve");
+            };
+            assert_eq!(ane_df.dflash2_ane.as_deref(), Some(mode));
+            for asset in [
+                serve::SpeculativeAsset::Qwen4DFlash2(Path::new("/tmp/dflash2")),
+                serve::SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            ] {
+                let ane_flags =
+                    serve::build_carrier_flags(&ane_df, asset, Path::new("/tmp/state")).unwrap();
+                assert!(
+                    ane_flags
+                        .windows(2)
+                        .any(|pair| pair == ["--native-dflash2-ane", mode])
+                );
+            }
+        }
+        let Command::Serve(bad_ane_mtp) = parse_args(["serve", "--dflash2-ane", "prime-only"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Serve");
+        };
+        assert!(serve::validate_serve_options(&bad_ane_mtp).is_err());
         let Command::Serve(bad_tap_mtp) = parse_args(["serve", "--dflash2-tap-dtype", "bf16"])
             .unwrap()
             .command
@@ -3809,17 +3954,18 @@ mod tests {
         }
 
         let Command::Serve(preset64) =
-            parse_args(["serve", "--speed-preset", "--output-packet", "64"])
+            parse_args_with_metal4(["serve", "--speed-preset", "--output-packet", "64"], true)
                 .unwrap()
                 .command
         else {
             panic!("expected Serve");
         };
         assert_eq!(preset64.first_output_packet, Some(8));
-        let preset64_flags = build_carrier_flags(
+        let preset64_flags = serve::build_carrier_flags_with_metal4(
             &preset64,
             SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
             Path::new("/tmp/state"),
+            true,
         )
         .unwrap();
         assert!(
@@ -4167,6 +4313,7 @@ mod tests {
                 dir: None,
                 dflash2: false,
                 dflash2_dir: None,
+                dflash2_variant: None,
                 port: None,
                 allow_unsupported_host: false,
                 skip_disk_check: false,
@@ -4195,6 +4342,7 @@ mod tests {
                 dir: Some(PathBuf::from("/Users/secret/models-dir")),
                 dflash2: true,
                 dflash2_dir: Some(PathBuf::from("/Users/secret/dflash2-dir")),
+                dflash2_variant: None,
                 port: Some(18999),
                 allow_unsupported_host: true,
                 skip_disk_check: true,
@@ -4203,11 +4351,61 @@ mod tests {
         assert!(parse_args(["pull", "/tmp/a", "--dir", "/tmp/b"]).is_err());
         assert!(parse_args(["pull", "--skip-disk-check=1"]).is_err());
 
+        // A named drafter variant implies --dflash2 and keeps the destination unset, so it gets its own managed directory.
+        for args in [
+            vec!["--model", "qwen4", "pull", "--dflash2-variant", "japanese"],
+            vec!["--model", "qwen4", "pull", "--dflash2-variant=japanese"],
+        ] {
+            let Command::Pull(opts) = parse_args(args).unwrap().command else {
+                panic!("expected pull")
+            };
+            assert!(opts.dflash2 && !opts.mtp);
+            assert_eq!(opts.dflash2_variant.as_deref(), Some("japanese"));
+            assert_eq!(opts.dflash2_dir, None);
+        }
+        assert!(parse_args(["pull", "--dflash2-variant"]).is_err());
+        assert!(parse_args(["pull", "--dflash2-variant="]).is_err());
+
         let pull_help = parse_args(["pull", "--help"]).unwrap();
         assert_eq!(pull_help.command, Command::PrintHelp(HelpTopic::Pull));
         let mut help_out = Vec::new();
         assert_eq!(execute(pull_help, &mut help_out).unwrap(), 0);
-        assert!(String::from_utf8(help_out).unwrap().contains("--dflash2"));
+        let help_text = String::from_utf8(help_out).unwrap();
+        assert!(help_text.contains("--dflash2 "));
+        assert!(help_text.contains("[--dflash2-variant <name>]"));
+        assert!(help_text.contains("  --dflash2-variant <name>    Download a pinned"));
+
+        // serve takes the same name; without the DFlash2 drafter it is refused.
+        let Command::Serve(named) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-variant",
+            "japanese",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(named.dflash2_variant.as_deref(), Some("japanese"));
+        assert_eq!(named.dflash2_dir, None);
+        let Command::Serve(no_drafter) =
+            parse_args(["serve", "--dflash2-variant", "v0.5.0-block16"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(
+            serve::validate_serve_options(&no_drafter)
+                .unwrap_err()
+                .to_string(),
+            "--dflash2-variant requires --drafter dflash2"
+        );
+        assert!(parse_args(["serve", "--dflash2-variant="]).is_err());
 
         let adopt_pos = parse_args([
             "adopt",
@@ -4513,16 +4711,62 @@ mod tests {
             Some("qwen4-98k")
         );
         assert_eq!(qwen4_speed_opts.shared_prefix_cache, Some(true));
-        let qwen4_speed_flags = serve::build_carrier_flags(
+        let qwen4_speed_flags = serve::build_carrier_flags_with_metal4(
             &qwen4_speed_opts,
             serve::SpeculativeAsset::Qwen4DFlash2(df_path),
             Path::new("/tmp/state"),
+            true,
         )
         .unwrap();
         assert!(
             qwen4_speed_flags
                 .windows(2)
                 .any(|w| w == ["--native-dflash2-vocab-gather", "qwen4-98k"])
+        );
+        for (flag, value) in [
+            ("--native-prefill-input512", "on"),
+            ("--native-known-token-capacity", "512"),
+            ("--native-prefill-dense", "nax"),
+            ("--native-prefill-grouped", "f32"),
+            ("--native-prefill-final-logits", "on"),
+            ("--native-prefill-hc-rows", "on"),
+            ("--native-hc-consumer-fused", "on"),
+            ("--native-ple-overlap", "on"),
+        ] {
+            assert!(qwen4_speed_flags.windows(2).any(|w| w == [flag, value]));
+        }
+
+        let qwen4_mtp1 = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "mtp",
+            "--mtp-depth",
+            "1",
+        ])
+        .unwrap();
+        let Command::Serve(qwen4_mtp1_opts) = qwen4_mtp1.command else {
+            panic!("expected Serve");
+        };
+        assert_eq!(qwen4_mtp1_opts.mtp_depth, Some(1));
+        serve::validate_serve_options_for_model(&qwen4_mtp1_opts, layout::ModelProfile::Qwen4)
+            .unwrap();
+        let qwen4_mtp1_flags = serve::build_carrier_flags(
+            &qwen4_mtp1_opts,
+            serve::SpeculativeAsset::Qwen4Mtp(Path::new("/tmp/qwen4-mtp.gguf")),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            qwen4_mtp1_flags
+                .windows(2)
+                .any(|w| w == ["--native-mtp-depth", "1"])
+        );
+        assert!(
+            qwen4_mtp1_flags
+                .windows(2)
+                .any(|w| w == ["--native-prefill-input512", "on"])
         );
 
         let qwen4_speed_full = parse_args([
@@ -4569,6 +4813,75 @@ mod tests {
         assert_eq!(
             parse_args(["--model", "qwen4", "key"]).unwrap().command,
             Command::Key
+        );
+
+        let Command::Serve(qwen4_m32_opts) = parse_args_with_metal4(
+            [
+                "--model",
+                "qwen4",
+                "serve",
+                "--speed-preset",
+                "--dflash2-dir",
+                "/tmp/qwen4-dflash2",
+            ],
+            false,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        assert!(!qwen4_m32_opts.verify_nax);
+        assert!(!qwen4_m32_opts.verify_nax_m8);
+        assert_eq!(qwen4_m32_opts.prefill_dense, "f32-staged");
+        assert_eq!(qwen4_m32_opts.prefill_grouped, "f32");
+        let qwen4_m32_flags = serve::build_carrier_flags_with_metal4(
+            &qwen4_m32_opts,
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            Path::new("/tmp/state"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            qwen4_m32_flags
+                .windows(2)
+                .any(|w| w == ["--native-verify-nax", "off"])
+        );
+        assert!(
+            !qwen4_m32_flags
+                .iter()
+                .any(|f| f == "--native-verify-nax-m8" || f == "--native-verify-hc-gdn-fused")
+        );
+
+        let Command::Serve(qwen4_explicit_nax) = parse_args_with_metal4(
+            [
+                "--model",
+                "qwen4",
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/qwen4-dflash2",
+                "--verify-nax",
+            ],
+            false,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        let qwen4_explicit_nax_flags = serve::build_carrier_flags_with_metal4(
+            &qwen4_explicit_nax,
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            Path::new("/tmp/state"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            qwen4_explicit_nax_flags
+                .windows(2)
+                .any(|w| w == ["--native-verify-nax", "on"])
         );
     }
 }

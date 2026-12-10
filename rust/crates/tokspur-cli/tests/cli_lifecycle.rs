@@ -688,6 +688,12 @@ impl SyntheticCheckout {
 
         let metallib = root.join("build/owned-native/tokspur-owned.metallib");
         write_mode(&metallib, b"MTLB\x01\x00\x02\x00synthetic-metallib", 0o644);
+        let nax_metallib = root.join("build/owned-native/tokspur-nax.metallib");
+        write_mode(
+            &nax_metallib,
+            b"MTLB\x01\x00\x02\x00synthetic-nax-metallib",
+            0o644,
+        );
 
         let mut this = Self {
             _tmp: tmp,
@@ -703,6 +709,7 @@ impl SyntheticCheckout {
         let mut rel_artifacts = vec![
             ("build/owned-native/tokspur-native", false),
             ("build/owned-native/tokspur-owned.metallib", true),
+            ("build/owned-native/tokspur-nax.metallib", true),
             ("build/rust-fast-math/release/tokspur-server", false),
             ("build/rust-fast-math/release/tokspur", false),
         ];
@@ -2326,6 +2333,11 @@ fn staged_layout_invoked_from_unrelated_working_directory() {
         0o600,
     );
     copy_staged(
+        &fixture.root.join("build/owned-native/tokspur-nax.metallib"),
+        "tokspur-nax.metallib",
+        0o600,
+    );
+    copy_staged(
         &fixture.root.join("profiles/owned-target-experimental.json"),
         "owned-target-experimental.json",
         0o600,
@@ -2348,6 +2360,7 @@ fn staged_layout_invoked_from_unrelated_working_directory() {
         ("tokspur-server", true, false),
         ("tokspur-native", true, false),
         ("tokspur-owned.metallib", false, true),
+        ("tokspur-nax.metallib", false, true),
         ("owned-target-experimental.json", false, false),
         ("m5-max-128.json", false, false),
         ("flash-next-assets.json", false, false),
@@ -4052,4 +4065,396 @@ fn key_status_stop_and_pull_host_guard_lifecycle() {
         String::from_utf8_lossy(&pull_override.stdout),
         String::from_utf8_lossy(&pull_override.stderr)
     );
+}
+
+/// `pull --dflash2-variant` downloads a named drafter at its own pinned revision into its own directory, and `serve --dflash2-variant` serves exactly the checkpoint named.
+#[test]
+fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
+    let _serial = SERVE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fixture = SyntheticCheckout::create("pull-dflash2-variant");
+
+    const TARGET_REPO: &str = "san-digital/Qwen3.8-Flash-Next-Q4_K-Tokspur-GGUF";
+    const DRAFTER_REPO: &str = "san-digital/Qwen3.8-Flash-Next-DFlash2";
+    let target_rev = "7c236c2d3f55e04045c4729ed4c7bac207eab069";
+    let default_rev = "84fb99ec6b85c4a41d8007d53a6d41d835ae1d00";
+    let japanese_rev = "19651b4e62df18bf5982e25293c309649c151050";
+    let base_bytes = b"synthetic-cpu-base-gguf-variant\n".to_vec();
+    let pack_bytes = b"synthetic-prebuilt-pack-v3-variant\n".to_vec();
+    let mtp_bytes = b"synthetic-mtp-sidecar-variant\n".to_vec();
+    let cfg_bytes = b"{\"architectures\":[\"DFlash2\"]}\n".to_vec();
+    let default_weights = b"synthetic-dflash2-default\n".to_vec();
+    let japanese_weights = b"synthetic-dflash2-japanese-fit\n".to_vec();
+    let local_weights = b"synthetic-dflash2-local-only-fit!\n".to_vec();
+
+    let file = |name: &str, bytes: &[u8]| {
+        Json::new_object([
+            ("name", Json::from(name)),
+            ("size", Json::integer(bytes.len() as u64)),
+            ("sha256", Json::from(sha256_bytes(bytes))),
+        ])
+    };
+    let checkpoint = |weights: &[u8]| {
+        Json::Array(vec![
+            file("config.json", &cfg_bytes),
+            file("model.safetensors", weights),
+        ])
+    };
+    let mut pack = file("Qwen3.8-Flash-Next-Q4_K.tokspur.gguf", &pack_bytes);
+    if let Json::Object(fields) = &mut pack {
+        fields.push((b"role".to_vec(), Json::from("derived_pack")));
+    }
+    let profile = Json::new_object([
+        ("schema", Json::integer(1)),
+        (
+            "target",
+            Json::new_object([
+                ("repo", Json::from(TARGET_REPO)),
+                ("revision", Json::from(target_rev)),
+                (
+                    "files",
+                    Json::Array(vec![
+                        file("Qwen3.8-Flash-Next-base.gguf", &base_bytes),
+                        pack,
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "draft",
+            Json::new_object([
+                ("repo", Json::from(TARGET_REPO)),
+                ("revision", Json::from(target_rev)),
+                (
+                    "files",
+                    Json::Array(vec![file(
+                        "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+                        &mtp_bytes,
+                    )]),
+                ),
+            ]),
+        ),
+        (
+            "dflash2_draft",
+            Json::new_object([
+                ("repo", Json::from(DRAFTER_REPO)),
+                ("revision", Json::from(default_rev)),
+                ("files", checkpoint(&default_weights)),
+                (
+                    "variants",
+                    Json::Array(vec![
+                        // Pinned by content only, as a checkpoint that was never published is.
+                        Json::new_object([
+                            ("name", Json::from("local-only")),
+                            ("files", checkpoint(&local_weights)),
+                        ]),
+                        Json::new_object([
+                            ("name", Json::from("japanese")),
+                            ("revision", Json::from(japanese_rev)),
+                            ("files", checkpoint(&japanese_weights)),
+                        ]),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    write_mode(
+        &fixture.root.join("profiles/flash-next-assets.json"),
+        &dump_json(&profile),
+        0o644,
+    );
+    fixture.refresh_build_manifest();
+
+    let target_route = |name: &str| format!("/{TARGET_REPO}/resolve/{target_rev}/{name}");
+    let drafter_route = |rev: &str, name: &str| format!("/{DRAFTER_REPO}/resolve/{rev}/{name}");
+    let server = AssetServer::start(BTreeMap::from([
+        (
+            target_route("Qwen3.8-Flash-Next-base.gguf"),
+            Reply::Sized(base_bytes),
+        ),
+        (
+            target_route("Qwen3.8-Flash-Next-Q4_K.tokspur.gguf"),
+            Reply::Sized(pack_bytes),
+        ),
+        (
+            target_route("MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
+            Reply::Sized(mtp_bytes),
+        ),
+        (
+            drafter_route(default_rev, "config.json"),
+            Reply::Sized(cfg_bytes.clone()),
+        ),
+        (
+            drafter_route(default_rev, "model.safetensors"),
+            Reply::Sized(default_weights.clone()),
+        ),
+        (
+            drafter_route(japanese_rev, "config.json"),
+            Reply::Sized(cfg_bytes.clone()),
+        ),
+        (
+            drafter_route(japanese_rev, "model.safetensors"),
+            Reply::Sized(japanese_weights.clone()),
+        ),
+    ]));
+    let requested_paths = || -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|head| {
+                head.lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect()
+    };
+    let pull = |args: &[&str]| -> Output {
+        Command::new(fixture.cli_bin())
+            .env("TOKSPUR_HF_BASE_URL", &server.base_url)
+            .arg("pull")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let stderr_of = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let models = fixture.root.join(".tokspur/models");
+    let default_dir = models.join("Qwen3.8-Flash-Next-DFlash2");
+    let japanese_dir = models.join("Qwen3.8-Flash-Next-DFlash2-japanese");
+    let adoption_path = fixture.root.join(".tokspur/adoption.json");
+    let recorded_drafter = || -> (PathBuf, String) {
+        let adoption = parse_json(&fs::read(&adoption_path).unwrap()).unwrap();
+        let group = adoption.find("dflash2_draft").unwrap().unwrap();
+        let dir = group.find("directory").unwrap().unwrap().string().unwrap();
+        let weights = &group.find("assets").unwrap().unwrap().array().unwrap()[1];
+        let sha = weights.find("sha256").unwrap().unwrap().string().unwrap();
+        (
+            PathBuf::from(std::str::from_utf8(dir).unwrap()),
+            String::from_utf8(sha.to_vec()).unwrap(),
+        )
+    };
+
+    // 1. A name the profile does not pin, and a variant with no revision to download, are refused before any request.
+    let unknown = pull(&["--dflash2-variant", "korean"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        stderr_of(&unknown)
+            .contains("Unknown DFlash2 variant 'korean': this model pins local-only, japanese"),
+        "stderr={}",
+        stderr_of(&unknown)
+    );
+    let unpinned = pull(&["--dflash2-variant", "local-only"]);
+    assert_eq!(unpinned.status.code(), Some(1));
+    assert!(
+        stderr_of(&unpinned).contains(
+            "DFlash2 variant 'local-only' has no pinned revision, so it cannot be downloaded; verify a local copy with 'tokspur adopt --dflash2-dir <dir>'"
+        ),
+        "stderr={}",
+        stderr_of(&unpinned)
+    );
+    assert_eq!(requested_paths(), Vec::<String>::new());
+    assert!(!models.exists() && !adoption_path.exists());
+
+    // 2. The default drafter downloads into the repository's own directory.
+    let port = free_loopback_port();
+    let first = pull(&["--dflash2", "--port", &port.to_string()]);
+    assert!(first.status.success(), "stderr={}", stderr_of(&first));
+    assert_eq!(requested_paths().len(), 5);
+    assert_eq!(
+        recorded_drafter(),
+        (
+            fs::canonicalize(&default_dir).unwrap(),
+            sha256_bytes(&default_weights)
+        )
+    );
+
+    // 3. Serving a variant that is pinned but not yet downloaded names the command that fetches it.
+    let serve = |args: &[&str], tag: &str| -> (Output, PathBuf) {
+        let argv_file = fixture._tmp.path().join(format!("srv-{tag}.argv"));
+        let out = output_serve_retrying_transient_workers(
+            || {
+                let mut cmd = Command::new(fixture.cli_bin());
+                cmd.args(["serve", "--drafter", "dflash2"])
+                    .args(args)
+                    .args(["--drain-timeouts-ms", "300,300,300,300"])
+                    .env("TOKSPUR_FAKE_SERVER_MODE", "exit_code")
+                    .env("TOKSPUR_FAKE_EXIT_CODE", "0")
+                    .env("TOKSPUR_FAKE_SERVER_ARGV_FILE", &argv_file);
+                cmd
+            },
+            Duration::from_secs(15),
+        );
+        (out, argv_file)
+    };
+    let served_dir = |argv_file: &Path| -> PathBuf {
+        let argv: Vec<String> = fs::read_to_string(argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let at = argv
+            .iter()
+            .position(|arg| arg == "--native-dflash2-dir")
+            .unwrap_or_else(|| panic!("missing --native-dflash2-dir in {argv:?}"));
+        PathBuf::from(&argv[at + 1])
+    };
+    let assert_refused = |args: &[&str], tag: &str, message: &str| {
+        let (out, argv_file) = serve(args, tag);
+        assert_eq!(out.status.code(), Some(1), "stderr={}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains(message),
+            "stderr={}",
+            stderr_of(&out)
+        );
+        assert!(!argv_file.exists(), "the server was launched");
+    };
+    assert_refused(
+        &["--dflash2-variant", "japanese"],
+        "not-downloaded",
+        "DFlash2 variant 'japanese' is not downloaded; run 'tokspur pull --dflash2-variant japanese'",
+    );
+
+    // 4. The variant downloads at its own revision into its own directory, leaves the default checkpoint in place, and becomes the recorded drafter.
+    let variant = pull(&["--dflash2-variant", "japanese"]);
+    assert!(variant.status.success(), "stderr={}", stderr_of(&variant));
+    assert_eq!(
+        requested_paths()[5..],
+        [
+            drafter_route(japanese_rev, "config.json"),
+            drafter_route(japanese_rev, "model.safetensors"),
+        ]
+    );
+    assert_eq!(
+        fs::read(japanese_dir.join("model.safetensors")).unwrap(),
+        japanese_weights
+    );
+    assert_eq!(
+        fs::read(default_dir.join("model.safetensors")).unwrap(),
+        default_weights
+    );
+    let japanese_dir = fs::canonicalize(&japanese_dir).unwrap();
+    let default_dir = fs::canonicalize(&default_dir).unwrap();
+    assert_eq!(
+        recorded_drafter(),
+        (japanese_dir.clone(), sha256_bytes(&japanese_weights))
+    );
+    let variant_stdout = String::from_utf8_lossy(&variant.stdout).into_owned();
+    assert!(
+        variant_stdout.contains(
+            "Ready. Start serving with: tokspur serve --speed-preset --drafter dflash2 --dflash2-variant japanese"
+        ) && variant_stdout.contains("--dflash2-variant default returns to the default drafter"),
+        "stdout={variant_stdout}"
+    );
+
+    // 5. A second pull of the variant, and a plain pull, fetch nothing and keep it recorded.
+    for args in [&["--dflash2-variant", "japanese"][..], &[]] {
+        let again = pull(args);
+        assert!(again.status.success(), "stderr={}", stderr_of(&again));
+        assert_eq!(requested_paths().len(), 7);
+        assert_eq!(recorded_drafter().0, japanese_dir);
+    }
+
+    // 6. The variant never lands on top of another checkpoint: an explicit directory that holds the default one is refused and left as it was.
+    let default_dir_arg = default_dir.to_str().unwrap();
+    let clash = pull(&[
+        "--dflash2-variant",
+        "japanese",
+        "--dflash2-dir",
+        default_dir_arg,
+    ]);
+    assert_eq!(clash.status.code(), Some(1));
+    assert!(
+        stderr_of(&clash).contains("Unexpected size: model.safetensors"),
+        "stderr={}",
+        stderr_of(&clash)
+    );
+    assert_eq!(
+        fs::read(default_dir.join("model.safetensors")).unwrap(),
+        default_weights
+    );
+    assert_eq!(requested_paths().len(), 7);
+
+    // 7. serve with no name uses the recorded drafter; a name selects that checkpoint and records it, and `default` returns to the primary one.
+    for (args, tag, expected_dir, expected_weights) in [
+        (&[][..], "recorded", &japanese_dir, &japanese_weights),
+        (
+            &["--dflash2-variant", "default"][..],
+            "default",
+            &default_dir,
+            &default_weights,
+        ),
+        (
+            &["--dflash2-variant", "japanese"][..],
+            "japanese",
+            &japanese_dir,
+            &japanese_weights,
+        ),
+    ] {
+        let (out, argv_file) = serve(args, tag);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_of(&out));
+        assert_eq!(&served_dir(&argv_file), expected_dir, "{tag}");
+        assert_eq!(
+            recorded_drafter(),
+            (expected_dir.clone(), sha256_bytes(expected_weights)),
+            "{tag}"
+        );
+    }
+
+    // 8. A name is held to its own pin: a directory with another pinned checkpoint is refused, as are unknown names and a variant with nowhere to read from. The recorded drafter does not change.
+    assert_refused(
+        &[
+            "--dflash2-variant",
+            "japanese",
+            "--dflash2-dir",
+            default_dir_arg,
+        ],
+        "wrong-checkpoint",
+        "the directory does not hold the pinned DFlash2 variant 'japanese'",
+    );
+    assert_refused(
+        &[
+            "--dflash2-variant",
+            "default",
+            "--dflash2-dir",
+            japanese_dir.to_str().unwrap(),
+        ],
+        "wrong-default",
+        "the directory does not hold the pinned DFlash2 variant 'default'",
+    );
+    assert_refused(
+        &["--dflash2-variant", "korean"],
+        "unknown",
+        "Unknown DFlash2 variant 'korean': this model pins local-only, japanese",
+    );
+    assert_refused(
+        &["--dflash2-variant", "local-only"],
+        "no-directory",
+        "DFlash2 variant 'local-only' cannot be downloaded; pass the directory that holds it with --dflash2-dir",
+    );
+    assert_eq!(
+        recorded_drafter(),
+        (japanese_dir.clone(), sha256_bytes(&japanese_weights))
+    );
+
+    // 9. A variant with no revision is still served from a directory that holds it.
+    let local_dir = fixture._tmp.path().join("local-only-checkpoint");
+    fs::create_dir(&local_dir).unwrap();
+    fs::write(local_dir.join("config.json"), &cfg_bytes).unwrap();
+    fs::write(local_dir.join("model.safetensors"), &local_weights).unwrap();
+    let local_dir = fs::canonicalize(local_dir).unwrap();
+    let (out, argv_file) = serve(
+        &[
+            "--dflash2-variant",
+            "local-only",
+            "--dflash2-dir",
+            local_dir.to_str().unwrap(),
+        ],
+        "local-only",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_of(&out));
+    assert_eq!(served_dir(&argv_file), local_dir);
+    assert_eq!(requested_paths().len(), 7);
 }

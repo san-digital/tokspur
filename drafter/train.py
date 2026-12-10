@@ -51,6 +51,8 @@ class Batch:
     labels: mx.array
     valid: mx.array
     teacher: TeacherDistribution | None = None
+    # No teacher rows on purpose: a teacher-weighted fit uses the plain token loss for this batch.
+    hard_labels: bool = False
 
 
 def build_batch(
@@ -212,7 +214,7 @@ def losses(
         "positions": mx.sum(valid),
     }
     token_loss = unary
-    if teacher_weight:
+    if teacher_weight and not (batch.teacher is None and batch.hard_labels):
         if (
             not 0 < teacher_weight <= 1
             or batch.teacher is None

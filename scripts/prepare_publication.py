@@ -46,9 +46,10 @@ PRIVATE_SUFFIXES = {
 
 
 def excluded_from_publication(path: PurePosixPath) -> bool:
-    return path.parts[:1] == ("private",) or path == PurePosixPath(
-        ".github/workflows/private-lab.yml"
-    )
+    return path.parts[:1] == ("private",) or path.as_posix() in {
+        ".github/workflows/private-lab.yml",
+        "rust/crates/tokspur-server/examples/replay_failed_stream.rs",
+    }
 
 
 def git(root: Path, *arguments: str, env: dict | None = None) -> bytes:

@@ -17,7 +17,8 @@ use tokspur_text::sha256::{Sha256, hex};
 
 use crate::error::CliError;
 use crate::layout::{
-    CheckoutLayout, LaunchTargets, RuntimeLayout, StagedLayout, ensure_no_symlink_components,
+    CheckoutLayout, LaunchTargets, NAX_METALLIB_NAME, OWNED_METALLIB_NAME, RuntimeLayout,
+    StagedLayout, ensure_no_symlink_components,
 };
 use crate::state::open_nofollow_dir;
 
@@ -260,33 +261,37 @@ pub fn audit_macho_dependencies(binary: &Path) -> Result<Vec<String>, CliError> 
     macho_dylib_paths(&header)
 }
 
-/// Verifies `tokspur-owned.metallib` as an `O_NOFOLLOW` single-link regular file with `MTLB` magic, exact size and SHA-256.
+/// Verifies an owned `.metallib` (`tokspur-owned.metallib` or `tokspur-nax.metallib`) as an `O_NOFOLLOW` single-link regular file with `MTLB` magic, exact size and SHA-256.
 pub fn verify_metallib(
     path: &Path,
     expected_sha256: &str,
     expected_size: u64,
     require_mode_0600: bool,
 ) -> Result<(), CliError> {
+    let label = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(OWNED_METALLIB_NAME);
     let (st, sha, magic) = inspect_and_hash_nofollow(path, MAX_ARTIFACT_BYTES, "metallib")?;
     if st.size < 4 || magic != MTLB_MAGIC {
-        return Err(CliError::Validation(
-            "tokspur-owned.metallib lacks valid MTLB header magic".to_owned(),
-        ));
+        return Err(CliError::Validation(format!(
+            "{label} lacks valid MTLB header magic"
+        )));
     }
     if st.size != expected_size {
-        return Err(CliError::Validation(
-            "tokspur-owned.metallib byte size differs from manifest".to_owned(),
-        ));
+        return Err(CliError::Validation(format!(
+            "{label} byte size differs from manifest"
+        )));
     }
     if require_mode_0600 && st.permissions() != 0o600 {
-        return Err(CliError::Validation(
-            "Staged tokspur-owned.metallib must have mode 0600".to_owned(),
-        ));
+        return Err(CliError::Validation(format!(
+            "Staged {label} must have mode 0600"
+        )));
     }
     if sha != expected_sha256 {
-        return Err(CliError::Validation(
-            "Built artifact changed or unrecorded: tokspur-owned.metallib".to_owned(),
-        ));
+        return Err(CliError::Validation(format!(
+            "Built artifact changed or unrecorded: {label}"
+        )));
     }
     Ok(())
 }
@@ -695,13 +700,16 @@ fn verify_checkout_build(
             })?;
 
         if is_metallib {
+            let short = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(rel.as_str());
             verify_metallib(path, expected_sha, expected_size, false)?;
             let (st, _magic) = inspect_nofollow(path, MAX_ARTIFACT_BYTES, &rel)?;
             if st.permissions() != expected_mode || (st.mode & 0o111) != 0 {
-                return Err(CliError::Validation(
-                    "tokspur-owned.metallib mode differs from manifest or has execute bit"
-                        .to_owned(),
-                ));
+                return Err(CliError::Validation(format!(
+                    "{short} mode differs from manifest or has execute bit"
+                )));
             }
             if receipt
                 .find("system_dependencies")
@@ -710,10 +718,9 @@ fn verify_checkout_build(
                 .and_then(|m| m.find(&rel).ok().flatten())
                 .is_some()
             {
-                return Err(CliError::Validation(
-                    "tokspur-owned.metallib must not appear in Mach-O system_dependencies"
-                        .to_owned(),
-                ));
+                return Err(CliError::Validation(format!(
+                    "{short} must not appear in Mach-O system_dependencies"
+                )));
             }
         } else {
             let (st, sha, _magic) = inspect_and_hash_nofollow(path, MAX_ARTIFACT_BYTES, &rel)?;
@@ -757,6 +764,7 @@ fn verify_checkout_build(
     check_artifact(&targets.server_bin, false)?;
     check_artifact(&targets.worker_bin, false)?;
     check_artifact(&targets.metallib, true)?;
+    check_artifact(&targets.nax_metallib_path(), true)?;
     let cli_rel = "build/rust-fast-math/release/tokspur";
     if artifacts.find(cli_rel).ok().flatten().is_some() {
         check_artifact(&checkout.root.join(cli_rel), false)?;
@@ -978,7 +986,7 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
         })?;
 
         let entry_path = staged.package_dir.join(name);
-        if name == "tokspur-owned.metallib" {
+        if name == OWNED_METALLIB_NAME || name == NAX_METALLIB_NAME {
             verify_metallib(&entry_path, expected_sha, expected_size, true)?;
             if prov
                 .find("system_dependencies")
@@ -987,10 +995,9 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
                 .and_then(|m| m.find(name).ok().flatten())
                 .is_some()
             {
-                return Err(CliError::Validation(
-                    "Staged tokspur-owned.metallib must not appear in Mach-O system_dependencies"
-                        .to_owned(),
-                ));
+                return Err(CliError::Validation(format!(
+                    "Staged {name} must not appear in Mach-O system_dependencies"
+                )));
             }
         } else {
             let (st, sha, _m) = inspect_and_hash_nofollow(&entry_path, MAX_ARTIFACT_BYTES, name)?;
@@ -1058,7 +1065,8 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
     for required in [
         "tokspur",
         "tokspur-server",
-        "tokspur-owned.metallib",
+        OWNED_METALLIB_NAME,
+        NAX_METALLIB_NAME,
         "owned-target-experimental.json",
         "m5-max-128.json",
         "flash-next-assets.json",
@@ -1073,10 +1081,12 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
         }
     }
 
+    let nax_metallib = targets.nax_metallib_path();
     for target_path in [
         &targets.server_bin,
         &targets.worker_bin,
         &targets.metallib,
+        &nax_metallib,
         &targets.policy,
     ] {
         let Some(name) = target_path.file_name().and_then(|s| s.to_str()) else {
@@ -1143,6 +1153,11 @@ mod tests {
             ("tokspur-owned.metallib", b"MTLBprobe_unchecked".as_slice()),
             (
                 "tokspur-owned.metallib",
+                b"MTLBgraph_capture_routes".as_slice(),
+            ),
+            ("tokspur-nax.metallib", b"MTLBprobe_unchecked".as_slice()),
+            (
+                "tokspur-nax.metallib",
                 b"MTLBgraph_capture_routes".as_slice(),
             ),
             (

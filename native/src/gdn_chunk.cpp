@@ -43,7 +43,7 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
         static_cast<void>(gdn_chunk_row_extent(input,allow_2k));static_cast<void>(gdn_chunk_row_extent(output,allow_2k));
         const auto n=counts(shape,s.capacity,mode);const auto views=s.views();for(size_t i=0;i<n.size();++i){if(n[i])exact(views[i],checked_mul(n[i],4));else need(!views[i].owner && !views[i].bytes,"unexpected GDN CS64 scratch");}
         exact(accepted.matrix,gdn_state_count(shape)*4);exact(candidate.matrix,accepted.matrix.bytes);exact(accepted.convolution,gdn_qkv_count(shape)*12);exact(candidate.convolution,accepted.convolution.bytes);
-        exact(w.convolution,gdn_qkv_count(shape)*16);exact(w.negative_rates,uint64_t(shape.value_heads)*4);exact(w.dt_bias,w.negative_rates.bytes);exact(w.gains,uint64_t(shape.value_width)*4);need(w.alpha.encoding==0 && w.beta.encoding==0,"GDN alpha/beta must remain F32");
+        exact(w.convolution,gdn_qkv_count(shape)*16);exact(w.negative_rates,uint64_t(shape.value_heads)*4);exact(w.dt_bias,w.negative_rates.bytes);exact(w.gains,uint64_t(shape.value_width)*4);need((w.alpha.encoding==0 || w.alpha.encoding==30) && w.beta.encoding==w.alpha.encoding,"GDN alpha/beta must remain F32 or BF16");
         const std::array read{input.view,accepted.matrix,accepted.convolution,w.qkv.view,w.gate.view,w.alpha.view,w.beta.view,w.output.view,w.convolution,w.negative_rates,w.dt_bias,w.gains};
         std::array<GpuView,21> write{output.view,candidate.matrix,candidate.convolution};std::copy(views.begin(),views.end(),write.begin()+3);std::vector<GpuView> active;for(auto v:write)if(v.owner)active.push_back(v);g.validate_disjoint(read,active);
         const uint32_t rows=input.rows,raw=uint32_t(gdn_qkv_count(shape)),v=shape.value_heads*shape.value_width;const auto row=[&](GpuView view,uint32_t width){return GpuRowsF32{view,rows,width,uint64_t(width)*4};};
@@ -68,7 +68,7 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
         const bool compact_qk=(mode==GdnChunkMode::fused && !legacy_order);
         const uint32_t qk_heads=compact_qk?shape.key_heads:shape.value_heads;
         auto p=params(shape,policy,rows);p.columns=shape.channels;p.outputs=shape.value_heads;p.input_stride=input.stride_bytes;
-        emit(g,GdnChunkOp::projection_gates_f32,p,{{0,w.alpha.view},{1,w.beta.view},{2,input.view},{3,w.negative_rates},{4,w.dt_bias},{5,s.log_decay},{6,s.beta}});
+        emit(g,w.alpha.encoding==30?GdnChunkOp::projection_gates_bf16:GdnChunkOp::projection_gates_f32,p,{{0,w.alpha.view},{1,w.beta.view},{2,input.view},{3,w.negative_rates},{4,w.dt_bias},{5,s.log_decay},{6,s.beta}});
         p=params(shape,policy,rows);p.mode=compact_qk?1u:0u;p.input_stride=uint64_t(raw)*4;p.output_stride=uint64_t(qk_heads)*128*4;
         emit(g,GdnChunkOp::conv_silu_prepare,p,{{0,accepted.convolution},{1,s.projected},{2,w.convolution},{3,candidate.convolution},{4,s.query},{5,s.key},{6,s.value}});
 

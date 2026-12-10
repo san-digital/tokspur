@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tokspur/cpu_features.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -100,6 +102,9 @@ private:
 [[nodiscard]] bool sampling_topk_eligible(SamplingPolicy policy,
                                           size_t vocabulary = maximum_sampling_vocabulary) noexcept;
 [[nodiscard]] GpuLogitTopKRow cpu_logit_topk_row(std::span<const float> logits);
+[[nodiscard]] GpuLogitTopKRow cpu_logit_topk_row_with_backend(
+    std::span<const float> logits,
+    CpuSimdBackend backend);
 [[nodiscard]] SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row,
                                                                    SamplingPolicy policy = {});
 

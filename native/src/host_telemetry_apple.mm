@@ -10,6 +10,7 @@
 #include "tokspur/host_telemetry.hpp"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -48,6 +49,26 @@ Status status_for_kern(kern_return_t kr) noexcept {
         case KERN_NO_ACCESS: case KERN_PROTECTION_FAILURE: return Status::permission_denied;
         case KERN_INVALID_ARGUMENT: case MIG_BAD_ID: return Status::unavailable;
         default: return Status::error;
+    }
+}
+
+Timebase cached_mach_timebase() noexcept {
+    static const Timebase tb = []() noexcept {
+        mach_timebase_info_data_t info{};
+        if (mach_timebase_info(&info) == KERN_SUCCESS && info.numer != 0 && info.denom != 0) {
+            return Timebase{info.numer, info.denom};
+        }
+        return Timebase{};
+    }();
+    return tb;
+}
+
+uint64_t safe_ticks_to_ns(uint64_t ticks, Timebase tb) noexcept {
+    if (!tb.valid()) return 0;
+    try {
+        return ticks_to_nanoseconds(ticks, tb);
+    } catch (...) {
+        return 0;
     }
 }
 
@@ -127,6 +148,42 @@ Environment environment() {
     } else {
         environment.detail = errno_text("sysctlbyname(hw.logicalcpu)", errno) + "; logical processor count unavailable";
     }
+
+    int32_t nlevels = 0;
+    size_t nlevels_size = sizeof nlevels;
+    if (sysctlbyname("hw.nperflevels", &nlevels, &nlevels_size, nullptr, 0) == 0 &&
+        nlevels_size == sizeof nlevels && nlevels > 0 && size_t(nlevels) <= max_perflevels) {
+        environment.nperflevels = uint32_t(nlevels);
+        environment.perflevels.reserve(size_t(nlevels));
+        for (uint32_t l = 0; l < uint32_t(nlevels); ++l) {
+            PerfLevel level;
+            level.index = l;
+            char key[64]{};
+
+            std::snprintf(key, sizeof key, "hw.perflevel%u.name", l);
+            char name_buf[64]{};
+            size_t name_sz = sizeof(name_buf) - 1;
+            if (sysctlbyname(key, name_buf, &name_sz, nullptr, 0) == 0 && name_sz > 0) {
+                level.name.assign(name_buf, strnlen(name_buf, sizeof(name_buf) - 1));
+            }
+
+            std::snprintf(key, sizeof key, "hw.perflevel%u.physicalcpu", l);
+            int32_t phys = 0;
+            size_t phys_sz = sizeof phys;
+            if (sysctlbyname(key, &phys, &phys_sz, nullptr, 0) == 0 && phys_sz == sizeof phys && phys > 0 && uint32_t(phys) <= max_processors) {
+                level.physical_cpus = uint32_t(phys);
+            }
+
+            std::snprintf(key, sizeof key, "hw.perflevel%u.logicalcpu", l);
+            int32_t log = 0;
+            size_t log_sz = sizeof log;
+            if (sysctlbyname(key, &log, &log_sz, nullptr, 0) == 0 && log_sz == sizeof log && log > 0 && uint32_t(log) <= max_processors) {
+                level.logical_cpus = uint32_t(log);
+            }
+            environment.perflevels.push_back(std::move(level));
+        }
+    }
+
     environment.status = Status::observed;
     return environment;
 }
@@ -233,6 +290,50 @@ Reading<ProcessIdentity> read_identity(int32_t pid) {
 
 Reading<ProcessRusage> read_process_rusage(int32_t pid) {
     Reading<ProcessRusage> reading;
+#if defined(RUSAGE_INFO_V6)
+    rusage_info_v6 info{};
+    errno = 0;
+    reading.bracket.before = mach_absolute_time();
+    const int rc = proc_pid_rusage(pid, RUSAGE_INFO_V6, reinterpret_cast<rusage_info_t*>(&info));
+    const int error = errno;
+    reading.bracket.after = mach_absolute_time();
+    if (rc != 0) {
+        reading.status = error ? status_for_errno(error) : Status::error;
+        reading.detail = error ? errno_text("proc_pid_rusage(RUSAGE_INFO_V6)", error) : "proc_pid_rusage(RUSAGE_INFO_V6) failed without errno";
+        return reading;
+    }
+    const Timebase tb = cached_mach_timebase();
+    auto& value = reading.value;
+    value.times.user_abstime = info.ri_user_time;
+    value.times.system_abstime = info.ri_system_time;
+    value.times.runnable_abstime = info.ri_runnable_time;
+    value.times.interrupt_wakeups = info.ri_interrupt_wkups;
+    value.times.package_idle_wakeups = info.ri_pkg_idle_wkups;
+
+    value.times.user_primary_abstime = info.ri_user_ptime;
+    value.times.system_primary_abstime = info.ri_system_ptime;
+    value.times.user_secondary_abstime = info.ri_user_time >= info.ri_user_ptime ? (info.ri_user_time - info.ri_user_ptime) : 0;
+    value.times.system_secondary_abstime = info.ri_system_time >= info.ri_system_ptime ? (info.ri_system_time - info.ri_system_ptime) : 0;
+
+    value.times.user_primary_ns = safe_ticks_to_ns(value.times.user_primary_abstime, tb);
+    value.times.system_primary_ns = safe_ticks_to_ns(value.times.system_primary_abstime, tb);
+    value.times.user_secondary_ns = safe_ticks_to_ns(value.times.user_secondary_abstime, tb);
+    value.times.system_secondary_ns = safe_ticks_to_ns(value.times.system_secondary_abstime, tb);
+
+    value.times.cycles = info.ri_cycles;
+    value.times.instructions = info.ri_instructions;
+    value.times.primary_cycles = info.ri_pcycles;
+    value.times.primary_instructions = info.ri_pinstructions;
+    value.times.energy_nj = info.ri_energy_nj;
+    value.times.primary_energy_nj = info.ri_penergy_nj;
+    value.times.neural_footprint_bytes = info.ri_neural_footprint;
+    value.times.lifetime_max_neural_footprint_bytes = info.ri_lifetime_max_neural_footprint;
+    value.times.interval_max_neural_footprint_bytes = info.ri_interval_max_neural_footprint;
+
+    value.start_abstime = info.ri_proc_start_abstime;
+    std::memcpy(value.executable_uuid.data(), info.ri_uuid, value.executable_uuid.size());
+    reading.status = Status::observed;
+#else
     rusage_info_v4 info{};
     errno = 0;
     reading.bracket.before = mach_absolute_time();
@@ -253,6 +354,7 @@ Reading<ProcessRusage> read_process_rusage(int32_t pid) {
     value.start_abstime = info.ri_proc_start_abstime;
     std::memcpy(value.executable_uuid.data(), info.ri_uuid, value.executable_uuid.size());
     reading.status = Status::observed;
+#endif
     return reading;
 }
 

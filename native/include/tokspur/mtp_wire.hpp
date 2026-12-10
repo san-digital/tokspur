@@ -38,7 +38,7 @@ inline constexpr std::array<const char*, 3> mtp_hc_rows_counter_names{
     "native_prefill_hc_rows_inject_encoded", "native_prefill_hc_rows_read_encoded", "native_prefill_hc_rows_write_encoded"};
 inline constexpr std::array<const char*, 3> mtp_hc_rows_request_names{
     "native_prefill_hc_rows_inject_request_encoded", "native_prefill_hc_rows_read_request_encoded", "native_prefill_hc_rows_write_request_encoded"};
-Json::Object mtp_hc_rows_fields(std::array<uint64_t, 3> encoded = {}, std::array<uint64_t, 3> request = {});
+Json::Object mtp_hc_rows_fields(std::array<uint64_t, 3> encoded = {}, std::array<uint64_t, 3> request = {}, uint32_t channels = 2560);
 [[nodiscard]] bool mtp_hc_rows(const Json&);
 void validate_mtp_hc_rows_selection(const Json&, bool expected);
 inline constexpr std::array<std::string_view, 11> mtp_router_window_identity_names{

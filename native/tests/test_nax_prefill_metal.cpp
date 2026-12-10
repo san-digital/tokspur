@@ -177,8 +177,321 @@ void test_qwen4_q8_verify(const char* metallib) {
             const double swiglu_tol = runtime_t64 ? 1e-10 : 1e-4;
             need(nmse_f32(gated, expected_gated) < swiglu_tol, "Qwen4 Q8 SwiGLU precision exceeded tolerance");
             need(nmse_f32(result, expected) < swiglu_tol, "Qwen4 Q8 verifier precision exceeded tolerance");
+            if (runtime_t64) {
+                // Verify 0-ULP bitwise parity when input rows sit on exact power-of-two cache-set strides (2048/4096/8192 floats).
+                for (const uint32_t pow2_stride : {2048u, 4096u, 8192u}) {
+                    std::vector<float> x_pow2(uint64_t(rows) * pow2_stride, -77.0f);
+                    for (uint32_t t = 0; t < rows; ++t)
+                        for (uint32_t c = 0; c < columns; ++c)
+                            x_pow2[uint64_t(t) * pow2_stride + c] = x[t * x_stride + c];
+                    const auto in_pow2 = arena.floats(x_pow2);
+                    const auto out_pow2 = arena.floats(std::vector<float>(rows * y_stride, -123.0f), false);
+                    const auto sw_pow2 = arena.floats(std::vector<float>(rows * y_stride, -123.0f), false);
+                    g.set_verify_nax_scope(true);
+                    g.begin();
+                    g.verify_nax_dense_q8(weight, {in_pow2, rows, columns, uint64_t(pow2_stride) * sizeof(float)},
+                        {out_pow2, rows, outputs, y_stride * sizeof(float)}, false);
+                    g.verify_nax_dense_q8_swiglu(weight, up_weight, {in_pow2, rows, columns, uint64_t(pow2_stride) * sizeof(float)},
+                        {sw_pow2, rows, outputs, y_stride * sizeof(float)});
+                    static_cast<void>(g.submit());
+                    g.set_verify_nax_scope(false);
+                    need(g.read(out_pow2) == g.read(output), "Qwen4 Q8 dense power-of-two stride changed output bits");
+                    need(g.read(sw_pow2) == g.read(swiglu), "Qwen4 Q8 SwiGLU power-of-two stride changed output bits");
+                }
+            }
         }
     }
+
+    if (q8_tile64_cache_enabled) {
+        // Verify Qwen4 multi-segment QSA Q8 projection (splits = 2 for total_nt <= 192, splits = 1 for total_nt > 192)
+        // and Qwen4 fused HC down+inject split ([8192, 256 + 4]) with cooperative threadgroup a_stage.
+        MetalGraph g(metallib, 1ull << 30);
+        g.configure_q8_tile64_cache(true);
+        g.configure_verify_nax(true, true);
+        g.configure_verify_nax_m8(true);
+        need(g.configure_profiling(16) != ProfileMode::disabled, "Qwen4 seg3/HC verifier test requires kernel tracing");
+        Arena arena{g, {}};
+
+        struct Seg3Case {
+            uint32_t r0, r1, r2;
+            uint32_t expected_splits;
+        };
+        for (const auto sc : std::array<Seg3Case, 3>{{
+                 {8192u, 512u, 512u, 2u},   // Qwen4 QSA [2048, 8192+512+512]: 144 TGs -> splits = 2
+                 {4096u, 512u, 0u, 2u},     // 2-segment [2048, 4096+512]: 72 TGs -> splits = 2
+                 {8192u, 4096u, 512u, 1u},  // >192 TGs (200 TGs) -> splits = 1
+             }}) {
+            constexpr uint32_t cols = 2048u;
+            const grouped_fixture::Shape s0{8u, cols, sc.r0, 1u, 1u, 1u, true, PrefillWeightLayout::gguf};
+            const grouped_fixture::Shape s1{8u, cols, sc.r1, 1u, 1u, 1u, true, PrefillWeightLayout::gguf};
+            const auto raw0 = grouped_fixture::weights(s0);
+            auto raw1 = grouped_fixture::weights(s1);
+            for (size_t i = 0; i < raw1.size(); ++i) if (i % 34u >= 2u) raw1[i] ^= std::byte((i * 7u + 3u) & 0x0fu);
+            const auto rep0 = grouped_fixture::represented(s0, raw0);
+            const auto rep1 = grouped_fixture::represented(s1, raw1);
+            const auto w0 = arena.upload(raw0), w1 = arena.upload(raw1);
+            g.register_q8_matrix(w0, cols, sc.r0);
+            g.register_q8_matrix(w1, cols, sc.r1);
+            std::vector<std::byte> raw2;
+            std::vector<float> rep2;
+            GpuView w2{};
+            if (sc.r2 > 0u) {
+                const grouped_fixture::Shape s2{8u, cols, sc.r2, 1u, 1u, 1u, true, PrefillWeightLayout::gguf};
+                raw2 = grouped_fixture::weights(s2);
+                for (size_t i = 0; i < raw2.size(); ++i) if (i % 34u >= 2u) raw2[i] ^= std::byte((i * 11u + 5u) & 0x0fu);
+                rep2 = grouped_fixture::represented(s2, raw2);
+                w2 = arena.upload(raw2);
+                g.register_q8_matrix(w2, cols, sc.r2);
+            }
+            g.prepare_verify_nax({});
+            for (const uint32_t rows : {3u, 7u, 8u}) {
+                const uint32_t s0_stride = sc.r0 + 8u, s1_stride = sc.r1 + 8u, s2_stride = sc.r2 + 8u;
+                std::vector<std::byte> baseline0, baseline1, baseline2;
+                for (const uint32_t x_stride : {cols, cols + 8u}) {
+                    std::vector<float> x(uint64_t(rows) * x_stride, -99.0f);
+                    for (uint32_t t = 0; t < rows; ++t)
+                        for (uint32_t c = 0; c < cols; ++c)
+                            x[uint64_t(t) * x_stride + c] = std::cos(float(c * 9u + t * 5u) * 0.029f) - 0.125f * float(t);
+                    const auto xv = arena.floats(x);
+                    const auto o0 = arena.floats(std::vector<float>(uint64_t(rows) * s0_stride, -321.0f), false);
+                    const auto o1 = arena.floats(std::vector<float>(uint64_t(rows) * s1_stride, -321.0f), false);
+                    const auto o2 = sc.r2 ? arena.floats(std::vector<float>(uint64_t(rows) * s2_stride, -321.0f), false) : GpuView{};
+                    g.set_verify_nax_scope(true);
+                    g.begin();
+                    g.verify_nax_dense_q8_seg3(w0, w1, w2,
+                        {xv, rows, cols, uint64_t(x_stride) * sizeof(float)},
+                        {o0, rows, sc.r0, uint64_t(s0_stride) * sizeof(float)},
+                        {o1, rows, sc.r1, uint64_t(s1_stride) * sizeof(float)},
+                        sc.r2 ? GpuRowsF32{o2, rows, sc.r2, uint64_t(s2_stride) * sizeof(float)} : GpuRowsF32{});
+                    const auto batch = g.submit();
+                    g.set_verify_nax_scope(false);
+                    need(batch.dispatches == 1u, "verify_nax_dense_q8_seg3 must execute in 1 dispatch");
+                    need_kernel(g, 0, "nax_m8_dense_q8_seg3_t64_f32stage", 1);
+
+                    if (x_stride == cols) {
+                        baseline0 = g.read(o0);
+                        baseline1 = g.read(o1);
+                        if (sc.r2) baseline2 = g.read(o2);
+                        const auto check_seg = [&](GpuView view, uint32_t r_cols, uint32_t r_stride, const std::vector<float>& rep) {
+                            std::vector<float> y(uint64_t(rows) * r_stride);
+                            g.read(view, std::as_writable_bytes(std::span(y)));
+                            std::vector<float> got, ref;
+                            got.reserve(uint64_t(rows) * r_cols);
+                            ref.reserve(uint64_t(rows) * r_cols);
+                            for (uint32_t t = 0; t < rows; ++t) {
+                                for (uint32_t r = 0; r < r_cols; ++r) {
+                                    double dot = 0.0;
+                                    for (uint32_t c = 0; c < cols; ++c)
+                                        dot += double(x[uint64_t(t) * x_stride + c]) * double(rep[uint64_t(r) * cols + c]);
+                                    got.push_back(y[uint64_t(t) * r_stride + r]);
+                                    ref.push_back(float(dot));
+                                }
+                                for (uint32_t pad = r_cols; pad < r_stride; ++pad)
+                                    need(y[uint64_t(t) * r_stride + pad] == -321.0f, "Qwen4 seg3 wrote into output padding");
+                            }
+                            need(nmse_f32(got, ref) < 1e-10, "Qwen4 seg3 Q8 precision exceeded 1e-10");
+                        };
+                        check_seg(o0, sc.r0, s0_stride, rep0);
+                        check_seg(o1, sc.r1, s1_stride, rep1);
+                        if (sc.r2) check_seg(o2, sc.r2, s2_stride, rep2);
+
+                        if (sc.expected_splits == 1u) {
+                            // Unsplit seg3 must match standalone unsplit verify_nax_dense_q8 bit-for-bit.
+                            // Use a 48 MiB budget: ample room for Q8_tile64 copies (~19 MiB), below the 52 MiB split-partials threshold.
+                            MetalGraph g1(metallib, 48ull << 20);
+                            g1.configure_q8_tile64_cache(true);
+                            g1.configure_verify_nax(true, true);
+                            g1.configure_verify_nax_m8(true);
+                            Arena a1{g1, {}};
+                            const auto g1_w1 = a1.upload(raw1), g1_w2 = a1.upload(raw2), g1_x = a1.floats(x);
+                            const auto g1_o1 = a1.floats(std::vector<float>(uint64_t(rows) * s1_stride, -321.0f), false);
+                            const auto g1_o2 = a1.floats(std::vector<float>(uint64_t(rows) * s2_stride, -321.0f), false);
+                            g1.register_q8_matrix(g1_w1, cols, sc.r1);
+                            g1.register_q8_matrix(g1_w2, cols, sc.r2);
+                            g1.prepare_verify_nax({});
+                            need(g1.has_q8_tile64_entry(g1_w1, cols, sc.r1) && g1.has_q8_tile64_entry(g1_w2, cols, sc.r2),
+                                "48 MiB unsplit reference graph omitted Q8_tile64 entries");
+                            g1.set_verify_nax_scope(true);
+                            g1.begin();
+                            g1.verify_nax_dense_q8(g1_w1, {g1_x, rows, cols, uint64_t(x_stride) * sizeof(float)},
+                                {g1_o1, rows, sc.r1, uint64_t(s1_stride) * sizeof(float)}, false);
+                            g1.verify_nax_dense_q8(g1_w2, {g1_x, rows, cols, uint64_t(x_stride) * sizeof(float)},
+                                {g1_o2, rows, sc.r2, uint64_t(s2_stride) * sizeof(float)}, false);
+                            static_cast<void>(g1.submit());
+                            g1.set_verify_nax_scope(false);
+                            need(g1.read(g1_o1) == baseline1 && g1.read(g1_o2) == baseline2,
+                                "unsplit seg3 differed bit-for-bit from unsplit verify_nax_dense_q8");
+                        }
+                    } else {
+                        need(g.read(o0) == baseline0 && g.read(o1) == baseline1 && (!sc.r2 || g.read(o2) == baseline2),
+                            "Qwen4 seg3 power-of-two stride changed output bits");
+                    }
+                }
+            }
+        }
+
+        // Qwen4 HC down+inject split: [8192, 256 + 4] exercises partial tail tile 4 (only SG 0 live) and power-of-two stride 8192.
+        {
+            constexpr uint32_t hc_cols = 8192u, rank = 256u, branches = 4u, out_cols = rank + branches;
+            const grouped_fixture::Shape hc_shape{8u, hc_cols, out_cols, 1u, 1u, 1u, true, PrefillWeightLayout::gguf};
+            const auto hc_raw = grouped_fixture::weights(hc_shape);
+            const auto hc_rep = grouped_fixture::represented(hc_shape, hc_raw);
+            const auto hc_w = arena.upload(hc_raw);
+            g.register_q8_matrix(hc_w, hc_cols, out_cols);
+            g.prepare_verify_nax({});
+            for (const uint32_t rows : {3u, 8u}) {
+                std::vector<std::byte> bn_base, inj_base, sc_base;
+                for (const uint32_t x_stride : {hc_cols, hc_cols + 8u}) {
+                    std::vector<float> x(uint64_t(rows) * x_stride, -55.0f);
+                    for (uint32_t t = 0; t < rows; ++t)
+                        for (uint32_t c = 0; c < hc_cols; ++c)
+                            x[uint64_t(t) * x_stride + c] = std::sin(float(c * 7u + t * 11u) * 0.017f);
+                    const auto xv = arena.floats(x);
+                    const auto bn = arena.zeros(uint64_t(rows) * rank * sizeof(float));
+                    const auto inj = arena.zeros(uint64_t(rows) * branches * sizeof(float));
+                    const auto sc = arena.zeros(uint64_t(rows) * branches * sizeof(float));
+                    g.set_verify_nax_scope(true);
+                    g.begin();
+                    g.verify_nax_hc_down_inject_split(hc_w,
+                        {xv, rows, hc_cols, uint64_t(x_stride) * sizeof(float)},
+                        bn, inj, sc, rank, branches);
+                    const auto batch = g.submit();
+                    g.set_verify_nax_scope(false);
+                    need(batch.dispatches == 1u, "verify_nax_hc_down_inject_split must execute in 1 dispatch");
+                    need_kernel(g, 0, "nax_m8_hc_down_inject_split_t64_f32", 1);
+                    if (x_stride == hc_cols) {
+                        bn_base = g.read(bn);
+                        inj_base = g.read(inj);
+                        sc_base = g.read(sc);
+                        std::vector<float> got_bn(rows * rank), got_inj(rows * branches), got_sc(rows * branches);
+                        g.read(bn, std::as_writable_bytes(std::span(got_bn)));
+                        g.read(inj, std::as_writable_bytes(std::span(got_inj)));
+                        g.read(sc, std::as_writable_bytes(std::span(got_sc)));
+                        std::vector<float> ref_bn(rows * rank), ref_inj(rows * branches), ref_sc(rows * branches);
+                        for (uint32_t t = 0; t < rows; ++t) {
+                            for (uint32_t r = 0; r < out_cols; ++r) {
+                                double dot = 0.0;
+                                for (uint32_t c = 0; c < hc_cols; ++c)
+                                    dot += double(x[uint64_t(t) * x_stride + c]) * double(hc_rep[uint64_t(r) * hc_cols + c]);
+                                const double scaled = dot / double(branches);
+                                const double sig = 1.0 / (1.0 + std::exp(-scaled));
+                                if (r < rank) {
+                                    ref_bn[t * rank + r] = float(scaled * sig);
+                                } else {
+                                    ref_inj[t * branches + (r - rank)] = float(dot);
+                                    ref_sc[t * branches + (r - rank)] = float(2.0 * sig);
+                                }
+                            }
+                        }
+                        need(nmse_f32(got_bn, ref_bn) < 1e-10 &&
+                             nmse_f32(got_inj, ref_inj) < 1e-10 &&
+                             nmse_f32(got_sc, ref_sc) < 1e-10,
+                            "Qwen4 HC down_inject_split precision exceeded 1e-10");
+                    } else {
+                        need(g.read(bn) == bn_base && g.read(inj) == inj_base && g.read(sc) == sc_base,
+                            "Qwen4 HC down_inject_split power-of-two stride changed output bits");
+                    }
+                }
+            }
+        }
+    }
+
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+    // Verify 0-ULP bitwise identity between 512-token grouped_raw_q4_k_gate_up_fma + grouped_raw_q4_k_down_fma
+    // and 64 x 8-token raw_moe_q4k_direct_m8 (verify_raw_q4_k_gate_up + verify_raw_q4_k_rows) on Qwen4 MoE dimensions.
+    {
+        constexpr uint32_t tokens = 512u, channels = 2048u, hidden = 512u, experts = 32u, selected = 8u;
+        MetalGraph g(metallib, 1ull << 30);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_verify_nax(true, true);
+        g.configure_verify_nax_m8(true);
+        g.prepare_grouped_mm(12u, PrefillWeightLayout::gguf);
+        const std::array<std::pair<uint32_t, PrefillWeightLayout>, 1> moe_layouts{{{12u, PrefillWeightLayout::gguf}}};
+        g.prepare_verify_nax(moe_layouts);
+        need(g.can_grouped_raw_q4_k_fma(12u, PrefillWeightLayout::gguf, 12u, PrefillWeightLayout::gguf,
+            12u, PrefillWeightLayout::gguf, channels, hidden),
+            "grouped_raw_q4_k_fma gate must admit Qwen4 raw Q4_K GGUF MoE");
+        Arena arena{g, {}};
+        const grouped_fixture::Shape up_shape{12u, channels, hidden, experts, selected, 8u, true, PrefillWeightLayout::gguf};
+        const grouped_fixture::Shape dn_shape{12u, hidden, channels, experts, selected, 8u, false, PrefillWeightLayout::gguf};
+        const auto raw_gate = grouped_fixture::weights(up_shape);
+        auto raw_up = raw_gate;
+        for (size_t i = 0; i < raw_up.size(); i += 144u) {
+            for (size_t j = 16u; j < 144u; ++j) raw_up[i + j] ^= std::byte(((i / 144u) * 13u + j * 7u) & 0xffu);
+        }
+        const auto raw_down = grouped_fixture::weights(dn_shape);
+        const auto w_gate = arena.upload(raw_gate);
+        const auto w_up = arena.upload(raw_up);
+        const auto w_down = arena.upload(raw_down);
+
+        std::vector<float> host_in(uint64_t(tokens) * channels);
+        uint32_t rng = 0x517cc1b7u;
+        for (auto& v : host_in) {
+            rng = rng * 1664525u + 1013904223u;
+            v = float(int(rng % 2003u) - 1001) / 1009.0f;
+        }
+        std::vector<uint32_t> host_ids(uint64_t(tokens) * selected);
+        for (uint32_t t = 0; t < tokens; ++t) {
+            const uint32_t base = (t * 7u + (t / 13u) * 3u) % experts;
+            for (uint32_t s = 0; s < selected; ++s) {
+                host_ids[uint64_t(t) * selected + s] = (base + s * 3u) % experts;
+            }
+        }
+        const auto in_view = arena.floats(host_in);
+        const auto ids_view = arena.upload(std::as_bytes(std::span(host_ids)));
+        const uint64_t routes_total = uint64_t(tokens) * selected;
+        const uint64_t max_tasks = routes_total / 32ull + experts;
+        const auto token_map = arena.zeros(uint64_t(experts) * tokens * sizeof(uint32_t));
+        const auto counts = arena.zeros(uint64_t(experts) * sizeof(uint32_t));
+        const auto tasks = arena.zeros((2ull + 2ull * max_tasks) * sizeof(uint32_t));
+
+        const auto grp_hidden = arena.zeros(routes_total * hidden * sizeof(float));
+        const auto grp_down = arena.zeros(routes_total * channels * sizeof(float));
+        const auto ref_hidden = arena.zeros(routes_total * hidden * sizeof(float));
+        const auto ref_down = arena.zeros(routes_total * channels * sizeof(float));
+
+        g.begin();
+        const auto routes = g.grouped_mm_routes(ids_view, token_map, counts, tasks, experts, selected, tokens);
+        g.grouped_raw_q4_k_gate_up_fma(w_gate, w_up, routes,
+            {in_view, tokens, channels, uint64_t(channels) * sizeof(float)},
+            {grp_hidden, uint32_t(routes_total), hidden, uint64_t(hidden) * sizeof(float)});
+        g.grouped_raw_q4_k_down_fma(w_down, routes,
+            {grp_hidden, uint32_t(routes_total), hidden, uint64_t(hidden) * sizeof(float)},
+            {grp_down, uint32_t(routes_total), channels, uint64_t(channels) * sizeof(float)});
+        g.end_grouped_mm_routes(routes);
+        const auto grp_batch = g.submit();
+        need(grp_batch.dispatches == 4u, "grouped_raw_q4_k_fma must execute in 4 dispatches (routes, tasks, gate_up, down)");
+
+        g.begin();
+        for (uint32_t base_t = 0; base_t < tokens; base_t += 8u) {
+            const uint32_t chunk = std::min(8u, tokens - base_t);
+            const auto in_slice = g.slice(in_view, uint64_t(base_t) * channels * sizeof(float),
+                uint64_t(chunk) * channels * sizeof(float));
+            const auto ids_slice = g.slice(ids_view, uint64_t(base_t) * selected * sizeof(uint32_t),
+                uint64_t(chunk) * selected * sizeof(uint32_t));
+            const auto hid_slice = g.slice(ref_hidden, uint64_t(base_t) * selected * hidden * sizeof(float),
+                uint64_t(chunk) * selected * hidden * sizeof(float));
+            const auto dn_slice = g.slice(ref_down, uint64_t(base_t) * selected * channels * sizeof(float),
+                uint64_t(chunk) * selected * channels * sizeof(float));
+            g.raw_moe_q4k_direct_m8(w_gate, w_up, w_down, ids_slice,
+                {in_slice, chunk, channels, uint64_t(channels) * sizeof(float)},
+                {hid_slice, chunk * selected, hidden, uint64_t(hidden) * sizeof(float)},
+                {dn_slice, chunk * selected, channels, uint64_t(channels) * sizeof(float)},
+                experts, selected);
+        }
+        static_cast<void>(g.submit());
+
+        const auto got_hid_bytes = g.read(grp_hidden);
+        const auto ref_hid_bytes = g.read(ref_hidden);
+        const auto got_dn_bytes = g.read(grp_down);
+        const auto ref_dn_bytes = g.read(ref_down);
+        need(got_hid_bytes == ref_hid_bytes,
+            "grouped_raw_q4_k_gate_up_fma differed from verify_raw_q4_k_gate_up (expected 0-ULP bitwise parity)");
+        need(got_dn_bytes == ref_dn_bytes,
+            "grouped_raw_q4_k_down_fma differed from verify_raw_q4_k_rows (expected 0-ULP bitwise parity)");
+    }
+#endif
 }
 
 void test_dense_nax(const char* metallib, bool bounded_policy = false) {
@@ -251,12 +564,13 @@ void test_grouped_nax(const char* metallib) {
         uint32_t type, k, r;
         PrefillWeightLayout layout;
     };
-    const std::array<GroupedCase, 6> cases{{
+    const std::array<GroupedCase, 7> cases{{
         {7u, 128u, 64u, PrefillWeightLayout::gguf},
         {7u, 640u, 64u, PrefillWeightLayout::q51_lanes_v1},
         {8u, 128u, 64u, PrefillWeightLayout::gguf},
         {12u, 256u, 64u, PrefillWeightLayout::gguf},
         {12u, 256u, 640u, PrefillWeightLayout::gguf},
+        {12u, 256u, 2048u, PrefillWeightLayout::gguf},
         {13u, 256u, 64u, PrefillWeightLayout::gguf},
     }};
     for (const auto gc : cases) {

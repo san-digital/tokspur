@@ -14,7 +14,9 @@ from drafter import gguf
 
 QWEN_ORDINARY_VOCAB = 248_044
 QWEN_CONTROL_END = 248_076
-PRESETS = frozenset({"control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"})
+PRESETS = frozenset(
+    {"control32k", "qwen4-32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"}
+)
 
 
 def _reverse_byte_alphabet() -> list[int]:
@@ -158,6 +160,15 @@ def parse_vocab_gather(value: str, vocabulary: int) -> np.ndarray:
     return np.asarray(ids, dtype=np.int32)
 
 
+def _is_printable_ascii_or_ws(raw: bytes) -> bool:
+    if not raw:
+        return False
+    for b in raw:
+        if not (b in (0x09, 0x0A, 0x0D) or 0x20 <= b <= 0x7E):
+            return False
+    return True
+
+
 def resolve_vocab_gather(
     value: str, vocabulary: int, tokens: Sequence[str | bytes] = ()
 ) -> np.ndarray:
@@ -171,6 +182,50 @@ def resolve_vocab_gather(
             return parse_vocab_gather("0-32734,248044-248076", vocabulary)
         if value == "qwen4-98k":
             return parse_vocab_gather("0-98270,248044-248076", vocabulary)
+        if value == "qwen4-32k":
+            total_rows, core_prefix = 32_768, 16_384
+            if len(tokens) <= QWEN_CONTROL_END or vocabulary <= total_rows:
+                raise ValueError(
+                    "qwen4-32k vocab_gather preset requires vocabulary token strings covering Qwen4"
+                )
+            selected = bytearray(vocabulary)
+            chosen = 0
+
+            def add_q4_id(tok_id: int) -> None:
+                nonlocal chosen
+                if not selected[tok_id]:
+                    selected[tok_id] = 1
+                    chosen += 1
+
+            for tok_id in range(core_prefix):
+                add_q4_id(tok_id)
+            for tok_id in range(QWEN_ORDINARY_VOCAB, QWEN_CONTROL_END + 1):
+                add_q4_id(tok_id)
+            scan_end = min(98_304, QWEN_ORDINARY_VOCAB)
+            for tok_id in range(core_prefix, scan_end):
+                if chosen >= total_rows:
+                    break
+                item = tokens[tok_id]
+                raw_sp = (
+                    item
+                    if isinstance(item, bytes)
+                    else item.encode("utf-8", errors="surrogateescape")
+                )
+                raw = _decode_gpt2_byte_spelling(raw_sp)
+                if raw is not None and _is_printable_ascii_or_ws(raw):
+                    add_q4_id(tok_id)
+            for tok_id in range(core_prefix, QWEN_ORDINARY_VOCAB):
+                if chosen >= total_rows:
+                    break
+                add_q4_id(tok_id)
+            out = np.flatnonzero(np.frombuffer(selected, dtype=np.uint8)).astype(
+                np.int32
+            )
+            if len(out) != total_rows:
+                raise ValueError(
+                    "qwen4-32k vocab_gather preset failed to populate exact 32768 rows"
+                )
+            return out
     else:
         return parse_vocab_gather(value, vocabulary)
 

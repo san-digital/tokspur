@@ -752,6 +752,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                 )?;
                 out.worker.dflash2_proposal_schedule = Some(value.to_owned());
             }
+            "--dflash2-ane" | "--native-dflash2-ane" => {
+                require(
+                    matches!(value, "off" | "prime-only" | "full"),
+                    "DFlash2 ANE mode must be off, prime-only or full",
+                )?;
+                out.worker.dflash2_ane = Some(value.to_owned());
+            }
             "--native-mtp-depth" | "--mtp-depth" => {
                 let depth = integer(value, 1, 7)?;
                 require(
@@ -1531,6 +1538,10 @@ fn options(args: &[OsString]) -> Result<Options> {
     require(
         w.dflash2_proposal_schedule.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 proposal schedule requires --dflash2-dir",
+    )?;
+    require(
+        w.dflash2_ane.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
+        "DFlash2 ANE mode requires --dflash2-dir",
     )?;
     require(
         w.dflash2_max_drafts.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
@@ -2618,6 +2629,8 @@ impl Serving<'_> {
                 "native_dflash2_tap_dtype",
                 "native_dflash2_tap_gpu_bytes",
                 "native_dflash2_proposal_schedule",
+                "native_dflash2_ane",
+                "native_dflash2_ane_residency",
                 "native_dflash2_max_drafts",
                 "native_dflash2_burst_max_drafts",
                 "native_dflash2_vocab_slice",
@@ -3163,6 +3176,17 @@ mod tests {
         .map(OsString::from)
         .collect();
         assert!(options(&args).is_ok());
+        for mode in ["off", "prime-only", "full"] {
+            let mut with_ane = args.clone();
+            with_ane.push(OsString::from("--native-dflash2-ane"));
+            with_ane.push(OsString::from(mode));
+            let parsed = options(&with_ane).unwrap();
+            assert_eq!(parsed.worker.dflash2_ane.as_deref(), Some(mode));
+        }
+        let mut bad_ane = args.clone();
+        bad_ane.push(OsString::from("--dflash2-ane"));
+        bad_ane.push(OsString::from("hybrid"));
+        assert!(matches!(options(&bad_ane), Err(ServerError::Refused(_))));
     }
 
     #[test]

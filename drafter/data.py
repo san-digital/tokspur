@@ -71,6 +71,8 @@ class Trace:
     conversation: taps.Conversation
     payload: np.ndarray
     teacher: TeacherRows | None = None
+    # Set when a teacher directory was given but this conversation has no rows: its sampled tokens are the labels.
+    hard_labels: bool = False
 
     def __len__(self) -> int:
         return len(self.tokens)
@@ -124,8 +126,10 @@ class Trace:
         return weights
 
 
-def load_dump(path: Path, teacher_directory: Path | None = None) -> list[Trace]:
-    """The traces of one dump. A file conversations.json beside it may give each conversation's prompt length; without it the leading prefill records count as the prompt."""
+def load_dump(
+    path: Path, teacher_directory: Path | None = None, teacher_optional: bool = False
+) -> list[Trace]:
+    """The traces of one dump. A file conversations.json beside it may give each conversation's prompt length; without it the leading prefill records count as the prompt. With teacher_optional, a conversation without teacher rows trains on its own tokens."""
     path = path / "taps.bin" if path.is_dir() else path
     payload, conversations = taps.conversations(path)
     groups: list[list[taps.Record]] = []
@@ -156,17 +160,22 @@ def load_dump(path: Path, teacher_directory: Path | None = None) -> list[Trace]:
                 f"conversation {index} of {path} has an impossible prompt length {prompt}"
             )
         teacher = None
+        hard_labels = False
         if teacher_directory is not None:
             key = declared[index].get("id") if declared is not None else None
             if not isinstance(key, str) or not key or Path(key).name != key:
                 raise ValueError(
                     "teacher rows require a conversation ID in conversations.json"
                 )
-            teacher = TeacherRows.load(
-                teacher_directory / f"{key}.npz", prompt, conversation.tokens
-            )
+            rows = teacher_directory / f"{key}.npz"
+            if teacher_optional and not rows.exists():
+                hard_labels = True
+            else:
+                teacher = TeacherRows.load(rows, prompt, conversation.tokens)
         traces.append(
-            Trace(conversation.tokens, prompt, conversation, payload, teacher)
+            Trace(
+                conversation.tokens, prompt, conversation, payload, teacher, hard_labels
+            )
         )
     return traces
 
@@ -177,10 +186,17 @@ class TraceSet:
 
     @classmethod
     def load(
-        cls, dumps: list[Path], teacher_directory: Path | None = None
+        cls,
+        dumps: list[Path],
+        teacher_directory: Path | None = None,
+        teacher_optional: bool = False,
     ) -> "TraceSet":
         return cls(
-            [trace for dump in dumps for trace in load_dump(dump, teacher_directory)]
+            [
+                trace
+                for dump in dumps
+                for trace in load_dump(dump, teacher_directory, teacher_optional)
+            ]
         )
 
     def __len__(self) -> int:
@@ -274,6 +290,7 @@ class TraceSet:
             block,
             first_position=low,
         )
+        batch.hard_labels = trace.hard_labels
         if trace.teacher is not None:
             # Teacher row i predicts generated token i at its exact committed prefix.
             labels = anchors[:, None] + np.arange(1, block)[None, :]

@@ -5,13 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tokspur_json::Json;
-use tokspur_pack::MTP_SIDECAR_SHA256;
 
-use crate::state::{check_adoption, format_pretty_sorted_json, read_json_file};
+use crate::state::{adopted_mtp_path, check_adoption, format_pretty_sorted_json, read_json_file};
 use crate::{CliError, PackFormat, RuntimeLayout};
-
-const QWEN4_MTP_SIDECAR_SHA256: &[u8] =
-    b"665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
 
 pub(super) fn adopted_pack_sources(
     layout: &RuntimeLayout,
@@ -52,25 +48,7 @@ pub(super) fn adopted_pack_sources(
         .and_then(|t| t.find("assets").ok().flatten())
         .and_then(|a| a.array().ok())
         .ok_or_else(|| CliError::Validation("adoption missing draft assets".to_owned()))?;
-    let expected_mtp_sha = if layout.model() == crate::layout::ModelProfile::Qwen4 {
-        QWEN4_MTP_SIDECAR_SHA256
-    } else {
-        MTP_SIDECAR_SHA256.as_bytes()
-    };
-    let mtp_path = draft_assets
-        .iter()
-        .find(|a| {
-            a.find("sha256")
-                .ok()
-                .flatten()
-                .and_then(|v| v.string().ok())
-                == Some(expected_mtp_sha)
-        })
-        .or_else(|| (draft_assets.len() == 1).then(|| &draft_assets[0]))
-        .and_then(|a| a.find("path").ok().flatten())
-        .and_then(|v| v.string().ok())
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(PathBuf::from)
+    let mtp_path = adopted_mtp_path(draft_assets)
         .ok_or_else(|| CliError::Validation("adopted draft missing MTP sidecar".to_owned()))?;
 
     Ok((shard_paths, Some(mtp_path)))

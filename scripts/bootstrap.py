@@ -32,6 +32,8 @@ NEXT_STEPS = (
 
 def build_env() -> dict[str, str]:
     env = dict(os.environ)
+    if sys.platform == "darwin":
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", "26.0")
     extra_dirs = [
         str(Path.home() / ".local/share/mise/shims"),
         "/opt/homebrew/bin",
@@ -238,7 +240,7 @@ def verify_metallib_and_count_functions(path: Path, env: dict[str, str]) -> int:
     with path.open("rb") as f:
         magic = f.read(4)
     if magic != MTLB_MAGIC:
-        raise ValueError(f"tokspur-owned.metallib lacks valid MTLB magic: {path}")
+        raise ValueError(f"{path.name} lacks valid MTLB magic: {path}")
     objdump = subprocess.check_output(
         ["/usr/bin/xcrun", "metal-objdump", "-t", str(path)],
         text=True,
@@ -321,7 +323,10 @@ def record_build_manifest(env: dict[str, str], *, stripped: bool = False) -> dic
     )
 
     metallib_path = ROOT / "build/owned-native/tokspur-owned.metallib"
-    metallib_fn_count = verify_metallib_and_count_functions(metallib_path, env)
+    nax_metallib_path = ROOT / "build/owned-native/tokspur-nax.metallib"
+    metallib_fn_count = verify_metallib_and_count_functions(
+        metallib_path, env
+    ) + verify_metallib_and_count_functions(nax_metallib_path, env)
 
     exec_rels = list(EXECUTABLES)
 
@@ -338,12 +343,16 @@ def record_build_manifest(env: dict[str, str], *, stripped: bool = False) -> dic
         }
         system_dependencies[rel] = deps
 
-    mst = metallib_path.lstat()
-    artifacts["build/owned-native/tokspur-owned.metallib"] = {
-        "sha256": sha(metallib_path),
-        "size": mst.st_size,
-        "mode": oct(stat.S_IMODE(mst.st_mode)),
-    }
+    for rel, ml_path in (
+        ("build/owned-native/tokspur-owned.metallib", metallib_path),
+        ("build/owned-native/tokspur-nax.metallib", nax_metallib_path),
+    ):
+        mst = ml_path.lstat()
+        artifacts[rel] = {
+            "sha256": sha(ml_path),
+            "size": mst.st_size,
+            "mode": oct(stat.S_IMODE(mst.st_mode)),
+        }
 
     profile_digests = {}
     for rel in (

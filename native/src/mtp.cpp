@@ -283,9 +283,9 @@ MtpSharedLayout inspect_mtp_shared_q8_catalogue(
 }
 
 Json MtpSharedLayout::describe() const {
-    return Json(Json::Object{
+    Json::Object fields{
         {"profile", Json(geometry.fused_projections ? "qwen4-35b-mtp-q8" : "mtp-shared-q8-catalogue-v1")}, {"scope", Json("metadata and retained target descriptor ownership only")},
-        {"expected_revision", Json(geometry.fused_projections ? "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e" : std::string(mtp_shared_q8_revision))}, {"expected_sidecar_sha256", Json(geometry.fused_projections ? "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4" : std::string(mtp_shared_q8_sha256))},
+        {"expected_revision", Json(geometry.fused_projections ? std::string(qwen4_mtp_revision) : std::string(mtp_shared_q8_revision))}, {"expected_sidecar_sha256", Json(geometry.fused_projections ? std::string(qwen4_mtp_sha256) : std::string(mtp_shared_q8_sha256))},
         {"expected_sidecar_file_bytes", Json::integer(geometry.fused_projections ? 2'006'806'176ull : mtp_shared_q8_file_bytes)},
         {"owned_tensor_count", Json::integer(owned_tensor_count)}, {"owned_tensor_bytes", Json::integer(owned_tensor_bytes)},
         {"borrowed_tensor_count", Json::integer(2)}, {"borrowed_tensor_bytes", Json::integer(borrowed_tensor_bytes)},
@@ -295,7 +295,11 @@ Json MtpSharedLayout::describe() const {
         {"template_policy", Json(template_policy == MtpTemplatePolicy::require_exact_identity ? "require-exact-identity" : "target-rendered-ids-only")},
         {"full_target_profile_checked", Json(full_target_profile_checked)}, {"full_weight_digest_verified", Json(false)},
         {"model_licence_qualified", Json(false)}, {"graph_implemented", Json(false)}, {"execution_qualified", Json(false)},
-    });
+    };
+    if (geometry.fused_projections) {
+        fields.emplace_back("compatible_sidecar_sha256", Json(Json::Array{Json(std::string(qwen4_mtp_legacy_sha256))}));
+    }
+    return Json(std::move(fields));
 }
 
 MtpSharedBinding::MtpSharedBinding(std::shared_ptr<const ModelFiles> target,

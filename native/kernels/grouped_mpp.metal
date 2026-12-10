@@ -7,62 +7,6 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 constant uint grouped_encoding [[function_constant(0)]];
 
-// Per expert, stable compaction over token order. Each token has at most one
-// slot for an expert. No host counts/readback and no nondeterministic appends.
-kernel void graph_grouped_routes(device const uint* indices [[buffer(0)]],
-    device uint* token_map [[buffer(1)]], device uint* counts [[buffer(2)]],
-    constant uint4& s [[buffer(3)]], device atomic_uint* error [[buffer(7)]],
-    uint expert [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint totals[4]; uint accumulated = 0;
-    for (uint base = 0; base < s.z; base += 128) {
-        const uint token = base + tid; uint slot = UINT_MAX, matches = 0;
-        if (token < s.z) for (uint i = 0; i < s.y; ++i) {
-            const uint id = indices[token*s.y+i];
-            if (id >= s.x) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
-            if (id == expert) { slot = i; ++matches; }
-        }
-        if (matches > 1) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
-        const uint found = matches == 1;
-        const uint prefix = simd_prefix_exclusive_sum(found), total = simd_sum(found);
-        if (!lane) totals[sg] = total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint before = 0, chunk = 0;
-        for (uint i = 0; i < 4; ++i) { if (i < sg) before += totals[i]; chunk += totals[i]; }
-        if (found) token_map[expert*s.z+accumulated+before+prefix] = token*s.y+slot;
-        accumulated += chunk;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (!tid) counts[expert] = accumulated;
-}
-
-// Prefix only 512 expert counts, then build a compact list of occupied tiles.
-// The conservative grid is O(routes/tile + experts), not experts*batches/tile.
-kernel void graph_grouped_tasks(device const uint* counts [[buffer(0)]],
-    device uint* tasks [[buffer(1)]], constant uint4& s [[buffer(2)]],
-    device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint offsets[513];
-    const uint bound = s.z*s.y/s.w+s.x;
-    if (!tid) {
-        uint total = 0, routes = 0;
-        for (uint e = 0; e < s.x; ++e) {
-            offsets[e] = total;
-            if (counts[e] > s.z) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
-            total += (min(counts[e],s.z)+s.w-1)/s.w; routes += counts[e];
-        }
-        offsets[s.x] = total; tasks[0] = min(total,bound); tasks[1] = routes;
-        if (total > bound || routes != s.z*s.y) atomic_fetch_or_explicit(error,4u,memory_order_relaxed);
-    }
-    for (uint i = tid; i < bound; i += 128) { tasks[2+2*i] = UINT_MAX; tasks[3+2*i] = UINT_MAX; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < s.x; e += 128) {
-        const uint n = (min(counts[e],s.z)+s.w-1)/s.w;
-        for (uint i = 0; i < n; ++i) if (offsets[e]+i < bound) {
-            tasks[2+2*(offsets[e]+i)] = e; tasks[3+2*(offsets[e]+i)] = i*s.w;
-        }
-    }
-}
-
 float grouped_half(device const uchar* p, uint at) {
     return float(as_type<half>(ushort(uint(p[at]) | (uint(p[at+1]) << 8))));
 }

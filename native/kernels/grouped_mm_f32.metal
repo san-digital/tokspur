@@ -1,10 +1,8 @@
 // Bounded tile adaptation of llama.cpp 6050b467. Tokspur retains routing and graph ownership.
 // Copyright (c) 2023-2026 The ggml authors. MIT notice: ../third_party/llama-cpp/LICENSE.
 #include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "simdgroup_gemm_m32.h"
 using namespace metal;
-using namespace mpp::tensor_ops;
 constant uint grouped_f32_encoding [[function_constant(0)]];
 constant uint grouped_f32_layout [[function_constant(1)]];
 struct GroupedMmF32Args {
@@ -171,17 +169,8 @@ kernel void graph_grouped_mm_f32(device const uchar* weights [[buffer(0)]], devi
     device const float* x = reinterpret_cast<device const float*>(reinterpret_cast<device const uchar*>(input)+ulong(input_row)*a.input_stride_bytes);
     threadgroup float* sa = shared;
     threadgroup float* sb = shared+NR0*NK;
-    auto tA = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(sa,dextents<int32_t,2>(NK,NR0));
-    auto tB0 = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(sb,dextents<int32_t,2>(NK,HALF_ROWS));
-    auto tB1 = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(sb+HALF_ROWS*NK,dextents<int32_t,2>(NK,HALF_ROWS));
-    static_assert(is_same_v<typename decltype(tA)::value_type,float> && is_same_v<typename decltype(tB0)::value_type,float>, "full FP32 operands");
-    constexpr auto descriptor = matmul2d_descriptor(HALF_ROWS,NR0,NK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision, "full FP32 TensorOps precision");
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto c0 = op.template get_destination_cooperative_tensor<decltype(tA),decltype(tB0),float>();
-    auto c1 = op.template get_destination_cooperative_tensor<decltype(tA),decltype(tB1),float>();
-    for (auto i = c0.begin(); i != c0.end(); ++i) *i = 0;
-    for (auto i = c1.begin(); i != c1.end(); ++i) *i = 0;
+    tokspur_m32::Acc16x16 c0 = tokspur_m32::zero_16x16();
+    tokspur_m32::Acc16x16 c1 = tokspur_m32::zero_16x16();
     const bool has_hi = n > HALF_ROWS;
     for (uint k = 0; k < a.columns; k += NK) {
         const float4x4 decoded = grouped_f32_decode16(w,k+ai*16);
@@ -196,17 +185,14 @@ kernel void graph_grouped_mm_f32(device const uchar* weights [[buffer(0)]], devi
             sb[(tid/4)*NK+bi+i] = value;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left = tA.slice(0,0), low = tB0.slice(0,0);
-        op.run(low,left,c0);
-        if (has_hi) { auto high = tB1.slice(0,0); op.run(high,left,c1); }
+        tokspur_m32::mma_16x64x32_nt_f32(c0,sb,sa,sg,NK,NK);
+        if (has_hi) tokspur_m32::mma_16x64x32_nt_f32(c1,sb+HALF_ROWS*NK,sa,sg,NK,NK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // Inputs are dead after the final barrier. The 8 KiB output aliases 12 KiB operand storage.
-    auto out0 = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(shared,dextents<int32_t,2>(NR0,HALF_ROWS));
-    c0.store(out0);
+    tokspur_m32::store_16x64_f32(c0,shared,sg,NR0);
     if (has_hi) {
-        auto out1 = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(shared+HALF_ROWS*NR0,dextents<int32_t,2>(NR0,HALF_ROWS));
-        c1.store(out1);
+        tokspur_m32::store_16x64_f32(c1,shared+HALF_ROWS*NR0,sg,NR0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = sg; j < n; j += 4) {
@@ -254,7 +240,8 @@ kernel void graph_grouped_mm_f32_compact(device const uchar* weights [[buffer(0)
     device float* output [[buffer(2)]], constant GroupedMmF32Args& a [[buffer(3)]], device const uint* ids [[buffer(4)]],
     device const uint* map [[buffer(6)]], device atomic_uint* error [[buffer(7)]], device const uint* tasks [[buffer(8)]],
     device const uint* counts [[buffer(9)]], threadgroup float* shared [[threadgroup(0)]],
-    uint3 raw_group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    uint3 raw_group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
     if ((grouped_f32_layout != 0 && (grouped_f32_layout != 2 || grouped_f32_encoding != 7)) ||
         (grouped_f32_encoding != 7 && grouped_f32_encoding != 8 && grouped_f32_encoding != 12 && grouped_f32_encoding != 13) ||
         tasks[0] > a.maximum_tasks || tasks[1] != a.tokens*a.selected) {
@@ -278,13 +265,7 @@ kernel void graph_grouped_mm_f32_compact(device const uchar* weights [[buffer(0)
     const uint input_row = rid == UINT_MAX ? 0 : ((a.broadcast & 1u) ? rid/a.selected : rid);
     device const float* x = reinterpret_cast<device const float*>(reinterpret_cast<device const uchar*>(input)+ulong(input_row)*a.input_stride_bytes);
     threadgroup float* inputs = shared+WEIGHT_ROWS*NK;
-    auto weights_tile = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(shared,dextents<int32_t,2>(NK,WEIGHT_ROWS));
-    auto inputs_tile = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(inputs,dextents<int32_t,2>(NK,ROUTES));
-    constexpr auto descriptor = matmul2d_descriptor(ROUTES,WEIGHT_ROWS,NK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision, "compact grouped FP32 precision");
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto sums = op.template get_destination_cooperative_tensor<decltype(weights_tile),decltype(inputs_tile),float>();
-    for (auto i = sums.begin(); i != sums.end(); ++i) *i = 0;
+    tokspur_m32::Acc16x8 sums = tokspur_m32::zero_16x8();
     for (uint k = 0; k < a.columns; k += NK) {
         if (tid < 64) {
             const uint row = min(uint(tid/2),nr-1), column = (tid%2)*16;
@@ -302,12 +283,10 @@ kernel void graph_grouped_mm_f32_compact(device const uchar* weights [[buffer(0)
             inputs[(tid/8)*NK+(tid%8)*4+i] = value;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto w = weights_tile.slice(0,0), x_tile = inputs_tile.slice(0,0);
-        op.run(x_tile,w,sums);
+        tokspur_m32::mma_16x32x32_nt_f32(sums,inputs,shared,sg,NK,NK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    auto output_tile = tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(shared,dextents<int32_t,2>(WEIGHT_ROWS,ROUTES));
-    sums.store(output_tile);
+    tokspur_m32::store_16x32_f32(sums,shared,sg,WEIGHT_ROWS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint at = tid; at < n*WEIGHT_ROWS; at += 128) {
         const uint row = at%WEIGHT_ROWS;

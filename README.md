@@ -11,7 +11,7 @@ tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Conn
 
 ## Install
 
-Install tokspur on an Apple silicon Mac running macOS 27 or later. Version 0.7.3 includes both Qwen4 and Flash-Next.
+Install tokspur on an Apple silicon Mac running macOS 26 or later (macOS 27 or later for Metal 4 NAX on M5). Version 0.8.0 includes both Qwen4 and Flash-Next.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -19,6 +19,8 @@ export PATH="$HOME/.local/bin:$PATH"
 tokspur --version
 tokspur doctor
 ```
+
+The installer and every update check send one request to tokspur.com so we can count installs and updates. It records the kind of check and the installed version tag, and nothing else. `tokspur update --count-off` turns the count off, as does `TOKSPUR_ANALYTICS=0` when you install. [Privacy](https://tokspur.com/privacy/)
 
 ## Run Qwen4-35B-A3B
 
@@ -30,6 +32,15 @@ tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
 The download includes three Q4_K shards (32.90 GB) and the tokspur drafter (790 MB). The drafter proposes up to seven tokens at a time. Qwen4 checks them against the same weights it uses for direct decoding. By default tokspur reads the raw shards and uses the full draft vocabulary. [Q4_K weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | [tokspur drafter and llama.cpp instructions](https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2)
 
 Run `tokspur --model qwen4 doctor` to see the memory profile for your Mac. The 32, 36, 48 and 64+ GB profiles use worker budgets of 25, 27, 36 and 48 GiB respectively. We tested all four budgets on a 128 GB M5 Max. Tests on Macs with those smaller physical memory sizes are still pending. [Memory and configuration](https://tokspur.com/docs/configuration/)
+
+For Japanese prompts there is a second drafter, trained on Japanese and pinned as the `japanese` variant. It downloads into its own directory beside the default drafter.
+
+```sh
+tokspur --model qwen4 pull --dflash2-variant japanese
+tokspur --model qwen4 serve --drafter dflash2 --dflash2-variant japanese --shared-prefix-cache
+```
+
+The drafter you pulled or served last stays selected. `--dflash2-variant default` returns to the default drafter, which is still the one to use for English prompts.
 
 ## Run Qwen3.8 Flash-Next
 
@@ -63,10 +74,10 @@ These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of 
 | --- | ---: | --- |
 | Qwen4, six prompts, optional 98K draft vocabulary | **405 tokens/s** | Native decode. The two passes reached 405.21 and 404.73. Both matched all 484 reference tokens across the full 11 traces. |
 | Qwen4, six prompts, full draft vocabulary | **9.1×** | 392.42 tokens/s with DFlash2 against 43.30 in direct mode, on the same native timer. |
-| Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.2 tokens/s. The server reused a 2,059-token prompt. The first payload arrived in 75 ms. |
+| Qwen4, one cached Rust request | **0.74 s** | The complete HTTP request for 256 tokens, or 344.0 tokens/s, with the speed preset. The server reused a 2,059-token prompt. The first payload arrived in 74 ms. |
 | Flash-Next, four scored Rust completions | **230.5 tokens/s** | Complete HTTP time with the default DFlash2 speed preset. Each request reused all 2,048 prompt tokens. All four completions passed. |
 
-To use the 98K Qwen4 setting for English and code, run `tokspur --model qwen4 serve --speed-preset` or pass `--dflash2-vocab-gather qwen4-98k`. For Japanese, Chinese or Korean prompts with `--speed-preset`, add `--dflash2-vocab-gather cjk80k` (or `--dflash2-vocab-slice 0` for the full draft vocabulary) and keep parked lanes enabled so multi-packet prompts reuse shared prefixes. A fresh 2,059-token prompt took 8.81 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
+To use the 98K Qwen4 setting for English and code, run `tokspur --model qwen4 serve --speed-preset` or pass `--dflash2-vocab-gather qwen4-98k`. For Japanese, Chinese or Korean prompts with `--speed-preset`, add `--dflash2-vocab-gather cjk80k` (or `--dflash2-vocab-slice 0` for the full draft vocabulary) and keep parked lanes enabled so multi-packet prompts reuse shared prefixes. A fresh 2,059-token prompt took 2.30 seconds to the first payload on the same Mac. [Full results and test conditions](https://tokspur.com/results/)
 
 ## Build from source
 

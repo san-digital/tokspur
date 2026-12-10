@@ -684,6 +684,7 @@ def rust_case(tmp_path, package):
     write(rust_build / "tokspur-server", macho_prefix + b"fake-srv", 0o700)
     write(build / "tokspur-native", macho_prefix + b"fake-worker", 0o700)
     write(build / "tokspur-owned.metallib", b"MTLB\x01\x00\x02\x00fake-metal", 0o600)
+    write(build / "tokspur-nax.metallib", b"MTLB\x01\x00\x02\x00fake-nax-metal", 0o600)
 
     def artifact_rec(p):
         b = p.read_bytes()
@@ -755,6 +756,9 @@ def rust_case(tmp_path, package):
             "build/owned-native/tokspur-owned.metallib": artifact_rec(
                 build / "tokspur-owned.metallib"
             ),
+            "build/owned-native/tokspur-nax.metallib": artifact_rec(
+                build / "tokspur-nax.metallib"
+            ),
         },
         "system_dependencies": {
             "build/rust-fast-math/release/tokspur": ["/usr/lib/libSystem.B.dylib"],
@@ -799,6 +803,7 @@ def test_schema2_rust_control_plane_stages_self_contained_layout(package, rust_c
         "tokspur-server",
         "tokspur-native",
         "tokspur-owned.metallib",
+        "tokspur-nax.metallib",
         "owned-target-experimental.json",
         "m5-max-128.json",
         "m5-max-64.json",
@@ -815,6 +820,7 @@ def test_schema2_rust_control_plane_stages_self_contained_layout(package, rust_c
     assert prov["control_plane"] == "rust"
     assert res["provenance_sha256"] == digest((output / package.MANIFEST).read_bytes())
     assert "tokspur-owned.metallib" not in prov["system_dependencies"]
+    assert "tokspur-nax.metallib" not in prov["system_dependencies"]
     assert set(prov["system_dependencies"]) == {
         "tokspur",
         "tokspur-server",
@@ -1001,6 +1007,8 @@ def test_diagnostic_and_probe_artefacts_are_not_production_inputs(package, tmp_p
         ("tokspur-native", b"tokspur-carrier-diagnostic-v1"),
         ("tokspur-owned.metallib", b"MTLBprobe_unchecked"),
         ("tokspur-owned.metallib", b"MTLBgraph_capture_routes"),
+        ("tokspur-nax.metallib", b"MTLBprobe_unchecked"),
+        ("tokspur-nax.metallib", b"MTLBgraph_capture_routes"),
     ]:
         file = tmp_path / name
         file.write_bytes(data)

@@ -204,4 +204,6 @@ pub mod sdk_layout {
     pub const CC_SHA256_CTX_SIZE: usize = size_of::<CcSha256Ctx>();
     pub const CC_SHA256_CTX_HASH_OFF: usize = offset_of!(CcSha256Ctx, hash);
     pub const CC_SHA256_CTX_WBUF_OFF: usize = offset_of!(CcSha256Ctx, wbuf);
+    pub const MTL_GPU_FAMILY_APPLE10: isize = ffi::MTL_GPU_FAMILY_APPLE10;
+    pub const MTL_GPU_FAMILY_METAL4: isize = ffi::MTL_GPU_FAMILY_METAL4;
 }

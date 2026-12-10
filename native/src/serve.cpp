@@ -333,6 +333,10 @@ Options options(int argc, char** argv) {
             require(value == "stock" || value == "horizon", "DFlash2 proposal schedule must be stock or horizon");
             out.worker.dflash2_proposal_schedule = std::string(value);
         }
+        else if (option == "--dflash2-ane" || option == "--native-dflash2-ane") {
+            require(value == "off" || value == "prime-only" || value == "full", "DFlash2 ANE mode must be off, prime-only or full");
+            out.worker.dflash2_ane = std::string(value);
+        }
         else if (option == "--dflash2-max-drafts" || option == "--native-dflash2-max-drafts") {
             out.worker.dflash2_max_drafts = integer(value, 1, 7);
         }
@@ -574,6 +578,7 @@ Options options(int argc, char** argv) {
     require(out.worker.dflash2_tap_dtype != std::optional<std::string>("bf16") || out.worker.dflash2_precision != std::optional<std::string>("bf16"),
         "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision");
     require(!out.worker.dflash2_proposal_schedule || !out.worker.dflash2_dir.empty(), "dflash2 proposal schedule requires --dflash2-dir");
+    require(!out.worker.dflash2_ane || !out.worker.dflash2_dir.empty(), "dflash2 ane mode requires --dflash2-dir");
     if (!out.worker.dflash2_dir.empty()) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
         if (!out.worker.mtp_depth) out.worker.mtp_depth = 7;

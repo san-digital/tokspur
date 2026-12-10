@@ -265,8 +265,8 @@ void validate_owned_weight_lanes_done(const Json& ready, const Json& done) {
 #ifdef TOKSPUR_PRIVATE_HTTP_MTP_CONCURRENT
 bool owned_concurrent_transport(const OwnedWorkerOptions& options) {
     const bool mtp2_ok = !options.mtp_sidecar.empty() && options.dflash2_dir.empty() &&
-        (options.mtp_depth == std::optional<uint32_t>(2) || options.mtp_depth == std::optional<uint32_t>(3)) && options.mtp_request_carry &&
-        options.mtp_draft_attention == std::optional<std::string>("tiled128");
+        (options.mtp_depth == std::optional<uint32_t>(1) || options.mtp_depth == std::optional<uint32_t>(2) || options.mtp_depth == std::optional<uint32_t>(3)) &&
+        options.mtp_request_carry && options.mtp_draft_attention == std::optional<std::string>("tiled128");
     const bool dflash2_ok = !options.dflash2_dir.empty() && options.mtp_sidecar.empty() &&
         options.mtp_depth == std::optional<uint32_t>(7) && options.mtp_request_carry &&
         options.mtp_draft_attention == std::optional<std::string>("split16");
@@ -495,6 +495,9 @@ struct OwnedWorker::Impl {
             "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision");
         require(!options.dflash2_proposal_schedule || (!options.dflash2_dir.empty() && (*options.dflash2_proposal_schedule == "stock" || *options.dflash2_proposal_schedule == "horizon")),
             "dflash2 proposal schedule requires --dflash2-dir and stock or horizon");
+        require(!options.dflash2_ane || (!options.dflash2_dir.empty() &&
+            (*options.dflash2_ane == "off" || *options.dflash2_ane == "prime-only" || *options.dflash2_ane == "full")),
+            "dflash2 ane mode requires --dflash2-dir and off, prime-only or full");
         if (options.dflash2_vocab_gather) {
             require(!options.dflash2_dir.empty() && !options.dflash2_vocab_slice.has_value(),
                 "dflash2 vocab gather requires --dflash2-dir and replaces --dflash2-vocab-slice");
@@ -549,7 +552,7 @@ struct OwnedWorker::Impl {
         require(options.executable.filename() == "tokspur-native" && access(options.executable.c_str(), X_OK) == 0, "only an explicit owned tokspur-native executable is admitted");
 #endif
         options.policy = fixed_file(options.policy); options.library = fixed_file(options.library);
-        require(options.shards.size() == 4 || (options.shards.size() == 1 && !options.derived_pack.empty()), "owned target requires four fixed shards or one base file with a derived pack");
+        require(options.shards.size() == 3 || options.shards.size() == 4 || (options.shards.size() == 1 && !options.derived_pack.empty()), "owned target requires three or four fixed shards or one base file with a derived pack");
         std::set<std::filesystem::path> distinct;
         for (auto& shard : options.shards) { shard = fixed_file(shard); require(distinct.emplace(shard).second, "owned target shard paths must be distinct"); }
         for (const auto timeout : {options.startup_timeout, options.step_timeout, options.drain_timeout})
@@ -584,6 +587,7 @@ struct OwnedWorker::Impl {
                 if (options.dflash2_precision) words.insert(words.end(), {"--dflash2-precision", *options.dflash2_precision});
                 if (options.dflash2_tap_dtype) words.insert(words.end(), {"--dflash2-tap-dtype", *options.dflash2_tap_dtype});
                 if (options.dflash2_proposal_schedule) words.insert(words.end(), {"--dflash2-proposal-schedule", *options.dflash2_proposal_schedule});
+                if (options.dflash2_ane) words.insert(words.end(), {"--dflash2-ane", *options.dflash2_ane});
                 if (options.dflash2_max_drafts) words.insert(words.end(), {"--dflash2-max-drafts", std::to_string(*options.dflash2_max_drafts)});
                 if (options.dflash2_vocab_slice) words.insert(words.end(), {"--dflash2-vocab-slice", std::to_string(*options.dflash2_vocab_slice)});
                 if (options.dflash2_vocab_gather) words.insert(words.end(), {"--dflash2-vocab-gather", *options.dflash2_vocab_gather});
@@ -870,6 +874,13 @@ struct OwnedWorker::Impl {
                 if (options.dflash2_proposal_schedule) {
                     require(worker_field(ready_value, "native_dflash2_proposal_schedule").string() == *options.dflash2_proposal_schedule,
                         "owned DFlash2 proposal schedule readiness differs");
+                }
+                if (options.dflash2_ane) {
+                    require(worker_field(ready_value, "native_dflash2_ane").string() == *options.dflash2_ane,
+                        "owned DFlash2 ANE mode readiness differs");
+                    const double residency = worker_number(worker_field(ready_value, "native_dflash2_ane_residency"));
+                    require(residency >= 0.0 && residency <= 1.0 && (*options.dflash2_ane == "off" || residency >= 0.90),
+                        "owned DFlash2 ANE residency readiness violates hardware floor");
                 }
                 if (options.dflash2_max_drafts)
                     require(worker_integer(ready_value, "native_dflash2_max_drafts") == *options.dflash2_max_drafts,

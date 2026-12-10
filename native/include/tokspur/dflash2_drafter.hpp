@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tokspur/ane_drafter.hpp"
 #include "tokspur/graph.hpp"
 #include "tokspur/sampled_path.hpp"
 #include "tokspur/speculative_controls.hpp"
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +19,16 @@
 #include <vector>
 
 namespace tokspur {
+
+struct DFlash2Options {
+    DFlash2Precision precision = DFlash2Precision::q8_0;
+    bool defer_context = false;
+    bool bind_checkpoint_identity = true;
+    uint32_t max_context = 65536;
+    DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32;
+    DFlash2ProposalSchedule proposal_schedule = DFlash2ProposalSchedule::stock;
+    DFlash2AneMode ane_mode = DFlash2AneMode::off;
+};
 
 struct DFlash2DraftResult {
     std::array<SampledProposalRow, 15> proposals{};
@@ -145,10 +158,15 @@ public:
 
     DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& directory, GpuView borrowed_output_weight,
                    uint32_t known_token_capacity, const EmbedFn& embed_token,
+                   const DFlash2Options& options);
+
+    DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& directory, GpuView borrowed_output_weight,
+                   uint32_t known_token_capacity, const EmbedFn& embed_token,
                    DFlash2Precision precision = DFlash2Precision::q8_0, bool defer_context = false,
                    bool bind_checkpoint_identity = true, uint32_t max_context = 65536,
                    DFlash2TapDtype tap_dtype = DFlash2TapDtype::fp32,
-                   DFlash2ProposalSchedule proposal_schedule = DFlash2ProposalSchedule::stock);
+                   DFlash2ProposalSchedule proposal_schedule = DFlash2ProposalSchedule::stock,
+                   DFlash2AneMode ane_mode = DFlash2AneMode::off);
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&) = delete;
@@ -209,6 +227,8 @@ public:
     [[nodiscard]] DFlash2Precision precision() const noexcept { return precision_; }
     [[nodiscard]] DFlash2TapDtype tap_dtype() const noexcept { return tap_dtype_; }
     [[nodiscard]] DFlash2ProposalSchedule proposal_schedule() const noexcept { return proposal_schedule_; }
+    [[nodiscard]] DFlash2AneMode ane_mode() const noexcept { return ane_mode_; }
+    [[nodiscard]] double ane_residency_fraction() const noexcept { return ane_residency_fraction_; }
     void set_proposal_schedule(DFlash2ProposalSchedule schedule);
     [[nodiscard]] bool deferred_context() const noexcept { return defer_context_; }
     [[nodiscard]] uint32_t deferred_context_rows() const noexcept { return pending_context_.rows(); }
@@ -229,10 +249,16 @@ private:
     void dense_proj(GpuView matrix, GpuRowsF32 in, GpuRowsF32 out, bool swiglu = false);
     void release_draft_vocab_gather();
     void encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
+    void launch_staged_ane_prime(uint32_t rows, uint32_t start_position);
+    BatchResult await_staged_ane_prime();
+    void encode_ane_context_kv_scatter(GpuView prime_out_view, uint32_t bucket_n, uint32_t rows, uint32_t start_position);
 
     DFlash2Precision precision_ = DFlash2Precision::q8_0;
     DFlash2TapDtype tap_dtype_ = DFlash2TapDtype::fp32;
     DFlash2ProposalSchedule proposal_schedule_ = DFlash2ProposalSchedule::stock;
+    DFlash2AneMode ane_mode_ = DFlash2AneMode::off;
+    double ane_residency_fraction_ = 0.0;
+    bool causal_ = false;
     bool defer_context_ = false;
     DFlash2ContextStage pending_context_;
     struct LayerGpu {
@@ -321,6 +347,35 @@ private:
     GpuView draft_top_ids_{};
     GpuView draft_top_vals_{};
     GpuView draft_selector_out_{};
+
+    std::array<float, 64> inv_freq_{};
+    std::unique_ptr<CoreMlAneDrafter> ane_prime32_;
+    std::unique_ptr<CoreMlAneDrafter> ane_prime512_;
+    std::unique_ptr<CoreMlAneDrafter> ane_full_;
+
+    std::unique_ptr<IosurfaceMetalTensor> ane_prime32_in_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_prime32_out_;
+    GpuView ane_prime32_in_view_{};
+    GpuView ane_prime32_out_view_{};
+
+    uint32_t ane_prime512_slots_ = 0;
+    std::array<std::unique_ptr<IosurfaceMetalTensor>, 2> ane_prime512_in_{};
+    std::array<std::unique_ptr<IosurfaceMetalTensor>, 2> ane_prime512_out_{};
+    std::array<GpuView, 2> ane_prime512_in_views_{};
+    std::array<GpuView, 2> ane_prime512_out_views_{};
+
+    std::future<AnePredictResult> ane_staged_future_;
+    uint32_t ane_staged_rows_ = 0;
+    BatchResult ane_staged_pack_batch_{};
+
+    std::vector<std::unique_ptr<IosurfaceMetalTensor>> ane_ring_k_;
+    std::vector<std::unique_ptr<IosurfaceMetalTensor>> ane_ring_v_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_hidden_in_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_rope_cos_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_rope_sin_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_attn_mask_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_draft_final_;
+    std::unique_ptr<IosurfaceMetalTensor> ane_selector_hidden_7_;
 
     std::vector<GpuView> owned_views_;
     uint64_t weight_bytes_ = 0;

@@ -27,14 +27,17 @@
   },
   "draft": {
     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
-    "revision": "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+    "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
     "source_repo": "Qwen/Qwen4-35B-A3B",
     "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
     "files": [
       {
         "name": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
         "size": 2006806176,
-        "sha256": "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"
+        "sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+        "compatible_local_sha256": [
+          "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"
+        ]
       }
     ]
   },
@@ -66,6 +69,22 @@
             "name": "model.safetensors",
             "size": 790326352,
             "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+          }
+        ]
+      },
+      {
+        "name": "japanese",
+        "revision": "19651b4e62df18bf5982e25293c309649c151050",
+        "files": [
+          {
+            "name": "config.json",
+            "size": 2072,
+            "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+          },
+          {
+            "name": "model.safetensors",
+            "size": 790326472,
+            "sha256": "a577c031b25ac52487aa115fdd84e82ec5a63019f9ecb58873867d718a74fa03"
           }
         ]
       }

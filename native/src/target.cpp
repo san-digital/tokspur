@@ -2689,6 +2689,7 @@ int target_cli(int argc, char** argv) {
     DFlash2Precision dflash2_precision = DFlash2Precision::q8_0;
     std::optional<DFlash2TapDtype> dflash2_tap_dtype;
     std::optional<DFlash2ProposalSchedule> dflash2_proposal_schedule;
+    std::optional<DFlash2AneMode> dflash2_ane;
     bool dflash2_defer_context = false;
     bool dflash2_adaptive_budget = false;
     bool dflash2_anchor_gate = false;
@@ -2700,6 +2701,9 @@ int target_cli(int argc, char** argv) {
     CarrierDiagnosticMode carrier_mode = CarrierDiagnosticMode::off;
     std::string carrier_capture_path, carrier_identity_path;
     uint32_t carrier_actions = 4;
+    bool carrier_actions_explicit = false;
+    std::optional<uint32_t> carrier_staircase_step_us;
+    std::optional<CarrierStaircaseSite> carrier_staircase_site_opt;
     bool carrier_forced_input = false, carrier_single_action = false, carrier_batch_only = false;
 #endif
     std::optional<uint32_t> dflash2_max_drafts;
@@ -2772,6 +2776,9 @@ int target_cli(int argc, char** argv) {
         else if (option == "--dflash2-proposal-schedule" || option == "--native-dflash2-proposal-schedule") {
             dflash2_proposal_schedule = parse_dflash2_proposal_schedule(value);
         }
+        else if (option == "--dflash2-ane" || option == "--native-dflash2-ane") {
+            dflash2_ane = parse_dflash2_ane_mode(value);
+        }
         else if (option == "--native-verify-cost-profile") verify_cost_profile_path = std::filesystem::path(value);
         else if (option == "--native-dflash2-draft-policy") {
             require(value == "always" || value == "auto", "native DFlash2 draft policy must be always or auto");
@@ -2806,8 +2813,21 @@ int target_cli(int argc, char** argv) {
         else if (option == "--carrier-diagnostic-mode") carrier_mode = carrier_diagnostic_mode(value);
         else if (option == "--carrier-diagnostic-actions") {
             const auto result = std::from_chars(value.data(), value.data() + value.size(), carrier_actions);
-            require(result.ec == std::errc{} && result.ptr == value.data() + value.size() && carrier_actions && carrier_actions <= 4,
-                "carrier diagnostic actions must be 1..4");
+            require(result.ec == std::errc{} && result.ptr == value.data() + value.size() &&
+                carrier_actions && carrier_actions <= CarrierDiagnosticWindow::maximum_staircase_actions,
+                "carrier diagnostic actions must be 1..32");
+            carrier_actions_explicit = true;
+        }
+        else if (option == "--carrier-staircase-step-us") {
+            uint32_t step_us = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), step_us);
+            require(result.ec == std::errc{} && result.ptr == value.data() + value.size() &&
+                step_us <= CarrierDiagnosticWindow::maximum_staircase_step_us,
+                "carrier staircase step must be 0..5000 microseconds");
+            carrier_staircase_step_us = step_us;
+        }
+        else if (option == "--carrier-staircase-site") {
+            carrier_staircase_site_opt = carrier_staircase_site(value);
         }
 #endif
         else if (option == "--dflash2-verify-rows" || option == "--native-dflash2-verify-rows") {
@@ -3481,6 +3501,10 @@ int target_cli(int argc, char** argv) {
         "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
     require(!dflash2_proposal_schedule.has_value() || dflash2_dir.has_value(),
         "native DFlash2 proposal schedule requires DFlash2");
+    require(!dflash2_ane.has_value() || dflash2_dir.has_value(),
+        "native DFlash2 ANE mode requires DFlash2");
+    require(dflash2_ane != DFlash2AneMode::full || dflash2_max_drafts.value_or(7u) <= 7u,
+        "DFlash2 full ANE mode supports up to 7 draft tokens");
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
     if (native_verify_nax_m8 == true && !native_verify_nax.has_value()) native_verify_nax = true;
     require(!native_verify_nax_m8.value_or(false) || native_verify_nax.value_or(false),
@@ -3488,9 +3512,9 @@ int target_cli(int argc, char** argv) {
     require(!native_verify_hc_gdn_fused.value_or(false) || native_verify_nax.value_or(false),
         "native verify HC+GDN fused requires --verify-nax on");
 #endif
-    const bool scoped_spec_ok = ((mtp_depth == 2 || mtp_depth == 3) && mtp_request_carry && mtp_draft_attention == MtpDraftAttention::tiled128) ||
+    const bool scoped_spec_ok = ((mtp_depth == 1 || mtp_depth == 2 || mtp_depth == 3) && mtp_request_carry && mtp_draft_attention == MtpDraftAttention::tiled128) ||
         (mtp_depth == 7 && mtp_request_carry && mtp_draft_attention == MtpDraftAttention::split16);
-    const bool scoped_spec_carry = (mtp_depth == 2 || mtp_depth == 3 || mtp_depth == 7) && mtp_request_carry;
+    const bool scoped_spec_carry = (mtp_depth == 1 || mtp_depth == 2 || mtp_depth == 3 || mtp_depth == 7) && mtp_request_carry;
     require(!checkpoint_ssd || (checkpoint_ssd_budget > 0 && checkpoint_ssd_budget <= maximum_checkpoint_ssd_budget &&
         (checkpoint_policy == "recompute-cost" || checkpoint_policy == "lru")),
         "SSD checkpoint budget must be positive and within the 32 GiB ceiling");
@@ -4083,7 +4107,7 @@ int target_cli(int argc, char** argv) {
 #endif
         ), "shared prefix cache requires fixed direct serving/target execution without broker or diagnostic captures");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
-    require(mtp_lookup_mode == MtpLookupMode::off || (mtp_sidecar.has_value() && (mtp_depth == 2 || mtp_depth == 3) && execution == StackExecution::direct && !allow_kernel_experiments && !allow_stack_experiments
+    require(mtp_lookup_mode == MtpLookupMode::off || (mtp_sidecar.has_value() && (mtp_depth == 1 || mtp_depth == 2 || mtp_depth == 3) && execution == StackExecution::direct && !allow_kernel_experiments && !allow_stack_experiments
 #ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
         && !operator_checkpoints.has_value()
 #endif
@@ -4347,12 +4371,25 @@ int target_cli(int argc, char** argv) {
     if (batch_phase_clock.has_value()) gpu.configure_batch_phase_clock(*batch_phase_clock);
 #endif
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    if (carrier_mode == CarrierDiagnosticMode::staircase && !carrier_actions_explicit) {
+        carrier_actions = CarrierDiagnosticWindow::maximum_staircase_actions;
+    }
+    if (carrier_mode != CarrierDiagnosticMode::staircase) {
+        require(carrier_actions <= CarrierDiagnosticWindow::maximum_actions, "carrier diagnostic actions must be 1..4");
+        require(!carrier_staircase_step_us.has_value() && !carrier_staircase_site_opt.has_value(),
+            "carrier staircase options require --carrier-diagnostic-mode staircase");
+    }
     require(!carrier_forced_input || carrier_mode != CarrierDiagnosticMode::off, "forced history requires a bounded diagnostic mode");
-    require(!carrier_single_action || (carrier_mode == CarrierDiagnosticMode::batch && !carrier_forced_input &&
-        carrier_capture_path.empty() && verify_cost_profile.has_value()),
-        "single-action timing requires concurrent batch diagnostics, a measured policy and no forced-history or correctness capture");
-    require(!carrier_batch_only || carrier_single_action,
-        "batch-only timing requires the declared single-action cost diagnostic");
+    require(!carrier_single_action || ((carrier_mode == CarrierDiagnosticMode::batch || carrier_mode == CarrierDiagnosticMode::staircase) &&
+        !carrier_forced_input && carrier_capture_path.empty() && verify_cost_profile.has_value()),
+        "single-action timing requires concurrent batch or staircase diagnostics, a measured policy and no forced-history or correctness capture");
+    require(!carrier_batch_only || carrier_single_action || carrier_mode == CarrierDiagnosticMode::staircase,
+        "batch-only timing requires the declared single-action or staircase cost diagnostic");
+    if (carrier_mode == CarrierDiagnosticMode::staircase) {
+        gpu.configure_carrier_staircase(
+            carrier_staircase_step_us.value_or(0u),
+            carrier_staircase_site_opt.value_or(CarrierStaircaseSite::post_early_commit));
+    }
     if (carrier_mode != CarrierDiagnosticMode::off) gpu.prepare_carrier_diagnostic(carrier_mode, carrier_actions, !carrier_batch_only);
     if (!carrier_capture_path.empty()) {
         require(carrier_mode == CarrierDiagnosticMode::batch || carrier_mode == CarrierDiagnosticMode::replay,
@@ -4852,7 +4889,7 @@ int target_cli(int argc, char** argv) {
         if (mtp_lookup_mode != MtpLookupMode::off) {
             LookupConfig lookup_cfg{};
             lookup_cfg.match_tokens = mtp_lookup_match;
-            lookup_cfg.proposal_tokens = mtp_depth == 3 ? 3 : 2;
+            lookup_cfg.proposal_tokens = mtp_depth == 3 ? 3 : mtp_depth == 2 ? 2 : 1;
             lookup_cfg.history_tokens = target_context_length;
             lookup_cfg.token_limit = shape.vocabulary;
             lookup_cfg.memory_budget_bytes = target_context_length > 65536 ? (8ull << 20) : (4ull << 20);
@@ -4875,7 +4912,8 @@ int target_cli(int argc, char** argv) {
 #endif
                 ), target_context_length,
             dflash2_tap_dtype.value_or(DFlash2TapDtype::fp32),
-            dflash2_proposal_schedule.value_or(DFlash2ProposalSchedule::stock));
+            dflash2_proposal_schedule.value_or(DFlash2ProposalSchedule::stock),
+            dflash2_ane.value_or(DFlash2AneMode::off));
         dflash2->set_adaptive_budget(dflash2_adaptive_budget);
         if (dflash2_max_drafts.has_value()) dflash2->set_max_drafts(*dflash2_max_drafts);
         if (dflash2_vocab_slice.has_value()) dflash2->configure_draft_vocab_slice(*dflash2_vocab_slice);
@@ -5945,6 +5983,8 @@ int target_cli(int argc, char** argv) {
                     if (dflash2_proposal_schedule.has_value()) {
                         fields.emplace_back("native_dflash2_proposal_schedule", Json(dflash2->proposal_schedule() == DFlash2ProposalSchedule::horizon ? "horizon" : "stock"));
                     }
+                    fields.emplace_back("native_dflash2_ane", Json(std::string(dflash2_ane_mode_name(dflash2->ane_mode()))));
+                    fields.emplace_back("native_dflash2_ane_residency", Json::number(dflash2->ane_residency_fraction()));
 #ifdef TOKSPUR_DFLASH2_TAP_DUMP_ENABLED
                     fields.emplace_back("native_dflash2_tap_dump", Json(bool(dflash2_tap_dump)));
 #endif
@@ -5983,7 +6023,7 @@ int target_cli(int argc, char** argv) {
                     if (native_prefill_hc_rows.value_or(false)) {
                         const auto encoded = gpu.hc_rows_encoded(); std::array<uint64_t, 3> request{};
                         for (size_t i = 0; i < 3; ++i) { require(encoded[i] >= hc_rows_request_before[i], "HC row counter rewound"); request[i] = encoded[i] - hc_rows_request_before[i]; }
-                        for (const auto& field : mtp_hc_rows_fields(encoded, request)) fields.push_back(field);
+                        for (const auto& field : mtp_hc_rows_fields(encoded, request, shape.residual.channels)) fields.push_back(field);
                     }
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_ROUTER_WINDOW

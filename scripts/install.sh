@@ -6,8 +6,8 @@
 #
 # The tokspur command checks for a new release at most once a day and installs it in the background. An update is used only after its SHA-256, its Developer ID signature and tokspur verify-build all pass, and the previous release stays on disk. `tokspur update` updates now, `tokspur update --check` reports the latest release, and `tokspur update --off` or TOKSPUR_AUTO_UPDATE=0 turns automatic updates off.
 #
-# Usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]
-# TOKSPUR_VERSION picks a release tag (default: the latest release), TOKSPUR_HOME the install directory, TOKSPUR_BIN_DIR the directory for the tokspur command and TOKSPUR_ANALYTICS=0 skips the anonymous tokspur.com release-check count.
+# Usage: install.sh [--update | --auto | --check | --off | --on | --count-off | --count-on | --uninstall [--purge-data]]
+# TOKSPUR_VERSION picks a release tag (default: the latest release), TOKSPUR_HOME the install directory, TOKSPUR_BIN_DIR the directory for the tokspur command and TOKSPUR_ANALYTICS=0 skips the anonymous tokspur.com release-check count. `tokspur update --count-off` turns the count off for good and `--count-on` turns it back on.
 #
 # Everything runs from main, called on the last line, so a download that stops part way runs nothing.
 set -eu
@@ -60,11 +60,18 @@ latest_version() {
     printf '%s\n' "${url##*/}"
 }
 
+# The count goes to tokspur.com for releases from the public repository, or to an address set for a test.
+count_has_destination() {
+    [ -n "${TOKSPUR_CHECK_URL:-}" ] || { [ "$repository" = "san-digital/tokspur" ] && [ "$releases_url" = "$default_releases_url" ]; }
+}
+
+count_is_off() {
+    [ "${TOKSPUR_ANALYTICS:-1}" = 0 ] || [ -e "$count_off_marker" ]
+}
+
 report_release_check() {
-    [ "${TOKSPUR_ANALYTICS:-1}" != 0 ] || return 0
-    if [ -z "${TOKSPUR_CHECK_URL:-}" ]; then
-        [ "$repository" = "san-digital/tokspur" ] && [ "$releases_url" = "$default_releases_url" ] || return 0
-    fi
+    ! count_is_off || return 0
+    count_has_destination || return 0
     check_target="${TOKSPUR_CHECK_URL:-https://tokspur.com/releases/latest}"
     case "$check_target" in
         *'"'* | *'$'* | *'`'* | *'\'*) return 0 ;;
@@ -153,17 +160,18 @@ main() {
         @*) team_id="${TOKSPUR_TEAM_ID:-$pinned_team_id}" ;;
         *) team_id="$pinned_team_id" ;;
     esac
+    usage="usage: install.sh [--update | --auto | --check | --off | --on | --count-off | --count-on | --uninstall [--purge-data]]"
     mode="${1:-install}"
     purge_data=0
     if [ "$mode" = --uninstall ]; then
         case "${2:-}" in
             "") ;;
             --purge-data) purge_data=1 ;;
-            *) fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]" ;;
+            *) fail "$usage" ;;
         esac
-        [ $# -le 2 ] || fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]"
+        [ $# -le 2 ] || fail "$usage"
     elif [ $# -gt 1 ]; then
-        fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]"
+        fail "$usage"
     fi
 
     releases="$home_dir/releases"
@@ -171,13 +179,14 @@ main() {
     current_file="$home_dir/current"
     previous_file="$home_dir/previous"
     off_marker="$home_dir/auto-update-off"
+    count_off_marker="$home_dir/release-count-off"
     stamp="$home_dir/last-update-check"
     lock="$home_dir/update.lock"
     work=""
 
     case "$mode" in
-        install | --update | --auto | --check | --off | --on | --uninstall) ;;
-        *) fail "usage: install.sh [--update | --auto | --check | --off | --on | --uninstall [--purge-data]]" ;;
+        install | --update | --auto | --check | --off | --on | --count-off | --count-on | --uninstall) ;;
+        *) fail "$usage" ;;
     esac
     case "$home_dir$bin_dir$releases_url${TOKSPUR_CHECK_URL:-}" in
         *'"'* | *'$'* | *'`'* | *'\'*) fail "install paths must not contain quotes, dollar signs or backslashes" ;;
@@ -186,7 +195,7 @@ main() {
     if [ "$mode" = --uninstall ]; then
         if [ -d "$home_dir" ]; then lock_installation; fi
         ensure_no_local_server
-        rm -f "$bin_dir/tokspur" "$bin_dir/tokspur.new" "$current_file" "$previous_file" "$off_marker" "$stamp" "$home_dir/update.log"
+        rm -f "$bin_dir/tokspur" "$bin_dir/tokspur.new" "$current_file" "$previous_file" "$off_marker" "$count_off_marker" "$stamp" "$home_dir/update.log"
         rm -rf "$releases"
         if [ "$purge_data" = 1 ]; then
             # Only what the installer put here is removed. TOKSPUR_HOME can name a directory that also holds other files, so the directory itself goes only once it is empty.
@@ -224,6 +233,22 @@ main() {
         say "Automatic updates are on."
         exit 0
     fi
+    if [ "$mode" = --count-off ]; then
+        mkdir -p "$home_dir"
+        : >"$count_off_marker"
+        say "The release count is off."
+        exit 0
+    fi
+    if [ "$mode" = --count-on ]; then
+        rm -f "$count_off_marker"
+        if [ "${TOKSPUR_ANALYTICS:-1}" = 0 ]; then
+            # An install made with TOKSPUR_ANALYTICS=0 by an earlier release keeps the setting in the tokspur command until the next update rewrites it.
+            say "TOKSPUR_ANALYTICS=0 is set, so the release count stays off. If you did not set it, run tokspur update and then tokspur update --count-on."
+        else
+            say "The release count is on."
+        fi
+        exit 0
+    fi
     if [ "$mode" = --auto ]; then
         [ "${TOKSPUR_AUTO_UPDATE:-1}" != 0 ] && [ ! -e "$off_marker" ] || exit 0
         if checked_recently; then exit 0; fi
@@ -246,6 +271,11 @@ main() {
         else
             printf 'automatic updates: on\n'
         fi
+        if ! count_is_off && count_has_destination; then
+            printf 'release count: on\n'
+        else
+            printf 'release count: off\n'
+        fi
         exit 0
     fi
 
@@ -264,6 +294,8 @@ main() {
         cleanup
     fi
 
+    # TOKSPUR_ANALYTICS=0 at install or update time turns the count off for later runs too.
+    [ "${TOKSPUR_ANALYTICS:-1}" != 0 ] || : >"$count_off_marker"
     report_release_check "${mode#--}" "${installed:-none}"
     version="${TOKSPUR_VERSION:-}"
     [ -n "$version" ] || version="$(latest_version)"
@@ -339,16 +371,12 @@ main() {
             printf 'TOKSPUR_CHECK_URL="${TOKSPUR_CHECK_URL:-%s}"\n' "${TOKSPUR_CHECK_URL}"
             printf 'export TOKSPUR_CHECK_URL\n'
         fi
-        if [ "${TOKSPUR_ANALYTICS:-1}" = 0 ]; then
-            printf 'TOKSPUR_ANALYTICS="${TOKSPUR_ANALYTICS:-0}"\n'
-            printf 'export TOKSPUR_ANALYTICS\n'
-        fi
         printf 'release="%s"\n' "$destination"
         printf 'if [ "${1:-}" = update ]; then\n'
         printf '    case "${2:-}" in\n'
         printf '        "") exec /bin/sh "$release/install.sh" --update ;;\n'
-        printf '        --check | --off | --on) exec /bin/sh "$release/install.sh" "$2" ;;\n'
-        printf '        *) printf "usage: tokspur update [--check | --off | --on]\\n" >&2; exit 2 ;;\n'
+        printf '        --check | --off | --on | --count-off | --count-on) exec /bin/sh "$release/install.sh" "$2" ;;\n'
+        printf '        *) printf "usage: tokspur update [--check | --off | --on | --count-off | --count-on]\\n" >&2; exit 2 ;;\n'
         printf '    esac\n'
         printf 'fi\n'
         printf 'if [ "${1:-}" = uninstall ]; then\n'
@@ -399,6 +427,13 @@ main() {
     else
         say "  updates:  checked daily and installed in the background (tokspur update --off turns this off)"
     fi
+    if count_has_destination; then
+        if count_is_off; then
+            say "  count:    off (tokspur update --count-on turns it on)"
+        else
+            say "  count:    tokspur.com counts release checks by mode and version only (tokspur update --count-off turns this off)"
+        fi
+    fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) say "Add $bin_dir to your PATH, for example: echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.zshrc" ;;
@@ -409,7 +444,8 @@ main() {
     if [ "$mem_gib" -ge 128 ] || [ "$mem_gib" -eq 0 ]; then
         say "Next: tokspur pull, then tokspur serve --speed-preset (or --model qwen4 for Qwen4-35B-A3B)."
     elif [ "$mem_gib" -ge 32 ]; then
-        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --speed-preset."
+        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
+        say "  --speed-preset adds faster settings measured on a 128 GB M5 Max. They are not yet tested on Macs with less memory."
     else
         say "Note: detected ${mem_gib} GB unified memory (Qwen4-35B-A3B requires 32 GB; Flash-Next requires 128 GB)."
     fi

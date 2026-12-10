@@ -110,9 +110,10 @@ void fixed(const Json& value) {
         depth == 3 ? (proto == "native-mtp-depth3-lookahead-v2") :
         depth == 2 ? (proto == "native-mtp-depth2-lookahead-v1" || proto == "native-mtp-depth2-lookahead-v2") :
         (proto == "native-mtp-depth1-lookahead-v2");
+    const auto mtp_attn_val = get(value, "native_mtp_attention").string();
     const bool attn_ok = depth == 7 ?
-        (get(value, "native_mtp_attention").string() == "sliding-window-2048" && integer(value, "native_mtp_first_cache_position") == 0) :
-        (get(value, "native_mtp_attention").string() == "dense-compression0" && integer(value, "native_mtp_first_cache_position") == 1);
+        (mtp_attn_val == "sliding-window-2048" && integer(value, "native_mtp_first_cache_position") == 0) :
+        ((mtp_attn_val == "dense-compression0" || mtp_attn_val == "sparse-compression4") && integer(value, "native_mtp_first_cache_position") == 1);
     need(proto_ok && get(value, "native_mtp_lookahead_anchor").boolean() && attn_ok &&
         get(value, "native_mtp_visible_frontier").string() ==
             "all emitted tokens physically consumed; sampled terminal carried invisibly within request", "MTP wire protocol/policy differs");
@@ -204,9 +205,12 @@ uint32_t mtp_output_packet(const Json& value) {
 #ifdef TOKSPUR_PRIVATE_MTP_OUTPUT64
     const auto limit = cap->unsigned_integer();
     need(schema->unsigned_integer() == 1 && (limit == 8 || limit == 64), "MTP output-packet metadata bound/schema");
-    need(mtp_request_carry(value) && (((mtp_depth(value) == 2 || mtp_depth(value) == 3) && mtp_draft_attention(value) == "tiled128") ||
-        (mtp_depth(value) == 7 && mtp_draft_attention(value) == "split16")),
-        "MTP output packets require fixed depth-two/three tiled128 or depth-seven split16 scoped carry");
+    const auto out_depth = mtp_depth(value);
+    const auto* out_proto = value.find("native_mtp_protocol");
+    const bool out_depth1_ok = out_depth == 1 && (!out_proto || out_proto->string() == "native-mtp-depth1-lookahead-v2");
+    need(mtp_request_carry(value) && (((out_depth1_ok || out_depth == 2 || out_depth == 3) && mtp_draft_attention(value) == "tiled128") ||
+        (out_depth == 7 && mtp_draft_attention(value) == "split16")),
+        "MTP output packets require fixed depth-one/two/three tiled128 or depth-seven split16 scoped carry");
     return uint32_t(limit);
 #else
     throw FormatError("MTP output-packet extension is not compiled");
@@ -268,9 +272,9 @@ uint32_t mtp_input_packet(const Json& value) {
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
     const auto max_cap = cap->unsigned_integer();
     need(schema->unsigned_integer() == 1 && (max_cap == 512 || max_cap == 1024 || max_cap == 2048 || max_cap == 4096 || max_cap == 8192), "MTP input-packet metadata bound/schema");
-    need(mtp_request_carry(value) && (((mtp_depth(value) == 2 || mtp_depth(value) == 3) && mtp_draft_attention(value) == "tiled128") ||
+    need(mtp_request_carry(value) && (((mtp_depth(value) == 1 || mtp_depth(value) == 2 || mtp_depth(value) == 3) && mtp_draft_attention(value) == "tiled128") ||
         (mtp_depth(value) == 7 && mtp_draft_attention(value) == "split16")),
-        "MTP input512 requires fixed depth-two/three tiled128 or depth-seven split16 scoped carry");
+        "MTP input512 requires fixed depth-one/two/three tiled128 or depth-seven split16 scoped carry");
     const auto dense = get(value, "native_prefill_dense").string();
     need(!value.find("weight_lanes_schema") && (dense == "f16" || dense == "f32" || (dense == "nax" && dense_kernel)), "MTP input512 requires original weight views and explicit dense precision metadata");
     if (max_cap > 2048) {
@@ -316,25 +320,28 @@ void validate_mtp_gdn_old_order_selection(const Json& value, bool expected) {
     need(mtp_gdn_old_order(value) == expected, "old-order GDN metadata differs from startup consent");
 }
 
-Json::Object mtp_hc_rows_fields(std::array<uint64_t, 3> encoded, std::array<uint64_t, 3> request) {
+Json::Object mtp_hc_rows_fields(std::array<uint64_t, 3> encoded, std::array<uint64_t, 3> request, uint32_t channels) {
     Json::Object fields{{"native_prefill_hc_rows_schema", Json::integer(1)},
         {"native_prefill_hc_rows_version", Json("hc-rows-split16-exact-v1")},
         {"native_prefill_hc_rows_kernels", Json("graph_hc_rows_inject_partials,graph_hc_rows_inject_reduce,graph_hc_rows_read,graph_hc_rows_write")},
         {"native_prefill_hc_rows_precision", Json("fp32-split16-exact")},
         {"native_prefill_hc_rows_min_rows", Json::integer(2)}, {"native_prefill_hc_rows_max_rows", Json::integer(512)},
-        {"native_prefill_hc_rows_branches", Json::integer(4)}, {"native_prefill_hc_rows_channels", Json::integer(2560)},
+        {"native_prefill_hc_rows_branches", Json::integer(4)}, {"native_prefill_hc_rows_channels", Json::integer(channels)},
         {"native_prefill_hc_rows_scratch_bytes", Json::integer(131072)},
         {"native_prefill_hc_rows_counter_scope", Json("encoded-inject-read-write-calls-including-aborted-submissions")}};
     for (size_t i = 0; i < 3; ++i) { fields.emplace_back(mtp_hc_rows_counter_names[i], Json::integer(encoded[i])); fields.emplace_back(mtp_hc_rows_request_names[i], Json::integer(request[i])); }
     return fields;
 }
 bool mtp_hc_rows(const Json& value) {
-    const auto expected = Json(mtp_hc_rows_fields()); size_t count = 0;
+    const auto template_fields = Json(mtp_hc_rows_fields()); size_t count = 0;
     for (const auto& [name, ignored] : value.object()) if (name.starts_with("native_prefill_hc_rows")) {
-        static_cast<void>(ignored); need(expected.find(name), "unknown HC rows metadata"); ++count;
+        static_cast<void>(ignored); need(template_fields.find(name), "unknown HC rows metadata"); ++count;
     }
     if (!count) return false;
 #ifdef TOKSPUR_PRIVATE_HTTP_HC_ROWS
+    const auto observed_channels = integer(value, "native_prefill_hc_rows_channels");
+    need(observed_channels == 2560 || observed_channels == 2048, "HC rows unsupported channel count");
+    const auto expected = Json(mtp_hc_rows_fields({}, {}, uint32_t(observed_channels)));
     const auto grouped_mode = get(value, "native_prefill_grouped").string();
     const bool grouped_ok = (grouped_mode == "f32" || grouped_mode == "auto" || grouped_mode == "nax");
     const auto dense_mode = get(value, "native_prefill_dense").string();

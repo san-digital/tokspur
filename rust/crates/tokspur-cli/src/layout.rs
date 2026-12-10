@@ -12,6 +12,8 @@ use tokspur_sys::fd::lstat_path;
 use crate::error::CliError;
 
 pub const SCALAR_WORKER_NAME: &str = "scalar-channel-target";
+pub const OWNED_METALLIB_NAME: &str = "tokspur-owned.metallib";
+pub const NAX_METALLIB_NAME: &str = "tokspur-nax.metallib";
 
 /// Resolved runtime layout for the `tokspur` CLI.
 #[derive(Clone, PartialEq, Eq)]
@@ -136,6 +138,14 @@ pub struct LaunchTargets {
     pub worker_bin: PathBuf,
     pub metallib: PathBuf,
     pub policy: PathBuf,
+}
+
+impl LaunchTargets {
+    /// Companion Metal 4.0 NAX shader library expected beside `tokspur-owned.metallib`.
+    #[must_use]
+    pub fn nax_metallib_path(&self) -> PathBuf {
+        self.metallib.with_file_name(NAX_METALLIB_NAME)
+    }
 }
 
 impl fmt::Debug for LaunchTargets {
@@ -431,7 +441,7 @@ impl RuntimeLayout {
                     build_dir.join("tokspur-native")
                 };
 
-                let metallib = build_dir.join("tokspur-owned.metallib");
+                let metallib = build_dir.join(OWNED_METALLIB_NAME);
                 let policy = self.experimental_policy_path();
                 Ok(LaunchTargets {
                     server_bin,
@@ -469,7 +479,7 @@ impl RuntimeLayout {
                 Ok(LaunchTargets {
                     server_bin: s.package_dir.join("tokspur-server"),
                     worker_bin: s.package_dir.join(worker_name),
-                    metallib: s.package_dir.join("tokspur-owned.metallib"),
+                    metallib: s.package_dir.join(OWNED_METALLIB_NAME),
                     policy: s.package_dir.join(s.model.policy()),
                 })
             }

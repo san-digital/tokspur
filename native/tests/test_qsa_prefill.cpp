@@ -257,8 +257,12 @@ int main(int argc,char** argv){try{
     if (argc != 2) throw std::runtime_error("usage: test-qsa_prefill metallib [--index-selection-control baseline.metallib]");
     MetalGraph g(argv[1],512ull<<20);g.prepare_qsa_prefill();g.prepare_gdn_chunk();
     four_head_index_scores(g);
-    indexers(g);g.configure_prefill_dense_f32(true);g.configure_prefill_dense_nax(true);g.prepare_qsa_prefill();indexers(g);
-    g.configure_prefill_dense_nax(false);g.configure_prefill_dense_f32(false);invalid_ids(g);
+    indexers(g);
+    if (g.supports_metal4()) {
+        g.configure_prefill_dense_f32(true);g.configure_prefill_dense_nax(true);g.prepare_qsa_prefill();indexers(g);
+        g.configure_prefill_dense_nax(false);g.configure_prefill_dense_f32(false);
+    }
+    invalid_ids(g);
     const QsaShape small{16,4,2,8,2,8,4,4,16,8192};
     for(auto packing:{QueryPacking::head_query_gate,QueryPacking::all_queries_then_gates})for(auto rotary:{RotaryPairs::split_half,RotaryPairs::adjacent})
         for(uint32_t base:{0u,1u,2u,3u,15u,16u,17u,18u,19u,20u,2047u,4095u})connected(g,small,base,33,{packing,rotary,1e-6f},true);

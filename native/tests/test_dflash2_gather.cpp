@@ -212,12 +212,15 @@ void check_against_host_oracle(const Fixture& f, const std::vector<float>& full_
 
 void test_layout(const char* metallib, const Fixture& f, PrefillWeightLayout layout, bool m8) {
     MetalGraph g(metallib, 512ull << 20);
-    g.configure_verify_nax(true);
-    if (m8) g.configure_verify_nax_m8(true);
-    g.prepare_verify_nax({});
+    if (m8 && !g.supports_metal4()) return;
+    if (g.supports_metal4()) {
+        g.configure_verify_nax(true);
+        if (m8) g.configure_verify_nax_m8(true);
+        g.prepare_verify_nax({});
+    }
     g.prepare_dflash2();
     const auto initial_bytes = g.memory().live_bytes;
-    const bool cached = q8_tile64_cache_enabled;
+    const bool cached = q8_tile64_cache_enabled && g.supports_metal4();
 
     auto payload = f.gguf;
     if (layout == PrefillWeightLayout::q8_lanes_v1) lanes::pack_rows(lanes::row_layout(8u, hidden), f.gguf, payload);

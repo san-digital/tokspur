@@ -458,9 +458,9 @@ pub fn mtp_input_packet(value: &Json) -> Result<u32> {
             let attention = mtp_draft_attention(value)?;
             need(
                 mtp_request_carry(value)?
-                    && ((matches!(depth, 2 | 3) && attention == "tiled128")
+                    && ((matches!(depth, 1..=3) && attention == "tiled128")
                         || (depth == 7 && attention == "split16")),
-                "MTP input512 requires fixed depth-two/three tiled128 or depth-seven split16 scoped carry",
+                "MTP input512 requires fixed depth-one/two/three tiled128 or depth-seven split16 scoped carry",
             )?;
             let dense = get(value, "native_prefill_dense")?.string()?;
             need(
@@ -2066,6 +2066,19 @@ mod tests {
             gen_err,
             MtpWireError::WorkerError("memory pressure exceeded".to_owned())
         );
+    }
+
+    #[test]
+    fn mtp_input_packet_admits_depth_one_tiled128_and_depth_seven_split16() {
+        let depth1 = prefill_ready(512, 1, "nax", "f32");
+        assert_eq!(mtp_input_packet(&depth1).unwrap(), 512);
+        validate_mtp_ready(&depth1, "tiled128", true, 1).unwrap();
+        let bad_depth1_attn = with(&depth1, "native_mtp_draft_attention", Json::from("serial"));
+        assert!(mtp_input_packet(&bad_depth1_attn).is_err());
+
+        let dflash = prefill_ready(512, 7, "nax", "f32");
+        assert_eq!(mtp_input_packet(&dflash).unwrap(), 512);
+        validate_mtp_ready(&dflash, "split16", true, 7).unwrap();
     }
 }
 

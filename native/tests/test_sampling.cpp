@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -339,6 +342,115 @@ int main() {
         near(sz_dist.probability(1), 0.25, "signed zero tie probability 1");
         near(sz_dist.probability(2), 0.25, "signed zero tie probability 2");
         near(sz_dist.probability(3), 0.25, "signed zero tie probability 3");
+
+        // CPU logit top-k row bit-exact parity (raw signed-zero bits, tie-break order,
+        // non-finite and subnormal fault columns) + 248K vocabulary timing across scalar, NEON, SME2.
+        {
+            using tokspur::CpuSimdBackend;
+            std::vector<CpuSimdBackend> backends{CpuSimdBackend::scalar};
+#if defined(__aarch64__)
+            backends.push_back(CpuSimdBackend::neon);
+#endif
+            if (tokspur::cpu_has_sme2()) backends.push_back(CpuSimdBackend::sme2);
+
+            auto assert_topk_identical = [&](const tokspur::GpuLogitTopKRow& a, const tokspur::GpuLogitTopKRow& b) {
+                require(a.vocabulary == b.vocabulary && a.count == b.count &&
+                        a.first_nonfinite_col == b.first_nonfinite_col &&
+                        a.first_subnormal_col == b.first_subnormal_col,
+                        "cpu_logit_topk_row metadata mismatch");
+                for (uint32_t k = 0; k < a.count; ++k) {
+                    require(a.ids[k] == b.ids[k] &&
+                            std::bit_cast<uint32_t>(a.logits[k]) == std::bit_cast<uint32_t>(b.logits[k]),
+                            "cpu_logit_topk_row entry/bits mismatch");
+                }
+            };
+
+            for (const size_t vocab : {size_t(17), size_t(64), size_t(65), size_t(248320)}) {
+                std::vector<float> row(vocab);
+                std::mt19937 rng(0x544f504bu ^ uint32_t(vocab));
+                for (size_t i = 0; i < vocab; ++i) {
+                    const uint32_t w = rng();
+                    if ((w % 997u) == 0u) row[i] = (i & 1u) ? -0.0f : +0.0f;
+                    else row[i] = float(int(w % 2049u) - 1024) * 0.015625f;
+                }
+                if (vocab >= 128) {
+                    row[vocab - 3] = -0.0f;
+                    row[vocab - 2] = +0.0f;
+                    row[vocab / 2] = 42.5f;
+                }
+                const auto ref = tokspur::cpu_logit_topk_row_with_backend(row, CpuSimdBackend::scalar);
+                for (const auto be : backends) {
+                    if (be == CpuSimdBackend::scalar) continue;
+                    const auto cand = tokspur::cpu_logit_topk_row_with_backend(row, be);
+                    assert_topk_identical(cand, ref);
+                }
+
+                // Fault column tracking in initial 64, middle block, and scalar tail.
+                if (vocab >= 200) {
+                    for (const size_t pos : {size_t(3), size_t(129), vocab - 1}) {
+                        auto nf_row = row;
+                        nf_row[pos] = -std::numeric_limits<float>::infinity();
+                        const auto nf_ref = tokspur::cpu_logit_topk_row_with_backend(nf_row, CpuSimdBackend::scalar);
+                        require(nf_ref.first_nonfinite_col == pos, "expected nonfinite fault col");
+                        for (const auto be : backends) {
+                            assert_topk_identical(tokspur::cpu_logit_topk_row_with_backend(nf_row, be), nf_ref);
+                        }
+
+                        auto sub_row = row;
+                        sub_row[pos] = -subnormal_f;
+                        const auto sub_ref = tokspur::cpu_logit_topk_row_with_backend(sub_row, CpuSimdBackend::scalar);
+                        require(sub_ref.first_subnormal_col == pos, "expected subnormal fault col");
+                        for (const auto be : backends) {
+                            assert_topk_identical(tokspur::cpu_logit_topk_row_with_backend(sub_row, be), sub_ref);
+                        }
+                    }
+                }
+            }
+
+            // Benchmark 248,320-logit top-k scan across scalar, NEON, and SME2.
+            using Clock = std::chrono::steady_clock;
+            constexpr size_t kVocab = 248320;
+            std::vector<float> bench_logits(kVocab);
+            std::mt19937 bench_rng(0x3234384bu);
+            for (size_t i = 0; i < kVocab; ++i) {
+                const uint32_t w = bench_rng();
+                bench_logits[i] = (w % 2048u == 0u)
+                    ? (8.0f + float(w % 17u) * 0.25f)
+                    : (float(int(w % 1025u) - 900) * 0.015625f);
+            }
+            auto time_topk = [&](CpuSimdBackend be) -> double {
+                for (int w = 0; w < 3; ++w) {
+                    const auto r = tokspur::cpu_logit_topk_row_with_backend(bench_logits, be);
+                    if (r.count != 64) throw std::runtime_error("bench topk count");
+                }
+                double best_us = std::numeric_limits<double>::infinity();
+                for (int it = 0; it < 20; ++it) {
+                    const auto t0 = Clock::now();
+                    const auto r = tokspur::cpu_logit_topk_row_with_backend(bench_logits, be);
+                    const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                    if (r.ids[0] >= kVocab) throw std::runtime_error("bench topk id");
+                    best_us = std::min(best_us, us);
+                }
+                return best_us;
+            };
+            const double t_scalar = time_topk(CpuSimdBackend::scalar);
+            double t_neon = t_scalar;
+#if defined(__aarch64__)
+            t_neon = time_topk(CpuSimdBackend::neon);
+#endif
+            std::cout << std::fixed << std::setprecision(1)
+                      << "Bench 248K cpu_logit_topk_row: scalar=" << t_scalar << " us";
+#if defined(__aarch64__)
+            std::cout << " neon=" << t_neon << " us (" << std::setprecision(2) << (t_scalar / t_neon) << "x)";
+#endif
+            if (tokspur::cpu_has_sme2()) {
+                const double t_sme2 = time_topk(CpuSimdBackend::sme2);
+                std::cout << std::setprecision(1) << " sme2=" << t_sme2 << " us ("
+                          << std::setprecision(2) << (t_scalar / t_sme2) << "x vs scalar, "
+                          << (t_neon / t_sme2) << "x vs neon)";
+            }
+            std::cout << '\n';
+        }
 
         std::cout << "Owned sampling checks passed: " << checks << '\n';
     } catch (const std::exception& error) {
