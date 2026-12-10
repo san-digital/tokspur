@@ -24,13 +24,15 @@ void matrix(GpuMatrix w, uint32_t c, uint32_t r) {
 }
 void weights(MetalGraph& g, const ResidualWeights& w, ResidualShape s) {
     static_cast<void>(widths(s)); const auto width = s.branches * s.channels;
-    need(w.gains.bytes == uint64_t(width) * 4 && w.up.encoding == 8, "prefill residual gains or Q8 up projection");
+    need(w.gains.bytes == uint64_t(width) * 4 && (w.up.encoding == 8 || w.up.encoding == 30), "prefill residual gains or Q8/BF16 up projection");
     matrix(w.down, width, s.rank); matrix(w.up, s.rank, width); matrix(w.inject, width, s.branches);
     const auto down_layout = g.prefill_weight_layout(w.down.view);
+    const auto up_layout = g.prefill_weight_layout(w.up.view);
     const auto inject_layout = g.prefill_weight_layout(w.inject.view);
-    need((down_layout == PrefillWeightLayout::gguf || down_layout == PrefillWeightLayout::q8_lanes_v1) &&
+    need((down_layout == PrefillWeightLayout::gguf || (w.down.encoding == 8 && down_layout == PrefillWeightLayout::q8_lanes_v1)) &&
+        (up_layout == PrefillWeightLayout::gguf || (w.up.encoding == 8 && up_layout == PrefillWeightLayout::q8_lanes_v1)) &&
         (inject_layout == PrefillWeightLayout::gguf || (w.inject.encoding == 8 && inject_layout == PrefillWeightLayout::q8_lanes_v1)),
-        "prefill residual preserves original HC down and injection layouts");
+        "prefill residual preserves original HC down, up and injection layouts");
 }
 GpuView row(MetalGraph& g, GpuRowsF32 rows, uint32_t index) { return g.slice(rows.view, uint64_t(index) * rows.stride_bytes, uint64_t(rows.columns) * 4); }
 GpuRowsF32 tight(GpuView view, uint32_t n, uint32_t width) { return {view, n, width, uint64_t(width) * 4}; }
@@ -68,14 +70,29 @@ bool batch_hc_down_exact(const MetalGraph& g, const ResidualWeights& w, Residual
 void abort(MetalGraph& g) { try { g.abort(); } catch (const FormatError&) {} }
 bool batch_rows(const MetalGraph& g, ResidualShape s, uint32_t n) {
 #ifdef TOKSPUR_PRIVATE_HC_ROWS
-    return g.prefill_hc_rows() && s.branches == 4 && s.channels == 2560 && n >= 2 && n <= max_hc_rows(g);
+    return g.prefill_hc_rows() && s.branches == 4 && (s.channels == 2560 || s.channels == 2048) && n >= 2 && n <= max_hc_rows(g);
 #else
     static_cast<void>(g); static_cast<void>(s); static_cast<void>(n); return false;
 #endif
 }
+bool batch_q8_down(const MetalGraph& g, const ResidualWeights& w, ResidualShape s, uint32_t n) {
+    const auto layout = g.prefill_weight_layout(w.down.view);
+    return !batch_hc_down_window(g, w, s, n) && !batch_hc_down(g, w, s, n) && !batch_hc_down_exact(g, w, s, n) &&
+        batch_rows(g, s, n) && s.channels == 2048 && s.rank == 256 && w.down.encoding == 8 &&
+        (layout == PrefillWeightLayout::gguf || layout == PrefillWeightLayout::q8_lanes_v1);
+}
+bool batch_bf16_down(const MetalGraph& g, const ResidualWeights& w, ResidualShape s, uint32_t n) {
+    return (g.prefill_dense_nax() || g.prefill_dense_f32() || batch_rows(g, s, n)) &&
+        n >= 2 && n <= max_hc_rows(g) && w.down.encoding == 30 &&
+        g.prefill_weight_layout(w.down.view) == PrefillWeightLayout::gguf;
+}
 bool batch_q8_inject(const MetalGraph& g, const ResidualWeights& w, ResidualShape s, uint32_t n) {
-    return batch_rows(g, s, n) && g.prefill_dense_nax() && w.inject.encoding == 8 &&
+    return batch_rows(g, s, n) && (g.prefill_dense_nax() || s.channels == 2048) && w.inject.encoding == 8 &&
         (s.branches * 4) % 16 == 0 && (s.branches * s.channels) % 64 == 0;
+}
+bool batch_bf16_inject(const MetalGraph& g, const ResidualWeights& w, ResidualShape s, uint32_t n) {
+    return batch_rows(g, s, n) && w.inject.encoding == 30 &&
+        g.prefill_weight_layout(w.inject.view) == PrefillWeightLayout::gguf;
 }
 void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, const PrefillResidualScratch& s,
     GpuRowsF32 normalized, ResidualShape shape, uint32_t n) {
@@ -90,13 +107,16 @@ void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, 
     else
 #endif
     if (batch_hc_down_exact(g, w, shape, n)) g.prefill_hc_down_batch(w.down.view, normalized, bottleneck);
+    else if (batch_q8_down(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.down.view), w.down.view, normalized, bottleneck);
+    else if (batch_bf16_down(g, w, shape, n)) g.dense_mm_bf16(w.down.view, normalized, bottleneck);
     else
     for (uint32_t t = 0; t < n; ++t) g.gemv(w.down.encoding, w.down.view, row(g, normalized, t), row(g, bottleneck, t), width, shape.rank);
     TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","down",{n,width,shape.rank,w.down.encoding});
     const auto active = g.slice(s.rows.bottleneck, 0, uint64_t(n) * shape.rank * 4);
     g.activate(active, active, Activation::silu, 1.0f / shape.branches);
     TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","activation",{n,shape.rank,shape.branches,0});
-    g.dense_mm_q8(g.prefill_weight_layout(w.up.view), w.up.view, bottleneck, scores);
+    if (w.up.encoding == 30) g.dense_mm_bf16(w.up.view, bottleneck, scores);
+    else g.dense_mm_q8(g.prefill_weight_layout(w.up.view), w.up.view, bottleneck, scores);
     TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","hc_up",{n,shape.rank,width,w.up.encoding});
 #ifdef TOKSPUR_PRIVATE_HC_ROWS
     if (batch_rows(g, shape, n)) {
@@ -104,6 +124,7 @@ void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, 
         const auto normalized_rows = g.slice(normalized.view, 0, uint64_t(n) * width * 4), score_rows = g.slice(scores.view, 0, uint64_t(n) * width * 4);
         if (w.inject.encoding == 0) g.prefill_hc_inject_rows(w.inject.view, normalized_rows, inject, n);
         else if (batch_q8_inject(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.inject.view), w.inject.view, normalized, tight(inject, n, shape.branches));
+        else if (batch_bf16_inject(g, w, shape, n)) g.dense_mm_bf16(w.inject.view, normalized, tight(inject, n, shape.branches));
         else for (uint32_t t = 0; t < n; ++t) g.gemv(w.inject.encoding, w.inject.view, row(g, normalized, t), g.slice(inject, uint64_t(t) * shape.branches * 4, uint64_t(shape.branches) * 4), width, shape.branches);
         g.hc_read_rows(normalized_rows, score_rows, inject, g.slice(s.rows.input, 0, uint64_t(n) * shape.channels * 4), g.slice(s.rows.scales, 0, uint64_t(n) * shape.branches * 4), n);
     } else
@@ -153,8 +174,14 @@ PrefillLayerScratch allocate_prefill_layer_scratch(MetalGraph& g, ResidualShape 
 }
 void release_prefill_layer_scratch(MetalGraph& g, const PrefillLayerScratch& s) { for (auto view : s.views()) g.release(view); }
 void prepare_prefill_residual(MetalGraph& g, const ResidualWeights& w, ResidualShape s) {
-    weights(g, w, s); g.prepare_gdn_chunk(); g.prepare_dense_mm_q8(g.prefill_weight_layout(w.up.view));
-    if (w.inject.encoding == 8 && g.prefill_dense_nax() && (s.branches * 4) % 16 == 0 && (s.branches * s.channels) % 64 == 0)
+    weights(g, w, s); g.prepare_gdn_chunk();
+    if (w.up.encoding == 30) g.prepare_dense_mm_bf16();
+    else g.prepare_dense_mm_q8(g.prefill_weight_layout(w.up.view));
+    if (w.down.encoding == 30) g.prepare_dense_mm_bf16();
+    else if (w.down.encoding == 8 && s.branches == 4 && s.channels == 2048 && s.rank == 256)
+        g.prepare_dense_mm_q8(g.prefill_weight_layout(w.down.view));
+    if (w.inject.encoding == 30) g.prepare_dense_mm_bf16();
+    else if (w.inject.encoding == 8 && (g.prefill_dense_nax() || s.channels == 2048) && (s.branches * 4) % 16 == 0 && (s.branches * s.channels) % 64 == 0)
         g.prepare_dense_mm_q8(g.prefill_weight_layout(w.inject.view));
     if (batch_hc_down(g, w, s, 512)) g.prepare_dense_mm_q8(PrefillWeightLayout::gguf);
 #ifdef TOKSPUR_PRIVATE_HC_DOWN_WINDOW
@@ -170,13 +197,17 @@ uint64_t prefill_residual_dispatches(const MetalGraph& g, const ResidualWeights&
             total = checked_add(total, prefill_residual_dispatches(g, w, s, std::min(cap, n - offset)));
         return total;
     }
-    const auto down = batch_hc_down_window(g, w, s, n) ? g.dense_mm_q8_dispatches(s.branches * s.channels)
-        : ((batch_hc_down(g, w, s, n) || batch_hc_down_exact(g, w, s, n)) ? 1
-            : uint64_t(n) * g.gemv_dispatches(w.down.encoding, s.branches * s.channels, s.rank));
+    const auto width = s.branches * s.channels;
+    const auto down = (batch_hc_down_window(g, w, s, n) || batch_q8_down(g, w, s, n)) ? g.dense_mm_q8_dispatches(width)
+        : (batch_bf16_down(g, w, s, n) ? g.dense_mm_bf16_dispatches(width)
+            : ((batch_hc_down(g, w, s, n) || batch_hc_down_exact(g, w, s, n)) ? 1
+                : uint64_t(n) * g.gemv_dispatches(w.down.encoding, width, s.rank)));
+    const auto up = w.up.encoding == 30 ? g.dense_mm_bf16_dispatches(s.rank) : g.dense_mm_q8_dispatches(s.rank);
     const auto inject = (batch_rows(g, s, n) && w.inject.encoding == 0) ? 2
-        : (batch_q8_inject(g, w, s, n) ? g.dense_mm_q8_dispatches(s.branches * s.channels)
-            : uint64_t(n) * g.gemv_dispatches(w.inject.encoding, s.branches * s.channels, s.branches));
-    return 2 + g.dense_mm_q8_dispatches(s.rank) + down + inject + (batch_rows(g, s, n) ? 1 : n);
+        : (batch_q8_inject(g, w, s, n) ? g.dense_mm_q8_dispatches(width)
+            : (batch_bf16_inject(g, w, s, n) ? g.dense_mm_bf16_dispatches(width)
+                : uint64_t(n) * g.gemv_dispatches(w.inject.encoding, width, s.branches)));
+    return 2 + up + down + inject + (batch_rows(g, s, n) ? 1 : n);
 }
 uint64_t prefill_residual_write_dispatches(const MetalGraph& g, ResidualShape s, uint32_t n) {
     static_cast<void>(widths(s)); need(n && n <= 2048, "prefill residual write row count");

@@ -9,7 +9,6 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use tokspur_json::Json;
-use tokspur_pack::MTP_SIDECAR_SHA256;
 use tokspur_sys::fd::pause;
 use tokspur_sys::host::{
     hw_memsize, list_live_bsd_identities, process_bsd_identity, process_executable_path,
@@ -23,10 +22,11 @@ use tokspur_sys::{
 use crate::error::CliError;
 use crate::layout::RuntimeLayout;
 use crate::state::{
-    StateLock, adopt_weights_locked, check_adoption, configure_runtime_locked,
-    dflash2_profile_group_key, directory_has_candidate_assets, inference_processes,
-    isolated_environment, json_str, private_dir, read_json_file, record_dflash2_in_adoption,
-    repo_leaf_name, write_private_json,
+    StateLock, adopt_weights_locked, adopted_mtp_path, adoption_records_dflash2_files,
+    check_adoption, configure_runtime_locked, dflash2_profile_group_key,
+    directory_has_candidate_assets, inference_processes, isolated_environment, json_str,
+    private_dir, read_json_file, record_dflash2_in_adoption, repo_leaf_name,
+    select_dflash2_checkpoint, write_private_json,
 };
 use crate::verify::verify_build;
 
@@ -125,8 +125,11 @@ pub struct ServeOptions {
     pub dflash2_precision: Option<String>,
     pub dflash2_tap_dtype: Option<String>,
     pub dflash2_proposal_schedule: Option<String>,
+    pub dflash2_ane: Option<String>,
     pub drafter: String,
     pub dflash2_dir: Option<PathBuf>,
+    /// The pinned DFlash2 checkpoint to serve by name (`default` names the primary one). Without `dflash2_dir` it is read from its managed directory.
+    pub dflash2_variant: Option<String>,
     pub concurrent_dispatch: bool,
     pub q8_gemv_rg4: String,
     pub q8_three_msg: String,
@@ -205,8 +208,10 @@ impl Default for ServeOptions {
             dflash2_precision: None,
             dflash2_tap_dtype: None,
             dflash2_proposal_schedule: None,
+            dflash2_ane: None,
             drafter: "mtp".to_owned(),
             dflash2_dir: None,
+            dflash2_variant: None,
             concurrent_dispatch: true,
             q8_gemv_rg4: "off".to_owned(),
             q8_three_msg: "off".to_owned(),
@@ -295,11 +300,13 @@ impl fmt::Debug for ServeOptions {
             .field("dflash2_precision", &self.dflash2_precision)
             .field("dflash2_tap_dtype", &self.dflash2_tap_dtype)
             .field("dflash2_proposal_schedule", &self.dflash2_proposal_schedule)
+            .field("dflash2_ane", &self.dflash2_ane)
             .field("drafter", &self.drafter)
             .field(
                 "dflash2_dir",
                 &self.dflash2_dir.as_ref().map(|_| "[redacted]"),
             )
+            .field("dflash2_variant", &self.dflash2_variant)
             .field("concurrent_dispatch", &self.concurrent_dispatch)
             .field("q8_gemv_rg4", &self.q8_gemv_rg4)
             .field("q8_three_msg", &self.q8_three_msg)
@@ -360,7 +367,7 @@ impl fmt::Debug for SpeculativeAsset<'_> {
 pub fn is_valid_dflash2_vocab_gather(value: &str, vocabulary: u32) -> bool {
     if matches!(
         value,
-        "control32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+        "control32k" | "qwen4-32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
     ) {
         return vocabulary > 248_076;
     }
@@ -631,12 +638,22 @@ pub fn validate_serve_options_for_model(
         }
     }
 
-    if let Some(depth) = opts.mtp_depth
-        && !matches!(depth, 2 | 3)
-    {
-        return Err(CliError::Validation(format!(
-            "Unsupported mtp_depth: {depth} (expected 2 or 3)"
-        )));
+    if let Some(depth) = opts.mtp_depth {
+        let depth_ok = if model == crate::layout::ModelProfile::Qwen4 {
+            matches!(depth, 1..=3)
+        } else {
+            matches!(depth, 2 | 3)
+        };
+        if !depth_ok {
+            let expected = if model == crate::layout::ModelProfile::Qwen4 {
+                "1, 2 or 3"
+            } else {
+                "2 or 3"
+            };
+            return Err(CliError::Validation(format!(
+                "Unsupported mtp_depth: {depth} (expected {expected})"
+            )));
+        }
     }
     if let Some(ref prec) = opts.dflash2_precision
         && !matches!(prec.as_str(), "q8_0" | "bf16")
@@ -659,6 +676,18 @@ pub fn validate_serve_options_for_model(
             "Unsupported dflash2_proposal_schedule: {ps} (expected stock or horizon)"
         )));
     }
+    if let Some(ref ane) = opts.dflash2_ane
+        && !matches!(ane.as_str(), "off" | "prime-only" | "full")
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported dflash2_ane: {ane} (expected off, prime-only or full)"
+        )));
+    }
+    if opts.dflash2_ane.as_deref() == Some("full") && opts.dflash2_max_drafts.unwrap_or(7) > 7 {
+        return Err(CliError::Validation(
+            "--dflash2-ane full supports dflash2_max_drafts 1..7".to_owned(),
+        ));
+    }
     if let Some(md) = opts.dflash2_max_drafts
         && !(1..=15).contains(&md)
     {
@@ -676,7 +705,7 @@ pub fn validate_serve_options_for_model(
     if let Some(ref vg) = opts.dflash2_vocab_gather {
         if !is_valid_dflash2_vocab_gather(vg, 248_320) {
             return Err(CliError::Validation(format!(
-                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
             )));
         }
         if opts.dflash2_vocab_slice.is_some() {
@@ -740,6 +769,10 @@ pub fn validate_serve_options_for_model(
         return Err(CliError::Validation(
             "--dflash2-dir requires --drafter dflash2".to_owned(),
         ));
+    } else if opts.dflash2_variant.is_some() {
+        return Err(CliError::Validation(
+            "--dflash2-variant requires --drafter dflash2".to_owned(),
+        ));
     } else if opts.dflash2_precision.is_some() {
         return Err(CliError::Validation(
             "--dflash2-precision requires --drafter dflash2".to_owned(),
@@ -751,6 +784,10 @@ pub fn validate_serve_options_for_model(
     } else if opts.dflash2_proposal_schedule.is_some() {
         return Err(CliError::Validation(
             "--dflash2-proposal-schedule requires --drafter dflash2".to_owned(),
+        ));
+    } else if opts.dflash2_ane.is_some() {
+        return Err(CliError::Validation(
+            "--dflash2-ane requires --drafter dflash2".to_owned(),
         ));
     } else if opts.dflash2_max_drafts.is_some() {
         return Err(CliError::Validation(
@@ -874,13 +911,34 @@ fn resolve_checkpoint_dir(custom: Option<&Path>, state_dir: &Path) -> Result<Pat
     }
 }
 
-/// Builds the carrier and runtime argument slice forwarded to `tokspur-server`.
+/// Builds the carrier and runtime argument slice forwarded to `tokspur-server` using the host GPU's Metal 4 NAX capability.
 pub fn build_carrier_flags(
     opts: &ServeOptions,
     speculative_asset: SpeculativeAsset<'_>,
     state_dir: &Path,
 ) -> Result<Vec<String>, CliError> {
-    validate_serve_options(opts)?;
+    build_carrier_flags_with_metal4(
+        opts,
+        speculative_asset,
+        state_dir,
+        tokspur_sys::host::host_supports_metal4(),
+    )
+}
+
+/// Builds the carrier and runtime argument slice forwarded to `tokspur-server` for a known Metal 4 NAX host capability.
+pub fn build_carrier_flags_with_metal4(
+    opts: &ServeOptions,
+    speculative_asset: SpeculativeAsset<'_>,
+    state_dir: &Path,
+    host_metal4: bool,
+) -> Result<Vec<String>, CliError> {
+    let model_for_asset = match speculative_asset {
+        SpeculativeAsset::Qwen4Mtp(_) | SpeculativeAsset::Qwen4DFlash2(_) => {
+            crate::layout::ModelProfile::Qwen4
+        }
+        _ => crate::layout::ModelProfile::FlashNext,
+    };
+    validate_serve_options_for_model(opts, model_for_asset)?;
     if opts.drafter == "off" && speculative_asset == SpeculativeAsset::Off {
         let mut flags = vec![
             "--context-length".to_owned(),
@@ -941,15 +999,26 @@ pub fn build_carrier_flags(
         if opts.concurrent_dispatch {
             flags.extend(["--native-concurrent-dispatch".to_owned(), "on".to_owned()]);
         }
+        let use_verify_nax = opts.verify_nax_selection.unwrap_or(host_metal4);
+        let use_verify_nax_m8 = opts.verify_nax_m8_selection.unwrap_or(use_verify_nax);
+        let use_verify_hc_gdn_fused = opts.verify_hc_gdn_fused.unwrap_or(use_verify_nax);
+        let verify_nax_flag = if use_verify_nax { "on" } else { "off" };
         let (asset_flag, path, depth, attention, verify_nax) =
             match (opts.drafter.as_str(), speculative_asset) {
-                ("mtp", SpeculativeAsset::Qwen4Mtp(path)) => (
-                    "--native-mtp-sidecar",
-                    path,
-                    opts.mtp_depth.unwrap_or(2),
-                    "tiled128",
-                    "on",
-                ),
+                ("mtp", SpeculativeAsset::Qwen4Mtp(path)) => {
+                    if opts.verify_nax_m8_selection == Some(true) {
+                        flags.extend(["--native-verify-nax-m8".to_owned(), "on".to_owned()]);
+                    } else if opts.verify_nax_m8_selection == Some(false) {
+                        flags.extend(["--native-verify-nax-m8".to_owned(), "off".to_owned()]);
+                    }
+                    (
+                        "--native-mtp-sidecar",
+                        path,
+                        opts.mtp_depth.unwrap_or(2),
+                        "tiled128",
+                        verify_nax_flag,
+                    )
+                }
                 ("dflash2", SpeculativeAsset::Qwen4DFlash2(path)) => {
                     flags.extend([
                         "--native-drafter".to_owned(),
@@ -973,9 +1042,20 @@ pub fn build_carrier_flags(
                         flags
                             .extend(["--native-dflash2-verify-rows".to_owned(), rows_mode.clone()]);
                     }
+                    if let Some(ref ane) = opts.dflash2_ane {
+                        flags.extend(["--native-dflash2-ane".to_owned(), ane.clone()]);
+                    }
+                    if use_verify_nax_m8 {
+                        flags.extend(["--native-verify-nax-m8".to_owned(), "on".to_owned()]);
+                    } else if opts.verify_nax_m8_selection == Some(false) {
+                        flags.extend(["--native-verify-nax-m8".to_owned(), "off".to_owned()]);
+                    }
+                    if use_verify_hc_gdn_fused {
+                        flags.extend(["--native-verify-hc-gdn-fused".to_owned(), "on".to_owned()]);
+                    } else if opts.verify_hc_gdn_fused == Some(false) {
+                        flags.extend(["--native-verify-hc-gdn-fused".to_owned(), "off".to_owned()]);
+                    }
                     for flag in [
-                        "--native-verify-nax-m8",
-                        "--native-verify-hc-gdn-fused",
                         "--native-logit-topk",
                         "--native-host-logit-views",
                         "--native-ple-async-gather",
@@ -993,7 +1073,7 @@ pub fn build_carrier_flags(
                         flags
                             .extend(["--native-dflash2-defer-context".to_owned(), "on".to_owned()]);
                     }
-                    ("--native-dflash2-dir", path, 7, "split16", "on")
+                    ("--native-dflash2-dir", path, 7, "split16", verify_nax_flag)
                 }
                 _ => {
                     return Err(CliError::Validation(
@@ -1016,6 +1096,36 @@ pub fn build_carrier_flags(
             ("--tool-arg-validation", opts.tool_arg_validation.clone()),
         ] {
             flags.extend([name.to_owned(), value]);
+        }
+        let qwen4_prefill_dense = if verify_nax == "on" && opts.prefill_dense == "f32-staged" {
+            "nax"
+        } else {
+            opts.prefill_dense.as_str()
+        };
+        let qwen4_hc_rows = if matches!(qwen4_prefill_dense, "nax" | "f32-staged")
+            && matches!(opts.prefill_grouped.as_str(), "f32" | "auto" | "nax")
+        {
+            "on"
+        } else {
+            "off"
+        };
+        for (name, value) in [
+            ("--native-prefill-input512", "on"),
+            ("--native-known-token-capacity", "512"),
+            ("--native-prefill-dense", qwen4_prefill_dense),
+            ("--native-prefill-grouped", opts.prefill_grouped.as_str()),
+            ("--native-prefill-final-logits", "on"),
+            ("--native-prefill-hc-rows", qwen4_hc_rows),
+            (
+                "--native-hc-consumer-fused",
+                if opts.hc_consumer_fused { "on" } else { "off" },
+            ),
+            (
+                "--native-ple-overlap",
+                if opts.ple_overlap { "on" } else { "off" },
+            ),
+        ] {
+            flags.extend([name.to_owned(), value.to_owned()]);
         }
         let effective_shared_prefix = opts.shared_prefix_cache.unwrap_or(true);
         flags.extend([
@@ -1112,6 +1222,10 @@ pub fn build_carrier_flags(
             if let Some(ref ps) = opts.dflash2_proposal_schedule {
                 flags.push("--native-dflash2-proposal-schedule".to_owned());
                 flags.push(ps.clone());
+            }
+            if let Some(ref ane) = opts.dflash2_ane {
+                flags.push("--native-dflash2-ane".to_owned());
+                flags.push(ane.clone());
             }
             if let Some(md) = opts.dflash2_max_drafts {
                 flags.push("--native-dflash2-max-drafts".to_owned());
@@ -1735,6 +1849,7 @@ fn adoption_matches_dirs(
     assets_profile: &Json,
     resolved_dir: &Path,
     explicit_dflash2: Option<&Path>,
+    named_dflash2_files: Option<&[Json]>,
 ) -> bool {
     let Some(resolved_str) = resolved_dir.to_str() else {
         return false;
@@ -1755,11 +1870,52 @@ fn adoption_matches_dirs(
         return false;
     }
     if let Some(raw_df) = explicit_dflash2
-        && !adoption_records_dflash2_dir(existing, raw_df)
+        && !adoption_records_dflash2_checkpoint(existing, raw_df, named_dflash2_files)
     {
         return false;
     }
     check_adoption(existing, assets_profile).is_ok()
+}
+
+/// Whether the adoption records `raw_dir` under `dflash2_draft` and, when the caller named a checkpoint, that the record is that checkpoint and not another one the profile pins.
+fn adoption_records_dflash2_checkpoint(
+    adoption: &Json,
+    raw_dir: &Path,
+    named_files: Option<&[Json]>,
+) -> bool {
+    adoption_records_dflash2_dir(adoption, raw_dir)
+        && named_files.is_none_or(|files| adoption_records_dflash2_files(adoption, files))
+}
+
+/// The directory `serve --dflash2-variant <name>` reads: `--dflash2-dir` when given, otherwise the managed directory `pull --dflash2-variant <name>` downloads into.
+fn resolve_dflash2_variant_dir(
+    layout: &RuntimeLayout,
+    assets_profile: &Json,
+    name: &str,
+    explicit_dir: Option<&Path>,
+) -> Result<PathBuf, CliError> {
+    let checkpoint = select_dflash2_checkpoint(assets_profile, Some(name))?;
+    if let Some(dir) = explicit_dir {
+        return Ok(dir.to_path_buf());
+    }
+    let dir = layout
+        .managed_models_dir()?
+        .join(checkpoint.managed_leaf()?);
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    let cli_prefix = model_cli_prefix(layout.model());
+    Err(CliError::Validation(if checkpoint.variant.is_none() {
+        format!("The default DFlash2 drafter is not downloaded; run '{cli_prefix} pull --dflash2'")
+    } else if checkpoint.revision.is_some() {
+        format!(
+            "DFlash2 variant '{name}' is not downloaded; run '{cli_prefix} pull --dflash2-variant {name}'"
+        )
+    } else {
+        format!(
+            "DFlash2 variant '{name}' cannot be downloaded; pass the directory that holds it with --dflash2-dir"
+        )
+    }))
 }
 
 /// Whether `raw_dir` resolves to the directory the adoption records under `dflash2_draft`. The record is only trusted once `check_adoption` has passed on the same adoption.
@@ -1824,6 +1980,27 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
     let _lock = StateLock::acquire(&tokspur_base)?;
 
     let assets_profile = read_json_file(&layout.assets_profile_path())?;
+    // A named checkpoint becomes an explicit directory that must hold exactly that checkpoint.
+    let dflash2_variant = opts.dflash2_variant.as_deref();
+    let named_dflash2_files = match dflash2_variant {
+        Some(name) => Some(select_dflash2_checkpoint(&assets_profile, Some(name))?.files),
+        None => None,
+    };
+    let variant_opts;
+    let opts = if let Some(name) = dflash2_variant {
+        let mut resolved = opts.clone();
+        resolved.dflash2_dir = Some(resolve_dflash2_variant_dir(
+            layout,
+            &assets_profile,
+            name,
+            opts.dflash2_dir.as_deref(),
+        )?);
+        variant_opts = resolved;
+        &variant_opts
+    } else {
+        opts
+    };
+    let named_dflash2_files = named_dflash2_files.map(Vec::as_slice);
     let adoption_path = tokspur_base.join("adoption.json");
     let mut auto_adopted = false;
     let mut adoption = if let Some(raw_dir) = opts.model_dir.as_deref() {
@@ -1838,6 +2015,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
                 &assets_profile,
                 &resolved_dir,
                 opts.dflash2_dir.as_deref(),
+                named_dflash2_files,
             )
         {
             existing
@@ -1850,6 +2028,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
                 &resolved_dir,
                 &resolved_dir,
                 opts.dflash2_dir.as_deref(),
+                dflash2_variant,
                 &mut stderr,
             )?
         }
@@ -1857,13 +2036,16 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         let existing = read_json_file(&adoption_path)?;
         match opts.dflash2_dir.as_deref() {
             // An explicit checkpoint the adoption does not record is hashed against the pinned profile and recorded, as the two other branches do. It replaces any checkpoint recorded before.
-            Some(raw_df) if !adoption_records_dflash2_dir(&existing, raw_df) => {
+            Some(raw_df)
+                if !adoption_records_dflash2_checkpoint(&existing, raw_df, named_dflash2_files) =>
+            {
                 let mut stderr = std::io::stderr().lock();
                 record_dflash2_in_adoption(
                     &tokspur_base,
                     &assets_profile,
                     &existing,
                     raw_df,
+                    dflash2_variant,
                     &mut stderr,
                 )?
                 .0
@@ -1917,6 +2099,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
                 &managed_target,
                 &managed_draft,
                 managed_df.as_deref(),
+                dflash2_variant,
                 &mut stderr,
             )?
         } else {
@@ -1963,6 +2146,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
                     &assets_profile,
                     &adoption,
                     &candidate_df,
+                    None,
                     &mut stderr,
                 )?;
                 adoption = updated_adoption;
@@ -2180,37 +2364,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             .and_then(|d| d.find("assets").ok().flatten())
             .and_then(|a| a.array().ok())
             .ok_or_else(missing_mtp_hint)?;
-        let mut mtp_path: Option<PathBuf> = None;
-        for asset in draft_assets {
-            if asset
-                .find("sha256")
-                .ok()
-                .flatten()
-                .and_then(|v| v.string().ok())
-                == Some(MTP_SIDECAR_SHA256.as_bytes())
-                && let Some(p) = asset
-                    .find("path")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.string().ok())
-                    .and_then(|b| std::str::from_utf8(b).ok())
-            {
-                mtp_path = Some(PathBuf::from(p));
-                break;
-            }
-        }
-        if mtp_path.is_none()
-            && draft_assets.len() == 1
-            && let Some(p) = draft_assets[0]
-                .find("path")
-                .ok()
-                .flatten()
-                .and_then(|v| v.string().ok())
-                .and_then(|b| std::str::from_utf8(b).ok())
-        {
-            mtp_path = Some(PathBuf::from(p));
-        }
-        speculative_path = mtp_path.ok_or_else(|| {
+        speculative_path = adopted_mtp_path(draft_assets).ok_or_else(|| {
             CliError::Validation(
                 "Adopted draft assets do not contain a verified MTP sidecar. Run pull --mtp with the selected model."
                     .to_owned(),

@@ -6,6 +6,7 @@
 
 #include "tokspur/derived_pack.hpp"
 #include "tokspur/gguf.hpp"
+#include "tokspur/mtp.hpp"
 
 #include <array>
 #include <cstddef>
@@ -25,7 +26,7 @@ inline constexpr const char* pack_recipe_v3 = "tokspur-pack-v3";
 inline constexpr const char* block_recipe_prefix_v3 = "tokspur-pack-v3-block-";
 inline constexpr uint64_t expected_pack_v3_payload_bytes = 85'881'974'272ULL;
 inline constexpr const char* qwen4_target_revision = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e";
-inline constexpr const char* qwen4_mtp_sidecar_sha256 = "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
+inline constexpr const char* qwen4_mtp_sidecar_sha256 = qwen4_mtp_sha256.data();
 inline constexpr size_t expected_qwen4_target_gpu_tensors = 880;
 inline constexpr uint64_t expected_qwen4_target_payload_bytes = 21'329'547'776ULL;
 inline constexpr size_t expected_qwen4_mtp_gpu_tensors = 910;

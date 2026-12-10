@@ -1,10 +1,8 @@
 // Bounded Tokspur causal QSA operators. Selection and BF16 boundaries retain attention.metal semantics.
 // The FP32 staged TensorOps projection follows Tokspur grouped_staged32, adapted from llama.cpp 6050b467 (MIT, ggml authors 2023-2026). See ../third_party/llama-cpp/LICENSE.
 #include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "simdgroup_gemm_m32.h"
 using namespace metal;
-using namespace mpp::tensor_ops;
 struct QsaPrefillParams { uint v[16]; };
 float qpf_bf16(ushort x) { return as_type<float>(uint(x)<<16); }
 void qpf_write(device float* out,ulong at,float value,device atomic_uint* error) {
@@ -26,16 +24,11 @@ inline uint2 qpf_swizzle_2d(uint2 group,uint num_gx,uint num_gy,uint swizzle) {
 
 kernel void qsa_prefill_bf16_project(device const ushort* weights [[buffer(0)]],device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
-    uint2 raw_block [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
+    uint2 raw_block [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint2 block=qpf_swizzle_2d(raw_block,(p.v[2]+31)/32,(p.v[0]+31)/32,p.v[5]);
     threadgroup float l[1024],r[1024];
-    auto left=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(l,dextents<int32_t,2>(32,32));
-    auto right=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(r,dextents<int32_t,2>(32,32));
-    constexpr auto descriptor=matmul2d_descriptor(32,32,32,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision);
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto result=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
-    for(auto it=result.begin();it!=result.end();++it)*it=0;
+    tokspur_m32::Acc16x16 acc = tokspur_m32::zero_16x16();
     for(uint at=0;at<p.v[1];at+=32) {
         for(uint i=tid;i<1024;i+=128) {
             const uint row=block.x*32+i/32,col=at+i%32;
@@ -45,44 +38,16 @@ kernel void qsa_prefill_bf16_project(device const ushort* weights [[buffer(0)]],
             if(!isfinite(a)||!isfinite(b))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
             l[i]=a;r[i]=b;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);op.run(left,right,result);threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tokspur_m32::mma_32x32x32_tt_f32(acc, r, l, sg, 32, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for(auto it=result.begin();it!=result.end();++it) {
-        if(!result.is_valid_element(it))continue;
-        const auto c=result.get_multidimensional_index(it);const uint row=block.x*32+c[1],token=block.y*32+c[0];
-        if(c[0]<32 && c[1]<32 && row<p.v[2] && token<p.v[0])qpf_write(output,ulong(token)*p.v[4]+row,*it,error);
-    }
-}
-kernel void qsa_prefill_bf16_project_nax(device const ushort* weights [[buffer(0)]],device const float* input [[buffer(1)]],
-    device float* output [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
-    uint2 raw_block [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
-    const uint2 block=qpf_swizzle_2d(raw_block,(p.v[2]+31)/32,(p.v[0]+31)/32,p.v[5]);
-    threadgroup float l[32*33],r[32*33];
-    auto left=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(l,dextents<int32_t,2>(32,32),array<int32_t,2>{1,33});
-    auto right=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(r,dextents<int32_t,2>(32,32),array<int32_t,2>{1,33});
-    constexpr auto descriptor=matmul2d_descriptor(32,32,32,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision);
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto result=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
-    for(auto it=result.begin();it!=result.end();++it)*it=0;
-    uint bad=0;
-    for(uint at=0;at<p.v[1];at+=32) {
-        for(uint i=tid;i<1024;i+=128) {
-            const uint row_local=i/32,k_local=i%32;
-            const uint row=block.x*32+row_local,col=at+k_local;
-            const float a=row<p.v[2] && col<p.v[1]?qpf_bf16(weights[ulong(row)*p.v[1]+col]):0;
-            const uint token=block.y*32+row_local;
-            const float b=token<p.v[0] && col<p.v[1]?input[ulong(token)*p.v[3]+col]:0;
-            if(!isfinite(a)||!isfinite(b))bad=1u;
-            l[row_local*33+k_local]=a;r[k_local*33+row_local]=b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);op.run(left,right,result);threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if(bad)atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
-    for(auto it=result.begin();it!=result.end();++it) {
-        if(!result.is_valid_element(it))continue;
-        const auto c=result.get_multidimensional_index(it);const uint row=block.x*32+c[1],token=block.y*32+c[0];
-        if(c[0]<32 && c[1]<32 && row<p.v[2] && token<p.v[0])qpf_write(output,ulong(token)*p.v[4]+row,*it,error);
+    tokspur_m32::store_32x32_f32(acc, l, sg, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=tid;i<1024;i+=128) {
+        const uint tok_local=i/32,row_local=i%32;
+        const uint row=block.x*32+row_local,token=block.y*32+tok_local;
+        if(row<p.v[2] && token<p.v[0])qpf_write(output,ulong(token)*p.v[4]+row,l[i],error);
     }
 }
 kernel void qsa_prefill_split_gate(device const float* packed [[buffer(0)]],device float* query [[buffer(1)]],
@@ -387,82 +352,6 @@ kernel void qsa_prefill_prep_index_pool(device const float* raw [[buffer(0)]],de
         qpf_bf16_write(cache_index_keys,ulong(grp)*D+a,fma(x,cosine,(-y)*sine),error);
         qpf_bf16_write(cache_index_keys,ulong(grp)*D+b,fma(y,cosine,x*sine),error);}
     for(uint d=2*p.v[5]+lane;d<D;d+=32)qpf_bf16_write(cache_index_keys,ulong(grp)*D+d,norm_sh[sg][d],error);
-}
-kernel void nax_qsa_index_scores(device const float* query [[buffer(0)]],device const ushort* keys [[buffer(1)]],
-    device float* output [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
-    uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
-    const uint b_base=group.x*32u,tok_base=group.y*8u;
-    if(tok_base>=p.v[0])return;
-    const uint end_tok=min(p.v[0],tok_base+8u);
-    const uint tile_max_blocks=(p.v[1]+end_tok)/4u;
-    if(tile_max_blocks<=p.v[6] || b_base>=tile_max_blocks)return;
-    threadgroup float l[32*33],r[32*33];
-    auto left=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(l,dextents<int32_t,2>(32,32),array<int32_t,2>{1,33});
-    auto right=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(r,dextents<int32_t,2>(32,32),array<int32_t,2>{1,33});
-    constexpr auto descriptor=matmul2d_descriptor(32,32,32,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
-    static_assert(!descriptor.relaxed_precision);
-    matmul2d<descriptor,execution_simdgroups<4>> op;
-    auto result=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
-    for(auto it=result.begin();it!=result.end();++it)*it=0;
-    uint bad=0;
-    const uint k_local = uint(tid) & 31u;
-    const uint sg_row = uint(tid) >> 5u;
-    float kv_reg[8], qv_reg[8];
-    const auto load_tile = [&](uint at, thread float (&kv_dst)[8], thread float (&qv_dst)[8]) {
-        #pragma unroll
-        for (ushort p_idx = 0; p_idx < 8; ++p_idx) {
-            const uint row_local = uint(p_idx) * 4u + sg_row;
-            const uint b_col = b_base + row_local;
-            const float kv = b_col < tile_max_blocks ? qpf_bf16(keys[ulong(b_col) * 128ul + at + k_local]) : 0.0f;
-            const uint tok = tok_base + (row_local >> 2u), h = row_local & 3u;
-            const float qv = tok < p.v[0] ? query[ulong(tok) * p.v[5] + h * 128u + at + k_local] : 0.0f;
-            if (((as_type<uint>(kv) & 0x7f800000u) == 0x7f800000u) || ((as_type<uint>(qv) & 0x7f800000u) == 0x7f800000u)) bad = 1u;
-            kv_dst[p_idx] = kv;
-            qv_dst[p_idx] = qv;
-        }
-    };
-    load_tile(0u, kv_reg, qv_reg);
-    #pragma unroll
-    for(uint at=0u;at<128u;at+=32u) {
-        #pragma unroll
-        for (ushort p_idx = 0; p_idx < 8; ++p_idx) {
-            const uint row_local = uint(p_idx) * 4u + sg_row;
-            l[row_local * 33u + k_local] = kv_reg[p_idx];
-            r[k_local * 33u + row_local] = qv_reg[p_idx];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (at + 32u < 128u) {
-            load_tile(at + 32u, kv_reg, qv_reg);
-        }
-        op.run(left,right,result);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for(auto it=result.begin();it!=result.end();++it) {
-        if(!result.is_valid_element(it))continue;
-        const auto c=result.get_multidimensional_index(it);
-        if(c[0]<32 && c[1]<32)l[uint(c[0])*33u+uint(c[1])]=float(*it);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint tok_local=uint(tid)>>4u,kb_pair=(uint(tid)&15u)*2u;
-    const uint tok=tok_base+tok_local;
-    if(tok<p.v[0]) {
-        const uint blocks=(p.v[1]+tok+1u)/4u;
-        if(blocks>p.v[6]) {
-            for(ushort sub=0;sub<2;++sub) {
-                const uint kb=kb_pair+sub,b=b_base+kb;
-                if(b<blocks) {
-                    float sum_pos=0.0f;
-                    for(ushort h=0;h<4;++h) {
-                        const float dot=l[(tok_local*4u+h)*33u+kb];
-                        if(!isfinite(dot))bad=1u;
-                        sum_pos+=max(dot,0.0f);
-                    }
-                    qpf_write(output,ulong(tok)*p.v[4]+b,sum_pos,error);
-                }
-            }
-        }
-    }
-    if(bad)atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
 }
 kernel void qsa_prefill_verify_index_pool(device const float* raw [[buffer(0)]],device const float* accepted [[buffer(1)]],
     device float* pooled [[buffer(2)]],device float* prefix_sums [[buffer(3)]],device float* next [[buffer(4)]],

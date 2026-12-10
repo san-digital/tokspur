@@ -470,11 +470,14 @@ void check_dflash2_bf16_tap_staging_and_q8_consumers(const char* metallib) {
     // 3. Direct BF16-input Q8_0 consumers: dflash2_dense_q8_bf16in (rows <= 16, both SIMT fallback and Q8_tile64 NAX) and dense_mm_q8_bf16in (rows > 16).
     for (const bool use_m8 : {false, true}) {
         MetalGraph q8_graph(metallib, 256ull << 20);
+        if (use_m8 && !q8_graph.supports_metal4()) continue;
         q8_graph.configure_prefill_dense_f32(true);
-        q8_graph.configure_prefill_dense_nax(true);
-        if (use_m8) {
-            q8_graph.configure_verify_nax(true);
-            q8_graph.configure_verify_nax_m8(true);
+        if (q8_graph.supports_metal4()) {
+            q8_graph.configure_prefill_dense_nax(true);
+            if (use_m8) {
+                q8_graph.configure_verify_nax(true);
+                q8_graph.configure_verify_nax_m8(true);
+            }
         }
         q8_graph.prepare_dflash2();
         const auto q8_initial_bytes = q8_graph.memory().live_bytes;
@@ -505,6 +508,7 @@ void check_dflash2_bf16_tap_staging_and_q8_consumers(const char* metallib) {
         }
 
         for (uint32_t tokens : {1u, 8u, 11u, 16u, 33u}) {
+            if (tokens > 16u && !q8_graph.supports_metal4()) continue;
             std::vector<uint16_t> x_bf16(size_t(tokens) * cols);
             for (size_t i = 0; i < x_bf16.size(); ++i) {
                 x_bf16[i] = f32_to_bf16(float(int((i * 11 + 5) % 41) - 20) * 0.125f);

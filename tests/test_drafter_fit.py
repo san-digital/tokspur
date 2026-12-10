@@ -141,6 +141,29 @@ def test_teacher_rows_follow_the_next_token_and_mask_padding(setting):
     np.testing.assert_array_equal(np.array(batch.valid)[1], [True, False, False])
 
 
+def test_missing_teacher_rows_fall_back_to_token_labels_only_when_optional(
+    setting,
+):
+    dump, target, _ = setting
+    ids = [{"id": f"c{i}", "prompt_tokens": PROMPT} for i in range(CONVERSATIONS)]
+    dump.with_name("conversations.json").write_text(json.dumps(ids))
+    soft = dump.parent / "soft"
+    soft.mkdir()
+    with pytest.raises(FileNotFoundError):
+        TraceSet.load([dump], soft)
+    traces = TraceSet.load([dump], soft, teacher_optional=True)
+    assert all(t.hard_labels and t.teacher is None for t in traces.traces)
+    batch = traces.batch(0, np.array([PROMPT, PROMPT + 1]), TINY.block, TINY.window)
+    assert batch.hard_labels
+    model = DraftModel(TINY)
+    plain, _ = fit.train.losses(model, target, batch, teacher_weight=0.0)
+    mixed, metrics = fit.train.losses(model, target, batch, teacher_weight=0.7)
+    assert float(plain) == float(mixed) and "teacher_kl" not in metrics
+    batch.hard_labels = False
+    with pytest.raises(ValueError, match="teacher rows"):
+        fit.train.losses(model, target, batch, teacher_weight=0.7)
+
+
 def test_sidecar_sets_the_prompt_length(setting):
     dump, _, _ = setting
     dump.with_name("conversations.json").write_text(

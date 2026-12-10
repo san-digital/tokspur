@@ -524,6 +524,7 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
     for rel, data in executables.items():
         write(rel, data, 0o700)
     write("build/owned-native/tokspur-owned.metallib", b"MTLBfake-metal", 0o600)
+    write("build/owned-native/tokspur-nax.metallib", b"MTLBfake-nax-metal", 0o600)
 
     spec = importlib.util.spec_from_file_location(
         "stage_for_test", root / "scripts/stage_owned_native_package.py"
@@ -558,7 +559,11 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
         },
         "artifacts": {
             rel: record(rel)
-            for rel in [*executables, "build/owned-native/tokspur-owned.metallib"]
+            for rel in [
+                *executables,
+                "build/owned-native/tokspur-owned.metallib",
+                "build/owned-native/tokspur-nax.metallib",
+            ]
         },
         "system_dependencies": {
             rel: ["/usr/lib/libSystem.B.dylib"] for rel in executables
@@ -584,6 +589,7 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
         "scalar-channel-target",
         "tokspur",
         "tokspur-native",
+        "tokspur-nax.metallib",
         "tokspur-owned.metallib",
         "tokspur-server",
     ]

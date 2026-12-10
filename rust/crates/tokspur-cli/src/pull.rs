@@ -22,9 +22,9 @@ use crate::layout::{
 };
 use crate::serve::SignalGuard;
 use crate::state::{
-    StateLock, configure_runtime_locked, dflash2_profile_group_key, finalize_and_write_adoption,
-    json_str, json_u64, preserved_dflash2_group, publish_verified_part, read_json_file,
-    repo_leaf_name, verify_asset,
+    StateLock, configure_runtime_locked, finalize_and_write_adoption, json_str, json_u64,
+    preserved_dflash2_group, publish_verified_part, read_json_file, repo_leaf_name,
+    select_dflash2_checkpoint, verify_asset,
 };
 
 const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
@@ -37,6 +37,8 @@ pub struct PullOptions {
     pub mtp: bool,
     pub dflash2: bool,
     pub dflash2_dir: Option<PathBuf>,
+    /// The named DFlash2 checkpoint to download in place of the primary one (`default` names the primary).
+    pub dflash2_variant: Option<String>,
     pub port: Option<u32>,
     pub allow_unsupported_host: bool,
     pub skip_disk_check: bool,
@@ -53,6 +55,7 @@ impl fmt::Debug for PullOptions {
                 "dflash2_dir",
                 &self.dflash2_dir.as_ref().map(|_| "[redacted]"),
             )
+            .field("dflash2_variant", &self.dflash2_variant)
             .field("port", &self.port)
             .field("allow_unsupported_host", &self.allow_unsupported_host)
             .field("skip_disk_check", &self.skip_disk_check)
@@ -143,13 +146,13 @@ fn validate_asset_rel_path(name: &str) -> Result<&Path, CliError> {
     Ok(rel)
 }
 
+/// The directory a group downloads into: `explicit` when given, otherwise `managed_leaf` under the managed models directory.
 fn resolve_destination_dir(
     layout: &RuntimeLayout,
     explicit: Option<&Path>,
-    repo: &str,
+    managed_leaf: &str,
     label: &str,
 ) -> Result<PathBuf, CliError> {
-    let _leaf = repo_leaf_name(repo)?;
     if let Some(raw) = explicit {
         let abs = std::path::absolute(raw).map_err(|source| CliError::Io {
             context: format!("cannot resolve {label}"),
@@ -167,8 +170,7 @@ fn resolve_destination_dir(
         Ok(clean)
     } else {
         let managed = layout.managed_models_dir()?;
-        let leaf = repo_leaf_name(repo)?;
-        let dest = managed.join(leaf);
+        let dest = managed.join(managed_leaf);
         ensure_no_symlink_components(&dest, label)?;
         Ok(dest)
     }
@@ -472,6 +474,24 @@ fn pull_single_asset(
     Ok(record)
 }
 
+fn group_files<'a>(
+    specs: &'a Json,
+    group_key: &str,
+) -> Result<(&'a Json, &'a Vec<Json>), CliError> {
+    let group_obj = specs.find(group_key).ok().flatten().ok_or_else(|| {
+        CliError::Validation(format!("flash-next-assets.json missing {group_key}"))
+    })?;
+    let files = group_obj
+        .find("files")
+        .ok()
+        .flatten()
+        .and_then(|f| f.array().ok())
+        .ok_or_else(|| {
+            CliError::Validation(format!("flash-next-assets.json {group_key} missing files"))
+        })?;
+    Ok((group_obj, files))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pull_group(
     specs: &Json,
@@ -483,20 +503,35 @@ fn pull_group(
     cache: &mut BTreeMap<PathBuf, Json>,
     out: &mut dyn Write,
 ) -> Result<Json, CliError> {
-    let group_obj = specs.find(group_key).ok().flatten().ok_or_else(|| {
-        CliError::Validation(format!("flash-next-assets.json missing {group_key}"))
-    })?;
-    let repo = json_str(group_obj, "repo")?;
+    let (group_obj, files) = group_files(specs, group_key)?;
+    pull_files(
+        json_str(group_obj, "repo")?,
+        json_str(group_obj, "revision")?,
+        files,
+        dest_dir,
+        base_url,
+        allow_http,
+        env,
+        cache,
+        out,
+    )
+}
+
+/// Downloads and verifies `files` of `repo` at the pinned `revision` into `dest_dir`, and returns the adoption record for them.
+#[allow(clippy::too_many_arguments)]
+fn pull_files(
+    repo: &str,
+    revision: &str,
+    files: &[Json],
+    dest_dir: &Path,
+    base_url: &str,
+    allow_http: bool,
+    env: &BTreeMap<String, String>,
+    cache: &mut BTreeMap<PathBuf, Json>,
+    out: &mut dyn Write,
+) -> Result<Json, CliError> {
     let _leaf = repo_leaf_name(repo)?;
-    let revision = validate_pinned_revision(json_str(group_obj, "revision")?)?;
-    let files = group_obj
-        .find("files")
-        .ok()
-        .flatten()
-        .and_then(|f| f.array().ok())
-        .ok_or_else(|| {
-            CliError::Validation(format!("flash-next-assets.json {group_key} missing files"))
-        })?;
+    let revision = validate_pinned_revision(revision)?;
 
     ensure_no_symlink_components(dest_dir, "model destination directory")?;
     fs::create_dir_all(dest_dir).map_err(|source| CliError::Io {
@@ -663,17 +698,11 @@ fn query_destination_volume(dest_dir: &Path) -> Result<(u64, u64), CliError> {
 }
 
 fn group_remaining_bytes(specs: &Json, group_key: &str, dest_dir: &Path) -> Result<u64, CliError> {
-    let group_obj = specs.find(group_key).ok().flatten().ok_or_else(|| {
-        CliError::Validation(format!("flash-next-assets.json missing {group_key}"))
-    })?;
-    let files = group_obj
-        .find("files")
-        .ok()
-        .flatten()
-        .and_then(|f| f.array().ok())
-        .ok_or_else(|| {
-            CliError::Validation(format!("flash-next-assets.json {group_key} missing files"))
-        })?;
+    files_remaining_bytes(group_files(specs, group_key)?.1, dest_dir)
+}
+
+/// The bytes `files` still lack in `dest_dir`, counting verified-size files as complete and partial downloads as resumable.
+fn files_remaining_bytes(files: &[Json], dest_dir: &Path) -> Result<u64, CliError> {
     let mut total: u64 = 0;
     for spec in files {
         let expected_size = json_u64(spec, "size")?;
@@ -736,30 +765,44 @@ pub fn pull_weights(
     let target_repo = json_str(target_group, "repo")?;
     let draft_repo = json_str(draft_group, "repo")?;
 
-    let target_dir =
-        resolve_destination_dir(layout, opts.dir.as_deref(), target_repo, "model directory")?;
+    let target_dir = resolve_destination_dir(
+        layout,
+        opts.dir.as_deref(),
+        repo_leaf_name(target_repo)?,
+        "model directory",
+    )?;
     let draft_dir = if opts.dir.is_some() || target_repo == draft_repo {
         target_dir.clone()
     } else {
-        resolve_destination_dir(layout, None, draft_repo, "draft directory")?
+        resolve_destination_dir(layout, None, repo_leaf_name(draft_repo)?, "draft directory")?
     };
 
-    let include_dflash2 = opts.dflash2 || opts.dflash2_dir.is_some();
+    let include_dflash2 =
+        opts.dflash2 || opts.dflash2_dir.is_some() || opts.dflash2_variant.is_some();
+    // An unknown variant, or one the profile cannot download, is refused here, before any transfer starts.
     let dflash2_plan = if include_dflash2 {
-        let df_key = dflash2_profile_group_key(&specs).ok_or_else(|| {
-            CliError::Validation("selected model profile is missing dflash2_draft".to_owned())
-        })?;
-        let df_obj = specs.find(df_key).ok().flatten().ok_or_else(|| {
-            CliError::Validation("selected model profile is missing dflash2_draft".to_owned())
-        })?;
-        let df_repo = json_str(df_obj, "repo")?;
+        let checkpoint = select_dflash2_checkpoint(&specs, opts.dflash2_variant.as_deref())?;
+        let revision = match (checkpoint.revision, checkpoint.variant) {
+            (Some(revision), _) => validate_pinned_revision(revision)?,
+            (None, variant) => {
+                let cli = match layout.model() {
+                    ModelProfile::FlashNext => "tokspur",
+                    ModelProfile::Qwen4 => "tokspur --model qwen4",
+                };
+                return Err(CliError::Validation(format!(
+                    "DFlash2 variant '{}' has no pinned revision, so it cannot be downloaded; verify a local copy with '{cli} adopt --dflash2-dir <dir>'",
+                    variant.unwrap_or("default")
+                )));
+            }
+        };
+        // A variant has a managed directory of its own, so the primary checkpoint's files stay in place.
         let df_dir = resolve_destination_dir(
             layout,
             opts.dflash2_dir.as_deref(),
-            df_repo,
+            &checkpoint.managed_leaf()?,
             "DFlash2 directory",
         )?;
-        Some((df_key, df_dir))
+        Some((checkpoint, revision, df_dir))
     } else {
         None
     };
@@ -798,8 +841,8 @@ pub fn pull_weights(
         let cur = per_dir_needed.entry(draft_dir.clone()).or_insert(0);
         *cur = cur.saturating_add(add);
     }
-    if let Some((df_key, ref df_dir)) = dflash2_plan {
-        let add = group_remaining_bytes(&specs, df_key, df_dir)?;
+    if let Some((ref checkpoint, _, ref df_dir)) = dflash2_plan {
+        let add = files_remaining_bytes(checkpoint.files, df_dir)?;
         let cur = per_dir_needed.entry(df_dir.clone()).or_insert(0);
         *cur = cur.saturating_add(add);
     }
@@ -880,12 +923,18 @@ pub fn pull_weights(
             )?,
         ));
     }
-    if let Some((df_key, df_dir)) = dflash2_plan {
+    // The variant to name in the serve command: one pulled into its managed directory, where `serve --dflash2-variant` looks for it.
+    let managed_variant = dflash2_plan
+        .as_ref()
+        .filter(|_| opts.dflash2_dir.is_none())
+        .and_then(|(checkpoint, _, _)| checkpoint.variant);
+    if let Some((checkpoint, revision, df_dir)) = dflash2_plan {
         fields.push((
             "dflash2_draft",
-            pull_group(
-                &specs,
-                df_key,
+            pull_files(
+                checkpoint.repo,
+                revision,
+                checkpoint.files,
                 &df_dir,
                 &base_url,
                 allow_http,
@@ -904,7 +953,17 @@ pub fn pull_weights(
     let port = resolve_pull_port(layout, &tokspur_base, opts.port)?;
     configure_runtime_locked(layout, &tokspur_base, port, opts.port.is_some(), out)?;
 
-    if crate::state::target_only(&specs) && include_dflash2 {
+    if let Some(variant) = managed_variant {
+        let serve = if crate::state::target_only(&specs) {
+            "tokspur --model qwen4 serve --drafter dflash2"
+        } else {
+            "tokspur serve --speed-preset --drafter dflash2"
+        };
+        writeln!(
+            out,
+            "Ready. Start serving with: {serve} --dflash2-variant {variant}\nThe '{variant}' drafter stays selected until another is pulled or served; --dflash2-variant default returns to the default drafter."
+        )
+    } else if crate::state::target_only(&specs) && include_dflash2 {
         writeln!(
             out,
             "Ready. Start serving with: tokspur --model qwen4 serve --drafter dflash2"

@@ -166,6 +166,186 @@ kernel void verify_raw_q4_k_gate_up(device const uchar* gate [[buffer(0)]], devi
     verify_q4_k_batch<true>(gate, up, input, output, a, indices, tokens, error, group, subgroup, lane);
 }
 
+struct GroupedQ4KArgs {
+    uint columns, rows, row_bytes, experts;
+    uint selected, tokens, broadcast, maximum_tasks;
+    ulong expert_stride_bytes, input_stride_bytes, output_stride_bytes;
+};
+static_assert(sizeof(GroupedQ4KArgs) == 56, "grouped Q4_K argument ABI");
+
+inline bool grouped_q4_k_valid(constant GroupedQ4KArgs& a) {
+    return a.columns && a.columns <= 65536u && !(a.columns % 256u) && a.rows && a.rows <= 1000000u &&
+        a.experts && a.experts <= 512u && a.selected && a.selected <= 16u && a.selected <= a.experts &&
+        a.tokens && a.tokens <= 2048u && a.broadcast <= 1u &&
+        a.row_bytes == (a.columns / 256u) * 144u &&
+        a.expert_stride_bytes == ulong(a.row_bytes) * a.rows &&
+        a.expert_stride_bytes * a.experts <= (2ul << 30) &&
+        a.input_stride_bytes >= ulong(a.columns) * 4ul && !(a.input_stride_bytes % 4ul) &&
+        a.output_stride_bytes >= ulong(a.rows) * 4ul && !(a.output_stride_bytes % 4ul);
+}
+
+// Grouped chunked-prefill Q4_K kernel pair reusing each expert superblock across up to 8 routed tokens
+// while preserving the exact UseFma=true + q4_k_sum<Lanes> FP32 accumulation tree (0-ULP parity with verify_raw_q4_k_*).
+template<bool GateUp, ushort Lanes = 32>
+static inline void grouped_raw_q4_k_tile(device const uchar* weights, device const uchar* up_weights,
+    device const float* input, device float* output, constant GroupedQ4KArgs& a,
+    device const uint* ids, device const uint* map, device const uint* tasks, device const uint* counts,
+    device atomic_uint* error, uint2 group, ushort subgroup, ushort lane) {
+    if (!grouped_q4_k_valid(a)) {
+        if (!subgroup && !lane) atomic_fetch_or_explicit(error, 8u, memory_order_relaxed);
+        return;
+    }
+    if (tasks[0] > a.maximum_tasks || tasks[1] != a.tokens * a.selected) {
+        if (!subgroup && !lane) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    if (group.y >= tasks[0]) return;
+    const uint expert = tasks[2u + 2u * group.y];
+    const uint start = tasks[3u + 2u * group.y];
+    if (expert >= a.experts || start >= a.tokens || counts[expert] > a.tokens || start >= counts[expert]) {
+        if (!subgroup && !lane) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint tile_n = min(32u, counts[expert] - start);
+    constexpr ushort Outputs = 2u;
+    const uint sg_base_row = (group.x * 2u + subgroup) * (32u / Lanes) * Outputs;
+    if (sg_base_row >= a.rows) return;
+
+    const ushort dot_lane = lane % Lanes;
+    const uint first_row = ((group.x * 2u + subgroup) * (32u / Lanes) + lane / Lanes) * Outputs;
+    const ulong expert_offset = ulong(expert) * a.expert_stride_bytes;
+    const ushort ix = dot_lane / 8u, iq = (dot_lane % 8u) / 4u, ir = dot_lane % 4u;
+    const uint nb = a.columns / 256u;
+    constexpr ushort Rows = Outputs * (GateUp ? 2u : 1u);
+    constexpr uint MaxBatch = 8u;
+
+    for (uint sub = 0u; sub < tile_n; sub += MaxBatch) {
+        const uint nt = min(MaxBatch, tile_n - sub);
+        uint rids[MaxBatch];
+        device const float* ys[MaxBatch];
+        #pragma unroll
+        for (uint m = 0u; m < MaxBatch; ++m) {
+            uint rid = UINT_MAX;
+            if (m < nt) {
+                const uint candidate = map[ulong(expert) * a.tokens + start + sub + m];
+                if (candidate >= a.tokens * a.selected || ids[candidate] != expert) {
+                    if (!dot_lane) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+                } else {
+                    rid = candidate;
+                }
+            }
+            rids[m] = rid;
+            const ulong in_row = (rid == UINT_MAX) ? 0ul : (a.broadcast ? ulong(rid / a.selected) : ulong(rid));
+            ys[m] = reinterpret_cast<device const float*>(reinterpret_cast<device const uchar*>(input) + in_row * a.input_stride_bytes);
+        }
+
+        float sumf[MaxBatch][Rows] = {};
+        for (uint ib = ix; ib < nb; ib += Lanes / 8u) {
+            float d_reg[Rows], min_reg[Rows];
+            uchar sc8_reg[Rows][8];
+            ushort q1_reg[Rows][4], q2_reg[Rows][4];
+            #pragma unroll
+            for (ushort row = 0u; row < Rows; ++row) {
+                const uint physical_row = min(first_row + (row % Outputs), a.rows - 1u);
+                device const uchar* matrix = GateUp && row >= Outputs ? up_weights : weights;
+                device const uchar* block = matrix + expert_offset + ulong(physical_row) * a.row_bytes + ib * 144u;
+                device const ushort* sc = reinterpret_cast<device const ushort*>(block + 4u) + iq;
+                device const ushort* q1 = reinterpret_cast<device const ushort*>(block + 16u) + 16u * iq + 4u * ir;
+                device const ushort* q2 = q1 + 32u;
+                d_reg[row] = float(*reinterpret_cast<device const half*>(block));
+                min_reg[row] = float(*reinterpret_cast<device const half*>(block + 2u));
+                const ushort sc16[4] = {
+                    ushort(sc[0] & 0x3f3fu),
+                    ushort(sc[2] & 0x3f3fu),
+                    ushort((sc[4] & 0x0f0fu) | ((sc[0] & 0xc0c0u) >> 2u)),
+                    ushort(((sc[4] >> 4u) & 0x0f0fu) | ((sc[2] & 0xc0c0u) >> 2u))
+                };
+                thread const uchar* sc8 = reinterpret_cast<thread const uchar*>(sc16);
+                #pragma unroll
+                for (ushort k = 0u; k < 8u; ++k) sc8_reg[row][k] = sc8[k];
+                #pragma unroll
+                for (ushort k = 0u; k < 4u; ++k) {
+                    q1_reg[row][k] = q1[k];
+                    q2_reg[row][k] = q2[k];
+                }
+            }
+
+            for (uint m = 0u; m < nt; ++m) {
+                if (rids[m] == UINT_MAX) continue;
+                device const float* y4 = ys[m] + ib * 256u + 64u * iq + 8u * ir;
+                float yl[16], yh[16];
+                float4 sumy = 0.0f;
+                for (ushort i = 0u; i < 8u; ++i) {
+                    yl[i] = y4[i]; sumy[0] += yl[i]; yl[i + 8u] = y4[i + 32u]; sumy[1] += yl[i + 8u];
+                    yh[i] = y4[i + 128u]; sumy[2] += yh[i]; yh[i + 8u] = y4[i + 160u]; sumy[3] += yh[i + 8u];
+                }
+                #pragma unroll
+                for (ushort row = 0u; row < Rows; ++row) {
+                    thread const ushort* q1 = q1_reg[row];
+                    thread const ushort* q2 = q2_reg[row];
+                    thread const uchar* sc8 = sc8_reg[row];
+                    float4 acc1 = 0.0f, acc2 = 0.0f;
+                    acc1.x = fma(yl[6], float(q1[3] & 0x000fu), fma(yl[4], float(q1[2] & 0x000fu), fma(yl[2], float(q1[1] & 0x000fu), yl[0] * float(q1[0] & 0x000fu))));
+                    acc1.y = fma(yl[7], float(q1[3] & 0x0f00u), fma(yl[5], float(q1[2] & 0x0f00u), fma(yl[3], float(q1[1] & 0x0f00u), yl[1] * float(q1[0] & 0x0f00u))));
+                    acc1.z = fma(yl[14], float(q1[3] & 0x00f0u), fma(yl[12], float(q1[2] & 0x00f0u), fma(yl[10], float(q1[1] & 0x00f0u), yl[8] * float(q1[0] & 0x00f0u))));
+                    acc1.w = fma(yl[15], float(q1[3] & 0xf000u), fma(yl[13], float(q1[2] & 0xf000u), fma(yl[11], float(q1[1] & 0xf000u), yl[9] * float(q1[0] & 0xf000u))));
+                    acc2.x = fma(yh[6], float(q2[3] & 0x000fu), fma(yh[4], float(q2[2] & 0x000fu), fma(yh[2], float(q2[1] & 0x000fu), yh[0] * float(q2[0] & 0x000fu))));
+                    acc2.y = fma(yh[7], float(q2[3] & 0x0f00u), fma(yh[5], float(q2[2] & 0x0f00u), fma(yh[3], float(q2[1] & 0x0f00u), yh[1] * float(q2[0] & 0x0f00u))));
+                    acc2.z = fma(yh[14], float(q2[3] & 0x00f0u), fma(yh[12], float(q2[2] & 0x00f0u), fma(yh[10], float(q2[1] & 0x00f0u), yh[8] * float(q2[0] & 0x00f0u))));
+                    acc2.w = fma(yh[15], float(q2[3] & 0xf000u), fma(yh[13], float(q2[2] & 0xf000u), fma(yh[11], float(q2[1] & 0xf000u), yh[9] * float(q2[0] & 0xf000u))));
+                    const float term1 = fma(fma(1.0f / 256.0f, acc1.y, acc1.x), float(sc8[0]),
+                        fma(1.0f / 256.0f, acc1.w, acc1.z) * float(sc8[1]) * (1.0f / 16.0f));
+                    const float term2 = fma(fma(1.0f / 256.0f, acc2.y, acc2.x), float(sc8[4]),
+                        fma(1.0f / 256.0f, acc2.w, acc2.z) * float(sc8[5]) * (1.0f / 16.0f));
+                    const float min_term = fma(sumy[3], float(sc8[7]),
+                        fma(sumy[2], float(sc8[6]), fma(sumy[1], float(sc8[3]), sumy[0] * float(sc8[2]))));
+                    sumf[m][row] = fma(d_reg[row], term1 + term2, sumf[m][row] - min_reg[row] * min_term);
+                }
+            }
+        }
+
+        for (uint m = 0u; m < nt; ++m) {
+            const uint rid = rids[m];
+            device float* out = (rid == UINT_MAX)
+                ? nullptr
+                : reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid) * a.output_stride_bytes);
+            for (ushort row = 0u; row < Outputs; ++row) {
+                float value = q4_k_sum<Lanes>(sumf[m][row], lane);
+                if (GateUp) {
+                    const float up = q4_k_sum<Lanes>(sumf[m][row + Outputs], lane);
+                    const float gate = value;
+                    const float e = exp(-abs(gate));
+                    value = up * (gate * (gate >= 0.0f ? 1.0f : e) / (1.0f + e));
+                }
+                if (out != nullptr && first_row + row < a.rows) {
+                    decode_write(value, out + first_row + row, error, dot_lane);
+                }
+            }
+        }
+    }
+}
+
+kernel void grouped_raw_q4_k_gate_up_fma(device const uchar* gate [[buffer(0)]], device const uchar* up [[buffer(1)]],
+    device const float* input [[buffer(2)]], device float* output [[buffer(3)]], constant GroupedQ4KArgs& a [[buffer(4)]],
+    device const uint* ids [[buffer(5)]], device const uint* map [[buffer(6)]], device atomic_uint* error [[buffer(7)]],
+    device const uint* tasks [[buffer(8)]], device const uint* counts [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort subgroup [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    grouped_raw_q4_k_tile<true, 32>(gate, up, input, output, a, ids, map, tasks, counts, error, group, subgroup, lane);
+}
+
+kernel void grouped_raw_q4_k_down_fma(device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]], constant GroupedQ4KArgs& a [[buffer(3)]], device const uint* ids [[buffer(4)]],
+    device const uint* map [[buffer(6)]], device atomic_uint* error [[buffer(7)]], device const uint* tasks [[buffer(8)]],
+    device const uint* counts [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort subgroup [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.columns == 512u) {
+        grouped_raw_q4_k_tile<false, 16>(weights, weights, input, output, a, ids, map, tasks, counts, error, group, subgroup, lane);
+    } else {
+        grouped_raw_q4_k_tile<false, 32>(weights, weights, input, output, a, ids, map, tasks, counts, error, group, subgroup, lane);
+    }
+}
+
 inline float decode_q5_1_dot(device const uchar* b, float sumy, thread const float* yl, ushort il) {
     const float d = float(*reinterpret_cast<device const half*>(b));
     const float m = float(*reinterpret_cast<device const half*>(b + 2));

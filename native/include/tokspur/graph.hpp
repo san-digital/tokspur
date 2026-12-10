@@ -470,6 +470,9 @@ public:
     MetalGraph(const MetalGraph&) = delete;
     MetalGraph& operator=(const MetalGraph&) = delete;
 
+    [[nodiscard]] void* bridged_device() const noexcept;
+    [[nodiscard]] GpuView import_iosurface_buffer(void* bridged_mtl_buffer, uint64_t logical_bytes, std::string label,
+                                                  std::shared_ptr<void> keepalive, bool immutable = false);
     [[nodiscard]] GpuView zeros(uint64_t bytes, std::string label);
     [[nodiscard]] GpuView upload(std::span<const std::byte> data, std::string label, bool immutable = true);
     // One batched immutable source import at a time. Page-adjacent ranges in a
@@ -539,6 +542,8 @@ public:
     // Allocates a telemetry snapshot only; never called on encoding paths.
     [[nodiscard]] Q8Tile64CacheStats q8_tile64_cache_stats() const;
     [[nodiscard]] std::string device_name() const;
+    [[nodiscard]] bool supports_metal4() const noexcept;
+    void set_allow_metal4_for_test(bool allow);
     // Opt-in diagnostic only. Stage-only devices use one encoder per operation;
     // this deliberately perturbs timing and is never an uninstrumented benchmark.
     // Counter result payload is charged, opaque driver overhead is not exposed.
@@ -556,6 +561,7 @@ public:
     void read_carrier_state_segments(std::span<const CarrierStateRead> reads, std::span<std::byte> destination) const;
     [[nodiscard]] uint32_t prime_carrier_mapped_weights() const;
     void prepare_carrier_diagnostic(CarrierDiagnosticMode mode, uint32_t actions, bool record_dispatches = true);
+    void configure_carrier_staircase(uint32_t step_us, CarrierStaircaseSite site);
     bool begin_carrier_diagnostic(bool generation_v2, bool component = false);
     void end_carrier_diagnostic();
     void finish_carrier_diagnostic();
@@ -810,6 +816,9 @@ public:
     void grouped_mm_project(uint32_t encoding, PrefillWeightLayout layout, GpuView matrices, const GroupedMmRoutes& routes, GpuRowsF32 input, GpuRowsF32 output, bool broadcast);
     void grouped_mm_gate_up_swiglu(uint32_t encoding, PrefillWeightLayout layout, GpuView gate_matrices, GpuView up_matrices, const GroupedMmRoutes& routes, GpuRowsF32 input, GpuRowsF32 output, bool broadcast, bool handoff_bf16 = false);
     [[nodiscard]] bool can_grouped_mm_handoff_bf16(uint32_t experts, uint32_t selected, uint32_t tokens, uint32_t in_columns, uint32_t out_columns) const;
+    [[nodiscard]] bool can_grouped_raw_q4_k_fma(uint32_t gate_type, PrefillWeightLayout gate_layout, uint32_t up_type, PrefillWeightLayout up_layout, uint32_t down_type, PrefillWeightLayout down_layout, uint32_t channels, uint32_t hidden) const;
+    void grouped_raw_q4_k_gate_up_fma(GpuView gate_matrices, GpuView up_matrices, const GroupedMmRoutes& routes, GpuRowsF32 input, GpuRowsF32 output);
+    void grouped_raw_q4_k_down_fma(GpuView down_matrices, const GroupedMmRoutes& routes, GpuRowsF32 input, GpuRowsF32 output);
     void end_grouped_mm_routes(const GroupedMmRoutes& routes);
 #endif
     // Fixed before preparation. The FP32 diagnostic accepts raw, tight rows only.
@@ -818,6 +827,7 @@ public:
     void configure_prefill_dense_nax(bool enabled);
     [[nodiscard]] bool prefill_dense_nax() const;
     [[nodiscard]] uint32_t dense_mm_q8_dispatches(uint32_t columns) const;
+    [[nodiscard]] uint32_t dense_mm_bf16_dispatches(uint32_t columns, bool reuse_bf16 = false) const;
     [[nodiscard]] bool can_reuse_nax_dense_bf16(GpuRowsF32 input) const;
     void set_mtp_priming_scope(bool active);
     void configure_verify_nax(bool enabled, bool qwen4_dflash2 = false);
@@ -943,6 +953,8 @@ public:
     void prepare_dense_mm_q8(PrefillWeightLayout layout);
     void dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
     void dense_mm_q8_bf16in(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output);
+    void prepare_dense_mm_bf16();
+    void dense_mm_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
     void nax_dense_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
     [[nodiscard]] bool can_nax_dense_q8_swiglu(PrefillWeightLayout l0, PrefillWeightLayout l1, uint32_t columns, uint32_t hidden, uint32_t batches) const;
     void nax_dense_q8_swiglu(PrefillWeightLayout l0, GpuView w0, PrefillWeightLayout l1, GpuView w1,
@@ -1265,6 +1277,11 @@ public:
                              bool bf16_output = false);
     void dflash2_context_kv_write(GpuView context_kv, GpuView qk_norm_freq, GpuView ring_k, GpuView ring_v,
                                   uint32_t rows, uint32_t start_pos, uint32_t window = 2048, float eps = 1e-6f, uint32_t kv_heads = 8);
+    void dflash2_pack_taps_nchw_f16(GpuView taps, GpuView nchw_f16_out, uint32_t rows, uint32_t channels,
+                                    uint32_t bucket_n, uint64_t input_stride_bytes, bool bf16_input = false);
+    void dflash2_context_kv_write_f16(GpuView context_kv_f16, GpuView qk_norm_freq, GpuView ring_k, GpuView ring_v,
+                                      uint32_t rows, uint32_t start_pos, uint32_t window = 2048, float eps = 1e-6f,
+                                      uint32_t kv_heads = 8, bool fp16_canonical_ring = false);
     void dflash2_conv_f32(GpuView input, GpuView dynamic, GpuView base, GpuView residual, GpuView output,
                           uint32_t hidden, bool finish, uint32_t rows = 8, uint32_t group_size = 16);
     void dflash2_qkv_prepare(GpuView proposal_qkv, GpuView qk_norm_freq, GpuView queries, GpuView query_keys,

@@ -58,6 +58,7 @@ GdnChunkSpec gdn_chunk_spec(const GdnChunkDispatch& d) {
     case GdnChunkOp::emit64:return {"gdn_chunk_emit64",63,320,{ceildiv(uint64_t(p.heads)*p.value_width,128),1,1}};
     case GdnChunkOp::projection_gates_f32:return {"gdn_chunk_proj_gates_f32",31,96,{ceildiv(p.heads,4),ceildiv(p.rows,4),1}};
     case GdnChunkOp::conv_silu_prepare:return {"gdn_chunk_conv_silu_prepare",7,120,{ceildiv(uint64_t(p.rows)*p.key_heads,4),1,1}};
+    case GdnChunkOp::projection_gates_bf16:return {"gdn_chunk_proj_gates_bf16",31,96,{ceildiv(p.heads,4),ceildiv(p.rows,4),1}};
     }
     throw FormatError("unknown GDN chunk dispatch");
 }
@@ -66,8 +67,10 @@ void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k) {
     const uint32_t max_rows = allow_nax_2k ? 2048u : 512u;
     need(p.rows && p.rows<=max_rows && !p.reserved && p.reserved_float==0,"GDN chunk row count/reserved fields");
     const auto spec=gdn_chunk_spec(d);
-    const auto minimum=[&](uint32_t b,uint64_t n){const auto v=d.buffers[b];need(v.owner && v.offset%4==0 && v.bytes>=n,"GDN chunk buffer extent"); checked_add(v.offset,v.bytes);};
-    const auto exact=[&](uint32_t b,uint64_t n){minimum(b,n);need(d.buffers[b].bytes==n,"GDN chunk exact buffer extent");};
+    const auto minimum_aligned=[&](uint32_t b,uint64_t n,uint64_t align){const auto v=d.buffers[b];need(v.owner && v.offset%align==0 && v.bytes>=n,"GDN chunk buffer extent"); checked_add(v.offset,v.bytes);};
+    const auto minimum=[&](uint32_t b,uint64_t n){minimum_aligned(b,n,4);};
+    const auto exact_aligned=[&](uint32_t b,uint64_t n,uint64_t align){minimum_aligned(b,n,align);need(d.buffers[b].bytes==n,"GDN chunk exact buffer extent");};
+    const auto exact=[&](uint32_t b,uint64_t n){exact_aligned(b,n,4);};
     const auto rows=[&](uint32_t b,uint32_t columns,uint64_t stride){minimum(b,extent(p.rows,columns,stride,allow_nax_2k));};
     if(d.op==GdnChunkOp::projection_f32){
         need(p.columns && p.columns<=65536 && p.outputs && p.outputs<=65536,"GDN F32 projection geometry");
@@ -81,6 +84,10 @@ void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k) {
         need(p.columns && p.columns<=65536 && p.heads && p.heads<=48,"GDN F32 gate projection geometry");
         const uint64_t wb=checked_mul(checked_mul(p.columns,p.heads),4);
         exact(0,wb);exact(1,wb);rows(2,p.columns,p.input_stride);exact(3,uint64_t(p.heads)*4);exact(4,uint64_t(p.heads)*4);rows(5,p.heads,p.gate_stride);rows(6,p.heads,p.gate_stride);
+    } else if(d.op==GdnChunkOp::projection_gates_bf16){
+        need(p.columns && p.columns<=65536 && p.heads && p.heads<=48,"GDN BF16 gate projection geometry");
+        const uint64_t wb=checked_mul(checked_mul(p.columns,p.heads),2);
+        exact_aligned(0,wb,2);exact_aligned(1,wb,2);rows(2,p.columns,p.input_stride);exact(3,uint64_t(p.heads)*4);exact(4,uint64_t(p.heads)*4);rows(5,p.heads,p.gate_stride);rows(6,p.heads,p.gate_stride);
     } else {
         need(p.heads && p.heads<=48 && p.key_width==128 && p.value_width && p.value_width<=128,"GDN chunk core geometry");
         const uint32_t qk=p.heads*128,v=p.heads*p.value_width;

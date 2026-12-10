@@ -334,6 +334,7 @@ pub struct WorkerOptions {
     pub dflash2_precision: Option<String>,
     pub dflash2_tap_dtype: Option<String>,
     pub dflash2_proposal_schedule: Option<String>,
+    pub dflash2_ane: Option<String>,
     pub mtp_depth: Option<u32>,
     pub mtp_request_carry: bool,
     pub mtp_draft_attention: Option<String>,
@@ -440,6 +441,7 @@ impl Default for WorkerOptions {
             dflash2_precision: None,
             dflash2_tap_dtype: None,
             dflash2_proposal_schedule: None,
+            dflash2_ane: None,
             mtp_depth: None,
             mtp_request_carry: false,
             mtp_draft_attention: None,
@@ -518,10 +520,10 @@ pub fn validate_dflash2_vocab_gather(
     value: &str,
     vocabulary: u32,
 ) -> std::result::Result<(), &'static str> {
-    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
+    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
     if matches!(
         value,
-        "control32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+        "control32k" | "qwen4-32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
     ) {
         return if vocabulary > 248_076 {
             Ok(())
@@ -615,7 +617,7 @@ pub fn has_speculative(options: &WorkerOptions) -> bool {
 pub fn owned_concurrent_transport(options: &WorkerOptions) -> bool {
     let mtp2_ok = !options.mtp_sidecar.as_os_str().is_empty()
         && options.dflash2_dir.as_os_str().is_empty()
-        && matches!(options.mtp_depth, Some(2 | 3))
+        && matches!(options.mtp_depth, Some(1..=3))
         && options.mtp_request_carry
         && options.mtp_draft_attention.as_deref() == Some("tiled128");
     let dflash2_ok = !options.dflash2_dir.as_os_str().is_empty()
@@ -1751,6 +1753,9 @@ impl OwnedWorker {
                     if let Some(ref prop_sched) = o.dflash2_proposal_schedule {
                         text(&mut words, &["--dflash2-proposal-schedule", prop_sched]);
                     }
+                    if let Some(ref ane_mode) = o.dflash2_ane {
+                        text(&mut words, &["--dflash2-ane", ane_mode]);
+                    }
                     if let Some(max_drafts) = o.dflash2_max_drafts {
                         let s = max_drafts.to_string();
                         text(&mut words, &["--dflash2-max-drafts", &s]);
@@ -1999,6 +2004,13 @@ impl OwnedWorker {
                 "dflash2 proposal schedule requires --dflash2-dir and stock or horizon",
             )?;
         }
+        if let Some(ref ane_mode) = self.options.dflash2_ane {
+            require(
+                !self.options.dflash2_dir.as_os_str().is_empty()
+                    && matches!(ane_mode.as_str(), "off" | "prime-only" | "full"),
+                "dflash2 ane mode requires --dflash2-dir and off, prime-only or full",
+            )?;
+        }
         if let Some(ref gather) = self.options.dflash2_vocab_gather {
             require(
                 !self.options.dflash2_dir.as_os_str().is_empty()
@@ -2241,6 +2253,22 @@ impl OwnedWorker {
                             .string()?
                             == prop_sched.as_bytes(),
                         "owned DFlash2 proposal schedule readiness differs",
+                    )?;
+                }
+                if let Some(ref ane_mode) = self.options.dflash2_ane {
+                    require(
+                        worker_field(&self.ready_value, "native_dflash2_ane")?.string()?
+                            == ane_mode.as_bytes(),
+                        "owned DFlash2 ANE mode readiness differs",
+                    )?;
+                    let residency = worker_number(worker_field(
+                        &self.ready_value,
+                        "native_dflash2_ane_residency",
+                    )?)?;
+                    require(
+                        (0.0..=1.0).contains(&residency)
+                            && (ane_mode == "off" || residency >= 0.90),
+                        "owned DFlash2 ANE residency readiness violates hardware floor",
                     )?;
                 }
             }
@@ -3711,14 +3739,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_dflash2_vocab_gather_admits_qwen4_98k_and_guards_vocabulary() {
-        for preset in ["control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"] {
-            assert_eq!(validate_dflash2_vocab_gather(preset, 248_320), Ok(()));
+    fn dflash2_ane_mode_forwards_flag_and_omits_when_unset() {
+        let mut worker = OwnedWorker {
+            io: Io {
+                closed: true,
+                ..Default::default()
+            },
+            options: WorkerOptions {
+                scalar_channel: true,
+                dflash2_dir: "/tmp/dflash2".into(),
+                ..Default::default()
+            },
+            pacing: None,
+            ready_value: Json::Object(Vec::new()),
+            last_response: Json::Null,
+            needs_reset: false,
+            resync_after_pressure: false,
+            broker_epoch: 0,
+            broker_command: 0,
+            broker_lease: 0,
+            broker_position: 0,
+            #[cfg(feature = "verify8")]
+            verify_previous: Json::Null,
+            #[cfg(feature = "verify8")]
+            verify_sampling: Json::Null,
+            #[cfg(feature = "verify8")]
+            verify_seed: 0,
+            #[cfg(feature = "verify8")]
+            verify_position: 0,
+        };
+        assert!(
+            !worker
+                .words()
+                .iter()
+                .any(|w| w.as_slice() == b"--dflash2-ane")
+        );
+        for mode in ["off", "prime-only", "full"] {
+            worker.options.dflash2_ane = Some(mode.to_owned());
+            let argv = worker.words();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0].as_slice() == b"--dflash2-ane"
+                        && pair[1].as_slice() == mode.as_bytes()),
+                "missing --dflash2-ane {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_dflash2_vocab_gather_admits_qwen4_presets_and_rejects_small_vocab() {
+        for preset in [
+            "control32k",
+            "qwen4-32k",
+            "qwen4-98k",
+            "cjk48k",
+            "cjk64k",
+            "cjk80k",
+        ] {
+            assert!(validate_dflash2_vocab_gather(preset, 248_320).is_ok());
+            assert!(validate_dflash2_vocab_gather(preset, 248_076).is_err());
             assert!(validate_dflash2_vocab_gather(preset, 98_304).is_err());
         }
-        assert_eq!(
-            validate_dflash2_vocab_gather("0-98270,248044-248076", 248_320),
-            Ok(())
-        );
+        assert!(validate_dflash2_vocab_gather("0-98270,248044-248076", 248_320).is_ok());
+        assert!(validate_dflash2_vocab_gather("qwen4-64k", 248_320).is_err());
     }
 }

@@ -24,6 +24,8 @@
 //                     and are never clamped or unwrapped here.
 //   *_abstime         Mach absolute time units carried by process accounting
 //                     (rusage_info, task_info); same timebase as *_ticks.
+//   *_ns              Nanoseconds converted from Mach absolute time via `Timebase`.
+//   *_nj              Energy in nanojoules reported by `RUSAGE_INFO_V6` / processor counters.
 //   *_microseconds    POSIX getrusage timeval fields.
 
 #include <array>
@@ -44,7 +46,7 @@ public:
 };
 
 // ---------------------------------------------------------------------------
-// Time
+// Time & Topology
 
 struct Timebase {
     uint32_t numer = 0, denom = 0;
@@ -55,6 +57,16 @@ struct Timebase {
 // 64-bit overflow instead of returning a wrapped value.
 [[nodiscard]] uint64_t ticks_to_nanoseconds(uint64_t ticks, Timebase timebase);
 [[nodiscard]] double ticks_to_seconds(uint64_t ticks, Timebase timebase);
+
+// Apple Silicon performance-level cluster descriptor (`hw.perflevel<l>.*`),
+// handling both M1-M4 ("Performance"/"Efficiency") and M5 ("Super"/"Performance").
+struct PerfLevel {
+    uint32_t index = 0;
+    std::string name;
+    uint32_t physical_cpus = 0;
+    uint32_t logical_cpus = 0;
+    [[nodiscard]] bool operator==(const PerfLevel&) const noexcept = default;
+};
 
 // Two mach_absolute_time() samples taken immediately before and after one kernel
 // read (the collector's own SelfTimes reading is the one exception: it brackets
@@ -129,17 +141,28 @@ struct ProcessObservation;
 // identity_changed; unobserved identities leave the anchor untouched.
 void anchor_identity(std::optional<ProcessIdentity>& anchor, ProcessObservation& observation);
 
-// proc_pid_rusage(RUSAGE_INFO_V4) CPU fields. `runnable_abstime` is exposed raw;
-// its support on a given kernel is not assumed.
+// proc_pid_rusage(RUSAGE_INFO_V6) CPU, primary/secondary cluster, PMC, energy
+// and ANE neural-footprint fields. `runnable_abstime` is exposed raw; its
+// support on a given kernel is not assumed.
 struct ProcessCpuTimes {
     uint64_t user_abstime = 0, system_abstime = 0, runnable_abstime = 0;
     uint64_t interrupt_wakeups = 0, package_idle_wakeups = 0;
+    uint64_t user_primary_abstime = 0, system_primary_abstime = 0;
+    uint64_t user_secondary_abstime = 0, system_secondary_abstime = 0;
+    uint64_t user_primary_ns = 0, system_primary_ns = 0;
+    uint64_t user_secondary_ns = 0, system_secondary_ns = 0;
+    uint64_t cycles = 0, instructions = 0;
+    uint64_t primary_cycles = 0, primary_instructions = 0;
+    uint64_t energy_nj = 0, primary_energy_nj = 0;
+    uint64_t neural_footprint_bytes = 0;
+    uint64_t lifetime_max_neural_footprint_bytes = 0;
+    uint64_t interval_max_neural_footprint_bytes = 0;
 };
 
 struct ProcessObservation {
     int32_t requested_pid = 0;
     Reading<ProcessIdentity> identity; // PROC_PIDT_SHORTBSDINFO plus KERN_PROC_PID: readable for other users' processes
-    Reading<ProcessCpuTimes> cpu;      // RUSAGE_INFO_V4: same-user (or root) processes only
+    Reading<ProcessCpuTimes> cpu;      // RUSAGE_INFO_V6: same-user (or root) processes only
 };
 
 // The collector process itself, so that telemetry overhead is visible rather
@@ -158,6 +181,8 @@ struct Sample {
     Timebase timebase;
     uint32_t tick_hz = 0;      // sysconf(_SC_CLK_TCK); 0 when unavailable
     uint32_t logical_cpus = 0; // hw.logicalcpu; 0 when unavailable
+    uint32_t nperflevels = 0;  // hw.nperflevels; 0 when unavailable
+    std::vector<PerfLevel> perflevels; // cluster topology (e.g. M5 "Super"/"Performance" or M1-M4 "Performance"/"Efficiency")
     Status environment_status = Status::unavailable; // platform::environment() outcome at construction
     std::string environment_detail;                  // its error or partial-failure text
     Bracket span;              // mach_absolute_time around the whole sample
@@ -173,6 +198,7 @@ struct Sample {
 
 inline constexpr size_t max_selected_processes = 64;
 inline constexpr size_t max_processors = 1024;
+inline constexpr size_t max_perflevels = 8;
 
 struct Selection {
     std::vector<int32_t> pids; // distinct, non-negative, at most max_selected_processes
@@ -185,11 +211,14 @@ public:
     [[nodiscard]] Sample sample();            // kernel failures become reading states, never exceptions
     [[nodiscard]] const Selection& selection() const noexcept { return selection_; }
     [[nodiscard]] Timebase timebase() const noexcept { return timebase_; }
+    [[nodiscard]] uint32_t nperflevels() const noexcept { return nperflevels_; }
+    [[nodiscard]] const std::vector<PerfLevel>& perflevels() const noexcept { return perflevels_; }
 private:
     Selection selection_;
     uint64_t sequence_ = 0;
     Timebase timebase_;
-    uint32_t tick_hz_ = 0, logical_cpus_ = 0;
+    uint32_t tick_hz_ = 0, logical_cpus_ = 0, nperflevels_ = 0;
+    std::vector<PerfLevel> perflevels_;
     Status environment_status_ = Status::unavailable;
     std::string environment_detail_;
     std::vector<std::optional<ProcessIdentity>> first_identity_; // anchors per selected pid
@@ -239,6 +268,7 @@ struct CoreTickDeltas {
 struct CoreTimeDelta {
     DeltaStatus status = DeltaStatus::unavailable;
     uint64_t user_abstime = 0, system_abstime = 0, idle_abstime = 0;
+    uint64_t cycles = 0, instructions = 0, energy_nj = 0;
     bool changed = false;
 };
 struct CoreTimeDeltas {
@@ -254,6 +284,15 @@ struct ProcessDelta {
     Status earlier_status = Status::unavailable, later_status = Status::unavailable; // raw cpu reading states
     Elapsed elapsed;
     uint64_t user_abstime = 0, system_abstime = 0, runnable_abstime = 0;
+    uint64_t user_primary_abstime = 0, system_primary_abstime = 0;
+    uint64_t user_secondary_abstime = 0, system_secondary_abstime = 0;
+    uint64_t user_primary_ns = 0, system_primary_ns = 0;
+    uint64_t user_secondary_ns = 0, system_secondary_ns = 0;
+    uint64_t cycles = 0, instructions = 0;
+    uint64_t primary_cycles = 0, primary_instructions = 0;
+    uint64_t energy_nj = 0, primary_energy_nj = 0;
+    uint64_t neural_footprint_bytes = 0;
+    uint64_t interval_max_neural_footprint_bytes = 0;
 };
 [[nodiscard]] ProcessDelta process_delta(const ProcessObservation& earlier, const ProcessObservation& later) noexcept;
 
@@ -317,7 +356,8 @@ struct Environment {
     Status status = Status::unavailable;
     std::string detail;
     Timebase timebase;
-    uint32_t tick_hz = 0, logical_cpus = 0;
+    uint32_t tick_hz = 0, logical_cpus = 0, nperflevels = 0;
+    std::vector<PerfLevel> perflevels;
 };
 struct ProcessRusage {
     ProcessCpuTimes times;

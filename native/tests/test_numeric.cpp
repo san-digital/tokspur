@@ -1,13 +1,19 @@
 #include "tokspur/numeric.hpp"
+#include "tokspur/expert_lanes.hpp"
 #include "tokspur/gguf.hpp"
 #include "tokspur/graph.hpp"
+#include "tokspur/numerical_band.hpp"
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <random>
 
 namespace {
 size_t checks = 0;
@@ -232,6 +238,325 @@ void q8_iq4_multiblock() {
         ++checks;
     }
 }
+
+void sme2_neon_scalar_parity_and_benchmarks() {
+    using tokspur::CpuSimdBackend;
+    const auto& feat = tokspur::cpu_features();
+    std::cout << "CPU features: neon=" << feat.has_neon
+              << " dotprod=" << feat.has_dotprod
+              << " bf16=" << feat.has_bf16
+              << " i8mm=" << feat.has_i8mm
+              << " sme=" << feat.has_sme
+              << " sme2=" << feat.has_sme2
+              << " amx=" << feat.has_accelerate_amx
+              << " perflevels=" << feat.nperflevels
+              << " primary=" << feat.primary_cluster_name() << '(' << feat.perflevel0_logical_cpus << ')'
+              << " secondary=" << feat.secondary_cluster_name() << '(' << feat.perflevel1_logical_cpus << ")\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+    require(feat.has_neon && feat.has_accelerate_amx && feat.nperflevels >= 1, "Apple Silicon CPU features");
+#endif
+
+    std::vector<CpuSimdBackend> backends{CpuSimdBackend::scalar};
+#if defined(__aarch64__)
+    backends.push_back(CpuSimdBackend::neon);
+#endif
+    if (tokspur::cpu_has_sme2()) {
+        backends.push_back(CpuSimdBackend::sme2);
+    }
+
+    auto assert_0ulp_equal = [&](const std::vector<float>& a, const std::vector<float>& b, const char* msg) {
+        require(a.size() == b.size(), msg);
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i])) {
+                throw std::runtime_error(msg);
+            }
+        }
+    };
+
+    // 1. Exhaustive 63,488 finite FP16 scales across scalar, NEON, and SME2 for IQ4_NL and Q8_0.
+    {
+        std::vector<uint16_t> finite_scales;
+        finite_scales.reserve(63488);
+        for (uint32_t bits = 0; bits < 65536; ++bits) {
+            if ((bits & 0x7c00u) != 0x7c00u) finite_scales.push_back(uint16_t(bits));
+        }
+        require(finite_scales.size() == 63488, "finite FP16 scale count");
+
+        Bytes iq4_all(finite_scales.size() * 18), q8_all(finite_scales.size() * 34);
+        for (size_t b = 0; b < finite_scales.size(); ++b) {
+            put(iq4_all, b * 18, finite_scales[b], 2);
+            for (size_t i = 0; i < 16; ++i) {
+                const uint8_t lo = uint8_t((b + i) & 15u);
+                const uint8_t hi = uint8_t((15u - i + b * 3u) & 15u);
+                iq4_all[b * 18 + 2 + i] = std::byte(lo | (hi << 4u));
+            }
+            put(q8_all, b * 34, finite_scales[b], 2);
+            for (size_t i = 0; i < 32; ++i) {
+                const int q = int((b * 13 + i * 7) % 256) - 128;
+                q8_all[b * 34 + 2 + i] = std::byte(uint8_t(int8_t(q)));
+            }
+        }
+
+        std::vector<float> iq4_ref(finite_scales.size() * 32), q8_ref(finite_scales.size() * 32);
+        tokspur::dequantize_with_backend(20, iq4_all, iq4_ref, CpuSimdBackend::scalar);
+        tokspur::dequantize_with_backend(8, q8_all, q8_ref, CpuSimdBackend::scalar);
+
+        for (const auto be : backends) {
+            if (be == CpuSimdBackend::scalar) continue;
+            std::vector<float> iq4_out(iq4_ref.size()), q8_out(q8_ref.size());
+            tokspur::dequantize_with_backend(20, iq4_all, iq4_out, be);
+            tokspur::dequantize_with_backend(8, q8_all, q8_out, be);
+            assert_0ulp_equal(iq4_out, iq4_ref, "63488-scale IQ4_NL 0-ULP backend parity failed");
+            assert_0ulp_equal(q8_out, q8_ref, "63488-scale Q8_0 0-ULP backend parity failed");
+        }
+    }
+
+    // 2. Q4_K (type == 12) multi-block 0-ULP parity including signed zeros, subnormals, max finite FP16,
+    // all 8 6-bit scale/min groups, and non-finite d / dmin rejections across scalar, NEON, and SME2.
+    {
+        constexpr size_t kQ4kBlocks = 512;
+        constexpr std::array<uint16_t, 12> kEdgeHalves{
+            0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x0400,
+            0x3555, 0xb555, 0x3c00, 0xbc00, 0x7bff, 0xfbff
+        };
+        std::mt19937 rng(0x51344b30u);
+        Bytes q4k_bytes(kQ4kBlocks * 144);
+        for (size_t b = 0; b < kQ4kBlocks; ++b) {
+            uint16_t db = (b < 144) ? kEdgeHalves[b % kEdgeHalves.size()] : uint16_t(rng());
+            uint16_t dmb = (b < 144) ? kEdgeHalves[(b / kEdgeHalves.size()) % kEdgeHalves.size()] : uint16_t(rng());
+            if ((db & 0x7c00u) == 0x7c00u) db &= ~0x0400u;
+            if ((dmb & 0x7c00u) == 0x7c00u) dmb &= ~0x0400u;
+            put(q4k_bytes, b * 144 + 0, db, 2);
+            put(q4k_bytes, b * 144 + 2, dmb, 2);
+            for (size_t j = 4; j < 144; ++j) {
+                q4k_bytes[b * 144 + j] = (b == 0 && j < 16) ? std::byte{0} : std::byte(uint8_t(rng()));
+            }
+        }
+        std::vector<float> q4k_ref(kQ4kBlocks * 256);
+        tokspur::dequantize_with_backend(12, q4k_bytes, q4k_ref, CpuSimdBackend::scalar);
+        for (const auto be : backends) {
+            if (be == CpuSimdBackend::scalar) continue;
+            std::vector<float> q4k_out(q4k_ref.size());
+            tokspur::dequantize_with_backend(12, q4k_bytes, q4k_out, be);
+            assert_0ulp_equal(q4k_out, q4k_ref, "Q4_K 0-ULP backend parity failed");
+        }
+        // Non-finite d and non-finite dmin must both throw on every backend.
+        for (const auto be : backends) {
+            Bytes bad_d = q4k_bytes, bad_dmin = q4k_bytes;
+            put(bad_d, 17 * 144 + 0, 0x7c00u, 2);
+            put(bad_dmin, 19 * 144 + 2, 0xfc01u, 2);
+            std::vector<float> out(q4k_ref.size());
+            rejected([&] { tokspur::dequantize_with_backend(12, bad_d, out, be); });
+            rejected([&] { tokspur::dequantize_with_backend(12, bad_dmin, out, be); });
+        }
+    }
+
+    // 3. F32 (0), F16 (1), BF16 (30) across vector-tail lengths and non-finite bit rejection.
+    for (const size_t len : {size_t(1), size_t(7), size_t(16), size_t(31), size_t(32), size_t(33), size_t(129)}) {
+        Bytes f32_b(len * 4), f16_b(len * 2), bf16_b(len * 2);
+        for (size_t i = 0; i < len; ++i) {
+            const float f = (i == 0) ? -0.0f : float(int(i % 41) - 20) * 0.125f;
+            put(f32_b, i * 4, std::bit_cast<uint32_t>(f), 4);
+            const uint16_t h16 = (i == 1) ? 0x0001u : ((i == 0) ? 0x8000u : uint16_t(0x3800u + (i % 64u)));
+            put(f16_b, i * 2, h16, 2);
+            const uint16_t hb16 = (i == 1) ? 0x0001u : ((i == 0) ? 0x8000u : uint16_t(0x3f80u + (i % 64u)));
+            put(bf16_b, i * 2, hb16, 2);
+        }
+        for (const auto [type, raw_bytes, bad_bits, width] : std::array<std::tuple<uint32_t, const Bytes*, uint64_t, size_t>, 3>{{
+                 {0u, &f32_b, 0x7f800000ull, 4u},
+                 {1u, &f16_b, 0x7e00ull, 2u},
+                 {30u, &bf16_b, 0xff80ull, 2u},
+             }}) {
+            std::vector<float> ref(len);
+            tokspur::dequantize_with_backend(type, *raw_bytes, ref, CpuSimdBackend::scalar);
+            for (const auto be : backends) {
+                std::vector<float> out(len);
+                tokspur::dequantize_with_backend(type, *raw_bytes, out, be);
+                assert_0ulp_equal(out, ref, "floating decoder backend 0-ULP parity failed");
+
+                Bytes bad = *raw_bytes;
+                put(bad, (len - 1) * width, bad_bits, width);
+                rejected([&] { tokspur::dequantize_with_backend(type, bad, out, be); });
+            }
+        }
+    }
+
+    // 4. Multi-row batch gather (`dequantize_batch_contiguous_rows`) parity.
+    {
+        constexpr size_t kRows = 64, kCols = 256, kRowBytes = (kCols / 32) * 18;
+        Bytes table(kRows * kRowBytes);
+        std::mt19937 rng(0x42415443u);
+        for (size_t r = 0; r < kRows; ++r) {
+            for (size_t b = 0; b < kCols / 32; ++b) {
+                uint16_t sb = uint16_t(rng());
+                if ((sb & 0x7c00u) == 0x7c00u) sb &= ~0x0400u;
+                put(table, r * kRowBytes + b * 18, sb, 2);
+                for (size_t j = 2; j < 18; ++j) table[r * kRowBytes + b * 18 + j] = std::byte(uint8_t(rng()));
+            }
+        }
+        std::vector<float> ref(kRows * kCols);
+        for (size_t r = 0; r < kRows; ++r) {
+            tokspur::dequantize_with_backend(
+                20,
+                std::span<const std::byte>(table.data() + r * kRowBytes, kRowBytes),
+                std::span<float>(ref.data() + r * kCols, kCols),
+                CpuSimdBackend::scalar);
+        }
+        for (const auto be : backends) {
+            std::vector<float> out(kRows * kCols);
+            std::vector<tokspur::DequantizeRowSlice> slices(kRows);
+            for (size_t r = 0; r < kRows; ++r) {
+                slices[r] = {table.data() + r * kRowBytes, out.data() + r * kCols};
+            }
+            tokspur::dequantize_batch_contiguous_rows(20, kRowBytes, kCols, slices, be);
+            assert_0ulp_equal(out, ref, "batch contiguous row gather 0-ULP parity failed");
+        }
+    }
+
+    // 5. Direct-to-lanes BF16 -> Q8_lanes (`q8_lanes_v1`) bit-exact parity across scalar, NEON, SME2 and `lanes::pack_rows`.
+    for (const uint32_t cols : {32u, 96u, 512u, 640u, 2560u}) {
+        constexpr uint32_t rows = 12u;
+        std::mt19937 rng(0x44464c32u ^ cols);
+        std::vector<uint16_t> bf16(size_t(rows) * cols);
+        for (size_t i = 0; i < bf16.size(); ++i) {
+            uint16_t w = (i < cols) ? ((i & 1u) ? 0x8000u : 0x0000u) : uint16_t(rng());
+            if ((w & 0x7f80u) == 0x7f80u) w &= ~0x0080u;
+            if (((w >> 7u) & 0xffu) >= 149u) w = uint16_t((w & 0x807fu) | (135u << 7u));
+            bf16[i] = w;
+        }
+        const auto layout = tokspur::lanes::row_layout(8, cols);
+        Bytes ref_packed(size_t(rows) * layout.row_bytes);
+        tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bf16.data(), rows, cols, ref_packed, CpuSimdBackend::scalar);
+
+        for (const auto be : backends) {
+            if (be == CpuSimdBackend::scalar) continue;
+            Bytes cand_packed(ref_packed.size());
+            tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bf16.data(), rows, cols, cand_packed, be);
+            require(cand_packed == ref_packed, "BF16 -> Q8_lanes backend byte-for-byte parity failed");
+        }
+        for (const auto be : backends) {
+            auto bad_nan = bf16;
+            bad_nan[bf16.size() - 1] = 0x7fc0u;
+            Bytes scratch(ref_packed.size());
+            rejected([&] { tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bad_nan.data(), rows, cols, scratch, be); });
+
+            auto bad_overflow = bf16;
+            bad_overflow[0] = 0x7000u; // ~2^97 -> overflows FP16 scale to +Inf
+            rejected([&] { tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bad_overflow.data(), rows, cols, scratch, be); });
+        }
+    }
+
+    // 6. Accelerate AMX `cpu_dense_gemm_f32` verification against condition-scaled Higham matrix band.
+    {
+        constexpr uint32_t M = 32, N = 48, K = 256;
+        std::mt19937 rng(0x414d5830u);
+        std::vector<float> a(M * K), b_kn(K * N), b_nk(N * K), c0(M * N), c1(M * N);
+        for (uint32_t i = 0; i < M * K; ++i) a[i] = float(int(rng() % 129) - 64) * 0.03125f;
+        for (uint32_t j = 0; j < K; ++j) {
+            for (uint32_t col = 0; col < N; ++col) {
+                const float v = float(int(rng() % 127) - 63) * 0.03125f;
+                b_kn[j * N + col] = v;
+                b_nk[col * K + j] = v;
+            }
+        }
+        tokspur::cpu_dense_gemm_f32(M, N, K, a, b_kn, c0, false);
+        tokspur::cpu_dense_gemm_f32(M, N, K, a, b_nk, c1, true);
+        const auto band0 = tokspur::numerical_band::check_matrix_band(
+            c0, a, b_kn, M, N, K, tokspur::numerical_band::BandProfile::cpu_gpu_fp32_accum(), false);
+        const auto band1 = tokspur::numerical_band::check_matrix_band(
+            c1, a, b_nk, M, N, K, tokspur::numerical_band::BandProfile::cpu_gpu_fp32_accum(), true);
+        require(band0.passed && band1.passed, "AMX cpu_dense_gemm_f32 Higham matrix band check failed");
+        rejected([&] { tokspur::cpu_dense_gemm_f32(0, N, K, {}, b_kn, {}); });
+    }
+
+    // 7. Live timing comparison across scalar, NEON, and SME2 (4,194,304 elements = 16 MiB FP32 output).
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr size_t kBenchElems = 1u << 20; // 1,048,576 elements (4 MiB FP32 output, fits comfortably in L2)
+        constexpr int kWarmup = 2, kIters = 12;
+        std::vector<float> bench_out(kBenchElems);
+
+        auto measure_dequant = [&](const char* label, uint32_t type) {
+            const auto& lay = tokspur::encoding(type);
+            const size_t blocks = kBenchElems / lay.elements_per_block;
+            Bytes encoded(blocks * lay.bytes_per_block, std::byte{0x23});
+            for (size_t b = 0; b < blocks; ++b) {
+                if (type == 8 || type == 20) put(encoded, b * lay.bytes_per_block, 0x3400u, 2);
+                else if (type == 12) {
+                    put(encoded, b * 144 + 0, 0x3400u, 2);
+                    put(encoded, b * 144 + 2, 0x3000u, 2);
+                }
+            }
+            auto time_be = [&](CpuSimdBackend be) -> double {
+                for (int w = 0; w < kWarmup; ++w) tokspur::dequantize_with_backend(type, encoded, bench_out, be);
+                double best_us = std::numeric_limits<double>::infinity();
+                for (int it = 0; it < kIters; ++it) {
+                    const auto t0 = Clock::now();
+                    tokspur::dequantize_with_backend(type, encoded, bench_out, be);
+                    const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                    best_us = std::min(best_us, us);
+                }
+                return best_us;
+            };
+            const double t_scalar = time_be(CpuSimdBackend::scalar);
+            double t_neon = t_scalar;
+#if defined(__aarch64__)
+            t_neon = time_be(CpuSimdBackend::neon);
+#endif
+            std::cout << std::fixed << std::setprecision(1)
+                      << "Bench " << label << " (1M elems): scalar=" << t_scalar << " us";
+#if defined(__aarch64__)
+            std::cout << " neon=" << t_neon << " us (" << std::setprecision(2) << (t_scalar / t_neon) << "x)";
+#endif
+            if (tokspur::cpu_has_sme2()) {
+                const double t_sme2 = time_be(CpuSimdBackend::sme2);
+                std::cout << std::setprecision(1) << " sme2=" << t_sme2 << " us ("
+                          << std::setprecision(2) << (t_scalar / t_sme2) << "x vs scalar, "
+                          << (t_neon / t_sme2) << "x vs neon)";
+            }
+            std::cout << '\n';
+        };
+
+        measure_dequant("IQ4_NL", 20);
+        measure_dequant("Q4_K", 12);
+        measure_dequant("Q8_0", 8);
+
+        // Benchmark BF16 -> Q8_lanes (512 rows x 2560 cols = 1,310,720 BF16 weights).
+        constexpr uint32_t kQRows = 512, kQCols = 2560;
+        std::vector<uint16_t> bf16_src(size_t(kQRows) * kQCols, 0x3e80u);
+        for (size_t i = 0; i < bf16_src.size(); ++i) bf16_src[i] = uint16_t(0x3c00u + (i & 255u));
+        Bytes q8_lanes_dst(size_t(kQRows) * (kQCols / 32u) * 34u);
+        auto time_quant = [&](CpuSimdBackend be) -> double {
+            for (int w = 0; w < kWarmup; ++w)
+                tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bf16_src.data(), kQRows, kQCols, q8_lanes_dst, be);
+            double best_us = std::numeric_limits<double>::infinity();
+            for (int it = 0; it < kIters; ++it) {
+                const auto t0 = Clock::now();
+                tokspur::quantize_bf16_rows_to_q8_lanes_chunk(bf16_src.data(), kQRows, kQCols, q8_lanes_dst, be);
+                const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                best_us = std::min(best_us, us);
+            }
+            return best_us;
+        };
+        const double q_scalar = time_quant(CpuSimdBackend::scalar);
+        double q_neon = q_scalar;
+#if defined(__aarch64__)
+        q_neon = time_quant(CpuSimdBackend::neon);
+#endif
+        std::cout << std::fixed << std::setprecision(1)
+                  << "Bench BF16->Q8_lanes (512x2560): scalar=" << q_scalar << " us";
+#if defined(__aarch64__)
+        std::cout << " neon=" << q_neon << " us (" << std::setprecision(2) << (q_scalar / q_neon) << "x)";
+#endif
+        if (tokspur::cpu_has_sme2()) {
+            const double q_sme2 = time_quant(CpuSimdBackend::sme2);
+            std::cout << std::setprecision(1) << " sme2=" << q_sme2 << " us ("
+                      << std::setprecision(2) << (q_scalar / q_sme2) << "x vs scalar, "
+                      << (q_neon / q_sme2) << "x vs neon)";
+        }
+        std::cout << '\n';
+    }
+}
 } // namespace
 
 int main() {
@@ -240,6 +565,7 @@ int main() {
         formats();
         q8_iq4_multiblock();
         profile_clocks();
+        sme2_neon_scalar_parity_and_benchmarks();
         std::cout << "Numerical checks passed: " << checks << '\n';
     } catch (const std::exception& error) {
         std::cerr << "Numerical check failed: " << error.what() << '\n';

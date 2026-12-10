@@ -477,6 +477,15 @@ unsafe extern "C" {
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
 
+// <Metal/MTLDevice.h>: `MTLGPUFamily` values on macOS arm64.
+pub const MTL_GPU_FAMILY_APPLE10: isize = 1010;
+pub const MTL_GPU_FAMILY_METAL4: isize = 5002;
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    pub fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
 // <Block.h> and the clang block ABI (`Block-ABI-Apple`): the descriptor of a block literal with no copy or dispose helpers and no signature.
 #[repr(C)]
 pub struct BlockDescriptor {

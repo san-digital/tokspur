@@ -7,9 +7,15 @@ pinned native/src/gguf.cpp
 pinned native/include/tokspur/gguf.hpp
 pinned native/src/graph.mm
 pinned native/kernels/q8_gemv.metal
+pinned native/kernels/simdgroup_gemm_m32.h
+pinned native/kernels/raw_decode_args.h
+pinned native/kernels/planar_moe_v3_nax.metal
+pinned native/kernels/qsa_prefill_nax.metal
+pinned native/kernels/dflash2_nax.metal
 pinned native/src/route_lock_sink.inc
 pinned native/data/unicode9.inc
 pinned native/tests/test_gguf.cpp
+pinned native/tests/test_metal32_portability.cpp
 pinned native/tools/tool.mm
 pinned native/third_party/llama-cpp/LICENSE
 pinned native/vendor/upstream.LICENSE

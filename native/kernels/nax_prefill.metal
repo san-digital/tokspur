@@ -4293,41 +4293,6 @@ kernel void nax_gdn_proj_gates_f32(device const float* w_alpha [[buffer(0)]],
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
 
-kernel void nax_grouped_tasks_indirect(device const uint* counts [[buffer(0)]], device uint* tasks [[buffer(1)]],
-    constant uint4& s [[buffer(2)]], device uint* indirect [[buffer(3)]], constant uint2& grid_x [[buffer(4)]],
-    device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint offsets[513];
-    const uint bound = s.z * s.y / s.w + s.x;
-    if (!tid) {
-        uint total = 0, routes = 0;
-        for (uint e = 0; e < s.x; ++e) {
-            offsets[e] = total;
-            if (counts[e] > s.z) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-            total += (min(counts[e], s.z) + s.w - 1) / s.w;
-            routes += counts[e];
-        }
-        offsets[s.x] = total;
-        const uint live_tiles = min(total, bound);
-        tasks[0] = live_tiles;
-        tasks[1] = routes;
-        if (total > bound || routes != s.z * s.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-        indirect[0]  = grid_x.x; indirect[1]  = live_tiles; indirect[2]  = 1; indirect[3]  = 0;
-        indirect[4]  = grid_x.y; indirect[5]  = live_tiles; indirect[6]  = 1; indirect[7]  = 0;
-        indirect[8]  = 4;        indirect[9]  = live_tiles; indirect[10] = 1; indirect[11] = 0;
-        indirect[12] = 16;       indirect[13] = live_tiles; indirect[14] = 1; indirect[15] = 0;
-        indirect[16] = 10;       indirect[17] = live_tiles; indirect[18] = 1; indirect[19] = 0;
-        indirect[20] = 20;       indirect[21] = live_tiles; indirect[22] = 1; indirect[23] = 0;
-    }
-    for (uint i = tid; i < bound; i += 128) { tasks[2 + 2 * i] = UINT_MAX; tasks[3 + 2 * i] = UINT_MAX; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < s.x; e += 128) {
-        const uint n = (min(counts[e], s.z) + s.w - 1) / s.w;
-        for (uint i = 0; i < n; ++i) if (offsets[e] + i < bound) {
-            tasks[2 + 2 * (offsets[e] + i)] = e;
-            tasks[3 + 2 * (offsets[e] + i)] = i * s.w;
-        }
-    }
-}
 
 kernel void nax_moe_gather_bf16(device const float* input [[buffer(0)]], device bfloat* gathered_x [[buffer(1)]],
     constant nax_detail::GroupedMmArgs& a [[buffer(2)]], device const uint* ids [[buffer(3)]],
@@ -7744,9 +7709,10 @@ kernel void nax_m8_dense_q8_t64_f32stage(device const uchar* plane0 [[buffer(0)]
     device atomic_uint* error [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32;
+    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32, AStageStride = 36;
     constexpr uint BPlane = uint(OutCols) * StageStride;
     alignas(16) threadgroup float b_stage[4u * BPlane];
+    alignas(16) threadgroup float a_stage[uint(Rows) * AStageStride];
 
     const uint splits = max(1u, a.selected);
     if (!a.tokens || a.tokens > 8u || !a.rows || !a.columns || a.columns % 32u != 0u ||
@@ -7767,16 +7733,16 @@ kernel void nax_m8_dense_q8_t64_f32stage(device const uchar* plane0 [[buffer(0)]
     const uint steps_per_split = splits > 1u ? (G / splits) : G;
     const uint step_begin = split * steps_per_split;
 
-    auto at0 = tensor(input + ulong(step_begin * KS),
-        dextents<int, 2>{int(steps_per_split * KS), int(a.tokens)}, array<int, 2>{1, int(in_stride)});
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> at0(
+        a_stage, dextents<int, 2>{KS, Rows}, array<int, 2>{1, AStageStride});
     tensor<threadgroup float, dextents<int, 2>, tensor_inline> bt0(
         b_stage + uint(sg) * BPlane, dextents<int, 2>{KS, OutCols}, array<int, 2>{1, StageStride});
     constexpr auto descriptor = matmul2d_descriptor(Rows, OutCols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     static_assert(!descriptor.relaxed_precision, "verify projections require FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
-    auto a_init = at0.slice<KS, Rows>(0, 0);
+    auto a_s0 = at0.slice<KS, Rows>(0, 0);
     auto b_s0 = bt0.slice<KS, OutCols>(0, 0);
-    auto acc = operation.get_destination_cooperative_tensor<decltype(a_init), decltype(b_s0), float>();
+    auto acc = operation.get_destination_cooperative_tensor<decltype(a_s0), decltype(b_s0), float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -7786,20 +7752,40 @@ kernel void nax_m8_dense_q8_t64_f32stage(device const uchar* plane0 [[buffer(0)]
     const uint k16 = uint(half_k) * 16u;
     const uint sg_col_in_tile = uint(sg) * 16u + col_local;
     threadgroup float* sg_b_dst = b_stage + uint(sg) * BPlane + col_local * StageStride + k16;
-    if (sg_live && steps_per_split > 0u) {
-        nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step_begin, sg_col_in_tile, half_k);
+    const uint a_m = uint(tid) >> 4u;
+    const uint a_k2 = (uint(tid) & 15u) * 2u;
+    const bool a_live = a_m < a.tokens;
+    device const float* a_row = a_live ? (input + ulong(a_m) * in_stride) : input;
+    threadgroup float2* a_dst = reinterpret_cast<threadgroup float2*>(a_stage + a_m * AStageStride + a_k2);
+    if (steps_per_split > 0u) {
+        float2 a_next = a_live
+            ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong(step_begin * KS + a_k2)))
+            : float2(0.0f);
+        nax_detail::Q8Tile64Half w_next;
+        if (sg_live) {
+            w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step_begin, sg_col_in_tile, half_k);
+        }
         for (uint s_rel = 0u; s_rel < steps_per_split; ++s_rel) {
             const uint step = step_begin + s_rel;
             const bool has_next = (s_rel + 1u) < steps_per_split;
-            nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (has_next) {
-                w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step + 1u, sg_col_in_tile, half_k);
+            *a_dst = a_next;
+            if (sg_live) {
+                nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
             }
-            auto a_s0 = at0.slice<KS, Rows>(int(s_rel * KS), 0);
-            operation.run(a_s0, b_s0, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (has_next) {
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                a_next = a_live
+                    ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong((step + 1u) * KS + a_k2)))
+                    : float2(0.0f);
+                if (sg_live) {
+                    w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step + 1u, sg_col_in_tile, half_k);
+                }
+            }
+            if (sg_live) {
+                operation.run(a_s0, b_s0, acc);
+            }
+            if (has_next) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -8208,9 +8194,10 @@ kernel void nax_m8_dense_q8_swiglu_t64_f32stage(device const uchar* gate_plane0 
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr ushort Rows = 8, OutCols = 16, BN = 32, KS = 32, StageStride = 32;
+    constexpr ushort Rows = 8, OutCols = 16, BN = 32, KS = 32, StageStride = 32, AStageStride = 36;
     constexpr uint BPlane = uint(OutCols) * StageStride;
     alignas(16) threadgroup float b_stage[4u * BPlane];
+    alignas(16) threadgroup float a_stage[uint(Rows) * AStageStride];
 
     const uint splits = max(1u, a.selected);
     if (!a.tokens || a.tokens > 8u || !a.rows || !a.columns || a.columns % 32u != 0u ||
@@ -8240,34 +8227,54 @@ kernel void nax_m8_dense_q8_swiglu_t64_f32stage(device const uchar* gate_plane0 
     const uint steps_per_split = splits > 1u ? (G / splits) : G;
     const uint step_begin = split * steps_per_split;
 
-    auto at0 = tensor(input + ulong(step_begin * KS),
-        dextents<int, 2>{int(steps_per_split * KS), int(a.tokens)}, array<int, 2>{1, int(in_stride)});
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> at0(
+        a_stage, dextents<int, 2>{KS, Rows}, array<int, 2>{1, AStageStride});
     tensor<threadgroup float, dextents<int, 2>, tensor_inline> bt0(
         b_stage + uint(sg) * BPlane, dextents<int, 2>{KS, OutCols}, array<int, 2>{1, StageStride});
     constexpr auto descriptor = matmul2d_descriptor(Rows, OutCols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     static_assert(!descriptor.relaxed_precision, "use exact FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
-    auto a_init = at0.slice<KS, Rows>(0, 0);
+    auto a_s0 = at0.slice<KS, Rows>(0, 0);
     auto b_s0 = bt0.slice<KS, OutCols>(0, 0);
-    auto acc = operation.get_destination_cooperative_tensor<decltype(a_init), decltype(b_s0), float>();
+    auto acc = operation.get_destination_cooperative_tensor<decltype(a_s0), decltype(b_s0), float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
     uint bad = 0u;
-    if (sg_live && steps_per_split > 0u) {
-        nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(sg_p0, sg_meta, G, t64_tile, step_begin, src_col_in_tile, half_k);
+    const uint a_m = uint(tid) >> 4u;
+    const uint a_k2 = (uint(tid) & 15u) * 2u;
+    const bool a_live = a_m < a.tokens;
+    device const float* a_row = a_live ? (input + ulong(a_m) * in_stride) : input;
+    threadgroup float2* a_dst = reinterpret_cast<threadgroup float2*>(a_stage + a_m * AStageStride + a_k2);
+    if (steps_per_split > 0u) {
+        float2 a_next = a_live
+            ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong(step_begin * KS + a_k2)))
+            : float2(0.0f);
+        nax_detail::Q8Tile64Half w_next;
+        if (sg_live) {
+            w_next = nax_detail::load_q8_t64_half(sg_p0, sg_meta, G, t64_tile, step_begin, src_col_in_tile, half_k);
+        }
         for (uint s_rel = 0u; s_rel < steps_per_split; ++s_rel) {
             const uint step = step_begin + s_rel;
             const bool has_next = (s_rel + 1u) < steps_per_split;
-            nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (has_next) {
-                w_next = nax_detail::load_q8_t64_half(sg_p0, sg_meta, G, t64_tile, step + 1u, src_col_in_tile, half_k);
+            *a_dst = a_next;
+            if (sg_live) {
+                nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
             }
-            auto a_s0 = at0.slice<KS, Rows>(int(s_rel * KS), 0);
-            operation.run(a_s0, b_s0, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (has_next) {
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                a_next = a_live
+                    ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong((step + 1u) * KS + a_k2)))
+                    : float2(0.0f);
+                if (sg_live) {
+                    w_next = nax_detail::load_q8_t64_half(sg_p0, sg_meta, G, t64_tile, step + 1u, src_col_in_tile, half_k);
+                }
+            }
+            if (sg_live) {
+                operation.run(a_s0, b_s0, acc);
+            }
+            if (has_next) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -8370,17 +8377,22 @@ kernel void nax_m8_dense_q8_seg3_t64_f32stage(
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    static_cast<void>(partials); static_cast<void>(counters);
-    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32;
+    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32, AStageStride = 36;
     constexpr uint BPlane = uint(OutCols) * StageStride;
     alignas(16) threadgroup float b_stage[4u * BPlane];
+    alignas(16) threadgroup float a_stage[uint(Rows) * AStageStride];
 
+    const uint splits = max(1u, a.splits);
     if (!a.tokens || a.tokens > 8u || !a.columns || (a.columns % 32u) != 0u ||
+        splits > 32u || ((a.columns / 32u) % splits) != 0u ||
         !a.rows0 || !a.rows1 || (a.in_stride_bytes % 4u) != 0u ||
         (a.out0_stride_bytes % 4u) != 0u || (a.out1_stride_bytes % 4u) != 0u || (a.out2_stride_bytes % 4u) != 0u) {
-        if (!tid && !group.x) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
+    const uint split = group.y;
+    const uint total_nt = a.nt0 + a.nt1 + a.nt2;
+    if (split >= splits) return;
     device const uchar* plane0;
     device const ushort* meta;
     device float* output;
@@ -8392,7 +8404,7 @@ kernel void nax_m8_dense_q8_seg3_t64_f32stage(
     } else if (group.x < a.nt0 + a.nt1) {
         plane0 = p0_1; meta = m_1; output = out1;
         seg_rows = a.rows1; out_stride_bytes = a.out1_stride_bytes; tile_x = group.x - a.nt0;
-    } else if (group.x < a.nt0 + a.nt1 + a.nt2) {
+    } else if (group.x < total_nt) {
         plane0 = p0_2; meta = m_2; output = out2;
         seg_rows = a.rows2; out_stride_bytes = a.out2_stride_bytes; tile_x = group.x - (a.nt0 + a.nt1);
     } else {
@@ -8405,15 +8417,19 @@ kernel void nax_m8_dense_q8_seg3_t64_f32stage(
     const bool sg_live = sg_col_base < seg_rows;
 
     const uint G = a.columns / KS;
+    const uint steps_per_split = splits > 1u ? (G / splits) : G;
+    const uint step_begin = split * steps_per_split;
     const ulong in_stride = a.in_stride_bytes / sizeof(float);
-    auto at0 = tensor(input, dextents<int, 2>{int(a.columns), int(a.tokens)}, array<int, 2>{1, int(in_stride)});
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> at0(
+        a_stage, dextents<int, 2>{KS, Rows}, array<int, 2>{1, AStageStride});
     tensor<threadgroup float, dextents<int, 2>, tensor_inline> bt0(
         b_stage + uint(sg) * BPlane, dextents<int, 2>{KS, OutCols}, array<int, 2>{1, StageStride});
     constexpr auto descriptor = matmul2d_descriptor(Rows, OutCols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!descriptor.relaxed_precision, "verify projections require FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
-    auto a_init = at0.slice<KS, Rows>(0, 0);
+    auto a_s0 = at0.slice<KS, Rows>(0, 0);
     auto b_s0 = bt0.slice<KS, OutCols>(0, 0);
-    auto acc = operation.get_destination_cooperative_tensor<decltype(a_init), decltype(b_s0), float>();
+    auto acc = operation.get_destination_cooperative_tensor<decltype(a_s0), decltype(b_s0), float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -8422,36 +8438,99 @@ kernel void nax_m8_dense_q8_seg3_t64_f32stage(
     const uint k16 = uint(half_k) * 16u;
     const uint sg_col_in_tile = uint(sg) * 16u + col_local;
     threadgroup float* sg_b_dst = b_stage + uint(sg) * BPlane + col_local * StageStride + k16;
+    const uint a_m = uint(tid) >> 4u;
+    const uint a_k2 = (uint(tid) & 15u) * 2u;
+    const bool a_live = a_m < a.tokens;
+    device const float* a_row = a_live ? (input + ulong(a_m) * in_stride) : input;
+    threadgroup float2* a_dst = reinterpret_cast<threadgroup float2*>(a_stage + a_m * AStageStride + a_k2);
     uint bad = 0u;
 
-    if (sg_live) {
-        nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(plane0, meta, G, tile_x, 0u, sg_col_in_tile, half_k);
-        for (uint step = 0u; step < G; ++step) {
-            const bool has_next = (step + 1u) < G;
-            nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (has_next) {
-                w_next = nax_detail::load_q8_t64_half(plane0, meta, G, tile_x, step + 1u, sg_col_in_tile, half_k);
+    if (steps_per_split > 0u) {
+        float2 a_next = a_live
+            ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong(step_begin * KS + a_k2)))
+            : float2(0.0f);
+        nax_detail::Q8Tile64Half w_next;
+        if (sg_live) {
+            w_next = nax_detail::load_q8_t64_half(plane0, meta, G, tile_x, step_begin, sg_col_in_tile, half_k);
+        }
+        for (uint s_rel = 0u; s_rel < steps_per_split; ++s_rel) {
+            const uint step = step_begin + s_rel;
+            const bool has_next = (s_rel + 1u) < steps_per_split;
+            *a_dst = a_next;
+            if (sg_live) {
+                nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
             }
-            auto a_s0 = at0.slice<KS, Rows>(int(step * KS), 0);
-            operation.run(a_s0, b_s0, acc);
-            if (has_next) simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (has_next) {
+                a_next = a_live
+                    ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong((step + 1u) * KS + a_k2)))
+                    : float2(0.0f);
+                if (sg_live) {
+                    w_next = nax_detail::load_q8_t64_half(plane0, meta, G, tile_x, step + 1u, sg_col_in_tile, half_k);
+                }
+            }
+            if (sg_live) {
+                operation.run(a_s0, b_s0, acc);
+            }
+            if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    if (sg_live) {
-        #pragma unroll
-        for (ushort i = 0; i < acc.get_capacity(); ++i) {
-            if (!acc.is_valid_element(i)) continue;
-            const auto idx = acc.get_multidimensional_index(i);
-            const uint col_out = sg_col_base + uint(idx[0]);
-            const uint r = uint(idx[1]);
-            if (r < a.tokens && col_out < seg_rows) {
-                const float val = float(acc[i]);
-                bad |= nax_detail::nonfinite_bit(val);
-                device float* y = reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(r) * out_stride_bytes);
-                y[col_out] = val;
+    if (splits == 1u) {
+        if (sg_live) {
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                const auto idx = acc.get_multidimensional_index(i);
+                const uint col_out = sg_col_base + uint(idx[0]);
+                const uint r = uint(idx[1]);
+                if (r < a.tokens && col_out < seg_rows) {
+                    const float val = float(acc[i]);
+                    bad |= nax_detail::nonfinite_bit(val);
+                    device float* y = reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(r) * out_stride_bytes);
+                    y[col_out] = val;
+                }
             }
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup uint* arrival_ptr = reinterpret_cast<threadgroup uint*>(b_stage);
+        const ulong p_stride = ulong(total_nt) * BN;
+        const uint p_col_base = group.x * BN + uint(sg) * OutCols;
+        if (sg_live) {
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                const auto idx = acc.get_multidimensional_index(i);
+                const uint col_out = sg_col_base + uint(idx[0]);
+                const uint r = uint(idx[1]);
+                if (r < a.tokens && col_out < seg_rows) {
+                    partials[(ulong(split) * 8ul + r) * p_stride + p_col_base + uint(idx[0])] = float(acc[i]);
+                }
+            }
+        }
+        const uint cnt_stride = (total_nt <= 32u) ? 32u : ((total_nt <= 256u) ? 4u : 1u);
+        if (nax_m8_split_detail::split_arrive_last(counters + group.x * cnt_stride, splits, tid, arrival_ptr)) {
+            if (sg_live) {
+                #pragma unroll
+                for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    const auto idx = acc.get_multidimensional_index(i);
+                    const uint col_out = sg_col_base + uint(idx[0]);
+                    const uint r = uint(idx[1]);
+                    if (r < a.tokens && col_out < seg_rows) {
+                        float sum = 0.0f;
+                        const uint p_col = p_col_base + uint(idx[0]);
+                        for (uint s = 0u; s < splits; ++s) {
+                            sum += (s == split) ? float(acc[i]) : partials[(ulong(s) * 8ul + r) * p_stride + p_col];
+                        }
+                        bad |= nax_detail::nonfinite_bit(sum);
+                        device float* y = reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(r) * out_stride_bytes);
+                        y[col_out] = sum;
+                    }
+                }
+            }
+            nax_m8_split_detail::split_release(counters + group.x * cnt_stride, tid);
         }
     }
     if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
@@ -9097,9 +9176,10 @@ kernel void nax_m8_hc_down_inject_split_t64_f32(
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32;
+    constexpr ushort Rows = 8, OutCols = 16, BN = 64, KS = 32, StageStride = 32, AStageStride = 36;
     constexpr uint BPlane = uint(OutCols) * StageStride;
     alignas(16) threadgroup float b_stage[4u * BPlane];
+    alignas(16) threadgroup float a_stage[uint(Rows) * AStageStride];
 
     const uint splits = max(1u, a.selected);
     const uint rank = a.maximum_tasks;
@@ -9122,16 +9202,16 @@ kernel void nax_m8_hc_down_inject_split_t64_f32(
     const uint steps_per_split = splits > 1u ? (G / splits) : G;
     const uint step_begin = split * steps_per_split;
 
-    auto at0 = tensor(input + ulong(step_begin * KS),
-        dextents<int, 2>{int(steps_per_split * KS), int(a.tokens)}, array<int, 2>{1, int(in_stride)});
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> at0(
+        a_stage, dextents<int, 2>{KS, Rows}, array<int, 2>{1, AStageStride});
     tensor<threadgroup float, dextents<int, 2>, tensor_inline> bt0(
         b_stage + uint(sg) * BPlane, dextents<int, 2>{KS, OutCols}, array<int, 2>{1, StageStride});
     constexpr auto descriptor = matmul2d_descriptor(Rows, OutCols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     static_assert(!descriptor.relaxed_precision, "verify projections require FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
-    auto a_init = at0.slice<KS, Rows>(0, 0);
+    auto a_s0 = at0.slice<KS, Rows>(0, 0);
     auto b_s0 = bt0.slice<KS, OutCols>(0, 0);
-    auto acc = operation.get_destination_cooperative_tensor<decltype(a_init), decltype(b_s0), float>();
+    auto acc = operation.get_destination_cooperative_tensor<decltype(a_s0), decltype(b_s0), float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -9141,20 +9221,40 @@ kernel void nax_m8_hc_down_inject_split_t64_f32(
     const uint k16 = uint(half_k) * 16u;
     const uint sg_col_in_tile = uint(sg) * 16u + col_local;
     threadgroup float* sg_b_dst = b_stage + uint(sg) * BPlane + col_local * StageStride + k16;
-    if (sg_live && steps_per_split > 0u) {
-        nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step_begin, sg_col_in_tile, half_k);
+    const uint a_m = uint(tid) >> 4u;
+    const uint a_k2 = (uint(tid) & 15u) * 2u;
+    const bool a_live = a_m < a.tokens;
+    device const float* a_row = a_live ? (input + ulong(a_m) * in_stride) : input;
+    threadgroup float2* a_dst = reinterpret_cast<threadgroup float2*>(a_stage + a_m * AStageStride + a_k2);
+    if (steps_per_split > 0u) {
+        float2 a_next = a_live
+            ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong(step_begin * KS + a_k2)))
+            : float2(0.0f);
+        nax_detail::Q8Tile64Half w_next;
+        if (sg_live) {
+            w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step_begin, sg_col_in_tile, half_k);
+        }
         for (uint s_rel = 0u; s_rel < steps_per_split; ++s_rel) {
             const uint step = step_begin + s_rel;
             const bool has_next = (s_rel + 1u) < steps_per_split;
-            nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (has_next) {
-                w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step + 1u, sg_col_in_tile, half_k);
+            *a_dst = a_next;
+            if (sg_live) {
+                nax_detail::store_q8_t64_half(w_next, sg_b_dst, bad);
             }
-            auto a_s0 = at0.slice<KS, Rows>(int(s_rel * KS), 0);
-            operation.run(a_s0, b_s0, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (has_next) {
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                a_next = a_live
+                    ? float2(*reinterpret_cast<device const packed_float2*>(a_row + ulong((step + 1u) * KS + a_k2)))
+                    : float2(0.0f);
+                if (sg_live) {
+                    w_next = nax_detail::load_q8_t64_half(plane0, meta, G, group.x, step + 1u, sg_col_in_tile, half_k);
+                }
+            }
+            if (sg_live) {
+                operation.run(a_s0, b_s0, acc);
+            }
+            if (has_next) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -10217,248 +10317,4 @@ kernel void nax_m8_moe_down(device const uchar* weights [[buffer(0)]], device co
         }
     }
     if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
-}
-
-namespace qwen4_router_detail {
-
-struct VerifyFusedRouterTopkSharedArgs {
-    uint tokens;
-    uint columns;
-    uint outputs;
-    uint splits;
-    uint selected;
-    uint mode;
-    uint normalise;
-    uint exp_groups;
-    ulong input_stride_bytes;
-    ulong router_stride_bytes;
-    ulong shared_stride_bytes;
-};
-static_assert(sizeof(VerifyFusedRouterTopkSharedArgs) == 56, "VerifyFusedRouterTopkSharedArgs ABI");
-
-static inline float sigmoid_exact(float x) {
-    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
-    const float e = exp(x);
-    return e / (1.0f + e);
-}
-
-static inline float softplus_exact(float x) {
-    const float z = exp(-abs(x));
-    const float sum = 1.0f + z;
-    return max(x, 0.0f) + (sum == 1.0f ? z : log(sum) * (z / (sum - 1.0f)));
-}
-
-static inline float route_activation_exact(float logit, float maximum, uint mode, uint normalise) {
-    if (!mode) return exp(logit - maximum);
-    if (normalise) return exp(-softplus_exact(-logit) + softplus_exact(-maximum));
-    return sigmoid_exact(logit);
-}
-
-static inline void checked_write_f32(device float* dst, ulong idx, float val, device atomic_uint* error) {
-    if (!isfinite(val)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-    dst[idx] = val;
-}
-
-static inline void checked_write_f32_coherent(device coherent(device) float* dst, ulong idx, float val, device atomic_uint* error) {
-    if (!isfinite(val)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-    dst[idx] = val;
-}
-
-template <uint T>
-static inline void expert_gate_accum_qwen4_f32(
-    device const float* w_row,
-    device const uchar* input_bytes,
-    device coherent(device) uchar* exp_out_bytes,
-    uint columns,
-    uint out,
-    ulong input_stride_bytes,
-    ulong output_stride_bytes,
-    ushort lane,
-    device atomic_uint* error) {
-    float s[T];
-    #pragma unroll
-    for (uint m = 0u; m < T; ++m) s[m] = 0.0f;
-
-    device const uchar* x_col = input_bytes + ulong(lane) * sizeof(float);
-    #pragma unroll 4
-    for (uint k = uint(lane); k < columns; k += 32u, x_col += 128ul) {
-        const float w = w_row[k];
-        #pragma unroll
-        for (uint m = 0u; m < T; ++m) {
-            const float xv = *reinterpret_cast<device const float*>(x_col + ulong(m) * input_stride_bytes);
-            s[m] = fma(w, xv, s[m]);
-        }
-    }
-
-    #pragma unroll
-    for (uint m = 0u; m < T; ++m) {
-        const float total = simd_sum(s[m]);
-        if (!lane) {
-            device coherent(device) float* y_row = reinterpret_cast<device coherent(device) float*>(
-                exp_out_bytes + ulong(m) * output_stride_bytes);
-            checked_write_f32_coherent(y_row, out, total, error);
-        }
-    }
-}
-
-} // namespace qwen4_router_detail
-
-// Single-dispatch 0-ULP barrier-free 256-thread (8 SGs/TG, 128 B SRAM) fusion of FP32 router projection
-// (32 TGs x 8 experts = 256 experts) + shared-expert scalar gate + single-pass 1-SG/token Top-8 routing.
-kernel void verify_fused_router_topk_shared_qwen4_f32(
-    device const float* exp_weights [[buffer(0)]],
-    device const float* shared_weights [[buffer(1)]],
-    device const uchar* input_bytes [[buffer(2)]],
-    device coherent(device) uchar* exp_out_bytes [[buffer(3)]],
-    device uchar* shared_out_bytes [[buffer(4)]],
-    device uint* out_indices [[buffer(5)]],
-    device float* out_weights [[buffer(6)]],
-    device atomic_uint* error [[buffer(7)]],
-    device atomic_uint* route_counter [[buffer(8)]],
-    constant qwen4_router_detail::VerifyFusedRouterTopkSharedArgs& a [[buffer(9)]],
-    uint group [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float s_part[32];
-
-    if (!a.tokens || a.tokens > 8u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
-        a.outputs != 256u || a.selected != 8u || a.exp_groups != 32u || a.splits > 32u ||
-        a.mode > 1u || a.normalise > 1u ||
-        (a.input_stride_bytes % 4u) != 0u || (a.router_stride_bytes % 4u) != 0u || (a.shared_stride_bytes % 4u) != 0u ||
-        a.input_stride_bytes < ulong(a.columns) * 4ul || a.router_stride_bytes < ulong(a.outputs) * 4ul) {
-        if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-        return;
-    }
-
-    if (group < a.exp_groups) {
-        const uint out = group * 8u + uint(sg);
-        device const float* w_row = exp_weights + ulong(out) * a.columns;
-        switch (a.tokens) {
-            case 1u: qwen4_router_detail::expert_gate_accum_qwen4_f32<1>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 2u: qwen4_router_detail::expert_gate_accum_qwen4_f32<2>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 3u: qwen4_router_detail::expert_gate_accum_qwen4_f32<3>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 4u: qwen4_router_detail::expert_gate_accum_qwen4_f32<4>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 5u: qwen4_router_detail::expert_gate_accum_qwen4_f32<5>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 6u: qwen4_router_detail::expert_gate_accum_qwen4_f32<6>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            case 7u: qwen4_router_detail::expert_gate_accum_qwen4_f32<7>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-            default: qwen4_router_detail::expert_gate_accum_qwen4_f32<8>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
-        }
-
-        threadgroup uint* arrival_ptr = reinterpret_cast<threadgroup uint*>(s_part);
-        if (nax_m8_split_detail::split_arrive_last(route_counter, a.exp_groups, tid, arrival_ptr)) {
-            const uint row = uint(sg);
-            if (row < a.tokens) {
-                device coherent(device) const float* row_logits = reinterpret_cast<device coherent(device) const float*>(
-                    exp_out_bytes + ulong(row) * a.router_stride_bytes);
-                device uint* row_indices = out_indices + ulong(row) * 8ul;
-                device float* row_weights = out_weights + ulong(row) * 8ul;
-                float r_cand[8];
-                uint bad_in = 0u;
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 8u; ++k) {
-                    const uint i = uint(lane) + k * 32u;
-                    const float value = row_logits[i];
-                    if (!isfinite(value)) bad_in = 1u;
-                    r_cand[k] = isfinite(value) ? value : -INFINITY;
-                }
-                if (bad_in) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-                float chosen_logit_0 = 0.0f;
-                float chosen_lo = 0.0f;
-                for (uint sel = 0u; sel < 8u; ++sel) {
-                    float best = -INFINITY;
-                    uint expert = 0xffffffffu;
-                    #pragma clang loop unroll(full)
-                    for (uint k = 0u; k < 8u; ++k) {
-                        const uint i = uint(lane) + k * 32u;
-                        if (r_cand[k] > best || (r_cand[k] == best && i < expert)) {
-                            best = r_cand[k];
-                            expert = i;
-                        }
-                    }
-                    const float score = simd_max(best);
-                    uint chosen = simd_min(best == score ? expert : 0xffffffffu);
-                    if (chosen >= 256u) {
-                        if (lane == 0u) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-                        chosen = 0u;
-                    }
-                    if (lane == 0u) row_indices[sel] = chosen;
-                    const float chosen_val = isfinite(score) ? score : row_logits[chosen];
-                    if (sel == 0u) chosen_logit_0 = chosen_val;
-                    if (sel == uint(lane)) chosen_lo = chosen_val;
-                    #pragma clang loop unroll(full)
-                    for (uint k = 0u; k < 8u; ++k) {
-                        if (chosen == uint(lane) + k * 32u) r_cand[k] = -INFINITY;
-                    }
-                }
-                const float act_lo = (uint(lane) < 8u)
-                    ? qwen4_router_detail::route_activation_exact(chosen_lo, chosen_logit_0, a.mode, a.normalise)
-                    : 0.0f;
-                float sum = a.mode ? 1.0f : 0.0f;
-                if (a.normalise) {
-                    sum = 0.0f;
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0u; i < 8u; ++i) sum += simd_broadcast(act_lo, ushort(i));
-                } else if (!a.mode) {
-                    for (uint base_i = 0u; base_i < 256u; base_i += 32u) {
-                        const float term = exp(row_logits[base_i + uint(lane)] - chosen_logit_0);
-                        #pragma clang loop unroll(full)
-                        for (uint l = 0u; l < 32u; ++l) sum += simd_broadcast(term, ushort(l));
-                    }
-                }
-                if (!isfinite(sum) || sum <= 0.0f) {
-                    if (lane == 0u) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-                    sum = 1.0f;
-                }
-                if (uint(lane) < 8u) {
-                    qwen4_router_detail::checked_write_f32(row_weights, uint(lane), act_lo / sum, error);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            nax_m8_split_detail::split_release(route_counter, tid);
-        }
-        return;
-    }
-
-    const uint tok = group - a.exp_groups;
-    if (tok >= a.tokens) return;
-    device const float* x_row = reinterpret_cast<device const float*>(input_bytes + ulong(tok) * a.input_stride_bytes);
-    device float* y_row = reinterpret_cast<device float*>(shared_out_bytes + ulong(tok) * a.shared_stride_bytes);
-
-    if (a.splits <= 1u) {
-        if (sg != 0u) return;
-        float sum = 0.0f;
-        #pragma unroll 4
-        for (uint k = uint(lane); k < a.columns; k += 32u) {
-            sum = fma(shared_weights[k], x_row[k], sum);
-        }
-        const float total = simd_sum(sum);
-        if (!lane) qwen4_router_detail::checked_write_f32(y_row, 0u, total, error);
-        return;
-    }
-
-    const uint width = ((a.columns + a.splits * 32u - 1u) / (a.splits * 32u)) * 32u;
-    for (uint sp = uint(sg); sp < a.splits; sp += 8u) {
-        const uint begin = sp * width;
-        const uint end = begin < a.columns ? min(begin + width, a.columns) : a.columns;
-        float sum = 0.0f;
-        #pragma unroll 4
-        for (uint k = begin + uint(lane); k < end; k += 32u) {
-            sum = fma(shared_weights[k], x_row[k], sum);
-        }
-        const float part = simd_sum(sum);
-        if (!lane) {
-            if (!isfinite(part)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-            s_part[sp] = part;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float total = 0.0f;
-        for (uint sp = 0u; sp < a.splits; ++sp) {
-            total += s_part[sp];
-        }
-        qwen4_router_detail::checked_write_f32(y_row, 0u, total, error);
-    }
 }

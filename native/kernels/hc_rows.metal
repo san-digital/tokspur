@@ -220,6 +220,37 @@ kernel void graph_hc_rows_write_rms(device const float* streams [[buffer(0)]], d
         if (simd_or(bad2) && !lane) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         return;
     }
+    if (channels == 2048u) {
+        float rv[64];
+        uint bad = 0u;
+        #pragma unroll 4
+        for (uint k = 0u; k < 64u; ++k) {
+            const uint j = uint(lane) + k * 32u;
+            const float v = streams[base + j] + scale * input[ulong(token) * 2048ul + j];
+            if (!isfinite(v)) bad = 1u;
+            output[base + j] = v;
+            rv[k] = v;
+            sum += v * v;
+        }
+        sum = simd_sum(sum);
+        const float denominator = sum / 2048.0f + as_type<float>(shape.w);
+        if (simd_or(bad) || !isfinite(sum) || !isfinite(denominator)) {
+            if (!lane) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            return;
+        }
+        const float inv = rsqrt(denominator);
+        uint bad2 = 0u;
+        #pragma unroll 4
+        for (uint k = 0u; k < 64u; ++k) {
+            const uint j = uint(lane) + k * 32u;
+            const float g = gains[ulong(branch) * 2048ul + j];
+            const float n = (rv[k] * inv) * g;
+            if (!isfinite(g) || !isfinite(n)) bad2 = 1u;
+            normalized[base + j] = n;
+        }
+        if (simd_or(bad2) && !lane) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
     for (uint j = lane; j < channels; j += 32) {
         const float v = streams[base + j] + scale * input[ulong(token) * channels + j];
         checked_store(output, base + j, v, error);
@@ -282,6 +313,50 @@ kernel void graph_hc_rows_write_rms_nax(device const float* streams [[buffer(0)]
         uint nbad = 0u;
         #pragma unroll
         for (uint q = 0u; q < 5u; ++q) {
+            const uint idx4 = (q * 128u + uint(tid)) * 4u;
+            const float4 g4 = float4(*reinterpret_cast<device const packed_float4*>(gains + g_base + idx4));
+            nbad |= nonfin_hc(g4.x) | nonfin_hc(g4.y) | nonfin_hc(g4.z) | nonfin_hc(g4.w);
+            const float4 n4 = (rv4[q] * inv) * g4;
+            nbad |= nonfin_hc(n4.x) | nonfin_hc(n4.y) | nonfin_hc(n4.z) | nonfin_hc(n4.w);
+            *reinterpret_cast<device packed_float4*>(normalized + base + idx4) = packed_float4(n4);
+        }
+        if (nbad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    if (channels == 2048u) {
+        float4 rv4[4];
+        uint bad = 0u;
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint idx4 = (q * 128u + uint(tid)) * 4u;
+            const float4 st4 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + idx4));
+            const float4 in4 = float4(*reinterpret_cast<device const packed_float4*>(input + in_base + idx4));
+            const float4 r4 = st4 + scale * in4;
+            rv4[q] = r4;
+            bad |= nonfin_hc(r4.x) | nonfin_hc(r4.y) | nonfin_hc(r4.z) | nonfin_hc(r4.w);
+            *reinterpret_cast<device packed_float4*>(output + base + idx4) = packed_float4(r4);
+            *reinterpret_cast<threadgroup float4*>(&v_tile[idx4 >> 5u][idx4 & 31u]) = r4;
+        }
+        if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float sum = 0.0f;
+            for (uint m = 0u; m < 64u; ++m) { const float vm = v_tile[m][lane]; sum += vm * vm; }
+            sum = simd_sum(sum);
+            if (!lane) {
+                const float denominator = sum / 2048.0f + as_type<float>(shape.w);
+                const uint abort_flag = (nonfin_hc(sum) || nonfin_hc(denominator)) ? 1u : 0u;
+                shared_abort = abort_flag;
+                shared_inv = abort_flag ? 0.0f : rsqrt(denominator);
+                if (abort_flag) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (shared_abort) return;
+        const float inv = shared_inv;
+        uint nbad = 0u;
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
             const uint idx4 = (q * 128u + uint(tid)) * 4u;
             const float4 g4 = float4(*reinterpret_cast<device const packed_float4*>(gains + g_base + idx4));
             nbad |= nonfin_hc(g4.x) | nonfin_hc(g4.y) | nonfin_hc(g4.z) | nonfin_hc(g4.w);

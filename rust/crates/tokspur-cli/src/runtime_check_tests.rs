@@ -1,5 +1,5 @@
-use super::{Command, parse_args};
-use crate::serve::{SpeculativeAsset, build_carrier_flags};
+use super::{Command, parse_args, parse_args_with_metal4};
+use crate::serve::{SpeculativeAsset, build_carrier_flags, build_carrier_flags_with_metal4};
 use std::path::Path;
 
 #[test]
@@ -129,26 +129,30 @@ fn drafting_and_numerical_controls_refuse_missing_prerequisites() {
 
 #[test]
 fn controller_dflash2_explicit_off_survives_preset_expansion() {
-    let Command::Serve(opts) = parse_args([
-        "serve",
-        "--speed-preset",
-        "--drafter",
-        "dflash2",
-        "--dflash2-dir",
-        "/tmp/dflash2",
-        "--no-verify-nax",
-        "--native-verify-hc-gdn-fused",
-        "off",
-    ])
+    let Command::Serve(opts) = parse_args_with_metal4(
+        [
+            "serve",
+            "--speed-preset",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/dflash2",
+            "--no-verify-nax",
+            "--native-verify-hc-gdn-fused",
+            "off",
+        ],
+        true,
+    )
     .unwrap()
     .command
     else {
         panic!("serve");
     };
-    let flags = build_carrier_flags(
+    let flags = build_carrier_flags_with_metal4(
         &opts,
         SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
         Path::new("/tmp/state"),
+        true,
     )
     .unwrap();
     assert!(
@@ -166,18 +170,20 @@ fn controller_dflash2_explicit_off_survives_preset_expansion() {
 
 #[test]
 fn controller_mtp_draft_slice_explicit_off_survives_preset_expansion() {
-    let Command::Serve(opts) = parse_args(["serve", "--speed-preset", "--no-mtp-draft-slice"])
-        .unwrap()
-        .command
+    let Command::Serve(opts) =
+        parse_args_with_metal4(["serve", "--speed-preset", "--no-mtp-draft-slice"], true)
+            .unwrap()
+            .command
     else {
         panic!("serve");
     };
     assert!(!opts.mtp_draft_slice);
     assert_eq!(opts.mtp_depth, Some(3));
-    let flags = build_carrier_flags(
+    let flags = build_carrier_flags_with_metal4(
         &opts,
         SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
         Path::new("/tmp/state"),
+        true,
     )
     .unwrap();
     assert!(
@@ -197,26 +203,65 @@ fn controller_mtp_draft_slice_explicit_off_survives_preset_expansion() {
             .windows(2)
             .any(|p| p == ["--native-mtp-fast-round", "on"])
     );
+
+    let Command::Serve(opts_m32) =
+        parse_args_with_metal4(["serve", "--speed-preset", "--no-mtp-draft-slice"], false)
+            .unwrap()
+            .command
+    else {
+        panic!("serve");
+    };
+    let flags_m32 = build_carrier_flags_with_metal4(
+        &opts_m32,
+        SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
+        Path::new("/tmp/state"),
+        false,
+    )
+    .unwrap();
+    assert!(
+        flags_m32
+            .windows(2)
+            .any(|p| p == ["--native-prefill-dense", "f32-staged"])
+    );
+    assert!(
+        flags_m32
+            .windows(2)
+            .any(|p| p == ["--native-prefill-grouped", "f32"])
+    );
+    assert!(
+        !flags_m32
+            .windows(2)
+            .any(|p| p == ["--native-verify-nax", "on"])
+    );
+    assert!(
+        !flags_m32
+            .iter()
+            .any(|f| f == "--native-verify-nax-m8" || f == "--native-verify-hc-gdn-fused")
+    );
 }
 
 #[test]
 fn controller_mtp_preset_explicit_off_survives_preset_expansion() {
-    let Command::Serve(opts) = parse_args([
-        "serve",
-        "--speed-preset",
-        "--no-verify-nax-m8",
-        "--native-mtp-fast-round",
-        "off",
-    ])
+    let Command::Serve(opts) = parse_args_with_metal4(
+        [
+            "serve",
+            "--speed-preset",
+            "--no-verify-nax-m8",
+            "--native-mtp-fast-round",
+            "off",
+        ],
+        true,
+    )
     .unwrap()
     .command
     else {
         panic!("serve");
     };
-    let flags = build_carrier_flags(
+    let flags = build_carrier_flags_with_metal4(
         &opts,
         SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
         Path::new("/tmp/state"),
+        true,
     )
     .unwrap();
     assert!(flags.windows(2).any(|p| p == ["--native-verify-nax", "on"]));

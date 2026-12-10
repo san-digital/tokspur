@@ -9,7 +9,7 @@ namespace tokspur {
 
 // Committed prefill only. Accepted state is native [head,key,value], value contiguous.
 enum class GdnChunkMode : uint32_t { fused = 0, cs64 = 1 };
-enum class GdnChunkOp : uint32_t { projection_f32, convolution, prepare, gates, fused, rms_gate, rms_rows, prefix64, coefficients64, solve64, emit64, projection_gates_f32, conv_silu_prepare };
+enum class GdnChunkOp : uint32_t { projection_f32, convolution, prepare, gates, fused, rms_gate, rms_rows, prefix64, coefficients64, solve64, emit64, projection_gates_f32, conv_silu_prepare, projection_gates_bf16 };
 
 // Shared verbatim with gdn_chunk.metal. Strides are bytes, all state is FP32.
 struct GdnChunkParams {
@@ -25,7 +25,7 @@ struct GdnChunkDispatch {
     std::array<GpuView, 10> buffers{}; // Physical bindings. Slot7 is reserved for the graph error flag.
     GdnChunkParams params;
 };
-inline constexpr std::array<const char*, 13> gdn_chunk_kernel_names{"gdn_chunk_f32", "gdn_chunk_conv", "gdn_chunk_prepare", "gdn_chunk_gates", "gdn_chunk_fused", "gdn_chunk_rms_gate", "gdn_chunk_rms_rows", "gdn_chunk_prefix64", "gdn_chunk_coeff64", "gdn_chunk_solve64", "gdn_chunk_emit64", "gdn_chunk_proj_gates_f32", "gdn_chunk_conv_silu_prepare"};
+inline constexpr std::array<const char*, 14> gdn_chunk_kernel_names{"gdn_chunk_f32", "gdn_chunk_conv", "gdn_chunk_prepare", "gdn_chunk_gates", "gdn_chunk_fused", "gdn_chunk_rms_gate", "gdn_chunk_rms_rows", "gdn_chunk_prefix64", "gdn_chunk_coeff64", "gdn_chunk_solve64", "gdn_chunk_emit64", "gdn_chunk_proj_gates_f32", "gdn_chunk_conv_silu_prepare", "gdn_chunk_proj_gates_bf16"};
 struct GdnChunkSpec {
     const char* kernel;
     uint16_t reads, writes;

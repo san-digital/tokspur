@@ -85,5 +85,64 @@ int main() {
         const auto result = std::from_chars(lexeme.data(), lexeme.data() + lexeme.size(), decoded);
         if (result.ec != std::errc{} || std::bit_cast<uint64_t>(decoded) != bits) return 1;
     }
-    std::cout << "carrier diagnostic bounds, poisoning, v2 and timing round-trip passed\n";
+    // Staircase mode, site parsing, 32-action window, monotonic spin, and knee slack estimator.
+    if (carrier_diagnostic_mode("staircase") != CarrierDiagnosticMode::staircase) return 1;
+    if (carrier_staircase_site("post-early-commit") != CarrierStaircaseSite::post_early_commit ||
+        carrier_staircase_site("pre-wait") != CarrierStaircaseSite::pre_wait) return 1;
+    if (carrier_staircase_site_name(CarrierStaircaseSite::post_early_commit) != "post-early-commit" ||
+        carrier_staircase_site_name(CarrierStaircaseSite::pre_wait) != "pre-wait") return 1;
+    refuses([] { carrier_staircase_site("post-wait"); });
+    for (auto bad_limit : {0u, 33u}) {
+        CarrierDiagnosticWindow sw;
+        refuses([&] { sw.prepare(CarrierDiagnosticMode::staircase, bad_limit); });
+    }
+    {
+        CarrierDiagnosticWindow sw;
+        sw.prepare(CarrierDiagnosticMode::staircase, CarrierDiagnosticWindow::maximum_staircase_actions, false);
+        if (sw.records_dispatches() || sw.mode() != CarrierDiagnosticMode::staircase) return 1;
+        for (uint32_t rung = 0; rung < CarrierDiagnosticWindow::maximum_staircase_actions; ++rung) {
+            if (!sw.begin(true)) return 1;
+            sw.batch(512);
+            sw.end();
+        }
+        if (sw.actions() != 32) return 1;
+        refuses([&] { sw.begin(true); });
+    }
+    {
+        if (carrier_spin_delay_us(0.0) != 0.0) return 1;
+        const double spun = carrier_spin_delay_us(80.0);
+        if (!(spun >= 79.0 && spun < 20000.0)) return 1;
+        refuses([] { static_cast<void>(carrier_spin_delay_us(-1.0)); });
+        refuses([] { static_cast<void>(carrier_spin_delay_us(200000.0)); });
+    }
+    {
+        // Exact sub-step knee recovery: true baseline W0 = 2000 us, true slack S = 350 us.
+        const std::array<StaircaseSample, 8> exact_rungs{{
+            {0.0, 2000.0}, {100.0, 2000.0}, {200.0, 2000.0}, {300.0, 2000.0},
+            {400.0, 2050.0}, {500.0, 2150.0}, {600.0, 2250.0}, {700.0, 2350.0},
+        }};
+        const auto knee = estimate_staircase_knee(exact_rungs);
+        if (knee.saturated || std::abs(knee.estimated_slack_us - 350.0) > 1e-6 ||
+            std::abs(knee.baseline_wall_us - 2000.0) > 1e-6 ||
+            std::abs(estimated_slack_us(exact_rungs) - 350.0) > 1e-6) return 1;
+
+        // Zero slack: W(d) = 1500 + d.
+        const std::array<StaircaseSample, 5> zero_slack{{
+            {0.0, 1500.0}, {100.0, 1600.0}, {200.0, 1700.0}, {300.0, 1800.0}, {400.0, 1900.0},
+        }};
+        if (std::abs(estimated_slack_us(zero_slack)) > 1e-6) return 1;
+
+        // Saturated window (all rungs hidden inside GPU time): slack >= max_delay.
+        const std::array<StaircaseSample, 5> flat_rungs{{
+            {0.0, 2400.0}, {100.0, 2400.0}, {200.0, 2400.0}, {300.0, 2400.0}, {400.0, 2400.0},
+        }};
+        const auto sat = estimate_staircase_knee(flat_rungs);
+        if (!sat.saturated || std::abs(sat.estimated_slack_us - 400.0) > 1e-6) return 1;
+
+        const std::array<StaircaseSample, 1> single{{{0.0, 1000.0}}};
+        refuses([&] { static_cast<void>(estimated_slack_us(single)); });
+        const std::array<StaircaseSample, 2> duplicate_d{{{100.0, 1000.0}, {100.0, 1010.0}}};
+        refuses([&] { static_cast<void>(estimated_slack_us(duplicate_d)); });
+    }
+    std::cout << "carrier diagnostic bounds, poisoning, v2, staircase and timing round-trip passed\n";
 }

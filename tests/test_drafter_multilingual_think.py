@@ -646,12 +646,30 @@ def test_vocab_gather_parser_and_tokenizer_json_reader(tmp_path):
     q98k = vocab.resolve_vocab_gather("qwen4-98k", 248_320)
     assert (
         len(q98k) == 98_304
+        and q98k[0] == 0
         and q98k[98_270] == 98_270
         and q98k[98_271] == 248_044
         and q98k[-1] == 248_076
     )
     with pytest.raises(ValueError):
         vocab.resolve_vocab_gather("qwen4-98k", 98_304)
+    q_tokens = ["\u00e3\u0123\u0124"] * 248_320
+    q_tokens[70_000] = "ascii_token"
+    q_tokens[70_001] = "\u0100"
+    q32k = vocab.resolve_vocab_gather("qwen4-32k", 248_320, q_tokens)
+    assert (
+        len(q32k) == 32_768
+        and int(q32k[0]) == 0
+        and int(q32k[16_383]) == 16_383
+        and 70_000 in q32k
+        and 70_001 not in q32k
+        and 248_044 in q32k
+        and 248_068 in q32k
+        and int(q32k[-1]) == 248_076
+        and np.all(np.diff(q32k) > 0)
+    )
+    with pytest.raises(ValueError):
+        vocab.resolve_vocab_gather("qwen4-32k", 248_320)
     with pytest.raises(ValueError):
         vocab.parse_vocab_gather("0-254", 1024)
 

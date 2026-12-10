@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--head-gather",
-        help="named vocab_gather preset (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k) or ascending range list",
+        help="named vocab_gather preset (control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k) or ascending range list",
     )
     parser.add_argument(
         "--vocab-source",

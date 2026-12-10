@@ -718,7 +718,8 @@ void test_gpu_isolation_and_numerical_parity(const char* metallib, std::vector<f
                 {vy, n * selected, channels, uint64_t(channels) * 4u},
                 vmap, vcnt, vtsk, experts, selected);
             const auto batch = g.submit();
-            need(batch.dispatches == 5u, "planar_nax_grouped_moe must execute in 5 dispatches");
+            need(batch.dispatches == (g.supports_metal4() ? 5u : 4u),
+                "planar_nax_grouped_moe dispatch count mismatch");
 
             std::vector<float> got_y(n * selected * channels), ref_y(n * selected * channels);
             g.read(vy, std::as_writable_bytes(std::span(got_y)));
@@ -1259,7 +1260,8 @@ std::vector<float> test_nax_staging(const char* metallib, const char* profile_ar
                                 map, counts, tasks, experts, selected);
                         }
                         const auto batch = g.submit();
-                        need(batch.dispatches == 5u * iterations, "planar staging fixture dispatch count changed");
+                        need(batch.dispatches == (g.supports_metal4() ? 5u : 4u) * iterations,
+                            "planar staging fixture dispatch count changed");
                         need(g.memory().live_bytes == live_bytes, "planar staging allocated during execution");
                         return batch;
                     };
@@ -1500,6 +1502,11 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
         need(adopted_no_mtp.plan.tensors.size() == 5u, "adopt_derived_pack_v3 Qwen4 target-only tensor count mismatch");
 
         const auto built_mtp = build_derived_pack_v3(source, mtp, pack_with_mtp, 2u, 1024ull * 1024ull);
+        const auto sidecar_bytes = mtp->shards().front().backing_mapping()->bytes();
+        const auto expected_sidecar = derived_pack::hash(std::string_view(
+            reinterpret_cast<const char*>(sidecar_bytes.data()), sidecar_bytes.size()));
+        need(built_mtp.mtp_sidecar_sha256 == expected_sidecar && adopted_no_mtp.plan.mtp_sidecar_sha256.empty(),
+             "Qwen4 pack must bind the actual sidecar bytes");
         need(built_mtp.tensors.size() == 9u, "Qwen4 target+MTP pack v3 tensor count mismatch");
         const auto adopted_mtp = adopt_derived_pack_v3(source, mtp, pack_with_mtp, 2u, derived_pack::default_chunk_bytes, 2u, derived_pack::TrustMode::full, false);
         need(adopted_mtp.plan.tensors.size() == 9u, "adopt_derived_pack_v3 Qwen4 target+MTP tensor count mismatch");
@@ -1515,9 +1522,11 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
         Arena a{g, {}};
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
         g.configure_block_gemv(3);
-        g.configure_verify_nax(true, true);
-        const std::array layouts{std::pair{12u, PrefillWeightLayout::gguf}};
-        g.prepare_verify_nax(layouts);
+        if (g.supports_metal4()) {
+            g.configure_verify_nax(true, true);
+            const std::array layouts{std::pair{12u, PrefillWeightLayout::gguf}};
+            g.prepare_verify_nax(layouts);
+        }
         const auto gate_raw = a.upload(raw.gate), up_raw = a.upload(raw.up), down_raw = a.upload(raw.down);
 #endif
         const auto v_lo = a.upload(fx.pair_lo);
@@ -1604,7 +1613,7 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
                 need(nmse_f32(dir_y, ref_y) <= 1e-6, "planar_moe_q4k_direct_m8 down NMSE exceeded 1e-6");
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
                 // Compare every raw expert value with the ordinary target on the same inputs.
-                if (m <= 8u) {
+                if (m <= 8u && g.supports_metal4()) {
                     const auto raw_hidden = a.zeros(vh2.bytes), raw_output = a.zeros(vy2.bytes);
                     g.begin();
                     g.raw_moe_q4k_direct_m8(gate_raw, up_raw, down_raw, vix,
@@ -1676,7 +1685,8 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
                 {vy, n * selected, channels, uint64_t(channels) * 4u},
                 vmap, vcnt, vtsk, experts, selected);
             const auto batch = g.submit();
-            need(batch.dispatches == 5u, "q4k_planar_v3 planar_nax_grouped_moe dispatch count mismatch");
+            need(batch.dispatches == (g.supports_metal4() ? 5u : 4u),
+                "q4k_planar_v3 planar_nax_grouped_moe dispatch count mismatch");
 
             std::vector<float> got_y(n * selected * channels), ref_y(n * selected * channels);
             g.read(vy, std::as_writable_bytes(std::span(got_y)));

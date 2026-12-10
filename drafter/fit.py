@@ -97,6 +97,7 @@ def evaluate(
         block=config.block,
     )
     sums: dict[str, float] = {}
+    counts: dict[str, int] = {}
     anchors_seen = 0
     for index, anchors in plan[: options.validation_steps]:
         total, metrics = train.losses(
@@ -116,9 +117,10 @@ def evaluate(
         }
         for name, value in values.items():
             sums[name] = sums.get(name, 0.0) + value * len(anchors)
+            counts[name] = counts.get(name, 0) + len(anchors)
         anchors_seen += len(anchors)
     return (
-        {name: value / anchors_seen for name, value in sums.items()}
+        {name: value / counts[name] for name, value in sums.items()}
         | {"anchors": anchors_seen}
         if anchors_seen
         else {}
@@ -228,9 +230,10 @@ def fit(
             )
             last = step + 1 == total
             if (step + 1) % options.log_every == 0 or last:
+                # Steps without teacher rows report no teacher_kl; average each metric over the steps that have it.
                 row = {
-                    name: float(np.mean([r[name] for r in recent]))
-                    for name in recent[0]
+                    name: float(np.mean([r[name] for r in recent if name in r]))
+                    for name in dict.fromkeys(key for r in recent for key in r)
                     if name != "positions"
                 }
                 row |= {
@@ -357,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--head-gather",
-        help="restrict the logits to a named vocab_gather preset (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k) or ascending range list",
+        help="restrict the logits to a named vocab_gather preset (control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k) or ascending range list",
     )
     parser.add_argument(
         "--vocab-source",

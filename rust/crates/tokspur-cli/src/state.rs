@@ -620,6 +620,143 @@ pub(crate) fn repo_leaf_name(repo: &str) -> Result<&str, CliError> {
     Ok(leaf)
 }
 
+/// The name that selects a profile's primary DFlash2 checkpoint where a variant name is expected.
+pub(crate) const DEFAULT_DFLASH2_VARIANT: &str = "default";
+
+/// One DFlash2 checkpoint the asset profile pins: the primary one or a named variant.
+pub(crate) struct Dflash2Checkpoint<'a> {
+    /// The variant's name in the profile, or `None` for the primary checkpoint.
+    pub variant: Option<&'a str>,
+    pub repo: &'a str,
+    /// The pinned repository revision. A variant without one is pinned by content only and cannot be downloaded.
+    pub revision: Option<&'a str>,
+    pub files: &'a Vec<Json>,
+}
+
+impl Dflash2Checkpoint<'_> {
+    /// The directory name under the managed models directory. A variant gets a directory of its own, so it never replaces the primary checkpoint's files.
+    pub(crate) fn managed_leaf(&self) -> Result<String, CliError> {
+        let leaf = repo_leaf_name(self.repo)?;
+        let Some(variant) = self.variant else {
+            return Ok(leaf.to_owned());
+        };
+        if variant.is_empty()
+            || variant == "."
+            || variant == ".."
+            || !variant
+                .bytes()
+                .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Err(CliError::Validation(format!(
+                "invalid DFlash2 variant name '{variant}' in the asset profile"
+            )));
+        }
+        Ok(format!("{leaf}-{variant}"))
+    }
+}
+
+fn optional_profile_str<'a>(obj: &'a Json, key: &str) -> Result<Option<&'a str>, CliError> {
+    let Some(value) = obj.find(key).map_err(|source| CliError::Json {
+        context: "expected JSON object",
+        source,
+    })?
+    else {
+        return Ok(None);
+    };
+    let raw = value.string().map_err(|source| CliError::Json {
+        context: "expected JSON string field",
+        source,
+    })?;
+    std::str::from_utf8(raw)
+        .map(Some)
+        .map_err(|_| CliError::Validation(format!("non-UTF-8 string in field '{key}'")))
+}
+
+/// Finds the DFlash2 checkpoint `variant` names in the asset profile. `None` and `default` select the primary checkpoint.
+pub(crate) fn select_dflash2_checkpoint<'a>(
+    assets_profile: &'a Json,
+    variant: Option<&str>,
+) -> Result<Dflash2Checkpoint<'a>, CliError> {
+    let missing =
+        || CliError::Validation("selected model profile is missing dflash2_draft".to_owned());
+    let group = dflash2_profile_group_key(assets_profile)
+        .and_then(|key| assets_profile.find(key).ok().flatten())
+        .ok_or_else(missing)?;
+    let repo = json_str(group, "repo")?;
+    let files_of = |obj: &'a Json| {
+        obj.find("files")
+            .ok()
+            .flatten()
+            .and_then(|files| files.array().ok())
+            .ok_or_else(|| {
+                CliError::Validation("asset profile DFlash2 checkpoint missing files".to_owned())
+            })
+    };
+    let Some(wanted) = variant.filter(|name| *name != DEFAULT_DFLASH2_VARIANT) else {
+        return Ok(Dflash2Checkpoint {
+            variant: None,
+            repo,
+            revision: Some(json_str(group, "revision")?),
+            files: files_of(group)?,
+        });
+    };
+    let variants = match group.find("variants").map_err(|source| CliError::Json {
+        context: "invalid variants field in the asset profile",
+        source,
+    })? {
+        Some(variants) => variants
+            .array()
+            .map_err(|source| CliError::Json {
+                context: "variants in the asset profile must be an array",
+                source,
+            })?
+            .as_slice(),
+        None => &[],
+    };
+    let mut known = Vec::new();
+    for entry in variants {
+        let Some(name) = optional_profile_str(entry, "name")? else {
+            continue;
+        };
+        if name == wanted {
+            return Ok(Dflash2Checkpoint {
+                variant: Some(name),
+                repo,
+                revision: optional_profile_str(entry, "revision")?,
+                files: files_of(entry)?,
+            });
+        }
+        known.push(name);
+    }
+    Err(CliError::Validation(if known.is_empty() {
+        format!("Unknown DFlash2 variant '{wanted}': this model pins no drafter variants")
+    } else {
+        format!(
+            "Unknown DFlash2 variant '{wanted}': this model pins {}",
+            known.join(", ")
+        )
+    }))
+}
+
+/// Whether the adoption's `dflash2_draft` record is the checkpoint `files` pins, file for file. The record is only trusted once `check_adoption` has passed on the same adoption.
+pub(crate) fn adoption_records_dflash2_files(adoption: &Json, files: &[Json]) -> bool {
+    let Some(assets) = adoption
+        .find("dflash2_draft")
+        .ok()
+        .flatten()
+        .and_then(|group| group.find("assets").ok().flatten())
+        .and_then(|assets| assets.array().ok())
+    else {
+        return false;
+    };
+    assets.len() == files.len()
+        && assets.iter().zip(files).all(|(asset, spec)| {
+            json_str(asset, "sha256")
+                .and_then(|digest| matches_local_asset_digest(spec, digest))
+                .unwrap_or(false)
+        })
+}
+
 pub(crate) fn directory_has_candidate_assets(
     assets_profile: &Json,
     group: &str,
@@ -689,15 +826,61 @@ fn ensure_hash_not_interrupted(spec_name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn verify_asset(path: &Path, spec: &Json) -> Result<Json, CliError> {
-    let expected_sha256 = json_str(spec, "sha256")?;
-    verify_asset_with_digests(path, spec, &[expected_sha256])
+/// Resolve the sidecar in a draft group that has already passed check_adoption.
+pub(crate) fn adopted_mtp_path(assets: &[Json]) -> Option<PathBuf> {
+    let asset = match assets {
+        [single] => single,
+        group => group.iter().find(|asset| {
+            asset
+                .find("sha256")
+                .ok()
+                .flatten()
+                .and_then(|v| v.string().ok())
+                == Some(tokspur_pack::MTP_SIDECAR_SHA256.as_bytes())
+        })?,
+    };
+    let path = asset.find("path").ok().flatten()?.string().ok()?;
+    std::str::from_utf8(path).ok().map(PathBuf::from)
 }
 
-fn verify_asset_with_digests(
+// Reused or explicitly adopted files may have an older qualified digest.
+fn matches_local_asset_digest(spec: &Json, digest: &str) -> Result<bool, CliError> {
+    if digest == json_str(spec, "sha256")? {
+        return Ok(true);
+    }
+    let Some(compatible) =
+        spec.find("compatible_local_sha256")
+            .map_err(|source| CliError::Json {
+                context: "invalid asset profile",
+                source,
+            })?
+    else {
+        return Ok(false);
+    };
+    let pins = compatible.array().map_err(|source| CliError::Json {
+        context: "compatible_local_sha256 must be an array",
+        source,
+    })?;
+    for pin in pins {
+        if pin.string().map_err(|source| CliError::Json {
+            context: "invalid compatible asset digest",
+            source,
+        })? == digest.as_bytes()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn verify_asset(path: &Path, spec: &Json) -> Result<Json, CliError> {
+    verify_asset_with_specs(path, spec, &[spec])
+}
+
+fn verify_asset_with_specs(
     path: &Path,
     spec: &Json,
-    allowed_sha256: &[&str],
+    allowed_specs: &[&Json],
 ) -> Result<Json, CliError> {
     let spec_name = json_str(spec, "name")?;
     let expected_size = json_u64(spec, "size")?;
@@ -784,7 +967,14 @@ fn verify_asset_with_digests(
         ));
     }
     let digest = hex(&hasher.finalize());
-    if !allowed_sha256.contains(&digest.as_str()) {
+    let mut digest_ok = false;
+    for candidate in allowed_specs {
+        if matches_local_asset_digest(candidate, &digest)? {
+            digest_ok = true;
+            break;
+        }
+    }
+    if !digest_ok {
         let short = resolved
             .file_name()
             .and_then(|s| s.to_str())
@@ -1099,11 +1289,10 @@ pub(crate) fn check_adoption_group(
     for spec_files in &same_len {
         let mut all_match = true;
         for (asset, spec) in assets.iter().zip(spec_files.iter()) {
-            let spec_sha = json_str(spec, "sha256")?;
             let asset_sha = json_str(asset, "sha256")?;
             let spec_role = optional_asset_role(spec)?;
             let asset_role = optional_asset_role(asset)?;
-            if asset_sha != spec_sha || asset_role != spec_role {
+            if asset_role != spec_role || !matches_local_asset_digest(spec, asset_sha)? {
                 all_match = false;
                 break;
             }
@@ -1222,6 +1411,7 @@ pub(crate) fn verify_group_directory(
     profile_group: &str,
     label: &str,
     raw_dir: &Path,
+    only: Option<&Vec<Json>>,
     out: &mut dyn Write,
 ) -> Result<Json, CliError> {
     let directory = fs::canonicalize(raw_dir).map_err(|source| CliError::Io {
@@ -1231,7 +1421,11 @@ pub(crate) fn verify_group_directory(
     let dir_str = directory
         .to_str()
         .ok_or_else(|| CliError::Validation("directory path is not valid UTF-8".to_owned()))?;
-    let candidates = group_candidate_file_specs(specs, profile_group, false)?;
+    // A caller that names one pinned file set gets that set or an error, never another set that happens to be in the directory.
+    let candidates = match only {
+        Some(files) => vec![files],
+        None => group_candidate_file_specs(specs, profile_group, false)?,
+    };
     let mut active: Vec<&Vec<Json>> = if candidates.len() == 1 {
         vec![candidates[0]]
     } else {
@@ -1292,9 +1486,10 @@ pub(crate) fn verify_group_directory(
     for idx in 0..slot_count {
         let primary_spec = &active[0][idx];
         let name = json_str(primary_spec, "name")?;
-        let mut allowed = Vec::with_capacity(active.len());
+        let mut allowed_specs = Vec::with_capacity(active.len());
         for cand in &active {
-            allowed.push(json_str(&cand[idx], "sha256")?);
+            let _ = json_str(&cand[idx], "sha256")?;
+            allowed_specs.push(&cand[idx]);
         }
         writeln!(out, "Verifying {label}: {name}").map_err(|source| CliError::Io {
             context: "stdout write failed".to_owned(),
@@ -1304,9 +1499,9 @@ pub(crate) fn verify_group_directory(
             context: "stdout flush failed".to_owned(),
             source,
         })?;
-        let record = verify_asset_with_digests(&directory.join(name), primary_spec, &allowed)?;
+        let record = verify_asset_with_specs(&directory.join(name), primary_spec, &allowed_specs)?;
         let actual_sha = json_str(&record, "sha256")?;
-        active.retain(|cand| json_str(&cand[idx], "sha256").ok() == Some(actual_sha));
+        active.retain(|cand| matches_local_asset_digest(&cand[idx], actual_sha).unwrap_or(false));
         verified.push(record);
     }
     Ok(Json::new_object([
@@ -1376,6 +1571,7 @@ pub(crate) fn adopt_weights_locked(
     target_dir: &Path,
     draft_dir: &Path,
     dflash2_dir: Option<&Path>,
+    dflash2_variant: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<Json, CliError> {
     let specs = read_json_file(&layout.assets_profile_path())?;
@@ -1393,16 +1589,13 @@ pub(crate) fn adopt_weights_locked(
         }
         fields.push((
             group,
-            verify_group_directory(&specs, group, group, raw_dir, out)?,
+            verify_group_directory(&specs, group, group, raw_dir, None, out)?,
         ));
     }
     if let Some(df_dir) = dflash2_dir {
-        let profile_key = dflash2_profile_group_key(&specs).ok_or_else(|| {
-            CliError::Validation("flash-next-assets.json missing dflash2_draft".to_owned())
-        })?;
         fields.push((
             "dflash2_draft",
-            verify_group_directory(&specs, profile_key, "dflash2", df_dir, out)?,
+            verify_dflash2_directory(&specs, df_dir, dflash2_variant, out)?,
         ));
     } else if let Some(existing_df) = preserved_dflash2_group(tokspur_base, &specs) {
         fields.push(("dflash2_draft", existing_df));
@@ -1420,18 +1613,46 @@ pub(crate) fn adopt_weights_locked(
     Ok(adopted)
 }
 
-/// Verifies `dflash2_dir` against the pinned asset profile and records `"dflash2_draft"` in `adoption.json` under an already-held `StateLock`.
+/// Verifies a DFlash2 checkpoint directory against the pinned asset profile. With `variant` the directory must hold that checkpoint; without it, any checkpoint the profile pins.
+fn verify_dflash2_directory(
+    specs: &Json,
+    dflash2_dir: &Path,
+    variant: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<Json, CliError> {
+    let profile_key = dflash2_profile_group_key(specs).ok_or_else(|| {
+        CliError::Validation("flash-next-assets.json missing dflash2_draft".to_owned())
+    })?;
+    let Some(name) = variant else {
+        return verify_group_directory(specs, profile_key, "dflash2", dflash2_dir, None, out);
+    };
+    let checkpoint = select_dflash2_checkpoint(specs, Some(name))?;
+    verify_group_directory(
+        specs,
+        profile_key,
+        "dflash2",
+        dflash2_dir,
+        Some(checkpoint.files),
+        out,
+    )
+    .map_err(|err| match err {
+        CliError::Validation(message) => CliError::Validation(format!(
+            "{message}; the directory does not hold the pinned DFlash2 variant '{name}'"
+        )),
+        other => other,
+    })
+}
+
+/// Verifies `dflash2_dir` against the pinned asset profile (against `dflash2_variant` alone when one is named) and records `"dflash2_draft"` in `adoption.json` under an already-held `StateLock`.
 pub(crate) fn record_dflash2_in_adoption(
     tokspur_base: &Path,
     specs: &Json,
     adoption: &Json,
     dflash2_dir: &Path,
+    dflash2_variant: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(Json, PathBuf), CliError> {
-    let profile_key = dflash2_profile_group_key(specs).ok_or_else(|| {
-        CliError::Validation("flash-next-assets.json missing dflash2_draft".to_owned())
-    })?;
-    let df_group = verify_group_directory(specs, profile_key, "dflash2", dflash2_dir, out)?;
+    let df_group = verify_dflash2_directory(specs, dflash2_dir, dflash2_variant, out)?;
     let resolved_dir = PathBuf::from(json_str(&df_group, "directory")?);
     let mut updated = adoption.clone();
     if let Json::Object(ref mut obj) = updated {
@@ -1469,6 +1690,7 @@ pub fn adopt_weights_with_dflash2(
         target_dir,
         draft_dir,
         dflash2_dir,
+        None,
         out,
     )?;
     Ok(())
@@ -1785,6 +2007,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen4_accepts_the_previous_mtp_only_for_local_reuse() {
+        let profile = parse_json_limited(
+            include_bytes!("../../../../profiles/qwen4-35b-assets.json"),
+            JsonLimits::new(MAX_JSON_FILE, 500_000, 64),
+        )
+        .unwrap();
+        let groups = group_candidate_file_specs(&profile, "draft", false).unwrap();
+        let spec = &groups[0][0];
+        let previous = "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
+        let current = "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2";
+        assert_eq!(json_str(spec, "sha256").unwrap(), current);
+        assert!(matches_local_asset_digest(spec, previous).unwrap());
+        assert!(matches_local_asset_digest(spec, current).unwrap());
+        assert!(!matches_local_asset_digest(spec, &"0".repeat(64)).unwrap());
+        let targets = group_candidate_file_specs(&profile, "target", false).unwrap();
+        assert!(!matches_local_asset_digest(&targets[0][0], previous).unwrap());
+    }
+
+    #[test]
     fn the_shipped_profile_has_every_file_set_the_adoption_check_reads() {
         let profile = parse_json_limited(
             include_bytes!("../../../../profiles/flash-next-assets.json"),
@@ -1804,6 +2045,109 @@ mod tests {
         assert_eq!(sizes("draft", true), [1, 2]);
         // Primary f951d24 plus the v0.5.0 (1ddcc67) and v0.4.0 (dd826e3) variants.
         assert_eq!(sizes("dflash2_draft", false), [2, 2, 2]);
+    }
+
+    #[test]
+    fn the_shipped_profiles_name_their_dflash2_variants_for_download() {
+        let parse = |bytes: &[u8]| {
+            parse_json_limited(bytes, JsonLimits::new(MAX_JSON_FILE, 500_000, 64)).unwrap()
+        };
+        let qwen4 = parse(include_bytes!("../../../../profiles/qwen4-35b-assets.json"));
+        let flash_next = parse(include_bytes!(
+            "../../../../profiles/flash-next-assets.json"
+        ));
+
+        // No name, and the reserved name, select the primary checkpoint.
+        for name in [None, Some(DEFAULT_DFLASH2_VARIANT)] {
+            let primary = select_dflash2_checkpoint(&qwen4, name).unwrap();
+            assert_eq!(primary.variant, None);
+            assert_eq!(
+                primary.revision,
+                Some("84fb99ec6b85c4a41d8007d53a6d41d835ae1d00")
+            );
+            assert_eq!(
+                primary.managed_leaf().unwrap(),
+                "Qwen4-35B-A3B-tokspur-DFlash2"
+            );
+        }
+
+        let japanese = select_dflash2_checkpoint(&qwen4, Some("japanese")).unwrap();
+        assert_eq!(japanese.variant, Some("japanese"));
+        assert_eq!(japanese.repo, "san-digital/Qwen4-35B-A3B-tokspur-DFlash2");
+        assert_eq!(
+            japanese.revision,
+            Some("19651b4e62df18bf5982e25293c309649c151050")
+        );
+        assert_eq!(
+            japanese.managed_leaf().unwrap(),
+            "Qwen4-35B-A3B-tokspur-DFlash2-japanese"
+        );
+        assert_eq!(
+            json_str(&japanese.files[1], "sha256").unwrap(),
+            "a577c031b25ac52487aa115fdd84e82ec5a63019f9ecb58873867d718a74fa03"
+        );
+
+        // Pinned by content only: it can be adopted from a directory but has nothing to download.
+        let stage1 = select_dflash2_checkpoint(&qwen4, Some("radixark-stage1")).unwrap();
+        assert_eq!(stage1.revision, None);
+
+        let unknown = select_dflash2_checkpoint(&qwen4, Some("korean"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            unknown,
+            "Unknown DFlash2 variant 'korean': this model pins radixark-stage1, japanese"
+        );
+
+        // Flash-Next's older checkpoints carry revisions, so the same option downloads them.
+        for (name, revision) in [
+            ("v0.5.0-block16", "1ddcc67fa6916f58136a6ea3e99d2e816da90a0a"),
+            ("v0.4.0-block8", "dd826e37c887c4b6f360023d0ae855683f51068d"),
+        ] {
+            let older = select_dflash2_checkpoint(&flash_next, Some(name)).unwrap();
+            assert_eq!(older.revision, Some(revision));
+            assert_eq!(
+                older.managed_leaf().unwrap(),
+                format!("Qwen3.8-Flash-Next-DFlash2-{name}")
+            );
+        }
+        assert!(select_dflash2_checkpoint(&flash_next, Some("japanese")).is_err());
+
+        // Every named variant makes a safe directory name, and none takes the reserved name.
+        for profile in [&qwen4, &flash_next] {
+            let group = profile.find("dflash2_draft").unwrap().unwrap();
+            for entry in group.find("variants").unwrap().unwrap().array().unwrap() {
+                let name = json_str(entry, "name").unwrap();
+                assert_ne!(name, DEFAULT_DFLASH2_VARIANT);
+                let checkpoint = select_dflash2_checkpoint(profile, Some(name)).unwrap();
+                assert!(checkpoint.managed_leaf().unwrap().ends_with(name));
+            }
+        }
+    }
+
+    #[test]
+    fn a_dflash2_variant_name_that_would_leave_the_models_directory_is_refused() {
+        for name in ["../escape", "a/b", "..", "with space"] {
+            let profile = parse_json_limited(
+                format!(
+                    r#"{{"dflash2_draft": {{"repo": "owner/Drafter", "revision": "r", "files": [],
+                        "variants": [{{"name": "{name}", "revision": "r", "files": []}}]}}}}"#
+                )
+                .as_bytes(),
+                JsonLimits::new(MAX_JSON_FILE, 500_000, 64),
+            )
+            .unwrap();
+            let checkpoint = select_dflash2_checkpoint(&profile, Some(name)).unwrap();
+            assert!(
+                checkpoint
+                    .managed_leaf()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid DFlash2 variant name"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1833,6 +2177,8 @@ mod tests {
             format!(
                 r#"{{
                     "dflash2_draft": {{
+                        "repo": "fixture-org/Fixture-DFlash2",
+                        "revision": "0123456789abcdef0123456789abcdef01234567",
                         "files": [
                             {{"name": "config.json", "size": {}, "sha256": "{}"}},
                             {{"name": "model.safetensors", "size": {}, "sha256": "{}"}}
@@ -1886,7 +2232,8 @@ mod tests {
         fs::write(tmp.join("config.json"), cfg_bytes).unwrap();
         fs::write(tmp.join("model.safetensors"), v2_bytes).unwrap();
         let adopted_v2 =
-            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).unwrap();
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, None, &mut sink)
+                .unwrap();
         assert!(
             check_adoption_group(
                 &Json::new_object([("dflash2_draft", adopted_v2)]),
@@ -1902,7 +2249,8 @@ mod tests {
         fs::write(tmp.join("config.json"), v3_cfg).unwrap();
         fs::write(tmp.join("model.safetensors"), v1_bytes).unwrap();
         let adopted_v3 =
-            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).unwrap();
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, None, &mut sink)
+                .unwrap();
         assert!(
             check_adoption_group(
                 &Json::new_object([("dflash2_draft", adopted_v3)]),
@@ -1914,11 +2262,59 @@ mod tests {
             .is_ok()
         );
 
+        // Named selection: the directory now holds v0.4.0-block8. Asking for it by name passes, and asking for the primary or the same-size v0.5.0-block16 is refused although the directory holds a pinned checkpoint.
+        let named = |name: &str, sink: &mut Vec<u8>| {
+            verify_dflash2_directory(&specs, &tmp, Some(name), sink)
+        };
+        let adopted_named = named("v0.4.0-block8", &mut sink).unwrap();
+        let block8 = select_dflash2_checkpoint(&specs, Some("v0.4.0-block8")).unwrap();
+        let block16 = select_dflash2_checkpoint(&specs, Some("v0.5.0-block16")).unwrap();
+        let adoption_named = Json::new_object([("dflash2_draft", adopted_named)]);
+        assert!(adoption_records_dflash2_files(
+            &adoption_named,
+            block8.files
+        ));
+        assert!(!adoption_records_dflash2_files(
+            &adoption_named,
+            block16.files
+        ));
+        assert!(!adoption_records_dflash2_files(
+            &Json::Object(Vec::new()),
+            block8.files
+        ));
+        for other in ["default", "v0.5.0-block16"] {
+            let err = named(other, &mut sink).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "the directory does not hold the pinned DFlash2 variant '{other}'"
+                )),
+                "{err}"
+            );
+        }
+        // The same-size pair is told apart by digest alone.
+        fs::write(tmp.join("config.json"), cfg_bytes).unwrap();
+        fs::write(tmp.join("model.safetensors"), v2_bytes).unwrap();
+        assert!(named("v0.5.0-block16", &mut sink).is_ok());
+        let wrong_digest = named("default", &mut sink).unwrap_err().to_string();
+        assert!(
+            wrong_digest.starts_with("Checksum mismatch: model.safetensors;"),
+            "{wrong_digest}"
+        );
+        assert!(
+            named("no-such-variant", &mut sink)
+                .unwrap_err()
+                .to_string()
+                .starts_with("Unknown DFlash2 variant 'no-such-variant'")
+        );
+        fs::write(tmp.join("config.json"), v3_cfg).unwrap();
+        fs::write(tmp.join("model.safetensors"), v1_bytes).unwrap();
+
         // Distinct-layout variant coexisting in the same directory is rejected as ambiguous.
         fs::write(tmp.join("alt.gguf"), v1_bytes).unwrap();
-        let ambig_err = verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink)
-            .unwrap_err()
-            .to_string();
+        let ambig_err =
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, None, &mut sink)
+                .unwrap_err()
+                .to_string();
         assert!(ambig_err.contains("Ambiguous dflash2 asset variants"));
         fs::remove_file(tmp.join("alt.gguf")).unwrap();
 
@@ -1926,7 +2322,8 @@ mod tests {
         fs::write(tmp.join("config.json"), cfg_bytes).unwrap();
         fs::write(tmp.join("model.safetensors"), b"safetensors-tampered-bad!").unwrap();
         assert!(
-            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, &mut sink).is_err()
+            verify_group_directory(&specs, "dflash2_draft", "dflash2", &tmp, None, &mut sink)
+                .is_err()
         );
 
         fs::remove_dir_all(&tmp).unwrap();

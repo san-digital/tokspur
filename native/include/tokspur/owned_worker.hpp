@@ -60,6 +60,7 @@ struct OwnedWorkerOptions {
     std::optional<std::string> dflash2_precision; // Optional explicit "q8_0" or "bf16" DFlash2 dense precision.
     std::optional<std::string> dflash2_tap_dtype; // Optional explicit "fp32" or "bf16" DFlash2 context tap staging dtype.
     std::optional<std::string> dflash2_proposal_schedule; // Optional explicit "stock" or "horizon" DFlash2 proposal schedule.
+    std::optional<std::string> dflash2_ane; // Optional explicit "off", "prime-only" or "full" DFlash2 ANE offload mode.
     std::optional<uint32_t> dflash2_max_drafts;
     std::optional<uint32_t> dflash2_vocab_slice;
     std::optional<std::string> dflash2_vocab_gather;

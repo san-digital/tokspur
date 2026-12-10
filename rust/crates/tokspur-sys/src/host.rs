@@ -104,6 +104,48 @@ pub fn hw_memsize() -> io::Result<u64> {
     Ok(bytes)
 }
 
+/// Whether the default Metal GPU supports Metal 4 NAX tensor operations (`MTLGPUFamilyMetal4` on `MTLGPUFamilyApple10`+, i.e. M5+).
+///
+/// Honours `TOKSPUR_FORCE_METAL32=1` so tests and diagnostics can simulate M1–M4 (`Apple7`–`Apple9`) Metal 3.2 execution on an M5 host.
+#[must_use]
+pub fn host_supports_metal4() -> bool {
+    if std::env::var_os("TOKSPUR_FORCE_METAL32").is_some_and(|v| v == "1") {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(probe_host_metal4_device)
+}
+
+fn probe_host_metal4_device() -> bool {
+    // SAFETY: an autorelease pool scopes any Objective-C temporaries created by Metal device discovery.
+    let pool = unsafe { ffi::objc_autoreleasePoolPush() };
+    // SAFETY: `MTLCreateSystemDefaultDevice` takes no arguments and returns a +1 `id<MTLDevice>` or nil.
+    let device = unsafe { ffi::MTLCreateSystemDefaultDevice() };
+    if device.is_null() {
+        // SAFETY: balances `objc_autoreleasePoolPush` above.
+        unsafe { ffi::objc_autoreleasePoolPop(pool) };
+        return false;
+    }
+    let sel = {
+        let name: &CStr = c"supportsFamily:";
+        // SAFETY: `name` is a static NUL-terminated selector name.
+        unsafe { ffi::sel_registerName(name.as_ptr()) }
+    };
+    type SupportsFamily = unsafe extern "C" fn(ffi::Id, ffi::Sel, isize) -> bool;
+    // SAFETY: `objc_msgSend` is cast to the exact arm64 signature `(id, SEL, NSInteger) -> BOOL` for `-[MTLDevice supportsFamily:]`.
+    let send: SupportsFamily = unsafe { std::mem::transmute(ffi::objc_msgSend as *const ()) };
+    // SAFETY: `device` is a live `id<MTLDevice>` and `sel` is `supportsFamily:`.
+    let has_metal4 = unsafe {
+        send(device, sel, ffi::MTL_GPU_FAMILY_METAL4)
+            && send(device, sel, ffi::MTL_GPU_FAMILY_APPLE10)
+    };
+    // SAFETY: balances the +1 retain count from `MTLCreateSystemDefaultDevice`.
+    unsafe { ffi::objc_release(device) };
+    // SAFETY: balances `objc_autoreleasePoolPush` above.
+    unsafe { ffi::objc_autoreleasePoolPop(pool) };
+    has_metal4
+}
+
 fn c_buf_to_string(buf: &[c_char]) -> String {
     let bytes: &[u8] =
         // SAFETY: `c_char` and `u8` have identical size and alignment without padding.

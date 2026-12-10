@@ -2946,6 +2946,13 @@ def assert_metal_fp_policy(dry_run_stdout: str) -> None:
         strict = "-std=metal4.0" in args or source in {
             "raw_decode.metal",
             "logit_topk.metal",
+            "grouped_mm.metal",
+            "qsa_prefill.metal",
+            "grouped_mm_f32.metal",
+            "dense_q8_staged_f32.metal",
+            "dflash2.metal",
+            "planar_moe_v3.metal",
+            "moe_router_f32_batch.metal",
         }
         contract_flags = [arg for arg in args if arg.startswith("-ffp-contract=")]
         assert contract_flags == (["-ffp-contract=off"] if strict else []), cmd

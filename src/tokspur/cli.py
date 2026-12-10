@@ -491,7 +491,14 @@ def default_derived_pack_path(
 
 
 def _is_valid_dflash2_vocab_gather(value: str, vocabulary: int = 248320) -> bool:
-    if value in ("control32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"):
+    if value in (
+        "control32k",
+        "qwen4-32k",
+        "qwen4-98k",
+        "cjk48k",
+        "cjk64k",
+        "cjk80k",
+    ):
         return vocabulary > 248076
     if not value or len(value) > 65536 or vocabulary <= 0:
         return False
@@ -750,7 +757,7 @@ def serve(
             dflash2_vocab_gather, str
         ) or not _is_valid_dflash2_vocab_gather(dflash2_vocab_gather):
             raise ValueError(
-                f"Unsupported dflash2_vocab_gather: {dflash2_vocab_gather} (expected control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                f"Unsupported dflash2_vocab_gather: {dflash2_vocab_gather} (expected control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
             )
     if mtp_depth not in (None, 2, 3):
         raise ValueError(f"Unsupported mtp_depth: {mtp_depth} (expected 2 or 3)")
@@ -1828,7 +1835,7 @@ def main() -> None:
         "--native-dflash2-vocab-gather",
         dest="dflash2_vocab_gather",
         default=None,
-        help="Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)",
+        help="Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)",
     )
     s.add_argument(
         "--native-host-logit-views",

@@ -166,12 +166,16 @@ CoreTimeDeltas core_time_deltas(const Reading<std::vector<CoreTimes>>& earlier, 
         const auto& b = later.value[i];
         CoreTimeDelta core;
         core.changed = !(a == b);
-        const bool regressed = b.user_abstime < a.user_abstime || b.system_abstime < a.system_abstime || b.idle_abstime < a.idle_abstime;
+        const bool regressed = b.user_abstime < a.user_abstime || b.system_abstime < a.system_abstime || b.idle_abstime < a.idle_abstime ||
+                               b.cycles < a.cycles || b.instructions < a.instructions || b.energy_nj < a.energy_nj;
         core.status = combine<CoreTimes>(true, result.elapsed, regressed);
         if (core.status == DeltaStatus::valid) {
             core.user_abstime = b.user_abstime - a.user_abstime;
             core.system_abstime = b.system_abstime - a.system_abstime;
             core.idle_abstime = b.idle_abstime - a.idle_abstime;
+            core.cycles = b.cycles - a.cycles;
+            core.instructions = b.instructions - a.instructions;
+            core.energy_nj = b.energy_nj - a.energy_nj;
         }
         result.cores.push_back(core);
     }
@@ -194,12 +198,37 @@ ProcessDelta process_delta(const ProcessObservation& earlier, const ProcessObser
     if (!same_birth(earlier.identity.value, later.identity.value)) { result.status = DeltaStatus::identity_changed; return result; }
     const auto& a = earlier.cpu.value;
     const auto& b = later.cpu.value;
-    const bool regressed = b.user_abstime < a.user_abstime || b.system_abstime < a.system_abstime || b.runnable_abstime < a.runnable_abstime;
+    const bool regressed = b.user_abstime < a.user_abstime || b.system_abstime < a.system_abstime || b.runnable_abstime < a.runnable_abstime ||
+                           b.user_primary_abstime < a.user_primary_abstime || b.system_primary_abstime < a.system_primary_abstime ||
+                           b.user_primary_ns < a.user_primary_ns || b.system_primary_ns < a.system_primary_ns ||
+                           b.cycles < a.cycles || b.instructions < a.instructions ||
+                           b.primary_cycles < a.primary_cycles || b.primary_instructions < a.primary_instructions ||
+                           b.energy_nj < a.energy_nj || b.primary_energy_nj < a.primary_energy_nj;
     result.status = combine<ProcessCpuTimes>(true, result.elapsed, regressed);
     if (result.status == DeltaStatus::valid) {
         result.user_abstime = b.user_abstime - a.user_abstime;
         result.system_abstime = b.system_abstime - a.system_abstime;
         result.runnable_abstime = b.runnable_abstime - a.runnable_abstime;
+        result.user_primary_abstime = b.user_primary_abstime - a.user_primary_abstime;
+        result.system_primary_abstime = b.system_primary_abstime - a.system_primary_abstime;
+        result.user_secondary_abstime = result.user_abstime >= result.user_primary_abstime
+            ? (result.user_abstime - result.user_primary_abstime)
+            : (b.user_secondary_abstime >= a.user_secondary_abstime ? (b.user_secondary_abstime - a.user_secondary_abstime) : 0);
+        result.system_secondary_abstime = result.system_abstime >= result.system_primary_abstime
+            ? (result.system_abstime - result.system_primary_abstime)
+            : (b.system_secondary_abstime >= a.system_secondary_abstime ? (b.system_secondary_abstime - a.system_secondary_abstime) : 0);
+        result.user_primary_ns = b.user_primary_ns - a.user_primary_ns;
+        result.system_primary_ns = b.system_primary_ns - a.system_primary_ns;
+        result.user_secondary_ns = b.user_secondary_ns >= a.user_secondary_ns ? (b.user_secondary_ns - a.user_secondary_ns) : 0;
+        result.system_secondary_ns = b.system_secondary_ns >= a.system_secondary_ns ? (b.system_secondary_ns - a.system_secondary_ns) : 0;
+        result.cycles = b.cycles - a.cycles;
+        result.instructions = b.instructions - a.instructions;
+        result.primary_cycles = b.primary_cycles - a.primary_cycles;
+        result.primary_instructions = b.primary_instructions - a.primary_instructions;
+        result.energy_nj = b.energy_nj - a.energy_nj;
+        result.primary_energy_nj = b.primary_energy_nj - a.primary_energy_nj;
+        result.neural_footprint_bytes = b.neural_footprint_bytes;
+        result.interval_max_neural_footprint_bytes = b.interval_max_neural_footprint_bytes;
     }
     return result;
 }
@@ -380,6 +409,12 @@ std::string core_times_json(const CoreTimes& times) {
                          {"idle_abstime", json::number(times.idle_abstime)}, {"cycles", json::number(times.cycles)},
                          {"instructions", json::number(times.instructions)}, {"energy_nj", json::number(times.energy_nj)}});
 }
+std::string perflevel_json(const PerfLevel& level) {
+    return json::object({{"index", json::number(uint64_t(level.index))},
+                         {"name", json::string(level.name)},
+                         {"physical_cpus", json::number(uint64_t(level.physical_cpus))},
+                         {"logical_cpus", json::number(uint64_t(level.logical_cpus))}});
+}
 std::string uuid_json(const ProcessIdentity& identity) {
     if (!identity.has_executable_uuid) return json::null();
     constexpr char hex[] = "0123456789abcdef";
@@ -396,9 +431,30 @@ std::string identity_json(const ProcessIdentity& identity) {
                          {"executable_uuid", uuid_json(identity)}, {"command", json::string(identity.command)}, {"name", json::string(identity.name)}});
 }
 std::string process_cpu_json(const ProcessCpuTimes& times) {
-    return json::object({{"user_abstime", json::number(times.user_abstime)}, {"system_abstime", json::number(times.system_abstime)},
-                         {"runnable_abstime", json::number(times.runnable_abstime)}, {"interrupt_wakeups", json::number(times.interrupt_wakeups)},
-                         {"package_idle_wakeups", json::number(times.package_idle_wakeups)}});
+    return json::object({
+        {"user_abstime", json::number(times.user_abstime)},
+        {"system_abstime", json::number(times.system_abstime)},
+        {"runnable_abstime", json::number(times.runnable_abstime)},
+        {"interrupt_wakeups", json::number(times.interrupt_wakeups)},
+        {"package_idle_wakeups", json::number(times.package_idle_wakeups)},
+        {"user_primary_abstime", json::number(times.user_primary_abstime)},
+        {"system_primary_abstime", json::number(times.system_primary_abstime)},
+        {"user_secondary_abstime", json::number(times.user_secondary_abstime)},
+        {"system_secondary_abstime", json::number(times.system_secondary_abstime)},
+        {"user_primary_ns", json::number(times.user_primary_ns)},
+        {"system_primary_ns", json::number(times.system_primary_ns)},
+        {"user_secondary_ns", json::number(times.user_secondary_ns)},
+        {"system_secondary_ns", json::number(times.system_secondary_ns)},
+        {"cycles", json::number(times.cycles)},
+        {"instructions", json::number(times.instructions)},
+        {"primary_cycles", json::number(times.primary_cycles)},
+        {"primary_instructions", json::number(times.primary_instructions)},
+        {"energy_nj", json::number(times.energy_nj)},
+        {"primary_energy_nj", json::number(times.primary_energy_nj)},
+        {"neural_footprint_bytes", json::number(times.neural_footprint_bytes)},
+        {"lifetime_max_neural_footprint_bytes", json::number(times.lifetime_max_neural_footprint_bytes)},
+        {"interval_max_neural_footprint_bytes", json::number(times.interval_max_neural_footprint_bytes)},
+    });
 }
 std::string self_json(const SelfTimes& times) {
     return json::object({{"user_microseconds", json::number(times.user_microseconds)}, {"system_microseconds", json::number(times.system_microseconds)},
@@ -424,6 +480,8 @@ std::string describe(const Sample& sample) {
     return json::object({
         {"sequence", json::number(sample.sequence)}, {"timebase", timebase}, {"tick_hz", json::number(uint64_t(sample.tick_hz))},
         {"logical_cpus", json::number(uint64_t(sample.logical_cpus))},
+        {"nperflevels", json::number(uint64_t(sample.nperflevels))},
+        {"perflevels", list_json(sample.perflevels, perflevel_json)},
         {"environment_status", json::string(status_name(sample.environment_status))}, {"environment_detail", json::string(sample.environment_detail)},
         {"span_ticks", bracket_json(sample.span)},
         {"continuous_before", json::number(sample.continuous_before)}, {"continuous_after", json::number(sample.continuous_after)},
@@ -467,17 +525,37 @@ std::string describe(const CoreTimeDeltas& deltas, Timebase timebase) {
                               return json::object({{"status", json::string(delta_status_name(core.status))}, {"changed", json::boolean(core.changed)},
                                                    {"user_abstime", valid ? json::number(core.user_abstime) : json::null()},
                                                    {"system_abstime", valid ? json::number(core.system_abstime) : json::null()},
-                                                   {"idle_abstime", valid ? json::number(core.idle_abstime) : json::null()}}); })}});
+                                                   {"idle_abstime", valid ? json::number(core.idle_abstime) : json::null()},
+                                                   {"cycles", valid ? json::number(core.cycles) : json::null()},
+                                                   {"instructions", valid ? json::number(core.instructions) : json::null()},
+                                                   {"energy_nj", valid ? json::number(core.energy_nj) : json::null()}}); })}});
 }
 
 std::string describe(const ProcessDelta& delta, Timebase timebase) {
     const bool valid = delta.status == DeltaStatus::valid;
-    return json::object({{"pid", json::number(int64_t(delta.pid))}, {"status", json::string(delta_status_name(delta.status))},
-                         {"earlier_status", json::string(status_name(delta.earlier_status))}, {"later_status", json::string(status_name(delta.later_status))},
-                         {"elapsed", describe(delta.elapsed, timebase)},
-                         {"user_abstime", valid ? json::number(delta.user_abstime) : json::null()}, {"system_abstime", valid ? json::number(delta.system_abstime) : json::null()},
-                         {"runnable_abstime", valid ? json::number(delta.runnable_abstime) : json::null()},
-                         {"cpu_seconds", valid ? seconds_or_null(delta.user_abstime + delta.system_abstime, timebase) : json::null()}});
+    return json::object({
+        {"pid", json::number(int64_t(delta.pid))},
+        {"status", json::string(delta_status_name(delta.status))},
+        {"earlier_status", json::string(status_name(delta.earlier_status))},
+        {"later_status", json::string(status_name(delta.later_status))},
+        {"elapsed", describe(delta.elapsed, timebase)},
+        {"user_abstime", valid ? json::number(delta.user_abstime) : json::null()},
+        {"system_abstime", valid ? json::number(delta.system_abstime) : json::null()},
+        {"runnable_abstime", valid ? json::number(delta.runnable_abstime) : json::null()},
+        {"user_primary_ns", valid ? json::number(delta.user_primary_ns) : json::null()},
+        {"system_primary_ns", valid ? json::number(delta.system_primary_ns) : json::null()},
+        {"user_secondary_ns", valid ? json::number(delta.user_secondary_ns) : json::null()},
+        {"system_secondary_ns", valid ? json::number(delta.system_secondary_ns) : json::null()},
+        {"cycles", valid ? json::number(delta.cycles) : json::null()},
+        {"instructions", valid ? json::number(delta.instructions) : json::null()},
+        {"primary_cycles", valid ? json::number(delta.primary_cycles) : json::null()},
+        {"primary_instructions", valid ? json::number(delta.primary_instructions) : json::null()},
+        {"energy_nj", valid ? json::number(delta.energy_nj) : json::null()},
+        {"primary_energy_nj", valid ? json::number(delta.primary_energy_nj) : json::null()},
+        {"neural_footprint_bytes", valid ? json::number(delta.neural_footprint_bytes) : json::null()},
+        {"interval_max_neural_footprint_bytes", valid ? json::number(delta.interval_max_neural_footprint_bytes) : json::null()},
+        {"cpu_seconds", valid ? seconds_or_null(delta.user_abstime + delta.system_abstime, timebase) : json::null()},
+    });
 }
 
 std::string describe(const SelfDelta& delta, Timebase timebase) {
@@ -521,6 +599,8 @@ Collector::Collector(Selection selection) : selection_(std::move(selection)) {
         timebase_ = environment.timebase;
         tick_hz_ = environment.tick_hz;
         logical_cpus_ = environment.logical_cpus;
+        nperflevels_ = environment.nperflevels;
+        perflevels_ = environment.perflevels;
     }
 }
 
@@ -530,6 +610,8 @@ Sample Collector::sample() {
     sample.timebase = timebase_;
     sample.tick_hz = tick_hz_;
     sample.logical_cpus = logical_cpus_;
+    sample.nperflevels = nperflevels_;
+    sample.perflevels = perflevels_;
     sample.environment_status = environment_status_;
     sample.environment_detail = environment_detail_;
     sample.span.before = platform::absolute_now();

@@ -14,6 +14,14 @@ inline constexpr std::string_view mtp_shared_q8_sha256 = "5ff54097406a905cf3a724
 inline constexpr uint64_t mtp_shared_q8_file_bytes = 2'786'568'256;
 inline constexpr uint64_t mtp_shared_q8_header_bytes = 10'946'624;
 
+inline constexpr std::string_view qwen4_mtp_revision = "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11";
+inline constexpr std::string_view qwen4_mtp_sha256 = "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2";
+inline constexpr std::string_view qwen4_mtp_legacy_sha256 = "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4";
+
+[[nodiscard]] constexpr bool supported_qwen4_mtp_digest(std::string_view digest) {
+    return digest == qwen4_mtp_sha256 || digest == qwen4_mtp_legacy_sha256;
+}
+
 struct MtpTensorRequirement {
     std::string name;
     std::vector<uint64_t> shape;

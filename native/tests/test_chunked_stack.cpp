@@ -2,6 +2,7 @@
 #include "test_stack.cpp"
 #undef main
 #include "tokspur/gdn_chunk.hpp"
+#include "tokspur/moe_mm_many.hpp"
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
 #include "tokspur/raw_decode.hpp"
 #endif
@@ -622,6 +623,454 @@ void operator_checkpoint_state_pair(const char* library,bool concurrent){
     std::cout<<"Generated diagnostic OFF/ON exact full-state and physical-rollback pair pass; concurrent="<<concurrent<<" no model or timing admission\n";
 }
 #endif
+
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_DENSE_Q8_STAGED) && defined(TOKSPUR_PRIVATE_HC_ROWS) && defined(TOKSPUR_PRIVATE_RAW_DECODE)
+void qwen4_chunked_prefill_case(const char* library) {
+    // Full Qwen4 geometry: channels = 2048, branches = 4, width = 8192, rank = 256,
+    // GDN value_heads = 32, QSA query_heads = 16 / kv_heads = 2 (GQA 8:1),
+    // MoE experts = 256 / selected = 8 / hidden = 512, BF16 GDN alpha/beta,
+    // mixed BF16 & Q8_0 HC blocks, and raw Q4_K GGUF MoE weights.
+    const StackShape shape{
+        {4, 2048, 256},
+        {2048, 16, 32, 128, 128, 4},
+        {2048, 16, 2, 256, 4, 128, 64, 4, 2048, 1024},
+        {2048, 512, 256, 8},
+        {4, 2048, 2048, 4, 3},
+        64,
+        1
+    };
+    const StackPolicy policy{
+        {0.08838835f, 1e-6f, L2Mode::add_squared_epsilon, 1e-6f},
+        {QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f},
+        RouterMode::softmax,
+        true,
+        {HashOrder::newest_first, NgramBoundary(0), true}
+    };
+    const NgramSpec spec{3, 2, 512, 64, 52, 56, {3, 5, 7}, {0, 7, 18, 31}, {7, 11, 13, 17}};
+
+    const auto make_q8_bytes = [](uint32_t c, uint32_t r, uint32_t seed) {
+        std::vector<std::byte> data(uint64_t(c / 32u) * r * 34ull);
+        constexpr uint64_t period_blocks = 257ull;
+        std::vector<std::byte> tile(period_blocks * 34ull);
+        for (uint64_t b = 0; b < period_blocks; ++b) {
+            const uint16_t d = 0x1400;
+            std::memcpy(tile.data() + b * 34ull, &d, 2);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const int8_t q = int8_t(int(((b + seed) * 17ull + j * 11ull) % 15ull) - 7);
+                std::memcpy(tile.data() + b * 34ull + 2ull + j, &q, 1);
+            }
+        }
+        for (size_t off = 0; off < data.size(); off += tile.size()) {
+            const size_t n = std::min(tile.size(), data.size() - off);
+            std::memcpy(data.data() + off, tile.data(), n);
+        }
+        return data;
+    };
+    const auto make_bf16_bytes = [](uint32_t c, uint32_t r, uint32_t seed) {
+        std::vector<uint16_t> values(uint64_t(c) * r);
+        uint32_t rng = 0x9e3779b9u + seed * 1013u;
+        for (auto& v : values) {
+            rng = rng * 1664525u + 1013904223u;
+            const float x = float(int(rng % 2001u) - 1000) / 50000.0f;
+            v = finite_bf16(x);
+        }
+        const auto bytes = std::as_bytes(std::span(values));
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    };
+    const auto make_f32_vec = [](size_t count, float bias, uint32_t seed) {
+        std::vector<float> out(count);
+        uint32_t rng = 0x73746131u + seed * 997u;
+        for (auto& x : out) {
+            rng = rng * 1664525u + 1013904223u;
+            x = float(int(rng % 2001u) - 1000) / 50000.0f + bias;
+        }
+        return out;
+    };
+    const auto make_q4k_bytes = [](uint32_t c, uint32_t r, uint32_t experts, uint32_t seed) {
+        namespace raw = tokspur::raw_decode;
+        constexpr auto format = raw::Format::q4_k;
+        const uint64_t total_blocks = uint64_t(c / 256u) * r * experts;
+        constexpr uint64_t period_blocks = 257ull;
+        std::vector<uint8_t> tile(period_blocks * 144ull);
+        for (uint64_t b = 0; b < period_blocks; ++b) {
+            uint8_t* dst = tile.data() + b * 144ull;
+            raw::write16(dst, 0x0400);
+            raw::write16(dst + 2, 0x0400);
+            for (unsigned group = 0; group < 8u; ++group)
+                raw::set_q4_group(dst, group, 1u + (group + seed) % 4u, 1u + (group + b) % 3u);
+            for (unsigned col = 0; col < 256u; ++col)
+                raw::set_quant(format, dst, col, unsigned(((b + seed) * 17ull + col * 11ull) % 16ull));
+        }
+        std::vector<std::byte> out(total_blocks * 144ull);
+        for (size_t off = 0; off < out.size(); off += tile.size()) {
+            const size_t n = std::min(tile.size(), out.size() - off);
+            std::memcpy(out.data() + off, tile.data(), n);
+        }
+        return out;
+    };
+
+    // Deterministic host weight payloads shared identically across the 8-row and 512-row arms.
+    const uint32_t c = shape.residual.channels, b = shape.residual.branches, rk = shape.residual.rank, width = b * c;
+    const uint32_t gdn_raw = uint32_t(gdn_qkv_count(shape.recurrent));
+    const uint32_t gdn_val = shape.recurrent.value_heads * shape.recurrent.value_width;
+    const uint32_t qsa_q = shape.attention.query_heads * shape.attention.head_width;
+    const uint32_t qsa_kv = shape.attention.kv_heads * shape.attention.head_width;
+    const uint32_t qsa_iq = shape.attention.index_heads * shape.attention.index_width;
+
+    const auto l0_ar_gains = make_f32_vec(width, 1.0f, 1), l0_fr_gains = make_f32_vec(width, 1.0f, 2);
+    const auto l0_ar_down = make_bf16_bytes(width, rk, 3), l0_ar_up = make_bf16_bytes(rk, width, 4), l0_ar_inj = make_bf16_bytes(width, b, 5);
+    const auto l0_fr_down = make_q8_bytes(width, rk, 6), l0_fr_up = make_q8_bytes(rk, width, 7), l0_fr_inj = make_q8_bytes(width, b, 8);
+    const auto l0_qkv = make_q8_bytes(c, gdn_raw, 9), l0_gate = make_q8_bytes(c, gdn_val, 10), l0_out = make_q8_bytes(gdn_val, c, 11);
+    const auto l0_alpha = make_bf16_bytes(c, shape.recurrent.value_heads, 12), l0_beta = make_bf16_bytes(c, shape.recurrent.value_heads, 13);
+    const auto l0_conv = make_f32_vec(uint64_t(gdn_raw) * shape.recurrent.kernel, 0.0f, 14);
+    const auto l0_rates = make_f32_vec(shape.recurrent.value_heads, -1.0f, 15), l0_dt = make_f32_vec(shape.recurrent.value_heads, 0.0f, 16);
+    const auto l0_gains = make_f32_vec(shape.recurrent.value_width, 1.0f, 17);
+
+    const auto l1_ar_gains = make_f32_vec(width, 1.0f, 18), l1_fr_gains = make_f32_vec(width, 1.0f, 19);
+    const auto l1_ar_down = make_q8_bytes(width, rk, 20), l1_ar_up = make_q8_bytes(rk, width, 21), l1_ar_inj = make_q8_bytes(width, b, 22);
+    const auto l1_fr_down = make_bf16_bytes(width, rk, 23), l1_fr_up = make_bf16_bytes(rk, width, 24), l1_fr_inj = make_bf16_bytes(width, b, 25);
+    const auto l1_qg = make_q8_bytes(c, qsa_q * 2u, 26), l1_k = make_q8_bytes(c, qsa_kv, 27), l1_v = make_q8_bytes(c, qsa_kv, 28), l1_o = make_q8_bytes(qsa_q, c, 29);
+    const auto l1_iq = make_bf16_bytes(c, qsa_iq, 30), l1_ik = make_bf16_bytes(c, shape.attention.index_width, 31);
+    const auto l1_qn = make_f32_vec(shape.attention.head_width, 1.0f, 32), l1_kn = make_f32_vec(shape.attention.head_width, 1.0f, 33);
+    const auto l1_iqn = make_f32_vec(shape.attention.index_width, 1.0f, 34), l1_ikn = make_f32_vec(shape.attention.index_width, 1.0f, 35);
+    const auto l1_freq = rotary_frequencies(shape.attention.rotary_width, 10000000.0f);
+
+    const auto moe_router0 = make_f32_vec(uint64_t(c) * shape.experts.experts, 0.0f, 36);
+    const auto moe_router1 = make_f32_vec(uint64_t(c) * shape.experts.experts, 0.0f, 37);
+    const auto moe_srouter0 = make_f32_vec(c, 0.0f, 38), moe_srouter1 = make_f32_vec(c, 0.0f, 39);
+    const auto moe_gate = make_q4k_bytes(c, shape.experts.hidden, shape.experts.experts, 40);
+    const auto moe_up = make_q4k_bytes(c, shape.experts.hidden, shape.experts.experts, 41);
+    const auto moe_down = make_q4k_bytes(shape.experts.hidden, c, shape.experts.experts, 42);
+    const auto moe_sg = make_q8_bytes(c, shape.experts.hidden, 43), moe_su = make_q8_bytes(c, shape.experts.hidden, 44), moe_sd = make_q8_bytes(shape.experts.hidden, c, 45);
+
+    const auto ple_k = make_q8_bytes(shape.memory.embedding, width, 46), ple_v = make_q8_bytes(shape.memory.embedding, c, 47);
+    const auto ple_kn = make_f32_vec(width, 1.0f, 48), ple_qn = make_f32_vec(width, 1.0f, 49), ple_cn = make_f32_vec(width, 1.0f, 50);
+    const auto ple_conv = make_f32_vec(uint64_t(width) * shape.memory.kernel, 0.0f, 51);
+    const auto mix_gains = make_f32_vec(width, 1.0f, 52);
+    const auto mix_down = make_bf16_bytes(width, rk, 53), mix_up = make_bf16_bytes(rk, width, 54);
+    const auto head_q8 = make_q8_bytes(c, shape.vocabulary, 55);
+
+    constexpr uint32_t total_tokens = 544u; // 512-row prefill chunk + 32-row tail (divisible by 8 for exact 8-row reference).
+    std::vector<uint32_t> tokens(total_tokens);
+    std::vector<float> rows(uint64_t(total_tokens) * c), memory(uint64_t(total_tokens) * shape.memory.embedding);
+    auto history = empty_ngram_history(spec);
+    for (uint32_t t = 0; t < total_tokens; ++t) {
+        tokens[t] = (t * 7u + 3u) % shape.vocabulary;
+        const auto ids = ngram_step(spec, policy.ngram, history, tokens[t]);
+        history = ids.next;
+        for (uint32_t j = 0; j < c; ++j)
+            rows[uint64_t(t) * c + j] = float(int((t * 13u + j * 7u) % 131u) - 65) / 997.0f;
+        for (uint32_t j = 0; j < shape.memory.embedding; ++j)
+            memory[uint64_t(t) * shape.memory.embedding + j] = float(int((ids.rows[j % 4u] + j * 5u) % 17u) - 8) / 128.0f;
+    }
+
+    struct UploadedStack {
+        std::vector<GpuView> views;
+        StackWeights weights;
+        GpuView mutable_trunk{}, mutable_head{};
+        MetalGraph& g;
+        ~UploadedStack() { for (auto v : views) g.release(v); }
+        GpuView add_bytes(std::span<const std::byte> data, bool immutable = true) {
+            const auto v = g.upload(data, "Qwen4 chunked stack fixture", immutable);
+            views.push_back(v);
+            return v;
+        }
+        GpuView add_f32(std::span<const float> data, bool immutable = true) {
+            return add_bytes(std::as_bytes(data), immutable);
+        }
+    };
+    const auto upload_weights = [&](UploadedStack& u) {
+        const GpuMatrix shared_gate{u.add_bytes(moe_gate), 12}, shared_up{u.add_bytes(moe_up), 12}, shared_down{u.add_bytes(moe_down), 12};
+        const GpuMatrix sg{u.add_bytes(moe_sg), 8}, su{u.add_bytes(moe_su), 8}, sd{u.add_bytes(moe_sd), 8};
+        u.mutable_trunk = u.add_bytes(l0_qkv, false);
+        u.mutable_head = u.add_bytes(head_q8, false);
+
+        RecurrentWeights rw{
+            {u.add_f32(l0_ar_gains), {u.add_bytes(l0_ar_down), 30}, {u.add_bytes(l0_ar_up), 30}, {u.add_bytes(l0_ar_inj), 30}},
+            {u.add_f32(l0_fr_gains), {u.add_bytes(l0_fr_down), 8}, {u.add_bytes(l0_fr_up), 8}, {u.add_bytes(l0_fr_inj), 8}},
+            {{u.mutable_trunk, 8}, {u.add_bytes(l0_gate), 8}, {u.add_bytes(l0_alpha), 30}, {u.add_bytes(l0_beta), 30},
+             {u.add_bytes(l0_out), 8}, u.add_f32(l0_conv), u.add_f32(l0_rates), u.add_f32(l0_dt), u.add_f32(l0_gains)},
+            {{u.add_f32(moe_router0), 0}, shared_gate, shared_up, shared_down, sg, su, sd, {u.add_f32(moe_srouter0), 0}}
+        };
+        AttentionLayerWeights aw{
+            {u.add_f32(l1_ar_gains), {u.add_bytes(l1_ar_down), 8}, {u.add_bytes(l1_ar_up), 8}, {u.add_bytes(l1_ar_inj), 8}},
+            {u.add_f32(l1_fr_gains), {u.add_bytes(l1_fr_down), 30}, {u.add_bytes(l1_fr_up), 30}, {u.add_bytes(l1_fr_inj), 30}},
+            {{u.add_bytes(l1_qg), 8}, {u.add_bytes(l1_k), 8}, {u.add_bytes(l1_v), 8}, {u.add_bytes(l1_o), 8},
+             {u.add_bytes(l1_iq), 30}, {u.add_bytes(l1_ik), 30},
+             u.add_f32(l1_qn), u.add_f32(l1_kn), u.add_f32(l1_iqn), u.add_f32(l1_ikn), u.add_f32(l1_freq)},
+            {{u.add_f32(moe_router1), 0}, shared_gate, shared_up, shared_down, sg, su, sd, {u.add_f32(moe_srouter1), 0}}
+        };
+        u.weights.layers.emplace_back(rw);
+        u.weights.layers.emplace_back(aw);
+        u.weights.memory = {{u.add_bytes(ple_k), 8}, {u.add_bytes(ple_v), 8},
+            u.add_f32(ple_kn), u.add_f32(ple_qn), u.add_f32(ple_cn), u.add_f32(ple_conv)};
+        u.weights.mixer = {u.add_f32(mix_gains), {u.add_bytes(mix_down), 30}, {u.add_bytes(mix_up), 30}};
+        u.weights.output = {u.mutable_head, 8};
+    };
+
+    const auto compare_span = [&](std::span<const float> actual, std::span<const float> expected, double limit, const char* what) {
+        require(actual.size() == expected.size() && !actual.empty(), what);
+        double err = 0.0, sig = 0.0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            require(std::isfinite(actual[i]) && std::isfinite(expected[i]), what);
+            const double d = double(actual[i]) - double(expected[i]);
+            err += d * d;
+            sig += double(expected[i]) * double(expected[i]);
+        }
+        const double nmse = sig > 0.0 ? err / sig : err;
+        require(nmse <= limit, what);
+        worst = std::max(worst, nmse);
+        return nmse;
+    };
+    const auto compare_state = [&](std::span<const std::byte> actual, std::span<const std::byte> expected, uint32_t prefix, double limit) {
+        require(actual.size() == expected.size(), "Qwen4 accepted-state snapshot extent");
+        size_t offset = sizeof(uint32_t) + sizeof(NgramHistory{}.previous);
+        require(actual.size() >= offset && std::equal(actual.begin(), actual.begin() + offset, expected.begin()),
+            "Qwen4 accepted-state prefix/history mismatch");
+        const auto part = [&](uint64_t count, bool bf16) {
+            const auto bytes = checked_mul(count, bf16 ? 2 : 4);
+            require(bytes <= actual.size() - offset, "Qwen4 accepted-state section extent");
+            double err = 0.0, sig = 0.0;
+            for (uint64_t i = 0; i < count; ++i) {
+                float x = 0.0f, y = 0.0f;
+                if (bf16) {
+                    uint16_t a_bits = 0, b_bits = 0;
+                    std::memcpy(&a_bits, actual.data() + offset + i * 2, 2);
+                    std::memcpy(&b_bits, expected.data() + offset + i * 2, 2);
+                    x = read_bf16(a_bits);
+                    y = read_bf16(b_bits);
+                } else {
+                    std::memcpy(&x, actual.data() + offset + i * 4, 4);
+                    std::memcpy(&y, expected.data() + offset + i * 4, 4);
+                }
+                require(std::isfinite(x) && std::isfinite(y), "nonfinite Qwen4 accepted state");
+                const double d = double(x) - double(y);
+                err += d * d;
+                sig += double(y) * double(y);
+            }
+            const double nmse = sig > 0.0 ? err / sig : err;
+            require(nmse <= limit, "Qwen4 accepted-state NMSE exceeded limit");
+            worst = std::max(worst, nmse);
+            offset += bytes;
+        };
+        part(uint64_t(shape.memory.branches) * shape.memory.channels * (shape.memory.kernel - 1) * shape.memory.dilation, false);
+        part(gdn_state_count(shape.recurrent), false);
+        part(gdn_qkv_count(shape.recurrent) * (shape.recurrent.kernel - 1), false);
+        part(shape.attention.index_width, false);
+        part(uint64_t(prefix) * shape.attention.kv_heads * shape.attention.head_width, true);
+        part(uint64_t(prefix) * shape.attention.kv_heads * shape.attention.head_width, true);
+        part(uint64_t(prefix / shape.attention.compression) * shape.attention.index_width, true);
+        require(offset == actual.size(), "Qwen4 accepted-state decoder omitted bytes");
+    };
+
+    // Reference arm: 8-row step_known using Qwen4 known-tile batching (verify_raw_q4_k_gate_up + verify_raw_q4_k_rows).
+    std::vector<float> ref_logits_512, ref_hc_512, ref_logits_544, ref_hc_544;
+    std::vector<std::byte> ref_state_512, ref_state_544;
+    {
+        MetalGraph g(library, 2ull << 30);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_qsa_stage_v8(true);
+        g.configure_qsa_channel_chronological(true);
+        if (g.supports_metal4()) {
+            g.configure_verify_nax(true, true);
+            g.configure_verify_nax_m8(true);
+            g.configure_verify_hc_gdn_fused(true);
+            const std::array<std::pair<uint32_t, PrefillWeightLayout>, 1> moe_layouts{{{12u, PrefillWeightLayout::gguf}}};
+            g.prepare_verify_nax(moe_layouts);
+            require(g.qwen4_known_batch_ready(), "Qwen4 8-row step_known reference did not activate qwen4_known_batch_ready");
+        } else {
+            g.configure_raw_decode(true);
+        }
+        g.prepare_q8_matvec_many_all();
+        {
+            UploadedStack u{{}, {}, {}, {}, g};
+            upload_weights(u);
+            TextStack ref8(g, u.weights, shape, policy, spec, StackExecution::direct, 8, true);
+            ref8.prepare_known_qsa_rows(true);
+            ref8.prepare_final_hc_tap(8ull << 20);
+            ref_hc_512.reserve(512ull * width);
+            for (uint32_t at = 0; at < 512u; at += 8u) {
+                auto out = ref8.step_known(
+                    std::span(tokens).subspan(at, 8u),
+                    std::span(rows).subspan(uint64_t(at) * c, 8ull * c),
+                    std::span(memory).subspan(uint64_t(at) * shape.memory.embedding, 8ull * shape.memory.embedding),
+                    true);
+                const auto hc = ref8.last_final_hc_rows();
+                ref_hc_512.insert(ref_hc_512.end(), hc.begin(), hc.end());
+                if (at + 8u == 512u) ref_logits_512 = std::move(out.logits);
+            }
+            ref_state_512 = ref8.accepted_snapshot();
+            ref_hc_544.reserve(32ull * width);
+            for (uint32_t at = 512u; at < total_tokens; at += 8u) {
+                auto out = ref8.step_known(
+                    std::span(tokens).subspan(at, 8u),
+                    std::span(rows).subspan(uint64_t(at) * c, 8ull * c),
+                    std::span(memory).subspan(uint64_t(at) * shape.memory.embedding, 8ull * shape.memory.embedding),
+                    true);
+                const auto hc = ref8.last_final_hc_rows();
+                ref_hc_544.insert(ref_hc_544.end(), hc.begin(), hc.end());
+                if (at + 8u == total_tokens) ref_logits_544 = std::move(out.logits);
+            }
+            ref_state_544 = ref8.accepted_snapshot();
+        }
+        require(g.q8_tile64_cache_stats().registered_candidates == 0u, "Qwen4 8-row reference leaked Q8_tile64 entries");
+    }
+
+    // Operator-level 0-ULP proof on the full 256-expert Qwen4 MoE block: 512-row encode_moe_mm_many vs 64 x 8-row encode_moe_mm_many.
+    {
+        MetalGraph g(library, 2ull << 30);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_staged_f32(true);
+        {
+            UploadedStack u{{}, {}, {}, {}, g};
+            upload_weights(u);
+            const auto& moe_w = std::get<RecurrentWeights>(u.weights.layers[0]).ffn;
+            const MoeMmLayouts layouts{PrefillWeightLayout::gguf, PrefillWeightLayout::gguf, PrefillWeightLayout::gguf,
+                PrefillWeightLayout::gguf, PrefillWeightLayout::gguf, PrefillWeightLayout::gguf};
+            prepare_moe_mm_many(g, moe_w, shape.experts, layouts);
+            const auto base_bytes = g.memory().live_bytes;
+            auto moe_scratch = allocate_moe_mm_many_scratch(g, shape.experts, 512u, false);
+            const auto in_gpu = g.upload(std::as_bytes(std::span(rows).first(512ull * c)), "Qwen4 MoE 512 input", true);
+            const auto out_512 = g.zeros(512ull * c * sizeof(float), "Qwen4 MoE 512 output");
+            const auto out_by8 = g.zeros(512ull * c * sizeof(float), "Qwen4 MoE 64x8 output");
+
+            const uint64_t expected_512 = moe_mm_many_dispatches(g, moe_w, shape.experts, 512u);
+            g.begin();
+            encode_moe_mm_many(g, moe_w, moe_scratch, {in_gpu, 512u, c, uint64_t(c) * 4ull},
+                {out_512, 512u, c, uint64_t(c) * 4ull}, shape.experts, policy.router, policy.normalize_selected, layouts);
+            const auto b512 = g.submit();
+            require(b512.dispatches == expected_512, "Qwen4 512-row encode_moe_mm_many dispatch count mismatch");
+
+            uint64_t expected_by8 = 0;
+            g.begin();
+            for (uint32_t at = 0; at < 512u; at += 8u) {
+                expected_by8 += moe_mm_many_dispatches(g, moe_w, shape.experts, 8u);
+                const auto in_s = g.slice(in_gpu, uint64_t(at) * c * 4ull, 8ull * c * 4ull);
+                const auto out_s = g.slice(out_by8, uint64_t(at) * c * 4ull, 8ull * c * 4ull);
+                encode_moe_mm_many(g, moe_w, moe_scratch, {in_s, 8u, c, uint64_t(c) * 4ull},
+                    {out_s, 8u, c, uint64_t(c) * 4ull}, shape.experts, policy.router, policy.normalize_selected, layouts);
+            }
+            const auto b8 = g.submit();
+            require(b8.dispatches == expected_by8, "Qwen4 64x8-row encode_moe_mm_many dispatch count mismatch");
+            require(g.read(out_512) == g.read(out_by8),
+                "Qwen4 256-expert 512-row encode_moe_mm_many differed from 64x8-row encode_moe_mm_many (expected 0-ULP parity)");
+            g.release(out_by8);
+            g.release(out_512);
+            g.release(in_gpu);
+            for (auto v : moe_scratch.views()) g.release(v);
+            require(g.memory().live_bytes == base_bytes, "Qwen4 MoE 0-ULP check leaked GPU resources");
+        }
+    }
+
+    // Full-stack 512-row chunked step_known arms:
+    //   0) FP32 staged dense + FMA grouped Q4_K + HC rows + fused HC consumer
+    //   1) NAX dense + FMA grouped Q4_K + HC rows + fused HC consumer (qsa_prefill_fused = false)
+    //   2) NAX dense + FMA grouped Q4_K + HC rows + fused HC consumer (qsa_prefill_fused = true)
+    for (const int arm : {0, 1, 2}) {
+        const bool nax_dense = arm >= 1;
+        const bool qsa_fused = arm == 2;
+        const double tol = nax_dense ? 2e-4 : 1e-6;
+        MetalGraph g(library, 2ull << 30);
+        if (nax_dense && !g.supports_metal4()) continue;
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (nax_dense) g.configure_prefill_dense_nax(true);
+        else g.configure_prefill_dense_staged_f32(true);
+        g.configure_prefill_hc_rows(true);
+        g.configure_hc_consumer_fused(true);
+        g.configure_qsa_prefill_fused(qsa_fused);
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+        g.configure_concurrent_dispatch(true);
+#endif
+        UploadedStack u{{}, {}, {}, {}, g};
+        upload_weights(u);
+        const auto orig_head = g.read(u.mutable_head), orig_trunk = g.read(u.mutable_trunk);
+        auto bad_head = orig_head, bad_trunk = orig_trunk;
+        const uint16_t inf16 = 0x7c00;
+        std::memcpy(bad_head.data(), &inf16, 2);
+        std::memcpy(bad_trunk.data(), &inf16, 2);
+        {
+            TextStack candidate(g, u.weights, shape, policy, spec, StackExecution::direct, 512, true);
+            candidate.prepare_chunked_prefill(GdnChunkMode::fused, nax_dense ? (1792ull << 20) : (512ull << 20));
+            candidate.prepare_final_hc_tap(64ull << 20);
+            require(candidate.chunked_prefill_enabled(), "Qwen4 chunked prefill did not enable");
+
+            // Poisoned trunk rollback check before 512-row prefill.
+            const auto state0 = candidate.accepted_snapshot(), phys0 = candidate.chunked_cache_snapshot();
+            g.write(u.mutable_trunk, bad_trunk);
+            reject([&] {
+                static_cast<void>(candidate.step_known(
+                    std::span(tokens).first(512u),
+                    std::span(rows).first(512ull * c),
+                    std::span(memory).first(512ull * shape.memory.embedding),
+                    true));
+            });
+            g.write(u.mutable_trunk, orig_trunk);
+            require(candidate.position() == 0u && candidate.accepted_snapshot() == state0 &&
+                candidate.chunked_cache_snapshot() == phys0,
+                "Qwen4 failed 512-row prefill corrupted accepted state or physical QSA cache");
+
+            const auto alloc_before = g.memory().allocations;
+            const uint64_t fused_before = g.hc_consumer_fused_calls();
+            const auto out512 = candidate.step_known(
+                std::span(tokens).first(512u),
+                std::span(rows).first(512ull * c),
+                std::span(memory).first(512ull * shape.memory.embedding),
+                true);
+            require(g.memory().allocations == alloc_before && candidate.position() == 512u && out512.logits_available,
+                "Qwen4 512-row chunked step_known allocation or position invariant failed");
+            require(g.hc_consumer_fused_calls() - fused_before == 2u,
+                "Qwen4 2048-channel HC consumer fusion did not fire on both layers");
+
+            const double nmse_l512 = compare_span(out512.logits, ref_logits_512, tol, "Qwen4 512-row logits parity failed");
+            const double nmse_hc512 = compare_span(candidate.last_final_hc_rows(), ref_hc_512, tol, "Qwen4 512-row final HC rows parity failed");
+            compare_state(candidate.accepted_snapshot(), ref_state_512, 512u, tol);
+
+            // Poisoned head rollback check before 32-row continuation chunk.
+            const auto state512 = candidate.accepted_snapshot(), phys512 = candidate.chunked_cache_snapshot();
+            g.write(u.mutable_head, bad_head);
+            reject([&] {
+                static_cast<void>(candidate.step_known(
+                    std::span(tokens).subspan(512u, 32u),
+                    std::span(rows).subspan(512ull * c, 32ull * c),
+                    std::span(memory).subspan(512ull * shape.memory.embedding, 32ull * shape.memory.embedding),
+                    true));
+            });
+            g.write(u.mutable_head, orig_head);
+            require(candidate.position() == 512u && candidate.accepted_snapshot() == state512 &&
+                candidate.chunked_cache_snapshot() == phys512,
+                "Qwen4 failed 32-row continuation corrupted accepted state or physical QSA cache");
+
+            const auto out544 = candidate.step_known(
+                std::span(tokens).subspan(512u, 32u),
+                std::span(rows).subspan(512ull * c, 32ull * c),
+                std::span(memory).subspan(512ull * shape.memory.embedding, 32ull * shape.memory.embedding),
+                true);
+            require(g.memory().allocations == alloc_before && candidate.position() == total_tokens && out544.logits_available,
+                "Qwen4 32-row chunked continuation invariant failed");
+            const double nmse_l544 = compare_span(out544.logits, ref_logits_544, tol, "Qwen4 544-row logits parity failed");
+            compare_span(candidate.last_final_hc_rows(), ref_hc_544, tol, "Qwen4 544-row final HC rows parity failed");
+            compare_state(candidate.accepted_snapshot(), ref_state_544, total_tokens, tol);
+
+            std::cout << "PASS Qwen4 chunked prefill512 arm=" << (nax_dense ? (qsa_fused ? "nax+qsa_fused" : "nax") : "f32_staged")
+                      << " dispatches_512=" << out512.batch.dispatches
+                      << " dispatches_32=" << out544.batch.dispatches
+                      << " nmse_logits_512=" << nmse_l512
+                      << " nmse_hc_512=" << nmse_hc512
+                      << " nmse_logits_544=" << nmse_l544 << '\n';
+        }
+    }
+}
+#endif
 #endif
 }
 int main(int argc,char**argv){try{
@@ -672,6 +1121,12 @@ int main(int argc,char**argv){try{
         require(argc==3||(argc==4&&std::string(argv[3])=="concurrent"),"usage: test-chunked_stack OWNED_METALLIB hc-down-f32-state-off|hc-down-f32-state-on [concurrent]");
         hc_down_actual_state_case(argv[1],std::string(argv[2])=="hc-down-f32-state-on",argc==4); return 0;
     }
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_DENSE_Q8_STAGED) && defined(TOKSPUR_PRIVATE_HC_ROWS) && defined(TOKSPUR_PRIVATE_RAW_DECODE)
+    if (argc == 3 && std::string(argv[2]) == "qwen4-prefill512") {
+        qwen4_chunked_prefill_case(argv[1]);
+        return 0;
+    }
+#endif
 #endif
 if(argc<2||argc>6)throw std::runtime_error("usage: test-chunked_stack OWNED_METALLIB [f32|matmul-f32|old-order] [n3] [concurrent] [raw-decode]");MetalGraph g(argv[1],512ull<<20);bool legacy_order=false;
     for(int i=2;i<argc;++i){

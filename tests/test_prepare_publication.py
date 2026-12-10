@@ -181,16 +181,20 @@ def test_git_attributes_cannot_change_notice_bytes(publisher, source, tmp_path):
 def test_private_tools_and_workflow_are_absent_from_snapshot_and_bundle(
     publisher, source, tmp_path, archive_attributes
 ):
-    names = ["private/experiment-lab/receipt.json", ".github/workflows/private-lab.yml"]
+    names = [
+        "private/experiment-lab/receipt.json",
+        ".github/workflows/private-lab.yml",
+        "rust/crates/tokspur-server/examples/replay_failed_stream.rs",
+    ]
     for name in names:
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("private-owner@example.invalid\nprivate fixture " + name)
     (source / "private-notes.txt").write_text("public path with a different name")
+    public_example = Path("rust/crates/tokspur-server/examples/other.rs")
+    (source / public_example).write_text("fn main() {}\n")
     if archive_attributes:
-        (source / ".gitattributes").write_text(
-            "private/ export-ignore\n.github/workflows/private-lab.yml export-ignore\n"
-        )
+        (source / ".gitattributes").write_bytes((ROOT / ".gitattributes").read_bytes())
     git(source, "add", ".")
     git(source, "commit", "--quiet", "-m", "private tools fixture")
     private_blobs = [
@@ -211,11 +215,12 @@ def test_private_tools_and_workflow_are_absent_from_snapshot_and_bundle(
     )
     for tree in (snapshot, clone):
         assert not (tree / "private").exists()
-        assert not (tree / ".github/workflows/private-lab.yml").exists()
+        assert (tree / public_example).read_text() == "fn main() {}\n"
         assert (
             tree / "private-notes.txt"
         ).read_text() == "public path with a different name"
-        for oid in private_blobs:
+        for name, oid in zip(names, private_blobs, strict=True):
+            assert not (tree / name).exists()
             assert (
                 subprocess.run(
                     ["git", "-C", str(tree), "cat-file", "-e", oid], capture_output=True

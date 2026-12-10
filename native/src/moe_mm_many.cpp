@@ -96,12 +96,23 @@ uint64_t moe_mm_many_dispatches(const MetalGraph& g,const MoeWeights& w,MoeShape
 #else
         false;
 #endif
-    const uint32_t expert_dispatches = planar ? (n == 1u ? 2u : (n <= 8u ? 3u : 5u)) :
+    const bool raw_q4k_fma =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        handoff_expert_gu ? 5u : fuse_expert_gu ? 6u : grouped_nax ? 9u : g.prefill_grouped_f32() ? 7u :
+        !planar && !grouped_nax &&
+        g.can_grouped_raw_q4_k_fma(w.gate.encoding, g.prefill_weight_layout(w.gate.view),
+            w.up.encoding, g.prefill_weight_layout(w.up.view),
+            w.down.encoding, g.prefill_weight_layout(w.down.view), s.channels, s.hidden);
+#else
+        false;
+#endif
+    const uint32_t planar_routed_cap = g.supports_metal4() ? 8u : 16u;
+    const uint32_t planar_grouped_dispatches = g.supports_metal4() ? 5u : 4u;
+    const uint32_t expert_dispatches = planar ? (n == 1u ? 2u : (n <= planar_routed_cap ? 3u : planar_grouped_dispatches)) :
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        raw_q4k_fma ? 4u : handoff_expert_gu ? 5u : fuse_expert_gu ? 6u : grouped_nax ? 9u : g.prefill_grouped_f32() ? 7u :
 #endif
         11u;
-    const uint32_t expert_swiglu_saved = (!planar && !fuse_expert_gu && g.swiglu_fused_enabled()) ? 1u : 0u;
+    const uint32_t expert_swiglu_saved = (!planar && !fuse_expert_gu && !raw_q4k_fma && g.swiglu_fused_enabled()) ? 1u : 0u;
     const uint32_t shared_extra = shared_nax_swiglu ? 0u : (3u - (g.swiglu_fused_enabled() ? 1u : 0u) - (shared_multiseg ? 1u : 0u));
     const uint32_t shared_dispatches = shared_extra + g.dense_mm_q8_dispatches(s.channels) + g.dense_mm_q8_dispatches(s.hidden);
     const uint32_t fixed = expert_dispatches - expert_swiglu_saved + shared_dispatches;
@@ -214,7 +225,8 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
         if (is_planar_moe(g, w, shape)) {
             const auto gate = rows(s.rows.gate, n * shape.selected, shape.hidden);
             const auto down_rows = rows(s.rows.down, n * shape.selected, shape.channels);
-            if (n <= 8u) {
+            const uint32_t planar_routed_cap = g.supports_metal4() ? 8u : 16u;
+            if (n <= planar_routed_cap) {
                 g.planar_moe_routed_m8(w.gate.view, w.up.view, w.down.view, ids, input, gate, down_rows, shape.experts, shape.selected);
             } else {
                 g.planar_nax_grouped_moe(w.gate.view, w.up.view, w.down.view, ids, input, down_rows, s.token_map, s.counts, s.tasks, shape.experts, shape.selected);
@@ -239,11 +251,17 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
                 g.grouped_mm(m.encoding,layout,m.view,ids,x,y,s.token_map,s.counts,s.tasks,shape.experts,shape.selected,broadcast);
             };
             const auto gate=rows(s.rows.gate,n*shape.selected,shape.hidden),up=rows(s.rows.up,n*shape.selected,shape.hidden);
+            const auto down_out=rows(s.rows.down,n*shape.selected,shape.channels);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            if(use_grouped_project && grouped_nax && w.gate.encoding == w.up.encoding && l.gate == l.up){
+            if(use_grouped_project && !grouped_nax &&
+               g.can_grouped_raw_q4_k_fma(w.gate.encoding,l.gate,w.up.encoding,l.up,w.down.encoding,l.down,shape.channels,shape.hidden)){
+                g.grouped_raw_q4_k_gate_up_fma(w.gate.view,w.up.view,routes,input,gate);
+                g.grouped_raw_q4_k_down_fma(w.down.view,routes,gate,down_out);
+            }else if(use_grouped_project && grouped_nax && w.gate.encoding == w.up.encoding && l.gate == l.up){
                 const bool handoff = !g.prefill_grouped_auto() && g.can_grouped_mm_handoff_bf16(shape.experts, shape.selected, n, shape.channels, shape.hidden);
                 g.grouped_mm_gate_up_swiglu(w.gate.encoding,l.gate,w.gate.view,w.up.view,routes,input,gate,true,handoff);
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"moe","expert_gate_up_swiglu",{n,shape.hidden,shape.selected,0});
+                project(w.down,l.down,gate,down_out,false);
             }else
 #endif
             {
@@ -251,8 +269,8 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
                 const auto gv=active(g,s.rows.gate,uint64_t(shape.hidden)*shape.selected,n),uv=active(g,s.rows.up,uint64_t(shape.hidden)*shape.selected,n);
                 g.swiglu(gv,uv,gv);
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"moe","expert_activation_multiply",{n,shape.hidden,shape.selected,0});
+                project(w.down,l.down,gate,down_out,false);
             }
-            project(w.down,l.down,gate,rows(s.rows.down,n*shape.selected,shape.channels),false);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
             if(grouped_routes_enabled)g.end_grouped_mm_routes(routes);
 #endif

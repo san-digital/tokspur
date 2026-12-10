@@ -13,7 +13,12 @@ import re
 import stat
 from pathlib import Path
 
-ARTIFACTS = ("tokspur-native", "tokspur-server", "tokspur-owned.metallib")
+ARTIFACTS = (
+    "tokspur-native",
+    "tokspur-server",
+    "tokspur-owned.metallib",
+    "tokspur-nax.metallib",
+)
 POLICY = "profiles/owned-target-experimental.json"
 HARDWARE_PROFILE = "profiles/m5-max-128.json"
 QWEN4_HARDWARE_PROFILE = "profiles/m5-max-64.json"
@@ -535,7 +540,7 @@ def inspect_artifact(path, *, is_metallib):
         if is_metallib:
             require(
                 not (before.st_mode & 0o111) and header == MTLB_MAGIC,
-                "tokspur-owned.metallib must be non-executable with MTLB header magic",
+                f"{path.name} must be non-executable with MTLB header magic",
             )
         else:
             require(
@@ -605,9 +610,10 @@ def admit_rust(
         "build-manifest missing artifacts or system_dependencies",
     )
     metallib_rel = "build/owned-native/tokspur-owned.metallib"
+    nax_metallib_rel = "build/owned-native/tokspur-nax.metallib"
     require(
-        metallib_rel not in rec_sys_deps,
-        "tokspur-owned.metallib must not appear in Mach-O system_dependencies",
+        metallib_rel not in rec_sys_deps and nax_metallib_rel not in rec_sys_deps,
+        "metallib artefacts must not appear in Mach-O system_dependencies",
     )
 
     required_files = [
@@ -633,6 +639,12 @@ def admit_rust(
             "tokspur-owned.metallib",
             build / "tokspur-owned.metallib",
             metallib_rel,
+            True,
+        ),
+        (
+            "tokspur-nax.metallib",
+            build / "tokspur-nax.metallib",
+            nax_metallib_rel,
             True,
         ),
     ]

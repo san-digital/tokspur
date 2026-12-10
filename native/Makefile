@@ -178,11 +178,13 @@ OBJECTS = $(addprefix $(OBJDIR)/,$(addsuffix .o,$(COMMON)))
 # The CPU-only host telemetry collector links only into its own test and diagnostic.
 TELEMETRY_OBJECTS = $(OBJDIR)/host_telemetry.o
 CPU_TESTS = pipeline_key dflash2_checkpoint shared_prefix_restore speculative_controls gguf numeric tokenizer unicode json chat operators model routing gdn reference attention_math memory sampling response response_protocol q8_layout q8_many gdn_tile recurrent_timing_protocol recurrent_replay_timing_protocol serve_protocol http owned_worker prompt_lookup transcript_replay derived_pack host_telemetry
-CPU_TESTS += carrier_diagnostic measured_controller nax_split_policy ssd_checkpoint literal_markers shared_prefix_eviction
+CPU_TESTS += carrier_diagnostic measured_controller nax_split_policy ssd_checkpoint literal_markers shared_prefix_eviction numerical_band dvfs_gate
 PATTERN_TESTS = $(filter-out host_telemetry speculative_controls ssd_checkpoint,$(CPU_TESTS))
 TEST_BINS = $(addprefix $(BUILD)/test-,$(CPU_TESTS))
 UNAME_S := $(shell uname -s)
+ACCELERATE_FLAGS =
 ifeq ($(UNAME_S),Darwin)
+ACCELERATE_FLAGS = -framework Accelerate
 TELEMETRY_OBJECTS += $(OBJDIR)/host_telemetry_apple.o
 HOST_TELEMETRY_BINARY = $(BUILD)/tokspur-host-telemetry
 endif
@@ -287,24 +289,33 @@ ENABLE_METAL ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
 ifeq ($(ENABLE_METAL),1)
 CPPFLAGS += -DTOKSPUR_HAS_METAL=1
 BASE_METAL_OBJECTS = metal.o graph.o moe.o recurrent.o recurrent_compare.o recurrent_check.o gdn_core_tile.o gdn_core_compare.o gdn_core_tile_check.o recurrent_tile.o recurrent_tile_compare.o recurrent_tile_check.o recurrent_timing.o recurrent_replay_timing.o attention.o attention_compare.o attention_check.o ple.o memory_check.o stack.o target.o mapping_check.o layout_check.o q8_many_check.o ffn_check.o text.o response_cli.o
-CARRIER_OBJECTS = mtp.o sampled_path.o mtp_sampling.o mtp_head.o dflash2_drafter.o q8_mpp.o grouped_mpp.o grouped_mm.o gdn_chunk_math.o qsa_prefill_plan.o qsa_prefill_ops.o moe_mm_many_plan.o moe_many.o gdn_chunk.o qsa_prefill.o prefill_residual.o moe_mm_many.o prefill_gdn.o prefill_attention.o grouped_mm_f32.o gdn_legacy_batch_plan.o q8_three_rows.o moe_q8_three_rows.o raw_decode_component.o logit_trace.o attention_tile.o verify_nax.o
+CARRIER_OBJECTS = mtp.o sampled_path.o mtp_sampling.o mtp_head.o ane_drafter.o dflash2_drafter.o q8_mpp.o grouped_mpp.o grouped_mm.o gdn_chunk_math.o qsa_prefill_plan.o qsa_prefill_ops.o moe_mm_many_plan.o moe_many.o gdn_chunk.o qsa_prefill.o prefill_residual.o moe_mm_many.o prefill_gdn.o prefill_attention.o grouped_mm_f32.o gdn_legacy_batch_plan.o q8_three_rows.o moe_q8_three_rows.o raw_decode_component.o logit_trace.o attention_tile.o verify_nax.o
 ifneq ($(filter carrier carrier-diagnostic,$(NATIVE_CONFIG)),)
 METAL_OBJECTS = $(addprefix $(OBJDIR)/,$(BASE_METAL_OBJECTS) $(CARRIER_OBJECTS))
 SCALAR_WORKER_BINARY = $(BUILD)/scalar-channel-target
 else
 METAL_OBJECTS = $(addprefix $(OBJDIR)/,$(BASE_METAL_OBJECTS))
 endif
-METAL_FLAGS = -framework Foundation -framework Metal -pthread
+METAL_FLAGS = -framework Foundation -framework Metal -framework IOSurface -framework CoreVideo -framework CoreML $(ACCELERATE_FLAGS) -pthread
 METAL_LIBRARY = $(BUILD)/tokspur-owned.metallib
+NAX_METAL_LIBRARY = $(BUILD)/tokspur-nax.metallib
 SERVER_BINARY = $(BUILD)/tokspur-server
+else
+METAL_FLAGS = $(ACCELERATE_FLAGS) -pthread
 endif
 
 .PHONY: FORCE
+ifeq ($(UNAME_S),Darwin)
+MACOSX_DEPLOYMENT_TARGET ?= 26.0
+export MACOSX_DEPLOYMENT_TARGET
+override CPPFLAGS += -DACCELERATE_NEW_LAPACK=1 -DTOKSPUR_HAS_ACCELERATE=1
+override CXXFLAGS += -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+endif
 ifeq ($(M5_CPU_CANDIDATES),1)
 override CPPFLAGS += -DTOKSPUR_PRIVATE_M5_CPU_CANDIDATES=1
 endif
 TRACKED_CFLAGS := $(NATIVE_CONFIG) : $(ENABLE_METAL) : m5-cpu-candidates=$(M5_CPU_CANDIDATES) : $(CXX) : $(CPPFLAGS) : $(CXXFLAGS)
-TRACKED_METALFLAGS := $(NATIVE_CONFIG) : metal3.2(released-per-kernel-v1) : metal4.0(-fno-fast-math -ffp-contract=off) : $(METALFLAGS)
+TRACKED_METALFLAGS := $(NATIVE_CONFIG) : metal3.2(-mmacosx-version-min=15.0,released-per-kernel-v2) : metal4.0(-mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off) : $(METALFLAGS)
 # Decide before rewriting the stamp. FORCE also handles rapid flag changes on
 # Apple's make, whose timestamp comparisons can have one-second resolution.
 OBJECT_POLICY_PREREQUISITE := $(shell echo '$(TRACKED_CFLAGS)' | cmp -s - '$(OBJDIR)/.cflags' 2>/dev/null || echo FORCE)
@@ -324,11 +335,12 @@ $(OBJDIR)/.cflags: FORCE | $(OBJDIR)
 $(BUILD)/.metalflags: FORCE | $(BUILD)
 	@echo '$(TRACKED_METALFLAGS)' | cmp -s - $@ 2>/dev/null || echo '$(TRACKED_METALFLAGS)' > $@
 
-.PHONY: all tokspur-native tokspur-server tokspur-owned.metallib test test-metal carrier-test-metal sanitize fuzz coverage-fuzz clean ci-components http-fast-math native-plain-loads-component rust-check test-sparse_residual_dual_order test-concurrent_abba_benchmark test-m4_s3_abba_benchmark
-all: $(BUILD)/tokspur-native $(SCALAR_WORKER_BINARY) $(METAL_LIBRARY) $(SERVER_BINARY) $(HOST_TELEMETRY_BINARY)
+.PHONY: all tokspur-native tokspur-server tokspur-owned.metallib tokspur-nax.metallib test test-metal carrier-test-metal test-ane-drafter sanitize fuzz coverage-fuzz clean ci-components http-fast-math native-plain-loads-component rust-check test-sparse_residual_dual_order test-concurrent_abba_benchmark test-m4_s3_abba_benchmark
+all: $(BUILD)/tokspur-native $(SCALAR_WORKER_BINARY) $(METAL_LIBRARY) $(NAX_METAL_LIBRARY) $(SERVER_BINARY) $(HOST_TELEMETRY_BINARY)
 tokspur-native: $(BUILD)/tokspur-native
 tokspur-server: $(SERVER_BINARY)
 tokspur-owned.metallib: $(METAL_LIBRARY)
+tokspur-nax.metallib: $(NAX_METAL_LIBRARY)
 
 # Standalone CPU-only worker-name/SDK binding: no model or Metal dependencies.
 .PHONY: worker-identity-cpu
@@ -340,7 +352,7 @@ $(BUILD)/test-worker_identity: tests/test_worker_identity.cpp include/tokspur/wo
 .PHONY: transcript-replay-cpu
 transcript-replay-cpu: $(BUILD)/tokspur-transcript-replay $(BUILD)/test-transcript_replay
 $(BUILD)/tokspur-transcript-replay: tests/transcript_replay_main.cpp $(OBJDIR)/text.o $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJDIR)/text.o $(OBJECTS) -framework Foundation -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJDIR)/text.o $(OBJECTS) -framework Foundation $(ACCELERATE_FLAGS) -o "$@"
 
 # Explicit, CPU-only metadata component. Deliberately absent from COMMON, all,
 # default tests, the native target and serving. No Metal/Foundation link.
@@ -348,9 +360,9 @@ MTP_OBJECTS = $(addprefix $(OBJDIR)/,gguf.o numeric.o unicode.o json.o model.o m
 .PHONY: mtp-metadata-cpu
 mtp-metadata-cpu: $(BUILD)/test-mtp $(BUILD)/test-gguf-mtp-regression $(BUILD)/tokspur-mtp-metadata
 $(BUILD)/test-mtp: tests/test_mtp.cpp $(MTP_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(MTP_OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(MTP_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 $(BUILD)/tokspur-mtp-metadata: tests/mtp_metadata_main.cpp $(MTP_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(MTP_OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(MTP_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 $(BUILD)/test-gguf-mtp-regression: tests/test_gguf.cpp $(OBJDIR)/gguf.o $(BUILD)/.cflags | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJDIR)/gguf.o -o "$@"
 
@@ -388,17 +400,19 @@ $(OBJDIR)/serve.o: src/serve.cpp $(BUILD)/.cflags $(OBJDIR)/.cflags $(OBJECT_POL
 	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c "$<" -o "$@"
 
 $(BUILD)/tokspur-server: $(OBJDIR)/server_main.o $(OBJDIR)/serve.o $(OBJDIR)/text.o $(ACTIVE_HTTP_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread $(filter %.o,$^) -framework Foundation -o "$@"
+	$(CXX) $(CXXFLAGS) -pthread $(filter %.o,$^) -framework Foundation $(ACCELERATE_FLAGS) -o "$@"
 
 $(addprefix $(BUILD)/test-,$(PATTERN_TESTS)): $(BUILD)/test-%: tests/test_%.cpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-pipeline_key: include/tokspur/pipeline_key.hpp
 $(BUILD)/test-dflash2_checkpoint: include/tokspur/dflash2_checkpoint.hpp
 $(BUILD)/test-derived_pack: tests/grouped_mm_fixture.hpp
+$(BUILD)/test-numerical_band: include/tokspur/numerical_band.hpp
+$(BUILD)/test-dvfs_gate: include/tokspur/dvfs_gate.hpp
 
 $(BUILD)/test-host_telemetry: tests/test_host_telemetry.cpp $(OBJECTS) $(TELEMETRY_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(TELEMETRY_OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(TELEMETRY_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(OBJDIR)/host_telemetry_main.o: host_telemetry_main.cpp $(BUILD)/.cflags $(OBJDIR)/.cflags $(OBJECT_POLICY_PREREQUISITE) | $(OBJDIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c "$<" -o "$@"
@@ -408,61 +422,64 @@ $(BUILD)/tokspur-host-telemetry: $(OBJDIR)/host_telemetry_main.o $(TELEMETRY_OBJ
 
 # Base Metal Shaders
 $(BUILD)/gemv.air: kernels/gemv.metal kernels/raw_decode_args.h $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math $(if $(filter native-plain-loads,$(NATIVE_CONFIG)),-DTOKSPUR_PRIVATE_NATIVE_PLAIN_LOADS=1) -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math $(if $(filter native-plain-loads,$(NATIVE_CONFIG)),-DTOKSPUR_PRIVATE_NATIVE_PLAIN_LOADS=1) -c "$<" -o "$@"
 
 $(BUILD)/graph.air: kernels/graph.metal $(BUILD)/.metalflags $(call metal_policy_prerequisite,$(BUILD)/graph.air) | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
 
 $(BUILD)/attention.air: kernels/attention.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/q8_many.air: kernels/q8_many.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/q8_split.air: kernels/q8_split.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/gdn_tile.air: kernels/gdn_tile.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -DTOKSPUR_PRIVATE_PREFILL_CHUNK=1 -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -DTOKSPUR_PRIVATE_PREFILL_CHUNK=1 -c "$<" -o "$@"
 
 # Active Carrier Extensions: Exact HC and Wide Q8
 $(BUILD)/hc_q8_exact.air: kernels/hc_q8_exact.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/hc_q8_exact_many.air: kernels/hc_q8_exact_many.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/q8_wide_exact.air: kernels/q8_wide_exact.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/q8_wide_many_u4.air: kernels/q8_wide_many_u4.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/hc_rows.air: kernels/hc_rows.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/hc_down_window.air: kernels/hc_down_window.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 # Active Carrier Extensions: QSA Stages and Sparse Attention
 $(BUILD)/qsa_score_stage.air: kernels/qsa_score_stage.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/qsa_channel_chronological.air: kernels/qsa_channel_chronological.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/qsa_verify_rows.air: kernels/qsa_verify_rows.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/qsa_sparse_attention.air: kernels/qsa_sparse_attention.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 # Active Carrier Extensions: Dense Prefill and MPP
-$(BUILD)/grouped_mm.air: kernels/grouped_mm.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+$(BUILD)/grouped_mm.air: kernels/grouped_mm.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/qsa_prefill.air: kernels/qsa_prefill.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/qsa_prefill.air: kernels/qsa_prefill.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+
+$(BUILD)/qsa_prefill_nax.air: kernels/qsa_prefill_nax.metal $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/q8_mpp.air: kernels/q8_mpp.metal $(BUILD)/.metalflags | $(BUILD)
@@ -471,20 +488,20 @@ $(BUILD)/q8_mpp.air: kernels/q8_mpp.metal $(BUILD)/.metalflags | $(BUILD)
 $(BUILD)/grouped_mpp.air: kernels/grouped_mpp.metal $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/grouped_mm_f32.air: kernels/grouped_mm_f32.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+$(BUILD)/grouped_mm_f32.air: kernels/grouped_mm_f32.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/grouped_f32_compact.air: kernels/grouped_mm_f32.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_COMPACT=1 -c "$<" -o "$@"
+$(BUILD)/grouped_f32_compact.air: kernels/grouped_mm_f32.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_COMPACT=1 -c "$<" -o "$@"
 
-$(BUILD)/grouped_f32_compensated.air: kernels/grouped_mm_f32.metal experiments/fp32_compensated.h $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_COMPENSATED=1 -c "$<" -o "$@"
+$(BUILD)/grouped_f32_compensated.air: kernels/grouped_mm_f32.metal kernels/simdgroup_gemm_m32.h experiments/fp32_compensated.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_COMPENSATED=1 -c "$<" -o "$@"
 
 $(BUILD)/grouped-f32-compensated.metallib: $(BUILD)/grouped_f32_compensated.air
 	xcrun metallib "$<" -o "$@"
 
-$(BUILD)/grouped_f32_reuse.air: kernels/grouped_mm_f32.metal experiments/fp32_compensated.h $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_REUSE=1 -c "$<" -o "$@"
+$(BUILD)/grouped_f32_reuse.air: kernels/grouped_mm_f32.metal kernels/simdgroup_gemm_m32.h experiments/fp32_compensated.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -DTOKSPUR_GROUPED_F32_REUSE=1 -c "$<" -o "$@"
 
 $(BUILD)/grouped-f32-reuse.metallib: $(BUILD)/grouped_f32_reuse.air
 	xcrun metallib "$<" -o "$@"
@@ -497,13 +514,13 @@ $(BUILD)/grouped-f32-compact.metallib: $(BUILD)/grouped_f32_compact.air
 
 GROUPED_F32_TEST_DEPS = tests/grouped_f32_test_support.hpp tests/grouped_mm_fixture.hpp tests/moe_projection_reference.hpp tests/raw_decode_reference.hpp include/tokspur/expert_lanes.hpp include/tokspur/numeric.hpp include/tokspur/gguf.hpp include/tokspur/grouped_mm.hpp src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp
 $(BUILD)/test-grouped_f32_compact: tests/test_grouped_f32_compact.mm $(GROUPED_F32_TEST_DEPS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_compact.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_compact.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-grouped_f32_precision: tests/test_grouped_f32_precision.mm $(GROUPED_F32_TEST_DEPS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_precision.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_precision.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-grouped_f32_reuse: tests/test_grouped_f32_reuse.mm $(GROUPED_F32_TEST_DEPS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_reuse.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off -fobjc-arc tests/test_grouped_f32_reuse.mm src/expert_lanes.cpp src/numeric.cpp src/gguf.cpp src/grouped_mm.cpp -framework Foundation -framework Metal $(ACCELERATE_FLAGS) -o "$@"
 
 .PHONY: grouped-f32-reuse-check
 grouped-f32-reuse-check: $(BUILD)/test-grouped_f32_reuse $(BUILD)/grouped-f32-control.metallib $(BUILD)/grouped-f32-compact.metallib $(BUILD)/grouped-f32-compensated.metallib $(BUILD)/grouped-f32-reuse.metallib
@@ -517,32 +534,39 @@ grouped-f32-precision-check: $(BUILD)/test-grouped_f32_precision $(BUILD)/groupe
 grouped-f32-compact-check: $(BUILD)/test-grouped_f32_compact $(BUILD)/grouped-f32-control.metallib $(BUILD)/grouped-f32-compact.metallib
 	"$(BUILD)/test-grouped_f32_compact" "$(BUILD)/grouped-f32-control.metallib" "$(BUILD)/grouped-f32-compact.metallib"
 
-$(BUILD)/dense_q8_staged_f32.air: kernels/dense_q8_staged_f32.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+$(BUILD)/dense_q8_staged_f32.air: kernels/dense_q8_staged_f32.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/nax_prefill.air: kernels/nax_prefill.metal $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/dflash2.air: kernels/dflash2.metal $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+
+$(BUILD)/dflash2_nax.air: kernels/dflash2_nax.metal $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/planar_moe_v3.air: kernels/planar_moe_v3.metal $(BUILD)/.metalflags $(call metal_policy_prerequisite,$(BUILD)/planar_moe_v3.air) | $(BUILD)
+$(BUILD)/planar_moe_v3.air: kernels/planar_moe_v3.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags $(call metal_policy_prerequisite,$(BUILD)/planar_moe_v3.air) | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
+
+$(BUILD)/planar_moe_v3_nax.air: kernels/planar_moe_v3_nax.metal $(BUILD)/.metalflags $(call metal_policy_prerequisite,$(BUILD)/planar_moe_v3_nax.air) | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
 
 $(BUILD)/raw_decode.air: kernels/raw_decode.metal kernels/raw_decode_args.h $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 # Active Carrier Extensions: MoE Router
-$(BUILD)/moe_router_f32_batch.air: kernels/moe_router_f32_batch.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+$(BUILD)/moe_router_f32_batch.air: kernels/moe_router_f32_batch.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 # Active Carrier Extensions: Recurrence
 $(BUILD)/gdn_chunk.air: kernels/gdn_chunk.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/gdn-cs64-reference.air: kernels/gdn_chunk.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -DTOKSPUR_TEST_GDN_CS64_REFERENCE=1 -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -DTOKSPUR_TEST_GDN_CS64_REFERENCE=1 -c "$<" -o "$@"
 
 $(BUILD)/gdn-cs64-reference.metallib: $(BUILD)/gdn-cs64-reference.air
 	xcrun metallib "$<" -o "$@"
@@ -558,41 +582,50 @@ gdn-cs64-reuse-check: $(BUILD)/test-gdn_cs64_reuse $(BUILD)/gdn-cs64-reference.m
 	MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$(BUILD)/test-gdn_cs64_reuse" "$(BUILD)/gdn-cs64-reference.metallib" "$(BUILD)/gdn-cs64-reuse.metallib" --validate
 
 $(BUILD)/gdn_legacy_batch.air: kernels/gdn_legacy_batch.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 # Active Carrier Extensions: Verification and Layout
 $(BUILD)/mtp_head.air: kernels/mtp_head.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/expert_lanes.air: kernels/expert_lanes.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -DTOKSPUR_PRIVATE_LANE_LAYOUT=1 -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -DTOKSPUR_PRIVATE_LANE_LAYOUT=1 -c "$<" -o "$@"
 
 $(BUILD)/q8_three_rows.air: kernels/q8_three_rows.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/logit_topk.air: kernels/logit_topk.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/verify_hc_gdn_fused.air: kernels/verify_hc_gdn_fused.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 ALL_AIR = $(BUILD)/gemv.air $(BUILD)/graph.air $(BUILD)/attention.air $(BUILD)/q8_many.air $(BUILD)/q8_split.air $(BUILD)/gdn_tile.air \
 	$(BUILD)/hc_q8_exact.air $(BUILD)/hc_q8_exact_many.air $(BUILD)/q8_wide_exact.air $(BUILD)/q8_wide_many_u4.air $(BUILD)/hc_rows.air $(BUILD)/hc_down_window.air \
 	$(BUILD)/qsa_score_stage.air $(BUILD)/qsa_channel_chronological.air $(BUILD)/qsa_verify_rows.air $(BUILD)/qsa_sparse_attention.air \
-	$(BUILD)/grouped_mm.air $(BUILD)/qsa_prefill.air $(BUILD)/q8_mpp.air $(BUILD)/grouped_mpp.air $(BUILD)/grouped_mm_f32.air $(BUILD)/dense_q8_staged_f32.air $(BUILD)/nax_prefill.air $(BUILD)/dflash2.air $(BUILD)/planar_moe_v3.air $(BUILD)/raw_decode.air \
+	$(BUILD)/grouped_mm.air $(BUILD)/qsa_prefill.air $(BUILD)/grouped_mm_f32.air $(BUILD)/dense_q8_staged_f32.air $(BUILD)/dflash2.air $(BUILD)/planar_moe_v3.air $(BUILD)/raw_decode.air \
 	$(BUILD)/moe_router_f32_batch.air \
 	$(BUILD)/gdn_chunk.air $(BUILD)/gdn_legacy_batch.air \
 	$(BUILD)/mtp_head.air $(BUILD)/expert_lanes.air $(BUILD)/q8_three_rows.air \
 	$(BUILD)/logit_topk.air $(BUILD)/verify_hc_gdn_fused.air
 
+NAX_AIR = $(BUILD)/q8_mpp.air $(BUILD)/grouped_mpp.air $(BUILD)/nax_prefill.air $(BUILD)/planar_moe_v3_nax.air $(BUILD)/qsa_prefill_nax.air $(BUILD)/dflash2_nax.air
+
 ifeq ($(NATIVE_CONFIG),carrier-diagnostic)
 ALL_AIR += $(BUILD)/carrier_routes.air
 $(BUILD)/carrier_routes.air: diagnostics/carrier_routes.metal $(BUILD)/.metalflags | $(BUILD)
-	xcrun metal $(METALFLAGS) -std=metal3.2 -fno-fast-math -c "$<" -o "$@"
+	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 endif
 
-$(BUILD)/tokspur-owned.metallib: Makefile $(ALL_AIR) $(call metal_policy_prerequisite,$(BUILD)/tokspur-owned.metallib) | $(BUILD)
+DEFAULT_ALL_AIR := $(ALL_AIR)
+NAX_COMPANION_PREREQ = $(if $(filter $(DEFAULT_ALL_AIR),$(ALL_AIR)),$(NAX_METAL_LIBRARY),)
+
+$(BUILD)/tokspur-owned.metallib: Makefile $(ALL_AIR) $(NAX_COMPANION_PREREQ) $(call metal_policy_prerequisite,$(BUILD)/tokspur-owned.metallib) | $(BUILD)
 	xcrun metallib $(ALL_AIR) -o "$@"
+	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
+
+$(BUILD)/tokspur-nax.metallib: Makefile $(NAX_AIR) $(call metal_policy_prerequisite,$(BUILD)/tokspur-nax.metallib) | $(BUILD)
+	xcrun metallib $(NAX_AIR) -o "$@"
 	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
 
 GPU_TEST_BINS = $(addprefix $(BUILD)/test-,metal graph moe recurrent attention ple stack profile small_gemv block_gemv layout_gemv many_gemv gdn_tile_gpu gdn_core_tile recurrent_tile graph_replay hc_q8_gemv q8_split_gemv)
@@ -619,7 +652,7 @@ test-metal: $(GPU_TEST_BINS) $(METAL_LIBRARY)
 	"$(BUILD)/test-hc_q8_gemv" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-q8_split_gemv" "$(METAL_LIBRARY)"
 
-CARRIER_GPU_TEST_BINS = $(addprefix $(BUILD)/test-,gdn_ported qsa_sparse_attention qsa_verify_rows_core qsa_prefill chunked_stack prefill_residual hc_rows moe_mm_many_gpu gdn_chunk_gpu q8_three_rows_graph q8_three_rows_stack empirical_challenger_m2_prefill challenger_m2_3 concurrent_dispatch_startup nax_prefill_metal exact_candidates_batch_a exact_candidates_batch_b concurrent_abba_benchmark m4_s3_abba_benchmark challenger_m4_2 challenger_m4_cs64 challenger_m4_3 challenger_m5_2 sampled_stack mtp_head dflash2_context_stage planar_pack_v3 planar_union_profile logit_topk verify_hc_gdn_fused dflash2_shortlist dflash2_gather)
+CARRIER_GPU_TEST_BINS = $(addprefix $(BUILD)/test-,gdn_ported qsa_sparse_attention qsa_verify_rows_core qsa_prefill chunked_stack prefill_residual hc_rows moe_mm_many_gpu gdn_chunk_gpu q8_three_rows_graph q8_three_rows_stack empirical_challenger_m2_prefill challenger_m2_3 concurrent_dispatch_startup nax_prefill_metal exact_candidates_batch_a exact_candidates_batch_b concurrent_abba_benchmark m4_s3_abba_benchmark challenger_m4_2 challenger_m4_cs64 challenger_m4_3 challenger_m5_2 sampled_stack mtp_head dflash2_context_stage planar_pack_v3 planar_union_profile logit_topk verify_hc_gdn_fused dflash2_shortlist dflash2_gather metal32_portability)
 ifeq ($(NATIVE_CONFIG),carrier-diagnostic)
 CARRIER_GPU_TEST_BINS += $(BUILD)/test-carrier_diagnostic_gpu
 endif
@@ -638,7 +671,16 @@ $(BUILD)/test-source_retirement: tests/test_source_retirement.mm | $(BUILD)
 $(BUILD)/test-planar_union_metadata: tests/test_planar_union_metadata.mm $(BUILD)/.cflags | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc "$<" -framework Foundation -framework Metal -o "$@"
 
-carrier-test-metal: $(CARRIER_GPU_TEST_BINS) $(BUILD)/test-planar_union_metadata $(BUILD)/test-source_retirement $(BUILD)/test-gdn_cs64_reuse $(BUILD)/gdn-cs64-reference.metallib $(METAL_LIBRARY)
+$(OBJDIR)/ane_drafter.o: src/ane_drafter.mm include/tokspur/ane_drafter.hpp $(OBJDIR)/.cflags | $(OBJDIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc -MMD -MP -c "$<" -o "$@"
+
+$(BUILD)/test-ane_drafter: tests/test_ane_drafter.mm $(OBJDIR)/ane_drafter.o $(OBJECTS) $(METAL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc "$<" $(sort $(OBJDIR)/ane_drafter.o $(OBJECTS) $(METAL_OBJECTS)) $(METAL_FLAGS) -o "$@"
+
+test-ane-drafter: $(BUILD)/test-ane_drafter $(METAL_LIBRARY)
+	"$(BUILD)/test-ane_drafter" "$(METAL_LIBRARY)"
+
+carrier-test-metal: $(CARRIER_GPU_TEST_BINS) $(BUILD)/test-planar_union_metadata $(BUILD)/test-source_retirement $(BUILD)/test-gdn_cs64_reuse $(BUILD)/gdn-cs64-reference.metallib $(METAL_LIBRARY) $(NAX_METAL_LIBRARY)
 	MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$(BUILD)/test-gdn_cs64_reuse" "$(BUILD)/gdn-cs64-reference.metallib" "$(METAL_LIBRARY)" --validate
 	"$(BUILD)/test-source_retirement" "$(METAL_LIBRARY)" third_party/sources.json
 	"$(BUILD)/test-qsa_sparse_attention" "$(METAL_LIBRARY)"
@@ -662,6 +704,7 @@ carrier-test-metal: $(CARRIER_GPU_TEST_BINS) $(BUILD)/test-planar_union_metadata
 	"$(BUILD)/test-verify_hc_gdn_fused" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-dflash2_shortlist" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-dflash2_gather" "$(METAL_LIBRARY)" --correctness-only
+	"$(BUILD)/test-metal32_portability" "$(METAL_LIBRARY)"
 
 test-challenger_m4_3: $(BUILD)/test-challenger_m4_3 $(METAL_LIBRARY)
 	"$(BUILD)/test-challenger_m4_3" "$(METAL_LIBRARY)"
@@ -708,6 +751,8 @@ test: $(TEST_BINS)
 	"$(BUILD)/test-derived_pack"
 	"$(BUILD)/test-host_telemetry"
 	"$(BUILD)/test-ssd_checkpoint"
+	"$(BUILD)/test-numerical_band"
+	"$(BUILD)/test-dvfs_gate"
 
 sanitize:
 	$(MAKE) test BUILD="$(SANITIZE_BUILD)" ENABLE_METAL="$(ENABLE_METAL)" CXXFLAGS='-std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer'
@@ -761,19 +806,19 @@ $(BUILD)/test-sparse_residual_dual_order: tests/test_sparse_residual_dual_order.
 	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) tests/test_sparse_residual_dual_order.cpp $(OBJDIR)/sampling.o -o "$@"
 
 $(BUILD)/test-pack_v2_offset_safety: tests/test_pack_v2_offset_safety.cpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-probe_pack_census: ../tests/probe_pack_census_challenge.cpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-model_pack_fallback_challenge: ../tests/test_model_pack_fallback_challenge.cpp $(OBJECTS) $(OBJDIR)/mtp.o $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJECTS) $(OBJDIR)/mtp.o -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJECTS) $(OBJDIR)/mtp.o $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-http_concurrent: tests/test_http_concurrent.cpp tests/test_mtp_wire.cpp $(CARRIER_ALL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-mtp_wire: tests/test_mtp_wire.cpp $(CARRIER_ALL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-mtp_sampling: tests/test_mtp_sampling.cpp $(OBJDIR)/mtp_sampling.o $(OBJDIR)/sampled_path.o $(OBJDIR)/sampling.o $(BUILD)/.cflags | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" $(OBJDIR)/mtp_sampling.o $(OBJDIR)/sampled_path.o $(OBJDIR)/sampling.o -o "$@"
@@ -782,16 +827,16 @@ $(BUILD)/test-prepared_sampling: tests/test_prepared_sampling.cpp $(OBJDIR)/mtp_
 
 
 $(BUILD)/test-mtp_anchor_state: tests/test_mtp_anchor_state.cpp include/tokspur/mtp_anchor_state.hpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-mtp_packet64: tests/test_mtp_packet64.cpp tests/test_http_concurrent.cpp tests/test_mtp_wire.cpp $(CARRIER_ALL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-http_fast_math: tests/test_http_fast_math.cpp tests/test_http_branch8.cpp tests/test_http_verify8.cpp $(ACTIVE_HTTP_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(ACTIVE_HTTP_OBJECTS) -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(ACTIVE_HTTP_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-http_gdn_ported: tests/test_http_gdn_ported.cpp tests/test_http_qsa_sparse.cpp tests/test_http_prefill_hc_down_window.cpp tests/test_http_prefill_router_window.cpp tests/test_http_prefill_hc_rows.cpp tests/test_http_prefill512.cpp tests/test_http_concurrent.cpp tests/test_mtp_wire.cpp $(CARRIER_ALL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(CARRIER_ALL_OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-moe_mm_many: tests/test_moe_mm_many.cpp src/moe_mm_many_plan.cpp src/grouped_mm.cpp $(OBJDIR)/gguf.o $(BUILD)/.cflags | $(BUILD)
 	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) tests/test_moe_mm_many.cpp src/moe_mm_many_plan.cpp src/grouped_mm.cpp $(OBJDIR)/gguf.o -o "$@"
@@ -800,13 +845,13 @@ $(BUILD)/test-moe_adversarial_m2: tests/test_moe_adversarial_m2.cpp src/moe_mm_m
 	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) tests/test_moe_adversarial_m2.cpp src/moe_mm_many_plan.cpp src/grouped_mm.cpp $(OBJDIR)/gguf.o -o "$@"
 
 $(BUILD)/test-q8_three_rows: tests/test_q8_three_rows.cpp src/q8_three_rows.cpp $(OBJDIR)/q8_many.o $(OBJDIR)/gguf.o $(OBJDIR)/numeric.o $(OBJDIR)/expert_lanes.o $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -fno-fast-math tests/test_q8_three_rows.cpp src/q8_three_rows.cpp $(OBJDIR)/q8_many.o $(OBJDIR)/gguf.o $(OBJDIR)/numeric.o $(OBJDIR)/expert_lanes.o -o "$@"
+	$(CXX) $(CARRIER_CPPFLAGS) $(CXXFLAGS) -fno-fast-math tests/test_q8_three_rows.cpp src/q8_three_rows.cpp $(OBJDIR)/q8_many.o $(OBJDIR)/gguf.o $(OBJDIR)/numeric.o $(OBJDIR)/expert_lanes.o $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-shared_kv_checkpoint: tests/test_shared_kv_checkpoint.cpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-ssd_checkpoint: tests/test_ssd_checkpoint.cpp $(OBJECTS) $(BUILD)/.cflags | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 ifeq ($(ENABLE_METAL),1)
 $(BUILD)/tokspur-build-pack-v3: tools/build_pack_v3.cpp $(OBJECTS) $(METAL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
@@ -840,6 +885,6 @@ $(PROBE_BUILD):
 $(PROBE_BUILD)/probe: tests/runtime_check_probe.mm | $(PROBE_BUILD)
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -fobjc-arc "$<" -framework Foundation -framework Metal -o "$@"
 $(PROBE_BUILD)/runtime_checks.air: probes/runtime_checks.metal | $(PROBE_BUILD)
-	xcrun metal -std=metal3.2 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+	xcrun metal -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 $(PROBE_BUILD)/tokspur-runtime-check-probe.metallib: $(PROBE_BUILD)/runtime_checks.air
 	xcrun metallib "$<" -o "$@"

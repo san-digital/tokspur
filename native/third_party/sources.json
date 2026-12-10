@@ -280,7 +280,7 @@
   "native_files": [
     {
       "path": "native/kernels/grouped_mm.metal",
-      "sha256": "711708f38271d6044689149324ef7844fa7274e838ad6369a5c752562b110117",
+      "sha256": "c135cd67a8daeff596a064e22851d179d4e3f4df08dc87ba1ccce098081e950d",
       "sources": [
         "llama.cpp"
       ],
@@ -288,11 +288,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 371
+      "lines": 414
     },
     {
       "path": "native/kernels/grouped_mm_f32.metal",
-      "sha256": "89b3b95e1f1a48cffea1c4ccc459ceb0aaa2aded9e3e9ec97fe076f48e8f7887",
+      "sha256": "2c2e7c0c0fbc087bfc387ce00ece5246bf4560f5f1d8a5853741a8a9e6ed6db3",
       "sources": [
         "llama.cpp"
       ],
@@ -301,11 +301,11 @@
         "component-only compact and compensated tiles retain the credited decoder and swizzle"
       ],
       "status": "recorded-adaptation",
-      "lines": 446
+      "lines": 425
     },
     {
       "path": "native/kernels/grouped_mpp.metal",
-      "sha256": "0e0520950cca1d648339701fdbf0ecd3838a46af5a509667e6697d676199c287",
+      "sha256": "e03094915dd1f0b12b6dd6d2ead4a32c017d79207fe8e093a9e6a55e6bfe2d9d",
       "sources": [
         "llama.cpp"
       ],
@@ -313,11 +313,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 222
+      "lines": 166
     },
     {
       "path": "native/kernels/dense_q8_staged_f32.metal",
-      "sha256": "10ebf53937ed853ced398f41a1ce400137ecc421a55915ba34d237aae7776957",
+      "sha256": "6fb75e6f8e430c66ada54c57ada6b7217507ae53bb0b57962cecaad01ebfe4be",
       "sources": [
         "llama.cpp",
         "m5-max-kernels"
@@ -327,11 +327,11 @@
         "grid band ordering after the m5-max-kernels GEMM pattern"
       ],
       "status": "recorded-adaptation",
-      "lines": 190
+      "lines": 160
     },
     {
       "path": "native/kernels/moe_router_f32_batch.metal",
-      "sha256": "101f893d018c84a1ae93143be654cddd07411b15ad16631a5793b9c775dd0065",
+      "sha256": "33b9706b55050202fddfcca454263fb15813d5bc072f160ea62840a12d420f3f",
       "sources": [
         "llama.cpp"
       ],
@@ -339,11 +339,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 50
+      "lines": 45
     },
     {
       "path": "native/kernels/qsa_prefill.metal",
-      "sha256": "27f179916df183983835614ea22af0cf51f7599df9f45cc7925306635004ef3b",
+      "sha256": "b96ee425de7427602d2d6950de5bde58df1715913fb9217e62bd7ea460b43f33",
       "sources": [
         "llama.cpp"
       ],
@@ -351,11 +351,23 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 746
+      "lines": 635
+    },
+    {
+      "path": "native/kernels/qsa_prefill_nax.metal",
+      "sha256": "9ebb144f098ed70e5a04ccd7c1e0183406d3ab65433c50ba08b91e39f75cbcb0",
+      "sources": [
+        "llama.cpp"
+      ],
+      "routines": [
+        "kernel_mul_mm_id tile and quantisation adaptation"
+      ],
+      "status": "recorded-adaptation",
+      "lines": 129
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "cd02979dceb6edae9f3c6c8b5955f59076e1b887fef3fce7bce7da3ded770e05",
+      "sha256": "974857b5ff04b6f5c74c93f97cbbb4cde38e92111473ef790c11f4b992d9f1da",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -366,11 +378,23 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 10464
+      "lines": 10320
+    },
+    {
+      "path": "native/kernels/verify_hc_gdn_fused.metal",
+      "sha256": "ec5c096e41c34dbcc022ee687d2aa07076a43369ffb97f6972313847da19f753",
+      "sources": [
+        "Splash"
+      ],
+      "routines": [
+        "common/split_reduce.h arrival and reduction"
+      ],
+      "status": "recorded-adaptation",
+      "lines": 1926
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "3fc0c3863e0d2af46c9c10230167b1a2bc07eed49815d1a9dfd604394719c9dc",
+      "sha256": "9655a57c9ef3b23f89966933ce6e4a0cabe29c2447b600625e8204e41dcff049",
       "sources": [
         "llama.cpp"
       ],
@@ -379,7 +403,7 @@
         "row-batched Q4_K expert gate, up and down projections"
       ],
       "status": "recorded-adaptation",
-      "lines": 224
+      "lines": 404
     },
     {
       "path": "native/src/raw_decode_component.cpp",
@@ -395,7 +419,7 @@
     },
     {
       "path": "native/kernels/gdn_chunk.metal",
-      "sha256": "698a3510f2a43cbbdc1aee920bbbc6c732a9ce7e250d74f7e83772f66ba26533",
+      "sha256": "2ff66cc971be73427ee8991dd2820e74d75459ffe8f30c45d782609abd5da0e3",
       "sources": [
         "llama.cpp"
       ],
@@ -403,11 +427,11 @@
         "CS64 delta-net algebra from src/models/delta-net-base.cpp"
       ],
       "status": "recorded-adaptation",
-      "lines": 654
+      "lines": 696
     },
     {
       "path": "native/src/gdn_chunk_math.cpp",
-      "sha256": "7ba237afb80807ba2e6e76a911403c10a7e755e09c9c69a17307e48267b29a07",
+      "sha256": "5031d804d53dada29ceae530256da0032285742fb766d64cd344f4909eba5fe4",
       "sources": [
         "llama.cpp"
       ],
@@ -415,7 +439,7 @@
         "CPU reference for the CS64 graph algebra in src/models/delta-net-base.cpp"
       ],
       "status": "recorded-adaptation",
-      "lines": 146
+      "lines": 153
     },
     {
       "path": "native/kernels/qsa_sparse_attention.metal",
@@ -431,7 +455,7 @@
     },
     {
       "path": "native/kernels/dflash2.metal",
-      "sha256": "fe1e4eaff12be9bb2ba93851ed6f8782a7235a3d48b054498802d59d06c3f708",
+      "sha256": "3333c167ef08886d16372029afb9d36b18735c7323e08a6dd8f83e7e4bc85583",
       "sources": [
         "Splash"
       ],
@@ -439,11 +463,23 @@
         "draft convolution, ring attention, candidate selection"
       ],
       "status": "recorded-adaptation",
-      "lines": 2164
+      "lines": 1799
+    },
+    {
+      "path": "native/kernels/dflash2_nax.metal",
+      "sha256": "eac251273fb212c9bf6fe73a9f66c34a6ea4705a766dc3c577475209aac20a46",
+      "sources": [
+        "Splash"
+      ],
+      "routines": [
+        "split ring attention"
+      ],
+      "status": "recorded-adaptation",
+      "lines": 739
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "b3d16cb068ebb8bbd8dc2b891338e998e995e948269f0ebdf4254212c2d1c373",
+      "sha256": "dbbcd0513b3e15ad0623c76e8b73a599c8bcb8cb332eae164799e6f7c5609637",
       "sources": [
         "Splash"
       ],
@@ -451,11 +487,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 1507
+      "lines": 2185
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "43beae37ee85feb5531e26215c4794e01a54d42a8b5213b4ec444e45833f32d4",
+      "sha256": "555f3aa6b5d930cdc980441ac4a8a9ecd1e97ffec11f5c2c6af8dbca3a0423ff",
       "sources": [
         "Splash"
       ],
@@ -463,7 +499,7 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 337
+      "lines": 392
     },
     {
       "path": "native/kernels/gemv.metal",
