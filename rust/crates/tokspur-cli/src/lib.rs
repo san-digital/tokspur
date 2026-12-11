@@ -8,6 +8,7 @@ mod model_config;
 pub mod ops;
 mod pack_command;
 pub mod pull;
+pub mod review;
 pub mod serve;
 pub mod state;
 mod text_assets;
@@ -27,6 +28,7 @@ use tokspur_sys::net::port_available;
 use crate::error::CliError;
 use crate::layout::RuntimeLayout;
 use crate::pull::{PullOptions, pull_weights};
+use crate::review::{ReviewOptions, run_review};
 use crate::serve::{DrainTimeouts, ServeOptions, serve_foreground};
 use crate::state::{
     StateLock, adopt_weights_with_dflash2, check_adopted_weights, configure_runtime,
@@ -56,6 +58,7 @@ pub enum HelpTopic {
     VerifyBuild,
     Serve,
     ServeQwen4,
+    Review,
     Pack,
     PackPlan,
     PackBuild,
@@ -121,6 +124,7 @@ pub enum Command {
     Plan,
     VerifyBuild,
     Serve(Box<ServeOptions>),
+    Review(Box<ReviewOptions>),
     PackPlan {
         format: PackFormat,
         target_dir: Option<PathBuf>,
@@ -178,6 +182,7 @@ impl fmt::Debug for Command {
             Self::Plan => formatter.write_str("Plan"),
             Self::VerifyBuild => formatter.write_str("VerifyBuild"),
             Self::Serve(opts) => formatter.debug_tuple("Serve").field(opts).finish(),
+            Self::Review(opts) => formatter.debug_tuple("Review").field(opts).finish(),
             Self::PackPlan {
                 format,
                 target_dir,
@@ -237,6 +242,7 @@ usage: tokspur [--version] [--model flash-next|qwen4] [--state-root <abs-path>] 
 commands:
   pull              Download and verify pinned weights; configures local state
   serve             Foreground API; refuses other inference workers
+  review            Run or resume a clause-by-clause contract review (--evidence-ledger opt-in)
   status            Show whether local model servers are running or stopped
   stop              Cooperatively stop a running local server and drain its worker
   key               Print the local bearer API key for the selected model
@@ -333,6 +339,38 @@ const VERIFY_BUILD_HELP_TEXT: &str = "\
 usage: tokspur [--state-root <abs-path>] verify-build [-h | --help]
 
 Verify build-manifest.json or staged package provenance and launch artefacts.
+";
+
+const REVIEW_HELP_TEXT: &str = "\
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] review (--session <dir> --clauses <clauses.json> | --resume <dir> [--clauses <clauses.json>]) [options]
+
+Run or resume a clause-by-clause contract review against a running local tokspur server.
+Stock detailed-note mode is the default. Pass --evidence-ledger when starting a new review
+to load each clause in the client, request up to six compact findings with canonical
+evidence IDs, validate language and factual grounding, and render verbatim citations.
+
+options:
+  --session <dir>             New private directory to create or populate with review state
+  --resume <dir>              Resume an existing review session in its persisted mode
+  --clauses <file>            JSON array of {id, title, text} clauses (on --resume, reconciles revisions)
+  --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
+  --no-evidence-ledger        Explicitly select stock review mode at session start
+  --legacy-history <file>     Import an archived stock chat-completion request JSON into --session
+  --language <mode>           Review output language: japanese, bilingual or english (default: auto)
+  --port <port>               Local server TCP port override (1024..65535)
+  --api-key-file <file>       Read bearer API key from <file> instead of state/api-key
+  --seed <u64>                Optional deterministic sampling seed
+  --temperature <0..2>        Sampling temperature (default: 1.0)
+  --top-p <0..1>              Nucleus sampling top-p (default: 0.95)
+  --top-k <u32>               Top-k sampling limit (default: 20)
+  --thinking-budget <u32>     Thinking token budget per turn (default: 2048)
+  --reasoning-effort <level>  Reasoning effort: low, medium or high (default: medium)
+  --max-tokens <u32>          Maximum completion tokens per turn (default: 4096)
+  --max-rejections <1..16>    Consecutive rejected turns before pausing for resume (default: 4)
+  --warmup-request <file>     Optional warmup request JSON sent before timing starts
+  --warmup-count <0..4>       Number of warmup requests to run on a new session (default: 0)
+  --no-stream                 Use buffered JSON responses instead of SSE streaming
+  -h, --help                  Show this help message and exit
 ";
 
 const SERVE_HELP_TEXT: &str = "\
@@ -473,6 +511,7 @@ impl HelpTopic {
             Self::ServeQwen4 => {
                 "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
+            Self::Review => REVIEW_HELP_TEXT,
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
             Self::PackBuild => PACK_BUILD_HELP_TEXT,
@@ -1946,6 +1985,231 @@ where
             }
             Command::Serve(Box::new(opts))
         }
+        "review" => {
+            let mut opts = ReviewOptions::default();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let (flag, inline_val) = split_inline_value(&rest[i]);
+                let mut value = |hint: &str| flag_value(rest, &mut i, flag, inline_val, hint);
+                match flag {
+                    "--clauses" => {
+                        let v = value("requires a clauses JSON path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--clauses cannot be empty".to_owned()));
+                        }
+                        opts.clauses_path = Some(PathBuf::from(v));
+                    }
+                    "--session" => {
+                        let v = value("requires a session directory path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--session cannot be empty".to_owned()));
+                        }
+                        opts.session_dir = Some(PathBuf::from(v));
+                    }
+                    "--resume" => {
+                        let v = value("requires an existing session directory path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--resume cannot be empty".to_owned()));
+                        }
+                        opts.resume_dir = Some(PathBuf::from(v));
+                    }
+                    "--legacy-history" => {
+                        let v = value("requires a legacy request JSON path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage(
+                                "--legacy-history cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.legacy_history_path = Some(PathBuf::from(v));
+                    }
+                    "--evidence-ledger" if inline_val.is_none() => {
+                        if opts.explicit_mode == Some(review::session::ReviewMode::Stock) {
+                            return Err(CliError::Usage(
+                                "cannot combine --evidence-ledger and --no-evidence-ledger"
+                                    .to_owned(),
+                            ));
+                        }
+                        opts.explicit_mode = Some(review::session::ReviewMode::EvidenceLedger);
+                    }
+                    "--no-evidence-ledger" if inline_val.is_none() => {
+                        if opts.explicit_mode == Some(review::session::ReviewMode::EvidenceLedger) {
+                            return Err(CliError::Usage(
+                                "cannot combine --evidence-ledger and --no-evidence-ledger"
+                                    .to_owned(),
+                            ));
+                        }
+                        opts.explicit_mode = Some(review::session::ReviewMode::Stock);
+                    }
+                    "--language" => {
+                        let v = value("requires japanese, bilingual or english")?;
+                        let Some(lang) = review::ledger::ReviewLanguage::parse(&v) else {
+                            return Err(CliError::Usage(format!(
+                                "invalid --language '{v}' (expected japanese, bilingual or english)"
+                            )));
+                        };
+                        opts.language = Some(lang);
+                    }
+                    "--port" => {
+                        let v = value("requires an integer in 1024..65535")?;
+                        let port = v
+                            .parse::<u16>()
+                            .map_err(|_| CliError::Usage(format!("invalid --port integer: {v}")))?;
+                        if port < 1024 {
+                            return Err(CliError::Usage(
+                                "--port must be between 1024 and 65535".to_owned(),
+                            ));
+                        }
+                        opts.port = Some(port);
+                    }
+                    "--api-key-file" => {
+                        let v = value("requires a file path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage(
+                                "--api-key-file cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.api_key_file = Some(PathBuf::from(v));
+                    }
+                    "--seed" => {
+                        let v = value("requires a non-negative integer")?;
+                        let s = v
+                            .parse::<u64>()
+                            .map_err(|_| CliError::Usage(format!("invalid --seed integer: {v}")))?;
+                        opts.seed = Some(s);
+                    }
+                    "--temperature" => {
+                        let v = value("requires a number in 0.0..=2.0")?;
+                        let temp = v.parse::<f64>().map_err(|_| {
+                            CliError::Usage(format!("invalid --temperature number: {v}"))
+                        })?;
+                        if !temp.is_finite() || !(0.0..=2.0).contains(&temp) {
+                            return Err(CliError::Usage(
+                                "--temperature must be between 0.0 and 2.0".to_owned(),
+                            ));
+                        }
+                        opts.temperature = Some(temp);
+                    }
+                    "--top-p" => {
+                        let v = value("requires a number in (0.0..=1.0]")?;
+                        let tp = v
+                            .parse::<f64>()
+                            .map_err(|_| CliError::Usage(format!("invalid --top-p number: {v}")))?;
+                        if !tp.is_finite() || tp <= 0.0 || tp > 1.0 {
+                            return Err(CliError::Usage(
+                                "--top-p must be in (0.0, 1.0]".to_owned(),
+                            ));
+                        }
+                        opts.top_p = Some(tp);
+                    }
+                    "--top-k" => {
+                        let v = value("requires a non-negative integer")?;
+                        let tk = v.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --top-k integer: {v}"))
+                        })?;
+                        opts.top_k = Some(tk);
+                    }
+                    "--thinking-budget" => {
+                        let v = value("requires an integer")?;
+                        let tb = v.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --thinking-budget integer: {v}"))
+                        })?;
+                        opts.thinking_budget = Some(tb);
+                    }
+                    "--reasoning-effort" => {
+                        let v = value("requires low, medium or high")?;
+                        if !matches!(v.as_str(), "low" | "medium" | "high") {
+                            return Err(CliError::Usage(format!(
+                                "invalid --reasoning-effort '{v}' (expected low, medium or high)"
+                            )));
+                        }
+                        opts.reasoning_effort = Some(v);
+                    }
+                    "--max-tokens" => {
+                        let v = value("requires an integer in 1..65536")?;
+                        let mt = v.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --max-tokens integer: {v}"))
+                        })?;
+                        if !(1..=65_536).contains(&mt) {
+                            return Err(CliError::Usage(
+                                "--max-tokens must be between 1 and 65536".to_owned(),
+                            ));
+                        }
+                        opts.max_tokens = Some(mt);
+                    }
+                    "--max-rejections" => {
+                        let v = value("requires an integer in 1..16")?;
+                        let mr = v.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --max-rejections integer: {v}"))
+                        })?;
+                        if !(1..=16).contains(&mr) {
+                            return Err(CliError::Usage(
+                                "--max-rejections must be between 1 and 16".to_owned(),
+                            ));
+                        }
+                        opts.max_rejections = mr;
+                    }
+                    "--warmup-request" => {
+                        let v = value("requires a request JSON file path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage(
+                                "--warmup-request cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.warmup_request_path = Some(PathBuf::from(v));
+                    }
+                    "--warmup-count" => {
+                        let v = value("requires an integer in 0..4")?;
+                        let wc = v.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --warmup-count integer: {v}"))
+                        })?;
+                        if wc > 4 {
+                            return Err(CliError::Usage(
+                                "--warmup-count must be between 0 and 4".to_owned(),
+                            ));
+                        }
+                        opts.warmup_count = wc;
+                    }
+                    "--no-stream" if inline_val.is_none() => {
+                        opts.no_stream = true;
+                    }
+                    "--help" | "-h" if inline_val.is_none() => {
+                        return Ok(CliArgs {
+                            model,
+                            state_root,
+                            command: Command::PrintHelp(HelpTopic::Review),
+                        });
+                    }
+                    _ => {
+                        return Err(CliError::Usage(format!(
+                            "unrecognised review argument: {}",
+                            rest[i]
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if opts.session_dir.is_some() && opts.resume_dir.is_some() {
+                return Err(CliError::Usage(
+                    "pass either --session <dir> or --resume <dir>, not both".to_owned(),
+                ));
+            }
+            if opts.session_dir.is_none() && opts.resume_dir.is_none() {
+                return Err(CliError::Usage(
+                    "tokspur review requires --session <dir> or --resume <dir>".to_owned(),
+                ));
+            }
+            if opts.resume_dir.is_none() && opts.clauses_path.is_none() {
+                return Err(CliError::Usage(
+                    "starting a review requires --clauses <clauses.json>".to_owned(),
+                ));
+            }
+            if opts.warmup_count > 0 && opts.warmup_request_path.is_none() {
+                return Err(CliError::Usage(
+                    "--warmup-count requires --warmup-request <file>".to_owned(),
+                ));
+            }
+            Command::Review(Box::new(opts))
+        }
         "pack" => {
             let Some(action) = rest.first().map(String::as_str) else {
                 return Err(CliError::Usage(
@@ -2266,6 +2530,25 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
         Command::Pull(opts) => {
             pull_weights(&layout, &opts, out)?;
             Ok(0)
+        }
+        Command::Review(opts) => {
+            if let RuntimeLayout::Staged(staged) = &layout
+                && let Some(target_dir) = opts.session_dir.as_ref().or(opts.resume_dir.as_ref())
+            {
+                let absolute = std::path::absolute(target_dir).map_err(|source| CliError::Io {
+                    context: "cannot resolve review session directory".to_owned(),
+                    source,
+                })?;
+                layout::ensure_no_symlink_components(&absolute, "review session directory")?;
+                if layout::at_or_below_directory(&absolute, &staged.package_dir)? {
+                    return Err(CliError::Validation(
+                        "review session directory must be outside the immutable package directory"
+                            .to_owned(),
+                    ));
+                }
+            }
+            let _signal_guard = serve::SignalGuard::install()?;
+            run_review(&layout, &opts, out)
         }
         Command::Adopt {
             target,

@@ -66,6 +66,22 @@ For Japanese, Chinese or Korean prompts with DFlash2, add `--dflash2-vocab-gathe
 
 Set the base URL to `http://127.0.0.1:18081/v1`, the model to `tokspur` and the API key to the output of `tokspur key` (or `tokspur --model qwen4 key` for Qwen4). Use `tokspur status` to check local servers and `tokspur stop` to stop them. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
 
+## Contract review
+
+`tokspur review` runs a clause-by-clause review against a running local server from a JSON array of `{id, title, text}` clauses. Detailed notes are the default. Pass `--evidence-ledger` when starting a new session to load each clause in the client, request up to six short findings linked to canonical sentence IDs, check language and factual grounding before saving, and write verbatim citations to `notes.json` and `notes.md`.
+
+```sh
+tokspur review --clauses clauses.json --session "$PWD/review-out" --evidence-ledger
+```
+
+To continue an interrupted review in its recorded mode, pass `--resume` (add `--clauses clauses.json` if you edited any clauses, or `--legacy-history request.json` with `--session` to continue an archived stock session).
+
+```sh
+tokspur review --resume "$PWD/review-out"
+```
+
+The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `TOKSPUR_VERSION=v0.8.0 curl -fsSL https://tokspur.com/install.sh | sh`.
+
 ## How fast is it?
 
 These December 2026 runs used a MacBook Pro with a 40-core M5 Max and 128 GB of unified memory.
