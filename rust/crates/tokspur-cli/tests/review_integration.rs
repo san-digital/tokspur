@@ -25,6 +25,12 @@ enum MockReply {
         name: String,
         arguments: String,
     },
+    BufferedToolCallWithReasoning {
+        call_id: String,
+        name: String,
+        arguments: String,
+        reasoning_tokens: u64,
+    },
     SseInterruptedError,
 }
 
@@ -139,6 +145,76 @@ impl MockServer {
                         );
                         let _ = stream.write_all(response.as_bytes());
                     }
+                    MockReply::BufferedToolCallWithReasoning {
+                        call_id,
+                        name,
+                        arguments,
+                        reasoning_tokens,
+                    } => {
+                        let tc = Json::Object(vec![
+                            (b"index".to_vec(), Json::integer(0)),
+                            (b"id".to_vec(), Json::from(call_id.as_str())),
+                            (b"type".to_vec(), Json::from("function")),
+                            (
+                                b"function".to_vec(),
+                                Json::Object(vec![
+                                    (b"name".to_vec(), Json::from(name.as_str())),
+                                    (b"arguments".to_vec(), Json::from(arguments.as_str())),
+                                ]),
+                            ),
+                        ]);
+                        let f1 = Json::Object(vec![(
+                            b"choices".to_vec(),
+                            Json::Array(vec![Json::Object(vec![
+                                (b"index".to_vec(), Json::integer(0)),
+                                (
+                                    b"delta".to_vec(),
+                                    Json::Object(vec![
+                                        (b"role".to_vec(), Json::from("assistant")),
+                                        (
+                                            b"reasoning_content".to_vec(),
+                                            Json::from("checking clause"),
+                                        ),
+                                        (b"tool_calls".to_vec(), Json::Array(vec![tc])),
+                                    ]),
+                                ),
+                                (b"finish_reason".to_vec(), Json::Null),
+                            ])]),
+                        )]);
+                        let f2 = Json::Object(vec![
+                            (
+                                b"choices".to_vec(),
+                                Json::Array(vec![Json::Object(vec![
+                                    (b"index".to_vec(), Json::integer(0)),
+                                    (b"delta".to_vec(), Json::Object(Vec::new())),
+                                    (b"finish_reason".to_vec(), Json::from("tool_calls")),
+                                ])]),
+                            ),
+                            (
+                                b"usage".to_vec(),
+                                Json::Object(vec![
+                                    (b"prompt_tokens".to_vec(), Json::integer(200)),
+                                    (b"completion_tokens".to_vec(), Json::integer(60)),
+                                    (b"total_tokens".to_vec(), Json::integer(260)),
+                                    (
+                                        b"completion_tokens_details".to_vec(),
+                                        Json::Object(vec![(
+                                            b"reasoning_tokens".to_vec(),
+                                            Json::integer(reasoning_tokens),
+                                        )]),
+                                    ),
+                                ]),
+                            ),
+                        ]);
+                        let s1 = String::from_utf8(f1.dump().unwrap()).unwrap();
+                        let s2 = String::from_utf8(f2.dump().unwrap()).unwrap();
+                        let payload = format!("data: {s1}\n\ndata: {s2}\n\ndata: [DONE]\n\n");
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
                     MockReply::SseInterruptedError => {
                         let payload = "data: {\"error\":{\"message\":\"response bytes/frame validation failed\",\"code\":\"generation_failed_no_retry\"}}\n\n";
                         let response = format!(
@@ -166,6 +242,22 @@ impl MockServer {
         }
         self.requests.lock().unwrap().clone()
     }
+}
+
+fn repo_root() -> PathBuf {
+    fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn tokspur_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tokspur"));
+    cmd.env("TOKSPUR_ROOT", repo_root());
+    cmd
 }
 
 fn clean_temp_dir(label: &str) -> PathBuf {
@@ -232,9 +324,8 @@ fn interrupted_and_rejected_saves_stay_pending_and_retry_saves_once() {
     // Server 1: returns an interrupted SSE stream; with --max-rejections 1, session stops pending.
     let srv1 = MockServer::start(vec![MockReply::SseInterruptedError]);
     let session_dir = work.join("session");
-    let bin = env!("CARGO_BIN_EXE_tokspur");
 
-    let out1 = Command::new(bin)
+    let out1 = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -260,7 +351,7 @@ fn interrupted_and_rejected_saves_stay_pending_and_retry_saves_once() {
     assert_eq!(notes_after_interrupt.array().unwrap().len(), 0);
 
     // Mid-session switch to --no-evidence-ledger must be refused offline before calling server.
-    let switch_err = Command::new(bin)
+    let switch_err = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -315,7 +406,7 @@ fn interrupted_and_rejected_saves_stay_pending_and_retry_saves_once() {
         },
     ]);
 
-    let out2 = Command::new(bin)
+    let out2 = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -416,8 +507,7 @@ fn document_revision_on_resume_invalidates_changed_clauses_and_verifies_spans() 
     ]);
 
     let session_dir = work.join("session");
-    let bin = env!("CARGO_BIN_EXE_tokspur");
-    let out1 = Command::new(bin)
+    let out1 = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -474,7 +564,7 @@ fn document_revision_on_resume_invalidates_changed_clauses_and_verifies_spans() 
         },
     ]);
 
-    let out2 = Command::new(bin)
+    let out2 = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -565,9 +655,8 @@ fn legacy_tool_history_resumes_in_stock_mode_and_refuses_ledger_switch() {
     }"#;
     fs::write(&legacy_path, legacy).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_tokspur");
     let bad_session = work.join("bad-ledger-switch");
-    let refused = Command::new(bin)
+    let refused = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -595,7 +684,7 @@ fn legacy_tool_history_resumes_in_stock_mode_and_refuses_ledger_switch() {
     }]);
 
     let ok_session = work.join("stock-resumed");
-    let resumed = Command::new(bin)
+    let resumed = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -651,8 +740,7 @@ fn default_review_runs_stock_mode_and_refuses_mid_session_ledger_opt_in() {
     ]);
 
     let session_dir = work.join("stock-session");
-    let bin = env!("CARGO_BIN_EXE_tokspur");
-    let out = Command::new(bin)
+    let out = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -682,7 +770,7 @@ fn default_review_runs_stock_mode_and_refuses_mid_session_ledger_opt_in() {
     );
 
     // Attempting to resume the stock session with --evidence-ledger must be refused.
-    let switch_out = Command::new(bin)
+    let switch_out = tokspur_cmd()
         .args([
             "--state-root",
             state_root.to_str().unwrap(),
@@ -695,6 +783,189 @@ fn default_review_runs_stock_mode_and_refuses_mid_session_ledger_opt_in() {
         .unwrap();
     assert!(!switch_out.status.success());
     assert!(String::from_utf8_lossy(&switch_out.stderr).contains("cannot switch an existing"));
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn reasoning_tokens_total_persists_across_turns_and_resumes_v090_sessions() {
+    let work = clean_temp_dir("reasoning-tokens");
+    let state_root = write_key_and_state(&work);
+    let clauses_path = work.join("clauses.json");
+    fs::write(
+        &clauses_path,
+        r#"[
+          {"id":"1","title":"受入検査","text":"五暦日以内に異議がなければ合格とみなす。"},
+          {"id":"2","title":"記録保存","text":"計算記録は二十一暦日で削除する。"}
+        ]"#,
+    )
+    .unwrap();
+
+    // Run 1: save clause 1 with 37 reasoning tokens, then pause on clause 2.
+    let srv1 = MockServer::start(vec![
+        MockReply::BufferedToolCallWithReasoning {
+            call_id: "c1_save".to_owned(),
+            name: "save_note".to_owned(),
+            arguments: ledger_args(
+                "1",
+                "五暦日の検査期間は短く確認が間に合わないおそれがある。",
+                "検査期間を十営業日に延長する。",
+                &["C01.S1"],
+            ),
+            reasoning_tokens: 37,
+        },
+        MockReply::SseInterruptedError,
+    ]);
+    let session_dir = work.join("session");
+    let out1 = tokspur_cmd()
+        .args([
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "review",
+            "--clauses",
+            clauses_path.to_str().unwrap(),
+            "--session",
+            session_dir.to_str().unwrap(),
+            "--evidence-ledger",
+            "--port",
+            &srv1.port.to_string(),
+            "--max-rejections",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out1.status.success());
+    let _ = srv1.finish();
+
+    let session_1 = parse_json(&fs::read(session_dir.join("session.json")).unwrap()).unwrap();
+    let live_1 = parse_json(&fs::read(session_dir.join("live.json")).unwrap()).unwrap();
+    assert_eq!(
+        session_1
+            .find("reasoning_tokens_total")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        37
+    );
+    assert_eq!(
+        live_1
+            .find("reasoning_tokens_total")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        37
+    );
+
+    // Run 2: resume clause 2 with 23 reasoning tokens -> total must reach 60 in both session.json and live.json.
+    let srv2 = MockServer::start(vec![MockReply::BufferedToolCallWithReasoning {
+        call_id: "c2_save".to_owned(),
+        name: "save_note".to_owned(),
+        arguments: ledger_args(
+            "2",
+            "二十一暦日での削除は短く検証手段を失うおそれがある。",
+            "保存期間を一年とする。",
+            &["C02.S1"],
+        ),
+        reasoning_tokens: 23,
+    }]);
+    let out2 = tokspur_cmd()
+        .args([
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "review",
+            "--resume",
+            session_dir.to_str().unwrap(),
+            "--port",
+            &srv2.port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let _ = srv2.finish();
+
+    let session_2 = parse_json(&fs::read(session_dir.join("session.json")).unwrap()).unwrap();
+    let live_2 = parse_json(&fs::read(session_dir.join("live.json")).unwrap()).unwrap();
+    assert_eq!(
+        session_2
+            .find("reasoning_tokens_total")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        60
+    );
+    assert_eq!(
+        live_2
+            .find("reasoning_tokens_total")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        60
+    );
+
+    // Run 3: simulate a v0.9.0 session.json (without reasoning_tokens_total) and verify --resume defaults to 0.
+    let v090_dir = work.join("v090-session");
+    fs::create_dir_all(&v090_dir).unwrap();
+    fs::set_permissions(&v090_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let Json::Object(mut fields) = session_1 else {
+        panic!("expected object");
+    };
+    fields.retain(|(k, _)| k != b"reasoning_tokens_total");
+    let v090_bytes = Json::Object(fields).dump().unwrap();
+    fs::write(v090_dir.join("session.json"), &v090_bytes).unwrap();
+    fs::set_permissions(
+        v090_dir.join("session.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let srv3 = MockServer::start(vec![MockReply::BufferedToolCallWithReasoning {
+        call_id: "c2_v090".to_owned(),
+        name: "save_note".to_owned(),
+        arguments: ledger_args(
+            "2",
+            "二十一暦日での削除は短く検証手段を失うおそれがある。",
+            "保存期間を一年とする。",
+            &["C02.S1"],
+        ),
+        reasoning_tokens: 15,
+    }]);
+    let out3 = tokspur_cmd()
+        .args([
+            "--state-root",
+            state_root.to_str().unwrap(),
+            "review",
+            "--resume",
+            v090_dir.to_str().unwrap(),
+            "--port",
+            &srv3.port.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out3.status.success(),
+        "v0.9.0 resume failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let _ = srv3.finish();
+
+    let live_3 = parse_json(&fs::read(v090_dir.join("live.json")).unwrap()).unwrap();
+    assert_eq!(
+        live_3
+            .find("reasoning_tokens_total")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        15
+    );
 
     let _ = fs::remove_dir_all(&work);
 }

@@ -335,12 +335,12 @@ def pull(
         )
 
         print(
-            f"Model licence: Qwen Community License Agreement 1.0 ({QWEN_LICENCE_URL})",
+            f"Model licence: Qwen Community License 1.0 ({QWEN_LICENCE_URL})",
             flush=True,
         )
         if include_dflash2:
             print(
-                "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License Agreement 1.0",
+                "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License 1.0",
                 flush=True,
             )
 
@@ -1583,6 +1583,100 @@ def serve(
         raise SystemExit(0 if stop_requested else result)
 
 
+def _effective_host_memsize() -> tuple[int, bool]:
+    if "TOKSPUR_HOST_MEMSIZE_BYTES" in os.environ:
+        raw = os.environ["TOKSPUR_HOST_MEMSIZE_BYTES"]
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(
+                "TOKSPUR_HOST_MEMSIZE_BYTES must be a positive 64-bit byte count"
+            )
+        value = int(raw)
+        if value <= 0 or value >= (1 << 64):
+            raise ValueError("TOKSPUR_HOST_MEMSIZE_BYTES must be greater than zero")
+        return value, True
+    import psutil
+
+    return int(psutil.virtual_memory().total), False
+
+
+def _has_model_state(state_root: Path, state_dir_name: str) -> bool:
+    try:
+        _ensure_no_symlink_components(state_root, "state root")
+    except ValueError:
+        return False
+    base = state_root / state_dir_name
+    for rel in (
+        "adoption.json",
+        "configured.json",
+        "state/api-key",
+        "state/server.json",
+    ):
+        candidate = base / rel
+        try:
+            _ensure_no_symlink_components(candidate, "model state")
+            st = candidate.lstat()
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        if stat.S_ISREG(st.st_mode):
+            return True
+    return False
+
+
+def _hardware_profile_for_ram(selected_model: str, total_bytes: int) -> str:
+    gib = 1 << 30
+    if selected_model == "flash-next":
+        return "m5-max-128.json"
+    if total_bytes >= 64 * gib:
+        return "m5-max-64.json"
+    if total_bytes >= 48 * gib:
+        return "qwen4-48gb.json"
+    if total_bytes >= 36 * gib:
+        return "qwen4-36gb.json"
+    return "qwen4-32gb.json"
+
+
+def _model_licence_name(selected_model: str) -> str:
+    return "Apache-2.0" if selected_model == "qwen4" else "Qwen Community License 1.0"
+
+
+def _resolve_default_model(
+    explicit_model: str | None, explicit_state_root: Path | None
+) -> tuple[str, int, Path]:
+    total_mem, ram_override_explicit = _effective_host_memsize()
+    env_state = os.environ.get("TOKSPUR_STATE_ROOT")
+    eff_state_root = (
+        explicit_state_root
+        if explicit_state_root is not None
+        else (Path(env_state) if env_state else ROOT)
+    )
+    _ensure_no_symlink_components(eff_state_root, "state root")
+    if explicit_model is not None:
+        selected = (
+            "qwen4"
+            if explicit_model.lower() in ("qwen4", "qwen4-35b-a3b")
+            else "flash-next"
+        )
+        return selected, total_mem, eff_state_root
+
+    has_flash = _has_model_state(eff_state_root, ".tokspur")
+    has_qwen4 = _has_model_state(eff_state_root, ".tokspur-qwen4-35b")
+    if has_flash and not has_qwen4:
+        return "flash-next", total_mem, eff_state_root
+    if has_qwen4 and not has_flash:
+        return "qwen4", total_mem, eff_state_root
+
+    if not ram_override_explicit:
+        has_flash_manifest = (ROOT / "profiles/flash-next-assets.json").is_file()
+        has_qwen4_manifest = (ROOT / "profiles/qwen4-35b-assets.json").is_file()
+        if has_flash_manifest and not has_qwen4_manifest:
+            return "flash-next", total_mem, eff_state_root
+        if has_qwen4_manifest and not has_flash_manifest:
+            return "qwen4", total_mem, eff_state_root
+
+    selected = "flash-next" if total_mem >= 128 * (1 << 30) else "qwen4"
+    return selected, total_mem, eff_state_root
+
+
 def main() -> None:
     if os.environ.get("TOKSPUR_CLI_IMPL") == "python" and any(
         arg.split("=", 1)[0]
@@ -1613,6 +1707,12 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Isolated tokspur runtime experiments")
     parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument(
+        "--model",
+        choices=["flash-next", "qwen4", "qwen4-35b-a3b"],
+        default=None,
+    )
+    parser.add_argument("--state-root", type=Path, default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Read-only readiness summary; never loads a model")
     sub.add_parser(
@@ -2065,6 +2165,12 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
+        if (
+            args.model is not None
+            and args.model.lower() in ("qwen4", "qwen4-35b-a3b")
+            and args.command not in ("doctor", "plan")
+        ):
+            raise ValueError("--model qwen4 requires the Rust CLI")
         if args.command == "pull":
             if args.dir_pos is not None and args.dir_flag is not None:
                 raise ValueError("pull accepts a single model directory")
@@ -2183,17 +2289,42 @@ def main() -> None:
                 check=True,
             )
         elif args.command == "plan":
-            print(json.dumps(profile(), indent=2))
+            selected_model, total_mem, _ = _resolve_default_model(
+                args.model, args.state_root
+            )
+            hw_name = _hardware_profile_for_ram(selected_model, total_mem)
+            hw_path = ROOT / "profiles" / hw_name
+            print(
+                json.dumps(
+                    read_json(hw_path) if hw_path.is_file() else profile(), indent=2
+                )
+            )
         else:
+            selected_model, total_mem, eff_state_root = _resolve_default_model(
+                args.model, args.state_root
+            )
+            hw_name = _hardware_profile_for_ram(selected_model, total_mem)
+            hw_path = ROOT / "profiles" / hw_name
+            active_prof = read_json(hw_path) if hw_path.is_file() else profile()
+            state_base = eff_state_root / (
+                ".tokspur-qwen4-35b" if selected_model == "qwen4" else ".tokspur"
+            )
             print(
                 json.dumps(
                     {
+                        "host_memory_gib": total_mem // (1 << 30),
+                        "selected_model": selected_model,
+                        "model_licence": _model_licence_name(selected_model),
+                        "selected_hardware_profile": hw_name,
                         "version": __version__,
                         "cli_implementation": "python",
                         "layout": "checkout",
                         "native_built": (
-                            ROOT / "build/owned-native/tokspur-native"
-                        ).is_file(),
+                            (
+                                ROOT / "build/owned-native/scalar-channel-target"
+                            ).is_file()
+                            or (ROOT / "build/owned-native/tokspur-native").is_file()
+                        ),
                         "server_built": (
                             (
                                 ROOT / "build/rust-fast-math/release/tokspur-server"
@@ -2203,9 +2334,9 @@ def main() -> None:
                             ).is_file()
                             or (ROOT / "rust/target/release/tokspur-server").is_file()
                         ),
-                        "weights_adopted": (ROOT / ".tokspur/adoption.json").is_file(),
-                        "configured": (ROOT / ".tokspur/configured.json").is_file(),
-                        "default_port_available": port_available(profile()["port"]),
+                        "weights_adopted": (state_base / "adoption.json").is_file(),
+                        "configured": (state_base / "configured.json").is_file(),
+                        "default_port_available": port_available(active_prof["port"]),
                         "other_inference_workers": inference_processes(),
                     },
                     indent=2,

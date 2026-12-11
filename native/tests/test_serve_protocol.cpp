@@ -2020,8 +2020,22 @@ int main() {
                 chunks.clear(); fake.reply("hi</think>\n\nNatural<|im_end|>");
                 tb_res = session.complete(with(request("NB", false, true), "thinking_budget", Json::integer(budget)), "tb-natural-boundary", call, sink);
                 check(finish(tb_res).string() == "stop" && message(tb_res).find("reasoning_content")->string() == "hi" &&
-                    message(tb_res).find("content")->string() == "\n\nNatural" && tb_res.find("usage")->find("completion_tokens")->unsigned_integer() == 20);
+                    message(tb_res).find("content")->string() == "\n\nNatural" && tb_res.find("usage")->find("completion_tokens")->unsigned_integer() == 20 &&
+                    tb_res.find("usage")->find("completion_tokens_details")->find("reasoning_tokens")->unsigned_integer() == 2);
             }
+
+            chunks.clear(); fake.reply("</think>ok<|im_end|>");
+            tb_res = session.complete(request("EMPTY-THINK", false, true), "tb-empty-think", call, sink);
+            check(tb_res.find("usage")->find("completion_tokens_details")->find("reasoning_tokens")->unsigned_integer() == 0);
+
+            chunks.clear(); fake.reply("ok<|im_end|>");
+            tb_res = session.complete(request("NO-THINK", false, false), "tb-no-think", call, sink);
+            check(tb_res.find("usage")->find("completion_tokens_details")->find("reasoning_tokens")->unsigned_integer() == 0);
+
+            chunks.clear(); fake.reply("plan</think>ok<|im_end|>");
+            tb_res = session.complete(with(request("STREAM-USAGE", true, true), "stream_options", parse_json(R"({"include_usage":true})")), "tb-stream-usage", call, sink);
+            check(tb_res.find("usage")->find("completion_tokens_details")->find("reasoning_tokens")->unsigned_integer() == 4 &&
+                !chunks.empty() && chunks.back().find("usage")->find("completion_tokens_details")->find("reasoning_tokens")->unsigned_integer() == 4);
 
             chunks.clear(); fake.reply("abcdefghij");
             tb_res = session.complete(with(with(request("L", false, true), "thinking_budget", Json::integer(3)), "max_tokens", Json::integer(5)), "tb-tight", call, sink);

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokspur_json::Json;
 use tokspur_sys::fd::filesystem_space;
-use tokspur_sys::host::hw_memsize;
+use tokspur_sys::host::effective_host_memsize_bytes;
 
 use crate::error::CliError;
 use crate::layout::{
@@ -29,6 +29,7 @@ use crate::state::{
 
 const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
 const QWEN_LICENCE_URL: &str = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE";
+const QWEN4_LICENCE_URL: &str = "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/LICENSE";
 
 /// Options for `tokspur pull`.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -614,6 +615,10 @@ pub(crate) fn check_pull_host_memory(
         Err(CliError::Validation(format!(
             "This Mac has {host_gib} GiB unified memory; Flash-Next requires {required_gib} GiB. Run 'tokspur --model qwen4 pull --dflash2' for Qwen4-35B-A3B, or pass --allow-unsupported-host to stage weights on disk."
         )))
+    } else if total_mem < 32 * PULL_GIB {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; Tokspur requires at least 32 GiB unified memory for Qwen4-35B-A3B (or 128 GiB for Flash-Next). Pass --allow-unsupported-host to stage weights on disk."
+        )))
     } else {
         Err(CliError::Validation(format!(
             "This Mac has {host_gib} GiB unified memory; the selected profile requires {required_gib} GiB. Pass --allow-unsupported-host to stage weights on disk."
@@ -811,7 +816,7 @@ pub fn pull_weights(
         || opts.mtp
         || crate::state::directory_has_candidate_assets(&specs, "draft", &draft_dir)?;
 
-    let total_mem = hw_memsize().map_err(|source| CliError::Io {
+    let total_mem = effective_host_memsize_bytes().map_err(|source| CliError::Io {
         context: "cannot query hw.memsize".to_owned(),
         source,
     })?;
@@ -863,9 +868,11 @@ pub fn pull_weights(
 
     let licence = match layout.model() {
         crate::layout::ModelProfile::FlashNext => {
-            format!("Qwen Community License Agreement 1.0 ({QWEN_LICENCE_URL})")
+            format!("Qwen Community License 1.0 ({QWEN_LICENCE_URL})")
         }
-        crate::layout::ModelProfile::Qwen4 => "Apache-2.0 (Qwen/Qwen4-35B-A3B)".to_owned(),
+        crate::layout::ModelProfile::Qwen4 => {
+            format!("Apache-2.0 (Qwen/Qwen4-35B-A3B, {QWEN4_LICENCE_URL})")
+        }
     };
     writeln!(out, "Model licence: {licence}").map_err(|source| CliError::Io {
         context: "stdout write failed".to_owned(),
@@ -874,7 +881,7 @@ pub fn pull_weights(
     if include_dflash2 {
         let drafter_terms = match layout.model() {
             crate::layout::ModelProfile::FlashNext => {
-                "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License Agreement 1.0"
+                "Drafter licence: Apache-2.0 checkpoint subject to Qwen Community License 1.0"
             }
             crate::layout::ModelProfile::Qwen4 => {
                 "Drafter checkpoint: Apache-2.0 (https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2)"

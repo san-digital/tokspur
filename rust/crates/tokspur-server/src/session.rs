@@ -22,6 +22,10 @@ use crate::admission::{
     worker_execution,
 };
 use crate::http::HttpError;
+use crate::protocols::{
+    AnthropicStreamEmitter, ApiProtocol, CompletedToolCall, ResponsesStreamEmitter,
+    build_messages_response, build_responses_response,
+};
 use crate::request_timing::PhaseStamps;
 use tokspur_wire::worker::WorkerError;
 
@@ -156,6 +160,9 @@ pub type ServeTarget<'a> = &'a mut dyn FnMut(&Json, TokenCallback<'_>) -> Result
 /// Receives one trace event (`ServeSink::prefix_trace`).
 pub type TraceSink<'a> = &'a mut dyn FnMut(&Json) -> Result<()>;
 
+/// Receives one streaming SSE event with an optional `event:` header (`None` for `data:`-only chunks).
+pub type EventChunkSink<'a> = &'a mut dyn FnMut(Option<&'static [u8]>, &Json) -> Result<()>;
+
 /// `ServeSink`.
 pub struct ServeSink<'a> {
     pub chunk: Option<ChunkSink<'a>>,
@@ -186,6 +193,7 @@ pub struct SessionOptions {
     pub overlap_prefill: bool,
     pub lane_parking: bool,
     pub context_length: u32,
+    pub repetition_guard: bool,
 }
 
 impl Default for SessionOptions {
@@ -209,6 +217,7 @@ impl Default for SessionOptions {
             overlap_prefill: false,
             lane_parking: false,
             context_length: 65_536,
+            repetition_guard: false,
         }
     }
 }
@@ -232,6 +241,7 @@ pub struct ServeSession {
     tool_enums: ToolEnumValidation,
     tool_args: ToolArgValidation,
     context_length: u32,
+    repetition_guard: bool,
     committed: Vec<u32>,
     sampling: Vec<u8>,
     seed: u64,
@@ -298,6 +308,141 @@ fn is(value: &Json, expected: &str) -> std::result::Result<bool, JsonError> {
     Ok(value.string()? == expected.as_bytes())
 }
 
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) => err.valid_up_to(),
+    }
+}
+
+fn find_earliest_stop(
+    haystack: &[u8],
+    search_from: usize,
+    stops: &[Vec<u8>],
+) -> Option<(usize, Vec<u8>)> {
+    if search_from >= haystack.len() {
+        return None;
+    }
+    let slice = &haystack[search_from..];
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, seq) in stops.iter().enumerate() {
+        if seq.is_empty() || seq.len() > slice.len() {
+            continue;
+        }
+        if let Some(rel) = slice.windows(seq.len()).position(|w| w == seq.as_slice()) {
+            let abs = search_from + rel;
+            match best {
+                None => best = Some((abs, idx)),
+                Some((best_abs, _)) if abs < best_abs => best = Some((abs, idx)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(abs, idx)| (abs, stops[idx].clone()))
+}
+
+fn longest_stop_prefix_at_tail(haystack: &[u8], min_start: usize, stops: &[Vec<u8>]) -> usize {
+    let max_avail = haystack.len().saturating_sub(min_start);
+    let mut held = 0usize;
+    for seq in stops {
+        if seq.len() <= 1 {
+            continue;
+        }
+        let max_k = (seq.len() - 1).min(max_avail);
+        for k in (held + 1..=max_k).rev() {
+            if haystack[haystack.len() - k..] == seq[..k] {
+                held = k;
+                break;
+            }
+        }
+    }
+    held
+}
+
+/// Detects pathological tail repetition on token IDs or non-whitespace BPE byte sequences.
+pub fn detect_tail_repetition(generated: &[u32], bytes: &[u8]) -> bool {
+    if generated.len() >= 64 {
+        let tail1 = &generated[generated.len() - 64..];
+        if tail1[..63] == tail1[1..] {
+            return true;
+        }
+        for p in 2..=32usize {
+            let reps = 12usize.max(128usize.div_ceil(p));
+            let span = p * reps;
+            if generated.len() < span {
+                continue;
+            }
+            let tail = &generated[generated.len() - span..];
+            if tail[..span - p] == tail[p..] {
+                return true;
+            }
+        }
+    }
+    if bytes.len() >= 192 {
+        for b in 2..=48usize {
+            let reps = 24usize.max(192usize.div_ceil(b));
+            let span = b * reps;
+            if bytes.len() < span {
+                continue;
+            }
+            let tail = &bytes[bytes.len() - span..];
+            if tail[..b]
+                .iter()
+                .all(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                continue;
+            }
+            if tail[..span - b] == tail[b..] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Maps a prompt-free parser or finish-phase validation failure string to a static ASCII sub-code.
+pub fn classify_response_error_subcode(reason: &str) -> &'static str {
+    if reason.contains("UTF-8") || reason.contains("Unicode scalar") || reason.contains("NUL byte")
+    {
+        "utf8_invalid"
+    } else if reason.contains("text after response tool calls") {
+        "tool_text_after_calls"
+    } else if reason.contains("data after response function frame") {
+        "tool_multi_function_frame"
+    } else if reason.contains("unknown response tool") || reason.contains("unadmitted final tool") {
+        "tool_unknown_name"
+    } else if reason.contains("duplicate response parameter") {
+        "tool_duplicate_param"
+    } else if reason.contains("byte limit")
+        || reason.contains("record limit")
+        || reason.contains("call count limit")
+        || reason.contains("name length limit")
+        || reason.contains("ID count limit")
+    {
+        "tool_frame_overflow"
+    } else if reason.contains("wrong response parameter JSON type")
+        || reason.contains("missing required response parameter")
+        || reason.contains("unknown response parameter")
+        || reason.contains("non-finite")
+        || reason.contains("parallel tool calls")
+        || reason.contains("required tool was not produced")
+        || reason.contains("tool argument")
+        || reason.contains("JSON")
+    {
+        "tool_schema_validation"
+    } else if reason.contains("parameter")
+        || reason.contains("function frame")
+        || reason.contains("function name")
+        || reason.contains("tool call")
+    {
+        "tool_param_format"
+    } else if reason.contains("thinking") {
+        "thinking_framing"
+    } else {
+        "control_framing"
+    }
+}
+
 impl ServeSession {
     pub fn new(mut codec: ServeCodec, options: SessionOptions) -> Result<Self> {
         require(
@@ -319,6 +464,7 @@ impl ServeSession {
             tool_enums: options.tool_enums,
             tool_args: options.tool_args,
             context_length: options.context_length,
+            repetition_guard: options.repetition_guard,
             committed: Vec::new(),
             sampling: Vec::new(),
             seed: 0,
@@ -464,6 +610,11 @@ impl ServeSession {
     pub fn set_phase_stamps(&mut self, enabled: bool) {
         self.phase_stamps_enabled = enabled;
         self.phase_stamps = PhaseStamps::default();
+    }
+
+    /// Toggles the opt-in tail-repetition circuit-breaker on this session.
+    pub fn set_repetition_guard(&mut self, enabled: bool) {
+        self.repetition_guard = enabled;
     }
 
     /// The latest request's phase stamps; all empty unless [`Self::set_phase_stamps`] turned them on.
@@ -708,6 +859,57 @@ impl ServeSession {
             self.context_length,
             self.qwen4,
         )?;
+        self.complete_admitted_inner(
+            request_start,
+            &request,
+            ApiProtocol::ChatCompletions,
+            response_id,
+            target,
+            sink,
+            &mut None,
+        )
+    }
+
+    /// Serves an already-admitted request under `protocol` (`ChatCompletions`, `AnthropicMessages`, or `OpenAiResponses`).
+    pub fn complete_admitted(
+        &mut self,
+        request: &AdmittedChat,
+        protocol: ApiProtocol,
+        response_id: &[u8],
+        target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+        mut named_chunk: Option<EventChunkSink<'_>>,
+    ) -> Result<Json> {
+        let request_start = std::time::Instant::now();
+        self.last_req_telemetry = None;
+        if self.phase_stamps_enabled {
+            self.phase_stamps = PhaseStamps {
+                request_start: Some(request_start),
+                ..PhaseStamps::default()
+            };
+        }
+        self.complete_admitted_inner(
+            request_start,
+            request,
+            protocol,
+            response_id,
+            target,
+            sink,
+            &mut named_chunk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_admitted_inner(
+        &mut self,
+        request_start: std::time::Instant,
+        request: &AdmittedChat,
+        protocol: ApiProtocol,
+        response_id: &[u8],
+        target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+    ) -> Result<Json> {
         crate::admission::validate_calibrated_sampling(&request.sampling, &self.mtp_ready)?;
         if !self.mtp && self.verify8_mode() {
             require(
@@ -878,10 +1080,22 @@ impl ServeSession {
         } else {
             parser.with_control_tokens()
         };
+        let anthropic_stream = (request.stream && protocol == ApiProtocol::AnthropicMessages)
+            .then(|| AnthropicStreamEmitter::new(response_id, &self.alias));
+        let responses_stream =
+            (request.stream && protocol == ApiProtocol::OpenAiResponses).then(|| {
+                ResponsesStreamEmitter::new(
+                    response_id,
+                    created,
+                    &self.alias,
+                    !request.single_tool_call,
+                )
+            });
         let mut completion = Completion {
             request_start,
             maximum_tokens,
-            request: &request,
+            request,
+            protocol,
             prompt: &prompt,
             policy: &policy,
             seed,
@@ -890,18 +1104,28 @@ impl ServeSession {
             append,
             common,
             cached_prefix,
+            effective_cached_prefix: cached_prefix,
             parser,
             cursor: StreamCursor::default(),
+            anthropic_stream,
+            responses_stream,
+            raw_content: Vec::new(),
             streamed_content: Vec::new(),
             streamed_thinking: Vec::new(),
+            bytes: Vec::new(),
             generated: Vec::with_capacity(maximum_tokens as usize),
+            reasoning_tokens: 0,
+            held_thinking_tokens: 0,
+            matched_stop: None,
+            early_halt: false,
+            must_invalidate_session: false,
             position: 0,
             state_touched: false,
             restored_reasoning,
             restored_lane_idx,
             counters: Counters::default(),
         };
-        let result = completion.run(self, target, sink);
+        let result = completion.run(self, target, sink, named_chunk);
         if result.is_ok() && self.mtp && completion.counters.input_batches > 0 {
             self.last_req_telemetry = Some(RequestCheckpointTelemetry {
                 ssd_restored: completion.counters.ssd_restored,
@@ -914,6 +1138,7 @@ impl ServeSession {
             self.phase_stamps.output_packets = completion.counters.output_batches;
             self.phase_stamps.max_packet_tokens = completion.counters.output_width as u64;
             self.phase_stamps.completion_tokens = completion.generated.len() as u64;
+            self.phase_stamps.reasoning_tokens = completion.reasoning_tokens;
         }
         if result.is_err() && completion.state_touched {
             self.invalidate();
@@ -992,6 +1217,7 @@ struct Completion<'r> {
     request_start: std::time::Instant,
     maximum_tokens: u32,
     request: &'r AdmittedChat,
+    protocol: ApiProtocol,
     prompt: &'r [u32],
     policy: &'r [u8],
     seed: u64,
@@ -1000,11 +1226,21 @@ struct Completion<'r> {
     append: bool,
     common: usize,
     cached_prefix: usize,
+    effective_cached_prefix: usize,
     parser: ResponseParser,
     cursor: StreamCursor,
+    anthropic_stream: Option<AnthropicStreamEmitter>,
+    responses_stream: Option<ResponsesStreamEmitter>,
+    raw_content: Vec<u8>,
     streamed_content: Vec<u8>,
     streamed_thinking: Vec<u8>,
+    bytes: Vec<u8>,
     generated: Vec<u32>,
+    reasoning_tokens: u64,
+    held_thinking_tokens: usize,
+    matched_stop: Option<(usize, Vec<u8>)>,
+    early_halt: bool,
+    must_invalidate_session: bool,
     position: usize,
     state_touched: bool,
     restored_reasoning: Option<Vec<(usize, Vec<u8>)>>,
@@ -1020,15 +1256,32 @@ fn cancelled(sink: &mut ServeSink<'_>) -> Result<()> {
 }
 
 impl Completion<'_> {
-    fn emit(
+    fn send_named_event(
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+        event: &'static [u8],
+        payload: &Json,
+    ) -> Result<()> {
+        let Some(send) = named_chunk.as_mut() else {
+            return Err(AdmissionError::Refused("missing streaming sink").into());
+        };
+        cancelled(sink)?;
+        send(Some(event), payload)
+    }
+
+    fn emit_chat_chunk(
         &self,
         session: &ServeSession,
         sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
         delta: Json,
         finish: Json,
     ) -> Result<()> {
         if self.request.stream {
-            require(sink.chunk.is_some(), "missing streaming sink")?;
+            require(
+                named_chunk.is_some() || sink.chunk.is_some(),
+                "missing streaming sink",
+            )?;
             cancelled(sink)?;
             let mut event = chunk(
                 self.response_id,
@@ -1042,27 +1295,137 @@ impl Completion<'_> {
                 fields.push((b"usage".to_vec(), Json::Null));
                 event = Json::Object(fields);
             }
-            if let Some(send) = sink.chunk.as_mut() {
+            if let Some(send) = named_chunk.as_mut() {
+                send(None, &event)?;
+            } else if let Some(send) = sink.chunk.as_mut() {
                 send(&event)?;
             }
         }
         Ok(())
     }
 
-    fn flush(&mut self, session: &ServeSession, sink: &mut ServeSink<'_>) -> Result<()> {
+    fn emit_thinking_delta(
+        &mut self,
+        session: &ServeSession,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+        delta: &[u8],
+    ) -> Result<()> {
+        if !self.request.stream || delta.is_empty() {
+            return Ok(());
+        }
+        match self.protocol {
+            ApiProtocol::ChatCompletions => {
+                let obj = Json::new_object([("reasoning_content", Json::from(delta))]);
+                self.emit_chat_chunk(session, sink, named_chunk, obj, Json::Null)
+            }
+            ApiProtocol::AnthropicMessages => {
+                let prompt_tokens = self.prompt.len() as u64;
+                let cached = self.effective_cached_prefix as u64;
+                let Some(emitter) = self.anthropic_stream.as_mut() else {
+                    return Err(AdmissionError::Refused("missing streaming sink").into());
+                };
+                emitter.ensure_started(prompt_tokens, cached, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })?;
+                emitter.emit_thinking(delta, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })
+            }
+            ApiProtocol::OpenAiResponses => {
+                let Some(emitter) = self.responses_stream.as_mut() else {
+                    return Err(AdmissionError::Refused("missing streaming sink").into());
+                };
+                emitter.emit_thinking(delta, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })
+            }
+        }
+    }
+
+    fn emit_content_delta(
+        &mut self,
+        session: &ServeSession,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+        delta: &[u8],
+    ) -> Result<()> {
+        if !self.request.stream || delta.is_empty() {
+            return Ok(());
+        }
+        match self.protocol {
+            ApiProtocol::ChatCompletions => {
+                let obj = Json::new_object([("content", Json::from(delta))]);
+                self.emit_chat_chunk(session, sink, named_chunk, obj, Json::Null)
+            }
+            ApiProtocol::AnthropicMessages => {
+                let prompt_tokens = self.prompt.len() as u64;
+                let cached = self.effective_cached_prefix as u64;
+                let Some(emitter) = self.anthropic_stream.as_mut() else {
+                    return Err(AdmissionError::Refused("missing streaming sink").into());
+                };
+                emitter.ensure_started(prompt_tokens, cached, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })?;
+                emitter.emit_text(delta, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })
+            }
+            ApiProtocol::OpenAiResponses => {
+                let Some(emitter) = self.responses_stream.as_mut() else {
+                    return Err(AdmissionError::Refused("missing streaming sink").into());
+                };
+                emitter.emit_text(delta, &mut |ev, val| {
+                    Self::send_named_event(sink, named_chunk, ev, val)
+                })
+            }
+        }
+    }
+
+    fn flush(
+        &mut self,
+        session: &ServeSession,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+    ) -> Result<()> {
         // The finished response is still checked against everything streamed, in `run`.
         let unsent = self.cursor.advance(self.parser.records())?;
         if !unsent.thinking.is_empty() {
-            let delta =
-                Json::new_object([("reasoning_content", Json::from(unsent.thinking.as_slice()))]);
-            self.emit(session, sink, delta, Json::Null)?;
+            self.emit_thinking_delta(session, sink, named_chunk, &unsent.thinking)?;
+            self.streamed_thinking.extend_from_slice(&unsent.thinking);
         }
         if !unsent.content.is_empty() {
-            let delta = Json::new_object([("content", Json::from(unsent.content.as_slice()))]);
-            self.emit(session, sink, delta, Json::Null)?;
+            self.raw_content.extend_from_slice(&unsent.content);
+            if self.request.stop_sequences.is_empty() {
+                self.emit_content_delta(session, sink, named_chunk, &unsent.content)?;
+                self.streamed_content.extend_from_slice(&unsent.content);
+            } else if self.matched_stop.is_none() {
+                let already = self.streamed_content.len();
+                if let Some((pos, seq)) =
+                    find_earliest_stop(&self.raw_content, already, &self.request.stop_sequences)
+                {
+                    if pos > already {
+                        let chunk_bytes = self.raw_content[already..pos].to_vec();
+                        self.emit_content_delta(session, sink, named_chunk, &chunk_bytes)?;
+                        self.streamed_content.extend_from_slice(&chunk_bytes);
+                    }
+                    self.matched_stop = Some((pos, seq));
+                } else {
+                    let held = longest_stop_prefix_at_tail(
+                        &self.raw_content,
+                        already,
+                        &self.request.stop_sequences,
+                    );
+                    let hold_at = self.raw_content.len() - held;
+                    let safe_end = complete_utf8_len(&self.raw_content[..hold_at]);
+                    if safe_end > already {
+                        let chunk_bytes = self.raw_content[already..safe_end].to_vec();
+                        self.emit_content_delta(session, sink, named_chunk, &chunk_bytes)?;
+                        self.streamed_content.extend_from_slice(&chunk_bytes);
+                    }
+                }
+            }
         }
-        self.streamed_thinking.extend_from_slice(&unsent.thinking);
-        self.streamed_content.extend_from_slice(&unsent.content);
         Ok(())
     }
 
@@ -1489,21 +1852,95 @@ impl Completion<'_> {
         Ok(done)
     }
 
+    fn abort_mtp_generation(
+        &mut self,
+        session: &mut ServeSession,
+        target: &mut ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+    ) -> Result<()> {
+        if !session.mtp {
+            return Ok(());
+        }
+        let scoped_carry = tokspur_wire::mtp_wire::mtp_request_carry(&session.mtp_ready)?;
+        if !scoped_carry {
+            return Ok(());
+        }
+        let (active, prev_pending) = match session.mtp_previous.find("native_mtp_generation")? {
+            Some(gen_meta) => {
+                let act = gen_meta
+                    .find("active")?
+                    .is_some_and(|v| v.boolean().unwrap_or(false));
+                let pend = gen_meta
+                    .find("pending")?
+                    .is_some_and(|v| v.boolean().unwrap_or(false));
+                (act, pend)
+            }
+            None => (false, false),
+        };
+        if prev_pending || session.mtp_pending > 0 {
+            self.must_invalidate_session = true;
+        }
+        if !active {
+            return Ok(());
+        }
+        cancelled(sink)?;
+        let abort_job = Json::new_object([
+            ("tokens", Json::Array(Vec::new())),
+            ("generate", Json::integer(0)),
+            ("reset", Json::Bool(false)),
+            (
+                "mtp_generation",
+                Json::new_object([
+                    ("id", Json::integer(session.mtp_generation_id)),
+                    ("abort", Json::Bool(true)),
+                ]),
+            ),
+        ]);
+        let ready = session.mtp_ready.clone();
+        let previous = session.mtp_previous.clone();
+        let mut reply = tokspur_wire::mtp_wire::MtpWireReply::new(
+            &ready,
+            &previous,
+            &abort_job,
+            session.mtp_resync,
+        )?;
+        let done = target(&abort_job, &mut |event: &Json| {
+            reply.event(event)?;
+            Ok(())
+        })?;
+        reply.finish(&done)?;
+        cancelled(sink)?;
+        worker_execution(&done, &session.stack_execution)?;
+        let committed_prefix = field(&done, "committed_prefix")?.unsigned_integer()?;
+        let seed = reply.lane_seed()?.unwrap_or(self.seed);
+        self.sampling_matches(&done, committed_prefix as usize, seed)?;
+        self.position = committed_prefix as usize;
+        session.mtp_previous = done;
+        session.mtp_resync = false;
+        session.mtp_pending = 0;
+        Ok(())
+    }
+
     /// Private replay evidence for a refused response, before session invalidation removes its tokens.
     fn response_failure(
         &self,
+        session: &mut ServeSession,
         sink: &mut ServeSink<'_>,
         phase: &'static str,
         finish_reason: Option<&'static str>,
         fallback_reason: &'static str,
         primary: ServeError,
     ) -> ServeError {
+        let reason = if self.parser.error().is_empty() {
+            fallback_reason
+        } else {
+            self.parser.error()
+        };
+        if session.phase_stamps_enabled {
+            session.phase_stamps.error_phase = Some(phase);
+            session.phase_stamps.error_subcode = Some(classify_response_error_subcode(reason));
+        }
         if let Some(trace) = sink.prefix_trace.as_mut() {
-            let reason = if self.parser.error().is_empty() {
-                fallback_reason
-            } else {
-                self.parser.error()
-            };
             // Parser errors contain fixed descriptions, never generated bytes or tool values. IDs and the admitted parser manifest remain confined to the already opt-in, bounded private trace.
             let event = Json::new_object([
                 ("event", Json::from("response_validation_failed")),
@@ -1625,15 +2062,48 @@ impl Completion<'_> {
         }
     }
 
+    fn check_early_halt(
+        &mut self,
+        session: &mut ServeSession,
+        stopped: &mut bool,
+        idx: usize,
+        packet_len: usize,
+    ) -> bool {
+        if self.matched_stop.is_some() {
+            *stopped = false;
+            self.early_halt = true;
+            if idx + 1 < packet_len || session.mtp_pending > 0 {
+                self.must_invalidate_session = true;
+            }
+            return true;
+        }
+        if !*stopped
+            && session.repetition_guard
+            && detect_tail_repetition(&self.generated, &self.bytes)
+        {
+            *stopped = false;
+            self.early_halt = true;
+            if idx + 1 < packet_len || session.mtp_pending > 0 {
+                self.must_invalidate_session = true;
+            }
+            if session.phase_stamps_enabled {
+                session.phase_stamps.circuit_breaker = Some("tail_repetition");
+            }
+            return true;
+        }
+        false
+    }
+
     fn run_generation_phase(
         &mut self,
         session: &mut ServeSession,
         target: &mut ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
         phase_limit: usize,
         stopped: &mut bool,
     ) -> Result<()> {
-        if *stopped || self.generated.len() >= phase_limit {
+        if *stopped || self.early_halt || self.generated.len() >= phase_limit {
             return Ok(());
         }
         let phase_budget = phase_limit - self.generated.len();
@@ -1684,7 +2154,9 @@ impl Completion<'_> {
                     job.push((b"mtp_generation".to_vec(), gen_obj));
                 }
                 let done = self.run_mtp(session, target, sink, Json::Object(job))?;
-                for token in field(&done, "generated_ids")?.array()? {
+                let outputs = field(&done, "generated_ids")?.array()?;
+                let pkt_len = outputs.len();
+                for (idx, token) in outputs.iter().enumerate() {
                     let id = token.unsigned_integer()? as u32;
                     require(
                         id != admission.im_start && !*stopped,
@@ -1693,7 +2165,14 @@ impl Completion<'_> {
                     *stopped = admission.is_stop(id);
                     self.generated.push(id);
                     phase_emitted += 1;
-                    self.feed(session, sink, id)?;
+                    self.feed(session, sink, named_chunk, id, false)?;
+                    if self.check_early_halt(session, stopped, idx, pkt_len) {
+                        break;
+                    }
+                }
+                if self.early_halt {
+                    self.abort_mtp_generation(session, target, sink)?;
+                    break;
                 }
                 if *stopped {
                     break;
@@ -1710,7 +2189,9 @@ impl Completion<'_> {
                     ("stop_ids", stop_ids()),
                 ]);
                 let done = self.run_many(session, target, sink, job)?;
-                for token in field(&done, "generated_ids")?.array()? {
+                let outputs = field(&done, "generated_ids")?.array()?;
+                let pkt_len = outputs.len();
+                for (idx, token) in outputs.iter().enumerate() {
                     let id = token.unsigned_integer()? as u32;
                     require(
                         id != admission.im_start && !*stopped,
@@ -1718,9 +2199,12 @@ impl Completion<'_> {
                     )?;
                     *stopped = admission.is_stop(id);
                     self.generated.push(id);
-                    self.feed(session, sink, id)?;
+                    self.feed(session, sink, named_chunk, id, false)?;
+                    if self.check_early_halt(session, stopped, idx, pkt_len) {
+                        break;
+                    }
                 }
-                if *stopped {
+                if *stopped || self.early_halt {
                     break;
                 }
             }
@@ -1745,19 +2229,22 @@ impl Completion<'_> {
                         "unexpected generated role/terminal token",
                     )?;
                 }
-                *stopped = admission.is_stop(last);
-                require(*stopped || ids.len() == count, "short direct output packet")?;
+                let packet_stopped = admission.is_stop(last);
+                require(
+                    packet_stopped || ids.len() == count,
+                    "short direct output packet",
+                )?;
                 require(
                     is(
                         field(&done, "finish_reason")?,
-                        if *stopped { "stop" } else { "length" },
+                        if packet_stopped { "stop" } else { "length" },
                     )? && is(
                         field(&done, "status")?,
-                        if *stopped { "stopped" } else { "length" },
+                        if packet_stopped { "stopped" } else { "length" },
                     )?,
                     "worker termination mismatch",
                 )?;
-                if *stopped {
+                if packet_stopped {
                     require(
                         field(&done, "stop_id")?.unsigned_integer()? == u64::from(last)
                             && !field(&done, "continuation_allowed")?.boolean()?,
@@ -1770,12 +2257,17 @@ impl Completion<'_> {
                         "invalid continuation admission",
                     )?;
                 }
-                for token in ids {
+                let pkt_len = ids.len();
+                for (idx, token) in ids.iter().enumerate() {
                     let id = token.unsigned_integer()? as u32;
+                    *stopped = admission.is_stop(id);
                     self.generated.push(id);
-                    self.feed(session, sink, id)?;
+                    self.feed(session, sink, named_chunk, id, false)?;
+                    if self.check_early_halt(session, stopped, idx, pkt_len) {
+                        break;
+                    }
                 }
-                if *stopped {
+                if *stopped || self.early_halt {
                     break;
                 }
             }
@@ -1788,6 +2280,7 @@ impl Completion<'_> {
         session: &mut ServeSession,
         target: &mut ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
     ) -> Result<Option<usize>> {
         let nl_ids = if self.parser.thinking_ends_with_newline() {
             Vec::new()
@@ -1877,26 +2370,82 @@ impl Completion<'_> {
         for (i, &id) in inject.iter().enumerate() {
             if i == close_offset {
                 self.parser.prepare_forced_thinking_close();
+                self.held_thinking_tokens = 0;
             }
             self.generated.push(id);
-            self.feed(session, sink, id)?;
+            let in_close_marker = i >= close_offset && i < close_offset + close_ids.len();
+            self.feed(session, sink, named_chunk, id, in_close_marker)?;
         }
         Ok(forced_close_index)
     }
 
+    fn parser_thinking_bytes(&self) -> usize {
+        self.parser
+            .records()
+            .iter()
+            .filter(|record| record.kind == ResponseKind::Thinking)
+            .map(|record| record.text.len())
+            .sum()
+    }
+
     /// Feeds one generated ID's bytes to the parser and streams new deltas.
-    fn feed(&mut self, session: &ServeSession, sink: &mut ServeSink<'_>, id: u32) -> Result<()> {
+    fn feed(
+        &mut self,
+        session: &mut ServeSession,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+        id: u32,
+        skip_reasoning_count: bool,
+    ) -> Result<()> {
         if session.codec.admission.is_stop(id) {
             return Ok(());
         }
         let bytes = (session.codec.decode)(&[id])?;
-        let status = if session.codec.control_ids.contains(&id) {
-            self.parser.feed_control(&bytes)
+        if !skip_reasoning_count {
+            self.bytes.extend_from_slice(&bytes);
+        }
+        let is_control = session.codec.control_ids.contains(&id);
+        let status = if !session.codec.control_ids.is_empty() {
+            let was_thinking = self.parser.in_thinking();
+            let st = if is_control {
+                self.parser.feed_control(&bytes)
+            } else {
+                self.parser.feed(&bytes)
+            };
+            if !skip_reasoning_count && !is_control && was_thinking {
+                self.reasoning_tokens += 1;
+            }
+            st
         } else {
-            self.parser.feed(&bytes)
+            let was_thinking = self.parser.in_thinking();
+            let think_before = if was_thinking {
+                self.parser_thinking_bytes()
+            } else {
+                0
+            };
+            let st = self.parser.feed(&bytes);
+            if !skip_reasoning_count && was_thinking && st != ResponseStatus::Error {
+                let now_thinking = self.parser.in_thinking();
+                let think_after = self.parser_thinking_bytes();
+                if now_thinking {
+                    if think_after > think_before {
+                        self.reasoning_tokens += self.held_thinking_tokens as u64 + 1;
+                        self.held_thinking_tokens = 0;
+                    } else {
+                        self.held_thinking_tokens += 1;
+                    }
+                } else {
+                    if think_after > think_before && self.held_thinking_tokens == 0 {
+                        self.reasoning_tokens += 1;
+                    }
+                    self.held_thinking_tokens = 0;
+                }
+            }
+            st
         };
         if status == ResponseStatus::Error {
             return Err(self.response_failure(
+                session,
                 sink,
                 "feed",
                 None,
@@ -1904,8 +2453,8 @@ impl Completion<'_> {
                 AdmissionError::Refused("response bytes/frame validation failed").into(),
             ));
         }
-        if self.request.stream {
-            self.flush(session, sink)?;
+        if self.request.stream || !self.request.stop_sequences.is_empty() {
+            self.flush(session, sink, named_chunk)?;
         }
         Ok(())
     }
@@ -1916,6 +2465,7 @@ impl Completion<'_> {
         session: &mut ServeSession,
         mut target: ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
     ) -> Result<Json> {
         let target = &mut target;
         let request = self.request;
@@ -1965,12 +2515,31 @@ impl Completion<'_> {
             ]);
             trace(&event)?;
         }
-        self.emit(
-            session,
-            sink,
-            Json::new_object([("role", Json::from("assistant"))]),
-            Json::Null,
-        )?;
+        if request.stream {
+            match self.protocol {
+                ApiProtocol::ChatCompletions => {
+                    self.emit_chat_chunk(
+                        session,
+                        sink,
+                        named_chunk,
+                        Json::new_object([("role", Json::from("assistant"))]),
+                        Json::Null,
+                    )?;
+                }
+                ApiProtocol::AnthropicMessages => {
+                    require(named_chunk.is_some(), "missing streaming sink")?;
+                    cancelled(sink)?;
+                }
+                ApiProtocol::OpenAiResponses => {
+                    let Some(emitter) = self.responses_stream.as_mut() else {
+                        return Err(AdmissionError::Refused("missing streaming sink").into());
+                    };
+                    emitter.ensure_started(&mut |ev, val| {
+                        Self::send_named_event(sink, named_chunk, ev, val)
+                    })?;
+                }
+            }
+        }
         self.state_touched = true;
         let prefill_start = std::time::Instant::now();
         if session.phase_stamps_enabled {
@@ -2171,6 +2740,15 @@ impl Completion<'_> {
             "restored input accounting exceeds uncached prompt",
         )?;
         cached_prefix += self.counters.restored_input_tokens as usize;
+        self.effective_cached_prefix = cached_prefix;
+        if request.stream && self.protocol == ApiProtocol::AnthropicMessages {
+            let Some(emitter) = self.anthropic_stream.as_mut() else {
+                return Err(AdmissionError::Refused("missing streaming sink").into());
+            };
+            emitter.ensure_started(prompt.len() as u64, cached_prefix as u64, &mut |ev, val| {
+                Self::send_named_event(sink, named_chunk, ev, val)
+            })?;
+        }
         let admission = session.codec.admission;
         let generation_start = std::time::Instant::now();
         if session.phase_stamps_enabled {
@@ -2183,29 +2761,59 @@ impl Completion<'_> {
             && request.thinking
             && (budget as usize) < max_total
         {
-            self.run_generation_phase(session, target, sink, budget as usize, &mut stopped)?;
+            self.run_generation_phase(
+                session,
+                target,
+                sink,
+                named_chunk,
+                budget as usize,
+                &mut stopped,
+            )?;
             while !stopped
+                && !self.early_halt
                 && self.parser.in_thinking()
                 && self.parser.has_incomplete_utf8()
                 && self.generated.len() < max_total
             {
                 let next_limit = self.generated.len() + 1;
-                self.run_generation_phase(session, target, sink, next_limit, &mut stopped)?;
+                self.run_generation_phase(
+                    session,
+                    target,
+                    sink,
+                    named_chunk,
+                    next_limit,
+                    &mut stopped,
+                )?;
             }
-            if !stopped && self.parser.in_thinking() && self.generated.len() < max_total {
+            if !stopped
+                && !self.early_halt
+                && self.parser.in_thinking()
+                && self.generated.len() < max_total
+            {
                 forced_thinking_close_index =
-                    self.inject_forced_thinking_close(session, target, sink)?;
+                    self.inject_forced_thinking_close(session, target, sink, named_chunk)?;
             }
-            if !stopped && self.generated.len() < max_total {
-                self.run_generation_phase(session, target, sink, max_total, &mut stopped)?;
+            if !stopped && !self.early_halt && self.generated.len() < max_total {
+                self.run_generation_phase(
+                    session,
+                    target,
+                    sink,
+                    named_chunk,
+                    max_total,
+                    &mut stopped,
+                )?;
             }
         } else {
-            self.run_generation_phase(session, target, sink, max_total, &mut stopped)?;
+            self.run_generation_phase(session, target, sink, named_chunk, max_total, &mut stopped)?;
+        }
+        if session.codec.control_ids.is_empty() && self.parser.in_thinking() {
+            self.reasoning_tokens += self.held_thinking_tokens as u64;
+            self.held_thinking_tokens = 0;
         }
         // Nonstreaming still validates each token above. Assemble its parser
         // records once for the same final prefix check used by streaming.
         if !request.stream {
-            self.flush(session, sink)?;
+            self.flush(session, sink, named_chunk)?;
         }
         let ids = Json::Array(
             self.generated
@@ -2251,7 +2859,7 @@ impl Completion<'_> {
             &session.codec.control_ids,
         )
         .map_err(|error| {
-            if sink.prefix_trace.is_some() && stopped {
+            if (sink.prefix_trace.is_some() || session.phase_stamps_enabled) && stopped {
                 // Only after the authoritative accumulated parser has refused: finalise the existing incremental parser to recover its detailed reason without changing admission or success paths.
                 self.parser.finish();
             }
@@ -2262,6 +2870,7 @@ impl Completion<'_> {
                 ResponseProtocolError::Decode(_) => "final response decoding failed",
             };
             self.response_failure(
+                session,
                 sink,
                 "finish",
                 Some(if stopped { "stop" } else { "length" }),
@@ -2269,106 +2878,243 @@ impl Completion<'_> {
                 ServeError::Text(Box::new(error)),
             )
         })?;
-        require(
-            !request.single_tool_call || field(&finished, "tool_calls")?.array()?.len() <= 1,
-            "parallel tool calls are disabled for this request",
-        )?;
-        let mut calls: Vec<Json> = Vec::new();
-        for call in field(&finished, "tool_calls")?.array()? {
-            let function = field(call, "function")?;
-            let name = field(function, "name")?.string()?;
-            let Some(index) = request
-                .names
-                .iter()
-                .position(|candidate| candidate.as_slice() == name)
-            else {
-                return Err(AdmissionError::Refused("unadmitted final tool").into());
-            };
-            if session.tool_args == ToolArgValidation::Executor {
-                validate_executor_tool_arguments(field(function, "arguments")?)?;
-            } else {
-                validate_tool_value_with_policy(
-                    &request.schemas[index],
-                    field(function, "arguments")?,
-                    session.tool_enums,
-                )?;
+        if request.single_tool_call && field(&finished, "tool_calls")?.array()?.len() > 1 {
+            if session.phase_stamps_enabled {
+                session.phase_stamps.error_phase = Some("finish");
+                session.phase_stamps.error_subcode = Some("tool_schema_validation");
             }
-            let mut id = self.response_id.to_vec();
-            id.extend_from_slice(format!("_call_{}", calls.len()).as_bytes());
-            calls.push(Json::new_object([
-                ("id", Json::String(id)),
-                ("type", Json::from("function")),
-                (
-                    "function",
-                    Json::new_object([
-                        ("name", Json::from(name)),
-                        (
-                            "arguments",
-                            Json::String(field(function, "arguments")?.dump()?),
-                        ),
-                    ]),
-                ),
-            ]));
+            return Err(AdmissionError::Refused(
+                "parallel tool calls are disabled for this request",
+            )
+            .into());
         }
+        let mut completed_calls: Vec<CompletedToolCall> = Vec::new();
+        if self.matched_stop.is_none() {
+            for call in field(&finished, "tool_calls")?.array()? {
+                let function = field(call, "function")?;
+                let name = field(function, "name")?.string()?;
+                let Some(index) = request
+                    .names
+                    .iter()
+                    .position(|candidate| candidate.as_slice() == name)
+                else {
+                    if session.phase_stamps_enabled {
+                        session.phase_stamps.error_phase = Some("finish");
+                        session.phase_stamps.error_subcode = Some("tool_unknown_name");
+                    }
+                    return Err(AdmissionError::Refused("unadmitted final tool").into());
+                };
+                let args_val = field(function, "arguments")?;
+                if session.tool_args == ToolArgValidation::Executor {
+                    validate_executor_tool_arguments(args_val).inspect_err(|_| {
+                        if session.phase_stamps_enabled {
+                            session.phase_stamps.error_phase = Some("finish");
+                            session.phase_stamps.error_subcode = Some("tool_schema_validation");
+                        }
+                    })?;
+                } else {
+                    validate_tool_value_with_policy(
+                        &request.schemas[index],
+                        args_val,
+                        session.tool_enums,
+                    )
+                    .inspect_err(|_| {
+                        if session.phase_stamps_enabled {
+                            session.phase_stamps.error_phase = Some("finish");
+                            session.phase_stamps.error_subcode = Some("tool_schema_validation");
+                        }
+                    })?;
+                }
+                let id = self
+                    .protocol
+                    .format_tool_call_id(self.response_id, completed_calls.len());
+                let arguments_json = args_val.dump()?;
+                completed_calls.push(CompletedToolCall {
+                    id,
+                    name: name.to_vec(),
+                    arguments_object: args_val.clone(),
+                    arguments_json,
+                });
+            }
+        }
+        let effective_stopped = stopped || self.matched_stop.is_some();
         let choice = request.tool_choice.as_slice();
-        require(
-            (!request.named_tool_choice && (choice == b"auto" || choice == b"none"))
-                || !stopped
-                || !calls.is_empty(),
-            "required tool was not produced",
-        )?;
+        if !((!request.named_tool_choice && (choice == b"auto" || choice == b"none"))
+            || !effective_stopped
+            || !completed_calls.is_empty())
+        {
+            if session.phase_stamps_enabled {
+                session.phase_stamps.error_phase = Some("finish");
+                session.phase_stamps.error_subcode = Some("tool_schema_validation");
+            }
+            return Err(AdmissionError::Refused("required tool was not produced").into());
+        }
         cancelled(sink)?;
-        let content = field(&finished, "content")?.string()?.to_vec();
+        let mut content = field(&finished, "content")?.string()?.to_vec();
+        if let Some((pos, _)) = &self.matched_stop {
+            require(
+                *pos <= content.len(),
+                "matched stop sequence exceeds final content",
+            )?;
+            content.truncate(*pos);
+        }
         let thinking = field(&finished, "reasoning_content")?.string()?.to_vec();
+        if thinking.is_empty() {
+            self.reasoning_tokens = 0;
+        }
+        self.reasoning_tokens = self.reasoning_tokens.min(self.generated.len() as u64);
         require(
             content.starts_with(&self.streamed_content)
                 && thinking.starts_with(&self.streamed_thinking),
             "final response disagrees with streamed prefix",
         )?;
         if thinking.len() > self.streamed_thinking.len() {
-            let delta = Json::new_object([(
-                "reasoning_content",
-                Json::from(&thinking[self.streamed_thinking.len()..]),
-            )]);
-            self.emit(session, sink, delta, Json::Null)?;
-        }
-        if content.len() > self.streamed_content.len() {
-            let delta = Json::new_object([(
-                "content",
-                Json::from(&content[self.streamed_content.len()..]),
-            )]);
-            self.emit(session, sink, delta, Json::Null)?;
-        }
-        for (i, call) in calls.iter().enumerate() {
-            let mut fields = call.object()?.clone();
-            fields.push((b"index".to_vec(), Json::integer(i as u64)));
-            self.emit(
+            self.emit_thinking_delta(
                 session,
                 sink,
-                Json::new_object([("tool_calls", Json::Array(vec![Json::Object(fields)]))]),
-                Json::Null,
+                named_chunk,
+                &thinking[self.streamed_thinking.len()..],
             )?;
         }
-        let finish = if !calls.is_empty() {
+        if content.len() > self.streamed_content.len() {
+            self.emit_content_delta(
+                session,
+                sink,
+                named_chunk,
+                &content[self.streamed_content.len()..],
+            )?;
+        }
+        let finish = if !completed_calls.is_empty() {
             "tool_calls"
-        } else if stopped {
+        } else if effective_stopped {
             "stop"
         } else {
             "length"
         };
-        self.emit(session, sink, Json::Object(Vec::new()), Json::from(finish))?;
-        session.sampling = self.policy.to_vec();
-        session.seed = self.seed;
-        session.reusable = true;
-        if !self.append {
-            session.saved_reasoning = self.restored_reasoning.take().unwrap_or_default();
-        }
-        if !thinking.is_empty() {
-            let mut ordinal = 0;
-            for message in field(&request.render, "messages")?.array()? {
-                ordinal += usize::from(field(message, "role")?.string()? == b"assistant");
+        let generated = self.generated.len() as u64;
+        let prompt_tokens = prompt.len() as u64;
+        let matched_stop_bytes = self.matched_stop.as_ref().map(|(_, s)| s.as_slice());
+
+        let chat_calls: Vec<Json> = if self.protocol == ApiProtocol::ChatCompletions {
+            completed_calls
+                .iter()
+                .map(|c| {
+                    Json::new_object([
+                        ("id", Json::String(c.id.clone())),
+                        ("type", Json::from("function")),
+                        (
+                            "function",
+                            Json::new_object([
+                                ("name", Json::String(c.name.clone())),
+                                ("arguments", Json::String(c.arguments_json.clone())),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let protocol_buffered = match self.protocol {
+            ApiProtocol::ChatCompletions => {
+                for (i, call) in chat_calls.iter().enumerate() {
+                    let mut fields = call.object()?.clone();
+                    fields.push((b"index".to_vec(), Json::integer(i as u64)));
+                    self.emit_chat_chunk(
+                        session,
+                        sink,
+                        named_chunk,
+                        Json::new_object([("tool_calls", Json::Array(vec![Json::Object(fields)]))]),
+                        Json::Null,
+                    )?;
+                }
+                self.emit_chat_chunk(
+                    session,
+                    sink,
+                    named_chunk,
+                    Json::Object(Vec::new()),
+                    Json::from(finish),
+                )?;
+                None
             }
-            session.saved_reasoning.push((ordinal, thinking.clone()));
+            ApiProtocol::AnthropicMessages => {
+                let buffered = build_messages_response(
+                    self.response_id,
+                    &session.alias,
+                    &thinking,
+                    &content,
+                    &completed_calls,
+                    stopped,
+                    matched_stop_bytes,
+                    prompt_tokens,
+                    cached_prefix as u64,
+                    generated,
+                );
+                if request.stream {
+                    let Some(emitter) = self.anthropic_stream.as_mut() else {
+                        return Err(AdmissionError::Refused("missing streaming sink").into());
+                    };
+                    emitter.finish(
+                        prompt_tokens,
+                        cached_prefix as u64,
+                        &completed_calls,
+                        stopped,
+                        matched_stop_bytes,
+                        generated,
+                        &mut |ev, val| Self::send_named_event(sink, named_chunk, ev, val),
+                    )?;
+                }
+                Some(buffered)
+            }
+            ApiProtocol::OpenAiResponses => {
+                let buffered = build_responses_response(
+                    self.response_id,
+                    self.created,
+                    &session.alias,
+                    !request.single_tool_call,
+                    &thinking,
+                    &content,
+                    &completed_calls,
+                    stopped,
+                    matched_stop_bytes,
+                    prompt_tokens,
+                    cached_prefix as u64,
+                    generated,
+                    self.reasoning_tokens,
+                );
+                if request.stream {
+                    let Some(emitter) = self.responses_stream.as_mut() else {
+                        return Err(AdmissionError::Refused("missing streaming sink").into());
+                    };
+                    emitter.finish(
+                        &completed_calls,
+                        stopped,
+                        matched_stop_bytes,
+                        &buffered,
+                        &mut |ev, val| Self::send_named_event(sink, named_chunk, ev, val),
+                    )?;
+                }
+                Some(buffered)
+            }
+        };
+
+        if self.must_invalidate_session {
+            session.invalidate();
+        } else {
+            session.sampling = self.policy.to_vec();
+            session.seed = self.seed;
+            session.reusable = true;
+            if !self.append {
+                session.saved_reasoning = self.restored_reasoning.take().unwrap_or_default();
+            }
+            if !thinking.is_empty() {
+                let mut ordinal = 0;
+                for message in field(&request.render, "messages")?.array()? {
+                    ordinal += usize::from(field(message, "role")?.string()? == b"assistant");
+                }
+                session.saved_reasoning.push((ordinal, thinking.clone()));
+            }
         }
         let generation_end = std::time::Instant::now();
         if session.phase_stamps_enabled {
@@ -2394,47 +3140,11 @@ impl Completion<'_> {
             } else {
                 0.0
             };
-        let generated = self.generated.len() as u64;
-        let prompt_tokens = prompt.len() as u64;
         let prefill_generation_overlap = if self.counters.overlap_pipelined {
             "16_token_b10_pipelined"
         } else {
             "none"
         };
-        let mut message = vec![
-            (b"role".to_vec(), Json::from("assistant")),
-            (b"content".to_vec(), Json::String(content)),
-        ];
-        if !thinking.is_empty() {
-            message.push((b"reasoning_content".to_vec(), Json::String(thinking)));
-        }
-        if !calls.is_empty() {
-            message.push((b"tool_calls".to_vec(), Json::Array(calls)));
-        }
-        let usage = Json::new_object([
-            ("prompt_tokens", Json::integer(prompt_tokens)),
-            ("completion_tokens", Json::integer(generated)),
-            ("total_tokens", Json::integer(prompt_tokens + generated)),
-            (
-                "prompt_tokens_details",
-                Json::new_object([("cached_tokens", Json::integer(cached_prefix as u64))]),
-            ),
-        ]);
-        let result = vec![
-            (b"id".to_vec(), Json::from(self.response_id)),
-            (b"object".to_vec(), Json::from("chat.completion")),
-            (b"created".to_vec(), Json::integer(self.created)),
-            (b"model".to_vec(), Json::from(session.alias.clone())),
-            (
-                b"choices".to_vec(),
-                Json::Array(vec![Json::new_object([
-                    ("index", Json::integer(0)),
-                    ("message", Json::Object(message)),
-                    ("finish_reason", Json::from(finish)),
-                ])]),
-            ),
-            (b"usage".to_vec(), usage.clone()),
-        ];
         if let Some(trace) = sink.prefix_trace.as_mut() {
             let fields: Vec<(&str, Json)> = vec![
                 ("event", Json::from("completion")),
@@ -2490,6 +3200,47 @@ impl Completion<'_> {
             let trace_event = Json::Object(byte_fields);
             trace(&trace_event)?;
         }
+        if let Some(buffered) = protocol_buffered {
+            return Ok(buffered);
+        }
+        let mut message = vec![
+            (b"role".to_vec(), Json::from("assistant")),
+            (b"content".to_vec(), Json::String(content)),
+        ];
+        if !thinking.is_empty() {
+            message.push((b"reasoning_content".to_vec(), Json::String(thinking)));
+        }
+        if !chat_calls.is_empty() {
+            message.push((b"tool_calls".to_vec(), Json::Array(chat_calls)));
+        }
+        let usage = Json::new_object([
+            ("prompt_tokens", Json::integer(prompt_tokens)),
+            ("completion_tokens", Json::integer(generated)),
+            ("total_tokens", Json::integer(prompt_tokens + generated)),
+            (
+                "completion_tokens_details",
+                Json::new_object([("reasoning_tokens", Json::integer(self.reasoning_tokens))]),
+            ),
+            (
+                "prompt_tokens_details",
+                Json::new_object([("cached_tokens", Json::integer(cached_prefix as u64))]),
+            ),
+        ]);
+        let result = vec![
+            (b"id".to_vec(), Json::from(self.response_id)),
+            (b"object".to_vec(), Json::from("chat.completion")),
+            (b"created".to_vec(), Json::integer(self.created)),
+            (b"model".to_vec(), Json::from(session.alias.clone())),
+            (
+                b"choices".to_vec(),
+                Json::Array(vec![Json::new_object([
+                    ("index", Json::integer(0)),
+                    ("message", Json::Object(message)),
+                    ("finish_reason", Json::from(finish)),
+                ])]),
+            ),
+            (b"usage".to_vec(), usage.clone()),
+        ];
         if self.request.stream && self.request.include_usage {
             cancelled(sink)?;
             let final_chunk = Json::new_object([
@@ -2500,7 +3251,9 @@ impl Completion<'_> {
                 ("choices", Json::Array(Vec::new())),
                 ("usage", usage),
             ]);
-            if let Some(send) = sink.chunk.as_mut() {
+            if let Some(send) = named_chunk.as_mut() {
+                send(None, &final_chunk)?;
+            } else if let Some(send) = sink.chunk.as_mut() {
                 send(&final_chunk)?;
             }
         }

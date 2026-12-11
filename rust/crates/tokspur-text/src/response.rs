@@ -456,6 +456,9 @@ pub struct ResponseParser {
     point: u32,
     minimum: u32,
     remaining: u32,
+    utf8_buf: [u8; 4],
+    utf8_len: u8,
+    utf8_need: u8,
     thought: bool,
     visible: bool,
     had_calls: bool,
@@ -555,6 +558,9 @@ impl ResponseParser {
             point: 0,
             minimum: 0,
             remaining: 0,
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
             thought: initial_thinking,
             visible: false,
             had_calls: false,
@@ -585,11 +591,19 @@ impl ResponseParser {
 
     /// Appends the bytes of one added token. Under [`Self::with_control_tokens`] a control marker fed here frames the response; any other bytes are plain [`Self::feed`] input.
     pub fn feed_control(&mut self, bytes: &[u8]) -> ResponseStatus {
-        if self.control_tokens
+        if self.status == ResponseStatus::Incomplete
+            && self.control_tokens
             && CONTROL_MARKERS.contains(&bytes)
-            && self.controls.last() != Some(&self.received)
         {
-            self.controls.push(self.received);
+            if self.utf8_len != 0
+                && let Err(error) = self.flush_incomplete_utf8()
+            {
+                self.fail(&error.to_string());
+                return self.status;
+            }
+            if self.controls.last() != Some(&self.received) {
+                self.controls.push(self.received);
+            }
         }
         self.feed(bytes)
     }
@@ -601,11 +615,14 @@ impl ResponseParser {
 
     /// Whether the byte stream is currently mid-codepoint in a multi-byte UTF-8 sequence.
     pub fn has_incomplete_utf8(&self) -> bool {
-        self.remaining != 0
+        self.remaining != 0 || self.utf8_len != 0
     }
 
     /// Whether at least one thinking byte has been received and the latest byte is `'\n'`.
     pub fn thinking_ends_with_newline(&self) -> bool {
+        if self.utf8_len != 0 {
+            return false;
+        }
         if let Some(&b) = self.pending.last() {
             return b == b'\n';
         }
@@ -619,7 +636,14 @@ impl ResponseParser {
 
     /// Resets Markdown literal-suppression state before a server-injected `</think>` boundary so an unclosed fence or code span inside capped thinking cannot swallow the forced close.
     pub fn prepare_forced_thinking_close(&mut self) {
-        if self.mode == Mode::Thinking {
+        if self.status == ResponseStatus::Incomplete && self.mode == Mode::Thinking {
+            if self.control_tokens
+                && self.utf8_len != 0
+                && let Err(error) = self.flush_incomplete_utf8()
+            {
+                self.fail(&error.to_string());
+                return;
+            }
             self.literal = LiteralState::default();
             if self.control_tokens && self.controls.last() != Some(&self.received) {
                 self.controls.push(self.received);
@@ -684,21 +708,114 @@ impl ResponseParser {
         self.status
     }
 
-    /// The body of `feed`'s `try` block.
-    fn accept(&mut self, bytes: &[u8]) -> Result<(), ResponseError> {
+    fn push_pending(&mut self, bytes: &[u8]) -> Result<(), ResponseError> {
         require(
             bytes.len() <= self.limits.bytes - self.received,
             "response byte limit",
         )?;
-        self.utf8(bytes)?;
         self.received += bytes.len();
         self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush_incomplete_utf8(&mut self) -> Result<(), ResponseError> {
+        if self.utf8_len != 0 {
+            self.utf8_len = 0;
+            self.utf8_need = 0;
+            self.push_pending("\u{fffd}".as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn valid_utf8_step(first: u8, len: u8, next: u8) -> bool {
+        let continuation = (0x80..=0xbf).contains(&next);
+        let boundary = len != 1
+            || !((first == 0xe0 && next < 0xa0)
+                || (first == 0xed && next > 0x9f)
+                || (first == 0xf0 && next < 0x90)
+                || (first == 0xf4 && next > 0x8f));
+        continuation && boundary
+    }
+
+    fn accept_control_utf8(&mut self, bytes: &[u8]) -> Result<(), ResponseError> {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if self.utf8_len != 0 {
+                if Self::valid_utf8_step(self.utf8_buf[0], self.utf8_len, b) {
+                    let idx = usize::from(self.utf8_len);
+                    self.utf8_buf[idx] = b;
+                    self.utf8_len += 1;
+                    if self.utf8_len == self.utf8_need {
+                        let len = usize::from(self.utf8_len);
+                        let seq = self.utf8_buf;
+                        self.utf8_len = 0;
+                        self.utf8_need = 0;
+                        self.push_pending(&seq[..len])?;
+                    } else {
+                        require(
+                            usize::from(self.utf8_len) <= self.limits.bytes - self.received,
+                            "response byte limit",
+                        )?;
+                    }
+                    i += 1;
+                } else {
+                    self.flush_incomplete_utf8()?;
+                    // Re-process `b` as a fresh starter byte.
+                }
+            } else if b == 0 {
+                self.push_pending("\u{fffd}".as_bytes())?;
+                i += 1;
+            } else if b < 0x80 {
+                self.push_pending(std::slice::from_ref(&b))?;
+                i += 1;
+            } else {
+                let need = match b {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 0,
+                };
+                if need != 0 {
+                    require(
+                        1 <= self.limits.bytes - self.received,
+                        "response byte limit",
+                    )?;
+                    self.utf8_buf[0] = b;
+                    self.utf8_len = 1;
+                    self.utf8_need = need;
+                } else {
+                    self.push_pending("\u{fffd}".as_bytes())?;
+                }
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The body of `feed`'s `try` block.
+    fn accept(&mut self, bytes: &[u8]) -> Result<(), ResponseError> {
+        if self.control_tokens {
+            self.accept_control_utf8(bytes)?;
+        } else {
+            require(
+                bytes.len() <= self.limits.bytes - self.received,
+                "response byte limit",
+            )?;
+            self.utf8(bytes)?;
+            self.received += bytes.len();
+            self.pending.extend_from_slice(bytes);
+        }
         self.process(false)
     }
 
     /// The body of `finish`'s `try` block.
     fn complete(&mut self) -> Result<(), ResponseError> {
-        require(self.remaining == 0, "truncated response UTF-8")?;
+        if self.control_tokens {
+            self.flush_incomplete_utf8()?;
+        } else {
+            require(self.remaining == 0, "truncated response UTF-8")?;
+        }
         // A reserved-marker prefix at end is truncation, not visible content.
         if !self.token_framing {
             require(
@@ -784,158 +901,177 @@ impl ResponseParser {
     }
 
     fn parse_call(&mut self, body: &[u8]) -> Result<(), ResponseError> {
-        require(
-            self.calls.len() < self.limits.calls,
-            "response call count limit",
-        )?;
         let mut body = trim(body);
         require(
             body.starts_with(b"<function="),
             "response call lacks function frame",
         )?;
-        body = &body[10..];
-        let Some(close) = body.iter().position(|&c| c == b'>') else {
-            return Err(ResponseError::Parse("response function name is incomplete"));
-        };
-        let function_name = &body[..close];
-        name(function_name, true)?;
-        let Some(tool) = self.tools.iter().find(|item| item.name == function_name) else {
-            return Err(ResponseError::Parse("unknown response tool"));
-        };
-        body = &body[close + 1..];
-        let mut arguments = tokspur_json::Object::new();
-        let mut seen = BTreeSet::new();
         loop {
-            body = trim(body);
-            if let Some(rest) = body.strip_prefix(b"</function>") {
-                require(trim(rest).is_empty(), "data after response function frame")?;
-                break;
-            }
             require(
-                body.starts_with(b"<parameter="),
-                "invalid response parameter frame",
+                self.calls.len() < self.limits.calls,
+                "response call count limit",
             )?;
-            body = &body[11..];
-            let Some(end) = body.iter().position(|&c| c == b'>') else {
-                return Err(ResponseError::Parse("incomplete response parameter name"));
+            body = &body[10..];
+            let Some(close) = body.iter().position(|&c| c == b'>') else {
+                return Err(ResponseError::Parse("response function name is incomplete"));
             };
-            let key = &body[..end];
-            name(key, false)?;
-            require(seen.insert(key), "duplicate response parameter")?;
-            let spec = tool.parameters.iter().find(|item| item.name == key);
-            if !self.executor_parameters && spec.is_none() {
-                return Err(ResponseError::Parse("unknown response parameter"));
-            }
-            body = &body[end + 1..];
-            require(
-                body.starts_with(b"\n"),
-                "response parameter lacks template newline",
-            )?;
-            body = &body[1..];
-            let Some(stop) = find(body, b"\n</parameter>") else {
-                return Err(ResponseError::Parse("incomplete response parameter value"));
+            let function_name = &body[..close];
+            name(function_name, true)?;
+            let Some(tool) = self.tools.iter().find(|item| item.name == function_name) else {
+                return Err(ResponseError::Parse("unknown response tool"));
             };
-            let framed = &body[..stop];
-            if self.token_framing {
-                // Token framing lets a value spell the markers, with one exception: straight after the template newline, `</parameter>` is the delimiter. The renderer could not write such a value back into history, where it would read as an empty parameter followed by whatever the value goes on to say.
+            body = &body[close + 1..];
+            let mut arguments = tokspur_json::Object::new();
+            let mut seen = BTreeSet::new();
+            loop {
+                body = trim(body);
+                if let Some(rest) = body.strip_prefix(b"</function>") {
+                    body = trim(rest);
+                    break;
+                }
                 require(
-                    !framed.starts_with(b"</parameter>"),
-                    "reserved response marker inside parameter",
+                    body.starts_with(b"<parameter="),
+                    "invalid response parameter frame",
                 )?;
-            } else {
-                validate_response_parameter_markers(framed)?;
-            }
-            let raw = framed;
-            let value = match spec {
-                Some(spec) if spec.r#type == ParameterType::RawString => Json::String(raw.to_vec()),
-                Some(spec) if spec.r#type == ParameterType::JsonValue => {
-                    match parse_json_limited(
-                        trim(raw),
-                        JsonLimits::new(
+                body = &body[11..];
+                let Some(end) = body.iter().position(|&c| c == b'>') else {
+                    return Err(ResponseError::Parse("incomplete response parameter name"));
+                };
+                let key = &body[..end];
+                name(key, false)?;
+                require(seen.insert(key), "duplicate response parameter")?;
+                let spec = tool.parameters.iter().find(|item| item.name == key);
+                if !self.executor_parameters && spec.is_none() {
+                    return Err(ResponseError::Parse("unknown response parameter"));
+                }
+                body = &body[end + 1..];
+                require(
+                    body.starts_with(b"\n"),
+                    "response parameter lacks template newline",
+                )?;
+                body = &body[1..];
+                let (framed, next_body) = if let Some(after) = body.strip_prefix(b"</parameter>")
+                    && {
+                        let trimmed = trim(after);
+                        trimmed.starts_with(b"</function>") || trimmed.starts_with(b"<parameter=")
+                    } {
+                    (b"".as_slice(), after)
+                } else {
+                    let Some(stop) = find(body, b"\n</parameter>") else {
+                        return Err(ResponseError::Parse("incomplete response parameter value"));
+                    };
+                    (&body[..stop], &body[stop + 13..])
+                };
+                if self.token_framing {
+                    // Token framing lets a value spell the markers, with one exception: straight after the template newline, `</parameter>` followed by non-frame value text cannot be written back into history without closing the parameter early.
+                    require(
+                        !framed.starts_with(b"</parameter>"),
+                        "reserved response marker inside parameter",
+                    )?;
+                } else {
+                    validate_response_parameter_markers(framed)?;
+                }
+                let raw = framed;
+                let value = match spec {
+                    Some(spec) if spec.r#type == ParameterType::RawString => {
+                        Json::String(raw.to_vec())
+                    }
+                    Some(spec) if spec.r#type == ParameterType::JsonValue => {
+                        match parse_json_limited(
+                            trim(raw),
+                            JsonLimits::new(
+                                self.limits.call_bytes,
+                                self.limits.json_nodes,
+                                self.limits.json_depth,
+                            ),
+                        ) {
+                            Ok(value) => {
+                                finite_numbers(&value)?;
+                                value
+                            }
+                            Err(_) => Json::String(raw.to_vec()),
+                        }
+                    }
+                    Some(spec) if !self.executor_parameters => {
+                        let limits = JsonLimits::new(
                             self.limits.call_bytes,
                             self.limits.json_nodes,
                             self.limits.json_depth,
-                        ),
-                    ) {
-                        Ok(value) => {
-                            finite_numbers(&value)?;
-                            value
-                        }
-                        Err(_) => Json::String(raw.to_vec()),
+                        );
+                        let value = parse_json_limited(trim(raw), limits)
+                            .map_err(ResponseError::Argument)?;
+                        let expected = match spec.r#type {
+                            ParameterType::Boolean => Kind::Boolean,
+                            ParameterType::Number => Kind::Number,
+                            ParameterType::Object => Kind::Object,
+                            ParameterType::Array => Kind::Array,
+                            ParameterType::NullValue
+                            | ParameterType::RawString
+                            | ParameterType::JsonValue => Kind::Null,
+                        };
+                        require(
+                            value.kind() == expected,
+                            "wrong response parameter JSON type",
+                        )?;
+                        finite_numbers(&value)?;
+                        value
                     }
-                }
-                Some(spec) if !self.executor_parameters => {
-                    let limits = JsonLimits::new(
-                        self.limits.call_bytes,
-                        self.limits.json_nodes,
-                        self.limits.json_depth,
-                    );
-                    let value =
-                        parse_json_limited(trim(raw), limits).map_err(ResponseError::Argument)?;
-                    let expected = match spec.r#type {
-                        ParameterType::Boolean => Kind::Boolean,
-                        ParameterType::Number => Kind::Number,
-                        ParameterType::Object => Kind::Object,
-                        ParameterType::Array => Kind::Array,
-                        ParameterType::NullValue
-                        | ParameterType::RawString
-                        | ParameterType::JsonValue => Kind::Null,
-                    };
-                    require(
-                        value.kind() == expected,
-                        "wrong response parameter JSON type",
-                    )?;
-                    finite_numbers(&value)?;
-                    value
-                }
-                spec => {
-                    let limits = JsonLimits::new(
-                        self.limits.call_bytes,
-                        self.limits.json_nodes,
-                        self.limits.json_depth,
-                    );
-                    let expected = spec.map(|item| match item.r#type {
-                        ParameterType::Boolean => Kind::Boolean,
-                        ParameterType::Number => Kind::Number,
-                        ParameterType::Object => Kind::Object,
-                        ParameterType::Array => Kind::Array,
-                        ParameterType::NullValue
-                        | ParameterType::RawString
-                        | ParameterType::JsonValue => Kind::Null,
-                    });
-                    match parse_json_limited(trim(raw), limits) {
-                        Ok(candidate)
-                            if finite_numbers(&candidate).is_ok()
-                                && expected.is_none_or(|kind| candidate.kind() == kind) =>
-                        {
-                            candidate
+                    spec => {
+                        let limits = JsonLimits::new(
+                            self.limits.call_bytes,
+                            self.limits.json_nodes,
+                            self.limits.json_depth,
+                        );
+                        let expected = spec.map(|item| match item.r#type {
+                            ParameterType::Boolean => Kind::Boolean,
+                            ParameterType::Number => Kind::Number,
+                            ParameterType::Object => Kind::Object,
+                            ParameterType::Array => Kind::Array,
+                            ParameterType::NullValue
+                            | ParameterType::RawString
+                            | ParameterType::JsonValue => Kind::Null,
+                        });
+                        match parse_json_limited(trim(raw), limits) {
+                            Ok(candidate)
+                                if finite_numbers(&candidate).is_ok()
+                                    && expected.is_none_or(|kind| candidate.kind() == kind) =>
+                            {
+                                candidate
+                            }
+                            _ => Json::String(raw.to_vec()),
                         }
-                        _ => Json::String(raw.to_vec()),
                     }
-                }
-            };
-            arguments.push((key.to_vec(), value));
-            body = &body[stop + 13..];
-        }
-        if !self.executor_parameters {
-            for parameter in &tool.parameters {
-                require(
-                    !parameter.required || seen.contains(parameter.name.as_slice()),
-                    "missing required response parameter",
-                )?;
+                };
+                arguments.push((key.to_vec(), value));
+                body = next_body;
             }
+            if !self.executor_parameters {
+                for parameter in &tool.parameters {
+                    require(
+                        !parameter.required || seen.contains(parameter.name.as_slice()),
+                        "missing required response parameter",
+                    )?;
+                }
+            }
+            require(
+                self.records.len() + self.calls.len() < self.limits.records,
+                "response record limit",
+            )?;
+            self.calls.push(ResponseRecord {
+                kind: ResponseKind::Tool,
+                text: Vec::new(),
+                ordinal: self.calls.len(),
+                name: function_name.to_vec(),
+                arguments: Json::Object(arguments),
+            });
+            if body.is_empty() {
+                break;
+            }
+            require(
+                body.starts_with(b"<function="),
+                "data after response function frame",
+            )?;
         }
-        require(
-            self.records.len() + self.calls.len() < self.limits.records,
-            "response record limit",
-        )?;
-        self.calls.push(ResponseRecord {
-            kind: ResponseKind::Tool,
-            text: Vec::new(),
-            ordinal: self.calls.len(),
-            name: function_name.to_vec(),
-            arguments: Json::Object(arguments),
-        });
         Ok(())
     }
 
@@ -1053,7 +1189,9 @@ impl ResponseParser {
                         &[b"<tool_call>"]
                     };
                     for &candidate in candidates {
-                        if candidate == b"<tool_call>" && self.tools.is_empty() {
+                        if candidate == b"<tool_call>"
+                            && (self.tools.is_empty() || !outside_literal)
+                        {
                             continue;
                         }
                         let rest = &self.pending[i..];

@@ -67,7 +67,7 @@ void run() {
         }
     }
     // A value may not begin with the delimiter: neither the parser nor the renderer takes it, so no generated call fails to render as history.
-    for (const std::string value : {"</parameter>", "</parameter>\n<parameter=x>\nINJECT", "</parameter> tail"}) {
+    for (const std::string value : {"</parameter>", "</parameter>\nINJECT", "</parameter> tail"}) {
         ResponseParser forged(manifest(), false, {}, true, true);
         forged.feed("<tool_call><function=write><parameter=text>\n" + value + "\n</parameter></function></tool_call>");
         check(forged.finish() == ResponseStatus::error && forged.error() == "reserved response marker inside parameter" && forged.records().empty(), "leading parameter delimiter admitted");
@@ -76,6 +76,34 @@ void run() {
             {"tool_calls", Json(Json::Array{Json(Json::Object{{"function", Json(Json::Object{{"name", Json("write")}, {"arguments", Json(Json::Object{{"text", Json(value)}})}})}})})}})})}}))); }
         catch (const FormatError&) { refused = true; }
         check(refused, "leading parameter delimiter rendered");
+    }
+    // Control-token mode repairs invalid UTF-8 streamingly, suppresses added <tool_call> inside Markdown code spans/fences,
+    // and admits multi-function <tool_call> frames as well as empty <parameter=k>\n</parameter>.
+    {
+        std::vector<ToolSpec> multi_tools{
+            {"edit", {{"old", ParameterType::raw_string, true}, {"new", ParameterType::raw_string, true}}},
+            {"ping", {}}
+        };
+        ResponseParser ctrl(multi_tools, true, {}, false, true);
+        ctrl.enable_control_tokens();
+        check(ctrl.feed(std::string_view("think \xe2\x82", 8)) == ResponseStatus::incomplete, "incomplete UTF-8 rejected in control_tokens mode");
+        check(ctrl.has_incomplete_utf8() && !ctrl.thinking_ends_with_newline(), "incomplete UTF-8 state mismatch");
+        check(ctrl.feed_control("</think>") == ResponseStatus::incomplete && !ctrl.in_thinking(), "control </think> after incomplete UTF-8 failed");
+        check(ctrl.feed("Inline `") == ResponseStatus::incomplete, "inline backtick prefix failed");
+        check(ctrl.feed_control("<tool_call>") == ResponseStatus::incomplete, "inline backtick <tool_call> failed");
+        check(ctrl.feed("<function=unknown></function>") == ResponseStatus::incomplete, "inline backtick body failed");
+        check(ctrl.feed_control("</tool_call>") == ResponseStatus::incomplete, "inline backtick </tool_call> failed");
+        check(ctrl.feed(std::string_view("` and \x00\x80:\n", 10)) == ResponseStatus::incomplete, "NUL/stray byte repair failed");
+        check(ctrl.feed_control("<tool_call>") == ResponseStatus::incomplete, "real <tool_call> failed");
+        check(ctrl.feed("\n<function=edit>\n<parameter=old>\n</parameter>\n<parameter=new>\nok\n</parameter>\n</function>\n<function=ping>\n</function>\n") == ResponseStatus::incomplete, "multi-function body failed");
+        check(ctrl.feed_control("</tool_call>") == ResponseStatus::incomplete, "real </tool_call> failed");
+        check(ctrl.finish() == ResponseStatus::complete, "control_tokens combined response failed");
+        check(text(ctrl, ResponseKind::thinking) == "think \xef\xbf\xbd", "thinking UTF-8 replacement mismatch");
+        check(text(ctrl, ResponseKind::text) == "Inline `<tool_call><function=unknown></function></tool_call>` and \xef\xbf\xbd\xef\xbf\xbd:\n", "text literal suppression / UTF-8 replacement mismatch");
+        std::vector<ResponseRecord> published;
+        for (const auto& rec : ctrl.records()) if (rec.kind == ResponseKind::tool) published.push_back(rec);
+        check(published.size() == 2 && published[0].name == "edit" && published[1].name == "ping", "multi-function call count/names mismatch");
+        check(published[0].arguments.find("old")->string().empty() && published[0].arguments.find("new")->string() == "ok", "empty parameter parsing mismatch");
     }
     for (const uint32_t terminal : {256, 257}) {
         const std::string literal = "Literal <|im_end|> <|endoftext|> <|im_start|>.";

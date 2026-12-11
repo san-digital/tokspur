@@ -345,6 +345,9 @@ pub fn run_review(
                 session.completion_tokens_total = session
                     .completion_tokens_total
                     .saturating_add(turn_res.usage.completion_tokens);
+                session.reasoning_tokens_total = session
+                    .reasoning_tokens_total
+                    .saturating_add(turn_res.usage.reasoning_tokens);
 
                 let resp_pretty = format_pretty_sorted_json(&turn_res.normalized_response)?;
                 write_private_atomic(&req_dir, &format!("{label}.response.json"), &resp_pretty)?;
@@ -660,6 +663,10 @@ fn write_live_receipt(
         (
             b"completion_tokens_total".to_vec(),
             Json::integer(session.completion_tokens_total),
+        ),
+        (
+            b"reasoning_tokens_total".to_vec(),
+            Json::integer(session.reasoning_tokens_total),
         ),
         (b"thermal_before".to_vec(), Json::integer(thermal_before)),
         (b"thermal_after".to_vec(), Json::integer(thermal_after)),

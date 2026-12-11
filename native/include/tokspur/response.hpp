@@ -89,6 +89,9 @@ private:
     void parse_call(std::string_view body);
     void fail(std::string_view message);
     void utf8(std::string_view bytes);
+    void push_pending(std::string_view bytes);
+    void flush_incomplete_utf8();
+    void accept_control_utf8(std::string_view bytes);
     std::vector<ToolSpec> tools_;
     ResponseLimits limits_;
     Mode mode_;
@@ -98,6 +101,8 @@ private:
     size_t received_ = 0, call_search_ = 0;
     uint32_t point_ = 0, minimum_ = 0;
     unsigned remaining_ = 0;
+    std::array<unsigned char, 4> utf8_buf_{};
+    unsigned utf8_len_ = 0, utf8_need_ = 0;
     bool thought_ = false, visible_ = false, had_calls_ = false, executor_parameters_ = false;
     bool token_framing_ = false, control_tokens_ = false;
     std::vector<size_t> control_offsets_;

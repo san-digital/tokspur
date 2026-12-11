@@ -1477,9 +1477,43 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
     require(!response_id.empty() && response_id.size() <= 96, "response ID bound");
     ResponseParser parser(request.manifest, request.thinking, {}, tool_args_ == ToolArgValidation::executor, true);
     if (!codec_.control_ids.empty()) parser.enable_control_tokens();
-    const auto feed_id = [&](uint32_t id) {
+    uint64_t reasoning_tokens = 0;
+    size_t held_thinking_tokens = 0;
+    const auto parser_thinking_bytes = [&]() {
+        size_t total = 0;
+        for (const auto& record : parser.records()) {
+            if (record.kind == ResponseKind::thinking) total += record.text.size();
+        }
+        return total;
+    };
+    const auto feed_id = [&](uint32_t id, bool skip_reasoning_count = false) {
         const auto bytes = codec_.decode(std::span(&id, 1));
-        return std::ranges::find(codec_.control_ids, id) != codec_.control_ids.end() ? parser.feed_control(bytes) : parser.feed(bytes);
+        const bool is_control = std::ranges::find(codec_.control_ids, id) != codec_.control_ids.end();
+        if (!codec_.control_ids.empty()) {
+            const bool was_thinking = parser.in_thinking();
+            const auto status = is_control ? parser.feed_control(bytes) : parser.feed(bytes);
+            if (!skip_reasoning_count && !is_control && was_thinking) ++reasoning_tokens;
+            return status;
+        }
+        const bool was_thinking = parser.in_thinking();
+        const size_t think_before = was_thinking ? parser_thinking_bytes() : 0;
+        const auto status = parser.feed(bytes);
+        if (!skip_reasoning_count && was_thinking) {
+            const bool now_thinking = parser.in_thinking();
+            const size_t think_after = parser_thinking_bytes();
+            if (now_thinking) {
+                if (think_after > think_before) {
+                    reasoning_tokens += held_thinking_tokens + 1;
+                    held_thinking_tokens = 0;
+                } else {
+                    ++held_thinking_tokens;
+                }
+            } else {
+                if (think_after > think_before && held_thinking_tokens == 0) ++reasoning_tokens;
+                held_thinking_tokens = 0;
+            }
+        }
+        return status;
     };
     std::string streamed_content, streamed_thinking;
     std::vector<uint32_t> generated; generated.reserve(maximum_tokens);
@@ -1985,9 +2019,10 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
                 require(field(done, "status").string() == "prefilled" && field(done, "finish_reason").is_null() && field(done, "stop_id").is_null(), "invalid prefill termination");
             }
             for (size_t i = 0; i < inject.size(); ++i) {
-                if (i == close_offset) parser.prepare_forced_thinking_close();
+                if (i == close_offset) { parser.prepare_forced_thinking_close(); held_thinking_tokens = 0; }
                 generated.push_back(inject[i]);
-                require(feed_id(generated.back()) != ResponseStatus::error, "response bytes/frame validation failed");
+                const bool in_close_marker = i >= close_offset && i < close_offset + close_ids.size();
+                require(feed_id(generated.back(), in_close_marker) != ResponseStatus::error, "response bytes/frame validation failed");
                 if (request.stream) flush();
             }
         };
@@ -2004,6 +2039,10 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
             }
         } else {
             run_generation_phase(maximum_tokens);
+        }
+        if (codec_.control_ids.empty() && parser.in_thinking()) {
+            reasoning_tokens += held_thinking_tokens;
+            held_thinking_tokens = 0;
         }
         if (!request.stream) flush();
         Json::Array ids; for (const auto id : generated) ids.push_back(Json::integer(id));
@@ -2025,6 +2064,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         require((!request.named_tool_choice && (request.tool_choice == "auto" || request.tool_choice == "none")) || !stopped || !calls.empty(), "required tool was not produced");
         cancelled();
         const auto content = std::string(field(final, "content").string()), thinking = std::string(field(final, "reasoning_content").string());
+        if (thinking.empty()) reasoning_tokens = 0;
         require(content.starts_with(streamed_content) && thinking.starts_with(streamed_thinking), "final response disagrees with streamed prefix");
         if (thinking.size() > streamed_thinking.size()) emit(Json(Json::Object{{"reasoning_content", Json(thinking.substr(streamed_thinking.size()))}}));
         if (content.size() > streamed_content.size()) emit(Json(Json::Object{{"content", Json(content.substr(streamed_content.size()))}}));
@@ -2064,6 +2104,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         Json::Object result{{"id", Json(std::string(response_id))}, {"object", Json("chat.completion")}, {"created", Json::integer(created)}, {"model", Json(alias_)},
             {"choices", Json(Json::Array{Json(Json::Object{{"index", Json::integer(0)}, {"message", Json(std::move(message))}, {"finish_reason", Json(finish)}})})},
             {"usage", Json(Json::Object{{"prompt_tokens", Json::integer(prompt.size())}, {"completion_tokens", Json::integer(generated.size())}, {"total_tokens", Json::integer(prompt.size() + generated.size())},
+                {"completion_tokens_details", Json(Json::Object{{"reasoning_tokens", Json::integer(reasoning_tokens)}})},
                 {"prompt_tokens_details", Json(Json::Object{{"cached_tokens", Json::integer(cached_prefix)}})}})}};
         if (sink.prefix_trace) {
             Json::Object trace{{"event", Json("completion")}, {"schema", Json::integer(1)}, {"response_id", Json(std::string(response_id))},

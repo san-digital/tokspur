@@ -923,21 +923,49 @@ impl Connection {
         )
     }
 
-    /// One HTTP chunk carrying one complete SSE data event. LF splits data fields; CR and NUL are refused to prevent injection.
-    pub fn send_sse_data(&mut self, data: &[u8], deadline: Deadline) -> Result<()> {
+    /// One HTTP chunk carrying one complete SSE event with an optional `event:` field. LF splits `data:` lines; CR and NUL are refused to prevent injection.
+    pub fn send_sse_event(
+        &mut self,
+        event: Option<&[u8]>,
+        data: &[u8],
+        deadline: Deadline,
+    ) -> Result<()> {
         if self.response != Response::Sse {
             return Err(HttpError::new(500, "SSE response is not active", false));
+        }
+        let mut framed: Vec<u8> = Vec::new();
+        if let Some(name) = event {
+            if name.is_empty()
+                || name.len() > 128
+                || name[0] == b' '
+                || name.iter().any(|&c| !(0x20..=0x7e).contains(&c))
+            {
+                return Err(HttpError::new(
+                    500,
+                    "Unsafe or excessive SSE event name",
+                    false,
+                ));
+            }
+            if 8 + name.len() > self.limits.event_bytes {
+                return Err(HttpError::new(
+                    500,
+                    "SSE framed event limit exceeded",
+                    false,
+                ));
+            }
+            framed.extend_from_slice(b"event: ");
+            framed.extend_from_slice(name);
+            framed.push(b'\n');
         }
         if data.len() > self.limits.event_bytes || data.contains(&0) || data.contains(&b'\r') {
             return Err(HttpError::new(500, "Unsafe or excessive SSE data", false));
         }
-        let mut event: Vec<u8> = Vec::new();
         let mut start = 0;
         loop {
             let end = find(data, b"\n", start);
             let line = &data[start..end.unwrap_or(data.len())];
-            if event.len() > self.limits.event_bytes - 8
-                || line.len() > self.limits.event_bytes - 8 - event.len()
+            if framed.len() > self.limits.event_bytes - 8
+                || line.len() > self.limits.event_bytes - 8 - framed.len()
             {
                 return Err(HttpError::new(
                     500,
@@ -945,21 +973,26 @@ impl Connection {
                     false,
                 ));
             }
-            event.extend_from_slice(b"data: ");
-            event.extend_from_slice(line);
-            event.push(b'\n');
+            framed.extend_from_slice(b"data: ");
+            framed.extend_from_slice(line);
+            framed.push(b'\n');
             match end {
                 None => break,
                 Some(end) => start = end + 1,
             }
         }
-        event.push(b'\n');
+        framed.push(b'\n');
         // One write_all call per HTTP chunk; partial writes and retries remain inside write_all.
-        let mut frame = format!("{:x}\r\n", event.len()).into_bytes();
-        frame.reserve(event.len() + 2);
-        frame.extend_from_slice(&event);
+        let mut frame = format!("{:x}\r\n", framed.len()).into_bytes();
+        frame.reserve(framed.len() + 2);
+        frame.extend_from_slice(&framed);
         frame.extend_from_slice(b"\r\n");
         self.write_all(&frame, deadline)
+    }
+
+    /// One HTTP chunk carrying one complete SSE data event. LF splits data fields; CR and NUL are refused to prevent injection.
+    pub fn send_sse_data(&mut self, data: &[u8], deadline: Deadline) -> Result<()> {
+        self.send_sse_event(None, data, deadline)
     }
 
     /// Terminal HTTP zero chunk (not `[DONE]`).
@@ -1116,8 +1149,11 @@ impl Listener {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::time::Duration;
 
     #[test]
     fn request_debug_counts_headers_and_body_without_their_bytes() {
@@ -1138,5 +1174,62 @@ mod tests {
             r#"Request { method: "POST", path: "/v1/chat/completions", headers: 1, body_bytes: 29 }"#
         );
         assert!(!rendered.contains("private"));
+    }
+
+    #[test]
+    fn send_sse_event_frames_named_and_unnamed_events_and_rejects_control_bytes() {
+        let (server, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut conn = Connection::new(server.into(), Limits::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        let _ = conn
+            .read_request(Instant::now() + Duration::from_millis(5))
+            .unwrap_err();
+        // Fresh socketpair for an admitted request -> SSE reply lifecycle.
+        let (server, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        std::io::Write::write_all(
+            &mut peer,
+            b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let mut conn = Connection::new(server.into(), Limits::default()).unwrap();
+        let req = conn.read_request(deadline).unwrap();
+        assert_eq!(req.path, "/v1/messages");
+
+        conn.begin_sse(deadline).unwrap();
+        conn.send_sse_event(
+            Some(b"message_start"),
+            b"{\"type\":\"message_start\"}",
+            deadline,
+        )
+        .unwrap();
+        conn.send_sse_event(None, b"{\"plain\":true}", deadline)
+            .unwrap();
+        assert!(conn.send_sse_event(Some(b""), b"{}", deadline).is_err());
+        assert!(
+            conn.send_sse_event(Some(b"bad\nname"), b"{}", deadline)
+                .is_err()
+        );
+        assert!(
+            conn.send_sse_event(Some(b"bad\rname"), b"{}", deadline)
+                .is_err()
+        );
+        assert!(
+            conn.send_sse_event(Some(b"bad\0name"), b"{}", deadline)
+                .is_err()
+        );
+        conn.finish_sse(deadline).unwrap();
+        drop(conn);
+
+        let mut wire = String::new();
+        peer.read_to_string(&mut wire).unwrap();
+        assert!(wire.contains("HTTP/1.1 200 OK\r\n"), "{wire}");
+        assert!(
+            wire.contains("event: message_start\ndata: {\"type\":\"message_start\"}\n\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("data: {\"plain\":true}\n\n"), "{wire}");
+        assert!(!wire.contains("[DONE]"), "{wire}");
     }
 }

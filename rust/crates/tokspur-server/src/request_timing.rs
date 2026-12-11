@@ -82,6 +82,10 @@ pub struct PhaseStamps {
     pub output_packets: u64,
     pub max_packet_tokens: u64,
     pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub error_subcode: Option<&'static str>,
+    pub error_phase: Option<&'static str>,
+    pub circuit_breaker: Option<&'static str>,
 }
 
 /// Which kinds of output one streamed chunk carries.
@@ -106,8 +110,90 @@ fn non_empty(value: Option<&Json>) -> bool {
     }
 }
 
-/// The output kinds in a chat completion chunk's first choice. The role delta and the finish chunk carry none.
+/// The output kinds in a streamed SSE event across OpenAI Chat, Anthropic Messages, and OpenAI Responses.
 pub fn delta_kinds(event: &Json) -> DeltaKinds {
+    if let Some(kind_bytes) = event
+        .find("type")
+        .ok()
+        .flatten()
+        .and_then(|v| v.string().ok())
+    {
+        match kind_bytes {
+            b"content_block_delta" => {
+                if let Some(delta) = event.find("delta").ok().flatten() {
+                    let dtype = delta
+                        .find("type")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.string().ok());
+                    return match dtype {
+                        Some(b"thinking_delta") => DeltaKinds {
+                            reasoning: non_empty(delta.find("thinking").ok().flatten()),
+                            ..DeltaKinds::default()
+                        },
+                        Some(b"text_delta") => DeltaKinds {
+                            content: non_empty(delta.find("text").ok().flatten()),
+                            ..DeltaKinds::default()
+                        },
+                        Some(b"input_json_delta") => DeltaKinds {
+                            tool_call: true,
+                            ..DeltaKinds::default()
+                        },
+                        _ => DeltaKinds::default(),
+                    };
+                }
+            }
+            b"content_block_start" => {
+                if let Some(block) = event.find("content_block").ok().flatten()
+                    && block
+                        .find("type")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.string().ok())
+                        == Some(b"tool_use")
+                {
+                    return DeltaKinds {
+                        tool_call: true,
+                        ..DeltaKinds::default()
+                    };
+                }
+            }
+            b"response.reasoning_summary_text.delta" | b"response.reasoning_text.delta" => {
+                return DeltaKinds {
+                    reasoning: non_empty(event.find("delta").ok().flatten()),
+                    ..DeltaKinds::default()
+                };
+            }
+            b"response.output_text.delta" => {
+                return DeltaKinds {
+                    content: non_empty(event.find("delta").ok().flatten()),
+                    ..DeltaKinds::default()
+                };
+            }
+            b"response.function_call_arguments.delta" => {
+                return DeltaKinds {
+                    tool_call: true,
+                    ..DeltaKinds::default()
+                };
+            }
+            b"response.output_item.added" => {
+                if let Some(item) = event.find("item").ok().flatten()
+                    && item
+                        .find("type")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.string().ok())
+                        == Some(b"function_call")
+                {
+                    return DeltaKinds {
+                        tool_call: true,
+                        ..DeltaKinds::default()
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
     let delta = event
         .find("choices")
         .ok()
@@ -242,6 +328,12 @@ impl RequestTiming {
                 .map_or_else(|error| error.valid_up_to(), |_| capped.len());
             put("error_message", Some(Json::from(&capped[..valid_bytes])));
         }
+        if let Some(subcode) = phases.error_subcode {
+            put("error_subcode", Some(Json::from(subcode)));
+        }
+        if let Some(phase) = phases.error_phase {
+            put("error_phase", Some(Json::from(phase)));
+        }
         put("stream", Some(Json::Bool(self.stream)));
         put(
             "arrival_to_dequeue_us",
@@ -277,6 +369,13 @@ impl RequestTiming {
             "completion_tokens",
             Some(Json::integer(phases.completion_tokens)),
         );
+        put(
+            "reasoning_tokens",
+            Some(Json::integer(phases.reasoning_tokens)),
+        );
+        if let Some(breaker) = phases.circuit_breaker {
+            put("circuit_breaker", Some(Json::from(breaker)));
+        }
         if self.stream {
             put("first_sse_write_at_us", at(self.first_sse_write));
             put("last_sse_write_at_us", at(self.last_sse_write));
@@ -376,6 +475,8 @@ mod tests {
             output_packets: 1,
             max_packet_tokens: 3,
             completion_tokens: 3,
+            reasoning_tokens: 1,
+            ..PhaseStamps::default()
         };
         timing.record(Some(b"chatcmpl-x"), Outcome::Ok, &phases, clock)
     }

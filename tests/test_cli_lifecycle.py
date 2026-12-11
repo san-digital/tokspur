@@ -1208,3 +1208,33 @@ def test_retired_gdn_prefill_refuses_before_launch(harness):
     with pytest.raises(ValueError, match="removed because its source"):
         cli.serve(gdn_prefill_only=True)
     assert harness.launched == 0
+
+
+def test_python_doctor_reports_selected_model_and_licence_across_ram_tiers(
+    harness, monkeypatch, capsys, tmp_path
+):
+    import json
+
+    state_root = tmp_path / "fresh-state"
+    state_root.mkdir()
+    monkeypatch.setenv("TOKSPUR_CLI_IMPL", "python")
+
+    monkeypatch.setenv("TOKSPUR_HOST_MEMSIZE_BYTES", str(64 * (1 << 30)))
+    monkeypatch.setattr(
+        sys, "argv", ["tokspur", "--state-root", str(state_root), "doctor"]
+    )
+    cli.main()
+    doc_64 = json.loads(capsys.readouterr().out)
+    assert doc_64["host_memory_gib"] == 64
+    assert doc_64["selected_model"] == "qwen4"
+    assert doc_64["model_licence"] == "Apache-2.0"
+
+    monkeypatch.setenv("TOKSPUR_HOST_MEMSIZE_BYTES", str(128 * (1 << 30)))
+    monkeypatch.setattr(
+        sys, "argv", ["tokspur", "--state-root", str(state_root), "doctor"]
+    )
+    cli.main()
+    doc_128 = json.loads(capsys.readouterr().out)
+    assert doc_128["host_memory_gib"] == 128
+    assert doc_128["selected_model"] == "flash-next"
+    assert doc_128["model_licence"] == "Qwen Community License 1.0"

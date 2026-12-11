@@ -47,6 +47,18 @@ impl ModelProfile {
             Self::Qwen4 => "qwen4",
         }
     }
+    pub const fn licence_name(self) -> &'static str {
+        match self {
+            Self::FlashNext => "Qwen Community License 1.0",
+            Self::Qwen4 => "Apache-2.0",
+        }
+    }
+    pub const fn state_dir_name(self) -> &'static str {
+        match self {
+            Self::FlashNext => ".tokspur",
+            Self::Qwen4 => ".tokspur-qwen4-35b",
+        }
+    }
     pub(crate) fn assets(self) -> &'static str {
         match self {
             Self::FlashNext => "flash-next-assets.json",
@@ -83,15 +95,9 @@ impl ModelProfile {
         }
     }
     pub(crate) fn active_hardware_profile(self) -> &'static str {
-        match tokspur_sys::host::hw_memsize() {
+        match tokspur_sys::host::effective_host_memsize_bytes() {
             Ok(total_bytes) => self.hardware_profile_for_ram(total_bytes),
             Err(_) => self.hardware_profile(),
-        }
-    }
-    fn state_directory(self) -> &'static str {
-        match self {
-            Self::FlashNext => ".tokspur",
-            Self::Qwen4 => ".tokspur-qwen4-35b",
         }
     }
 }
@@ -212,8 +218,60 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn is_checkout_root(candidate: &Path) -> bool {
-    candidate.join("profiles/flash-next-assets.json").is_file()
+    (candidate.join("profiles/flash-next-assets.json").is_file()
+        || candidate.join("profiles/qwen4-35b-assets.json").is_file())
         && candidate.join("native/Makefile").is_file()
+}
+
+pub(crate) fn probe_layout_manifests_and_default_state_root() -> (Option<PathBuf>, bool, bool) {
+    if let Some(pkg_env) = non_empty_env_path("TOKSPUR_PACKAGE_DIR") {
+        if let Ok(package_dir) = validate_clean_absolute_path(&pkg_env, "TOKSPUR_PACKAGE_DIR") {
+            return (
+                None,
+                package_dir.join(ModelProfile::FlashNext.assets()).is_file(),
+                package_dir.join(ModelProfile::Qwen4.assets()).is_file(),
+            );
+        }
+        return (None, false, false);
+    }
+
+    let exe_dir = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    if let Some(ref dir) = exe_dir
+        && std::fs::symlink_metadata(dir.join("provenance.json")).is_ok()
+    {
+        return (
+            None,
+            dir.join(ModelProfile::FlashNext.assets()).is_file(),
+            dir.join(ModelProfile::Qwen4.assets()).is_file(),
+        );
+    }
+
+    let root = if let Some(root_env) = non_empty_env_path("TOKSPUR_ROOT") {
+        validate_clean_absolute_path(&root_env, "TOKSPUR_ROOT")
+            .ok()
+            .filter(|clean| is_checkout_root(clean))
+    } else {
+        exe_dir.and_then(|dir| {
+            dir.ancestors()
+                .find(|candidate| is_checkout_root(candidate))
+                .map(Path::to_path_buf)
+        })
+    };
+
+    if let Some(root) = root {
+        let profiles = root.join("profiles");
+        (
+            Some(root),
+            profiles.join(ModelProfile::FlashNext.assets()).is_file(),
+            profiles.join(ModelProfile::Qwen4.assets()).is_file(),
+        )
+    } else {
+        (None, false, false)
+    }
 }
 
 impl RuntimeLayout {
@@ -307,17 +365,17 @@ impl RuntimeLayout {
         }
     }
 
-    /// Returns `<state_root>/.tokspur` for commands that read or mutate local state.
+    /// Returns `<state_root>/<model_state_dir>` for commands that read or mutate local state.
     pub fn tokspur_base(&self) -> Result<PathBuf, CliError> {
         match self {
-            Self::Checkout(c) => Ok(c.state_root.join(c.model.state_directory())),
+            Self::Checkout(c) => Ok(c.state_root.join(c.model.state_dir_name())),
             Self::Staged(s) => {
                 let root = s.state_root.as_ref().ok_or_else(|| {
                     CliError::Validation(
                         "Staged tokspur package requires --state-root <abs-path> or TOKSPUR_STATE_ROOT outside the package directory".to_owned(),
                     )
                 })?;
-                Ok(root.join(s.model.state_directory()))
+                Ok(root.join(s.model.state_dir_name()))
             }
         }
     }
