@@ -146,6 +146,45 @@ fn probe_host_metal4_device() -> bool {
     has_metal4
 }
 
+/// Queries `[[NSProcessInfo processInfo] thermalState]` (`0` = Nominal, `1` = Fair, `2` = Serious, `3` = Critical).
+#[must_use]
+pub fn host_thermal_state() -> Option<u64> {
+    // SAFETY: an autorelease pool scopes any Objective-C temporaries created by `+processInfo`.
+    let pool = unsafe { ffi::objc_autoreleasePoolPush() };
+    // SAFETY: static NUL-terminated class name.
+    let cls = unsafe { ffi::objc_getClass(c"NSProcessInfo".as_ptr()) };
+    if cls.is_null() {
+        // SAFETY: balances `objc_autoreleasePoolPush` above.
+        unsafe { ffi::objc_autoreleasePoolPop(pool) };
+        return None;
+    }
+    // SAFETY: static NUL-terminated selector names; registration is idempotent.
+    let process_info_sel = unsafe { ffi::sel_registerName(c"processInfo".as_ptr()) };
+    // SAFETY: static NUL-terminated selector name.
+    let thermal_sel = unsafe { ffi::sel_registerName(c"thermalState".as_ptr()) };
+
+    type GetProcessInfo = unsafe extern "C" fn(ffi::Id, ffi::Sel) -> ffi::Id;
+    type GetThermalState = unsafe extern "C" fn(ffi::Id, ffi::Sel) -> isize;
+    // SAFETY: `objc_msgSend` is cast to the exact arm64 signature `(Class, SEL) -> id` for `+[NSProcessInfo processInfo]`.
+    let send_info: GetProcessInfo = unsafe { std::mem::transmute(ffi::objc_msgSend as *const ()) };
+    // SAFETY: `objc_msgSend` is cast to the exact arm64 signature `(id, SEL) -> NSInteger` for `-[NSProcessInfo thermalState]`.
+    let send_thermal: GetThermalState =
+        unsafe { std::mem::transmute(ffi::objc_msgSend as *const ()) };
+
+    // SAFETY: `cls` is `NSProcessInfo` and `process_info_sel` is `processInfo`.
+    let info = unsafe { send_info(cls, process_info_sel) };
+    let result = if info.is_null() {
+        None
+    } else {
+        // SAFETY: `info` is the shared `NSProcessInfo` instance and `thermal_sel` is `thermalState`.
+        let raw = unsafe { send_thermal(info, thermal_sel) };
+        u64::try_from(raw).ok()
+    };
+    // SAFETY: balances `objc_autoreleasePoolPush` above.
+    unsafe { ffi::objc_autoreleasePoolPop(pool) };
+    result
+}
+
 fn c_buf_to_string(buf: &[c_char]) -> String {
     let bytes: &[u8] =
         // SAFETY: `c_char` and `u8` have identical size and alignment without padding.
