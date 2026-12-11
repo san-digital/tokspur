@@ -80,7 +80,7 @@ To continue an interrupted review in its recorded mode, pass `--resume` (add `--
 tokspur review --resume "$PWD/review-out"
 ```
 
-The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `TOKSPUR_VERSION=v0.8.0 curl -fsSL https://tokspur.com/install.sh | sh`.
+The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.8.0 sh`.
 
 ## How fast is it?
 
