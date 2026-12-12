@@ -2577,9 +2577,44 @@ fn reverting_a_corpus_restores_evidence_and_keeps_the_spent_allowance() {
                 r#"{"reference_id":"S01"}"#.into(),
             ),
         ]));
+        if !ledger {
+            calls.push(MockReply::SseToolCall {
+                call_id: "repeat".into(),
+                name: "lookup_clause".into(),
+                arguments: r#"{"clause_id":"1"}"#.into(),
+            });
+        }
         calls.push(MockReply::SseInterruptedError);
         let original = "Provide written notice.";
         assert!(!run(MockServer::start(calls), true, Some(original)));
+        // Neither a corpus call nor a later re-read can become the
+        // boundary of the spent allowance, even with a reset counter.
+        let raw = fs::read_to_string(&checkpoint).unwrap();
+        let active = if ledger { "ledger-lookup-1" } else { "start" };
+        for forged in ["q", "r", "repeat"] {
+            let edited = raw.replace(
+                &format!(r#""call_id": "{active}""#),
+                &format!(r#""call_id": "{forged}""#),
+            );
+            assert_ne!(raw, edited);
+            let edited = edited.replace(r#""reference_lookups": 2"#, r#""reference_lookups": 0"#);
+            fs::write(&checkpoint, &edited).unwrap();
+            let result = tokspur_cmd()
+                .arg("--state-root")
+                .arg(&root)
+                .args(["review", "--resume"])
+                .arg(&session)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains("invalid pending corpus lookup history"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&checkpoint).unwrap(), edited);
+        }
+        fs::write(&checkpoint, raw).unwrap();
         for (text, expected) in [("Log all calls.", false), (original, true)] {
             assert!(!run(
                 MockServer::start(vec![MockReply::SseInterruptedError]),

@@ -1640,11 +1640,17 @@ fn parse_xref_chain(
                 lex.pos += 7;
                 break;
             }
-            let Ok(Some(PdfTok::Val(PdfVal::Int(first_id)))) = lex.next_token(0) else {
-                break;
+            // A digit sequence outside i64 is a keyword to the general lexer.
+            // Only a trailer may end this table without another integer pair.
+            let Some(PdfTok::Val(PdfVal::Int(first_id))) = lex.next_token(0)? else {
+                return Err(CliError::Validation(
+                    "invalid PDF xref subsection start".to_owned(),
+                ));
             };
-            let Ok(Some(PdfTok::Val(PdfVal::Int(count)))) = lex.next_token(0) else {
-                break;
+            let Some(PdfTok::Val(PdfVal::Int(count))) = lex.next_token(0)? else {
+                return Err(CliError::Validation(
+                    "invalid PDF xref subsection count".to_owned(),
+                ));
             };
             if first_id < 0 || count < 0 {
                 return Err(CliError::Validation(
@@ -2703,37 +2709,15 @@ fn extract_single_page_lines(
         return Ok(Vec::new());
     };
 
-    let mut content_bytes = Vec::new();
-    match contents_val {
-        PdfVal::Stream { dict, raw_data } => {
-            content_bytes = decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
-        }
-        PdfVal::Array(streams) => {
-            for item in streams {
-                if let Some(PdfVal::Stream { dict, raw_data }) = doc.resolve(item) {
-                    if !content_bytes.is_empty() {
-                        content_bytes.push(b'\n');
-                    }
-                    let chunk =
-                        decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
-                    content_bytes.extend_from_slice(&chunk);
-                }
-            }
-        }
+    let streams = match contents_val {
+        PdfVal::Stream { .. } => std::slice::from_ref(contents_val),
+        PdfVal::Array(streams) => streams.as_slice(),
         _ => return Ok(Vec::new()),
-    }
+    };
 
     let fonts = build_font_table(doc, resources, budget)?;
     let mut collector = PageTextCollector::default();
-    interpret_content_stream(
-        doc,
-        &content_bytes,
-        resources,
-        &fonts,
-        budget,
-        0,
-        &mut collector,
-    )?;
+    interpret_content_streams(doc, streams, resources, &fonts, budget, 0, &mut collector)?;
     Ok(collector.finish())
 }
 
@@ -2835,9 +2819,9 @@ fn should_insert_space(before: &str, after: &str, gap_em: f64) -> bool {
     }
 }
 
-fn interpret_content_stream(
+fn interpret_content_streams(
     doc: &PdfDocument,
-    content: &[u8],
+    streams: &[PdfVal],
     resources: Option<&[(Vec<u8>, PdfVal)]>,
     fonts: &BTreeMap<Vec<u8>, FontDecoder>,
     budget: &mut PdfBudget,
@@ -2856,8 +2840,22 @@ fn interpret_content_stream(
     let mut text_object = TextObject::Outside;
     let mut operands: Vec<PdfVal> = Vec::new();
 
-    let mut lex = PdfLexer::new(content, 0);
-    while let Some(tok) = lex.next_token(0)? {
+    // Page graphics, text objects and operands survive a stream boundary.
+    // Tokens do not. Finish each lexer before decoding the next stream so
+    // truncated literals fail and the page needs only one decoded buffer.
+    let mut streams = streams.iter();
+    let mut decoded;
+    let mut lex = PdfLexer::new(&[], 0);
+    loop {
+        let Some(tok) = lex.next_token(0)? else {
+            let Some(item) = streams.next() else { break };
+            let Some(PdfVal::Stream { dict, raw_data }) = doc.resolve(item) else {
+                continue;
+            };
+            decoded = decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
+            lex = PdfLexer::new(&decoded, 0);
+            continue;
+        };
         match tok {
             PdfTok::Val(v) => {
                 if operands.len() >= 128 {
@@ -3073,16 +3071,10 @@ fn interpret_content_stream(
                             && let Some(xobjs) = dict_get(res, b"XObject")
                                 .and_then(|v| doc.resolve(v))
                                 .and_then(PdfVal::as_dict)
-                            && let Some(PdfVal::Stream { dict, raw_data }) =
+                            && let Some(form @ PdfVal::Stream { dict, .. }) =
                                 dict_get(xobjs, xobj_name).and_then(|v| doc.resolve(v))
                             && dict_get(dict, b"Subtype").and_then(PdfVal::as_name) == Some(b"Form")
                         {
-                            let form_bytes = decode_pdf_stream(
-                                dict,
-                                raw_data,
-                                &doc.objects,
-                                &mut budget.streams,
-                            )?;
                             let form_res = resolve_merged_resources(doc, dict, Some(res));
                             let form_fonts = build_font_table(doc, form_res.as_deref(), budget)?;
                             let active_fonts = if form_fonts.is_empty() {
@@ -3090,9 +3082,9 @@ fn interpret_content_stream(
                             } else {
                                 &form_fonts
                             };
-                            interpret_content_stream(
+                            interpret_content_streams(
                                 doc,
-                                &form_bytes,
+                                std::slice::from_ref(form),
                                 form_res.as_deref(),
                                 active_fonts,
                                 budget,
@@ -4501,6 +4493,63 @@ ET";
             );
             let err = ingest_document_bytes(DocumentFormat::Pdf, pdf.as_bytes()).unwrap_err();
             assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn page_streams_share_operands_and_text_state_but_never_partial_tokens() {
+        fn page(parts: &[&str]) -> Result<String, CliError> {
+            let mut pdf = String::from(
+                "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents [",
+            );
+            for i in 0..parts.len() {
+                pdf.push_str(&format!("{} 0 R ", i + 4));
+            }
+            pdf.push_str("] >> endobj\n");
+            for (i, part) in parts.iter().enumerate() {
+                pdf.push_str(&format!(
+                    "{} 0 obj << /Length {} >>\nstream\n{part}\nendstream\nendobj\n",
+                    i + 4,
+                    part.len()
+                ));
+            }
+            pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF\n");
+            ingest_document_bytes(DocumentFormat::Pdf, pdf.as_bytes()).map(|doc| doc.canonical_text)
+        }
+        assert_eq!(page(&["BT (Hello)", "", "Tj", "ET"]).unwrap(), "Hello");
+        assert_eq!(
+            page(&["BT (One) Tj ET", "BT (Two) Tj ET"]).unwrap(),
+            "OneTwo"
+        );
+        for (a, b, reason) in [
+            ("BT (Hello", "World) Tj ET", "unterminated PDF literal"),
+            ("BT (One) Tj", "BT (Two) Tj ET ET", "nested PDF BT"),
+            ("BT (One)", "Tj", "unclosed PDF BT"),
+            ("BT (One) Tj ET", "ET", "unmatched PDF ET"),
+            ("BT (One) Tj ET", "(Two) Tj", "outside BT/ET"),
+        ] {
+            let error = page(&[a, b]).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn classic_xref_requires_two_representable_integer_tokens() {
+        for value in [
+            "-9223372036854775809",
+            "9223372036854775808",
+            "3.5",
+            "invalid",
+        ] {
+            for pair in [format!("{value} 1"), format!("0 {value}")] {
+                let data = format!("xref\n0 1\n0000000000 65535 f \n{pair}\ntrailer\n<<>>");
+                let err = parse_xref_chain(data.as_bytes(), 0, &mut BTreeMap::new(), &mut None)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("invalid PDF xref subsection"),
+                    "{pair}: {err}"
+                );
+            }
         }
     }
 

@@ -1480,6 +1480,40 @@ fn followed_by_english_omission(words: &[&str], end_idx: usize) -> bool {
         || contains_word_seq(tail, &["not", "assigned"])
 }
 
+const DECISION_VERBS: &[&str] = &[
+    "decide",
+    "decides",
+    "determine",
+    "determines",
+    "adjudicate",
+    "adjudicates",
+    "rule",
+    "rules",
+];
+const CHOICE_VERBS: &[&str] = &[
+    "choose",
+    "chooses",
+    "select",
+    "selects",
+    "designate",
+    "designates",
+    "appoint",
+    "appoints",
+    "nominate",
+    "nominates",
+];
+const APPROVAL_VERBS: &[&str] = &[
+    "approve",
+    "approves",
+    "consent",
+    "consents",
+    "veto",
+    "vetoes",
+    "authorise",
+    "authorises",
+    "authorize",
+    "authorizes",
+];
 fn has_english_delegation_pattern(words: &[&str], nouns: &[&str], verbs: &[&str]) -> bool {
     const DELEGATED_PREDS: &[&str] = &[
         "left",
@@ -1695,7 +1729,20 @@ fn has_japanese_party_action_claim(raw: &str, terms: &[&str]) -> bool {
     false
 }
 
+// Recognise the predicate even when its agent is absent or unknown.
+// The claim matcher must then resolve the agent before accepting it.
+fn passive_authority(words: &[&str], verbs: &[&str]) -> bool {
+    words.iter().enumerate().any(|(i, w)| {
+        verbs.contains(w)
+            && (words.get(i + 1) == Some(&"by")
+                || i > 0 && matches!(words[i - 1], "is" | "are" | "be" | "been" | "was" | "were"))
+    })
+}
+
 fn has_decision_authority_claim(raw: &str, words: &[&str]) -> bool {
+    if passive_authority(words, &["decided", "determined", "adjudicated", "ruled"]) {
+        return true;
+    }
     for i in 0..words.len() {
         if words[i] == "decision"
             && words.get(i + 1) == Some(&"maker")
@@ -1707,16 +1754,7 @@ fn has_decision_authority_claim(raw: &str, words: &[&str]) -> bool {
     if has_english_delegation_pattern(
         words,
         &["decision", "determination", "adjudication"],
-        &[
-            "decide",
-            "decides",
-            "determine",
-            "determines",
-            "adjudicate",
-            "adjudicates",
-            "rule",
-            "rules",
-        ],
+        DECISION_VERBS,
     ) {
         return true;
     }
@@ -1763,6 +1801,12 @@ fn has_express_decision_authority(raw: &str, words: &[&str]) -> bool {
 }
 
 fn has_choice_authority_claim(raw: &str, words: &[&str]) -> bool {
+    if passive_authority(
+        words,
+        &["chosen", "selected", "designated", "appointed", "nominated"],
+    ) {
+        return true;
+    }
     if has_english_delegation_pattern(
         words,
         &[
@@ -1772,39 +1816,9 @@ fn has_choice_authority_claim(raw: &str, words: &[&str]) -> bool {
             "appointment",
             "nomination",
         ],
-        &[
-            "choose",
-            "chooses",
-            "select",
-            "selects",
-            "designate",
-            "designates",
-            "appoint",
-            "appoints",
-            "nominate",
-            "nominates",
-        ],
+        CHOICE_VERBS,
     ) {
         return true;
-    }
-    // Also passive `selected|chosen|designated|appointed by (the)? (supplier|customer|vendor|buyer)`
-    for i in 0..words.len() {
-        if matches!(words[i], "selected" | "chosen" | "designated" | "appointed")
-            && words.get(i + 1) == Some(&"by")
-            && !preceded_by_english_negation_or_omission(words, i)
-        {
-            let p_idx = if words.get(i + 2) == Some(&"the") {
-                i + 3
-            } else {
-                i + 2
-            };
-            if words
-                .get(p_idx)
-                .is_some_and(|p| matches!(*p, "supplier" | "customer" | "vendor" | "buyer"))
-            {
-                return true;
-            }
-        }
     }
     has_japanese_delegation(raw, &["選定", "選択", "指定", "指名"], 36)
         || has_japanese_party_action_claim(raw, &["選定", "選択", "指定", "指名"])
@@ -1843,6 +1857,9 @@ fn has_express_choice_authority(raw: &str, words: &[&str]) -> bool {
 }
 
 fn has_approval_authority_claim(raw: &str, words: &[&str]) -> bool {
+    if passive_authority(words, &["approved", "authorised", "authorized", "vetoed"]) {
+        return true;
+    }
     if words.windows(3).any(|w| {
         matches!(
             w,
@@ -1864,18 +1881,7 @@ fn has_approval_authority_claim(raw: &str, words: &[&str]) -> bool {
             "authorisation",
             "authorization",
         ],
-        &[
-            "approve",
-            "approves",
-            "consent",
-            "consents",
-            "veto",
-            "vetoes",
-            "authorise",
-            "authorises",
-            "authorize",
-            "authorizes",
-        ],
+        APPROVAL_VERBS,
     ) {
         return true;
     }

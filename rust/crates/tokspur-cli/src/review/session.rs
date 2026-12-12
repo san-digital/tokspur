@@ -1020,55 +1020,156 @@ impl SessionState {
         Ok(())
     }
 
-    // A lookup receipt records a successful retrieval. A successful search has
-    // a results array in the matching tool reply, including for zero hits.
+    // Locate the active lookup by its receipt turn, independently of any call ID.
+    // An interrupted stream has no assistant message. The client injects one
+    // extra assistant message at the start of each ledger lookup, before the
+    // first request (which might not have completed when we checkpointed).
+    fn active_lookup(&self, pending: &PendingLookup) -> Result<(usize, usize), CliError> {
+        let invalid = || CliError::Validation("invalid pending corpus lookup history".to_owned());
+        let (start, receipt) = self
+            .lookups
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, l)| l.origin != "corpus")
+            .ok_or_else(invalid)?;
+        let ledger = self.mode == ReviewMode::EvidenceLedger;
+        let origin = if ledger { "client" } else { "model" };
+        if receipt.origin != origin
+            || pending.origin != receipt.origin
+            || receipt.turn == 0
+            || receipt.clause_id != pending.clause_id
+            || receipt.text_sha256 != pending.registry.clause_sha256
+        {
+            return Err(invalid());
+        }
+        let missing = self
+            .rejections
+            .iter()
+            .filter(|r| r.turn >= receipt.turn && r.error.starts_with("incomplete_stream:"))
+            .count();
+        let turns = self
+            .turns_completed
+            .checked_sub(receipt.turn - 1)
+            .ok_or_else(invalid)?;
+        let responses = (turns as usize).checked_sub(missing).ok_or_else(invalid)?;
+        let offset = (responses + usize::from(ledger))
+            .checked_sub(1)
+            .ok_or_else(invalid)?;
+        let (i, assistant) = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(
+                |(_, m)| matches!(m.find("role"), Ok(Some(r)) if json_str(r) == Some("assistant")),
+            )
+            .nth(offset)
+            .ok_or_else(invalid)?;
+        let [call] = assistant
+            .find("tool_calls")
+            .ok()
+            .flatten()
+            .and_then(|v| v.array().ok())
+            .ok_or_else(invalid)?
+            .as_slice()
+        else {
+            return Err(invalid());
+        };
+        let function = call.find("function").ok().flatten().ok_or_else(invalid)?;
+        let args =
+            parse_json(get_req_str(function, "arguments")?.as_bytes()).map_err(|_| invalid())?;
+        let reply = self.messages.get(i + 1).ok_or_else(invalid)?;
+        if get_req_str(call, "id")? != pending.call_id
+            || get_req_str(function, "name")? != "lookup_clause"
+            || get_req_str(&args, "clause_id")? != pending.clause_id
+            || get_req_str(reply, "role")? != "tool"
+            || get_req_str(reply, "tool_call_id")? != pending.call_id
+        {
+            return Err(invalid());
+        }
+        let content = get_req_str(reply, "content")?;
+        let registry = &pending.registry;
+        if ledger {
+            let n = parse_positive_clause_number(&pending.clause_id).ok_or_else(invalid)?;
+            let end = registry
+                .spans
+                .partition_point(|s| s.clause_id == pending.clause_id);
+            if content
+                != ledger_lookup_result(
+                    &pending.clause_id,
+                    &registry.spans[..end],
+                    self.language.for_clause(n),
+                    self.effective_guards().guard_prose,
+                )
+            {
+                return Err(invalid());
+            }
+        } else if content != registry.clause_text {
+            return Err(invalid());
+        }
+        Ok((start + 1, i + 2))
+    }
+
     fn recorded_reference_uses(&self, pending: &PendingLookup) -> Result<u32, CliError> {
         if self.corpus.is_none() {
             return Ok(0);
         }
         let invalid = || CliError::Validation("invalid pending corpus lookup history".to_owned());
-        let start = self
-            .lookups
-            .iter()
-            .rposition(|l| {
-                l.origin != "corpus"
-                    && l.clause_id == pending.clause_id
-                    && l.text_sha256 == pending.registry.clause_sha256
-            })
-            .ok_or_else(invalid)?;
-        let mut uses = self.lookups[start + 1..]
-            .iter()
-            .filter(|l| l.origin == "corpus" && l.clause_id == pending.clause_id)
-            .count();
-        let anchor = self.messages.iter().position(|m| {
-            matches!(m.find("tool_call_id"), Ok(Some(id)) if json_str(id) == Some(&pending.call_id))
-        }).ok_or_else(invalid)?;
-        for (i, msg) in self.messages.iter().enumerate().skip(anchor + 1) {
+        let (first_receipt, first_message) = self.active_lookup(pending)?;
+        let mut receipts = self.lookups[first_receipt..].iter();
+        let mut uses = 0u32;
+        for (i, msg) in self.messages.iter().enumerate().skip(first_message) {
             let Some(calls) = msg.find("tool_calls").map_err(|_| invalid())? else {
                 continue;
             };
+            if get_req_str(msg, "role")? != "assistant" {
+                return Err(invalid());
+            }
             for (offset, call) in calls.array().map_err(|_| invalid())?.iter().enumerate() {
-                let function = call
-                    .find("function")
-                    .map_err(|_| invalid())?
-                    .ok_or_else(invalid)?;
-                if get_req_str(function, "name")? != "search_corpus" {
+                let function = call.find("function").ok().flatten().ok_or_else(invalid)?;
+                let name = get_req_str(function, "name")?;
+                if !matches!(name.as_str(), "search_corpus" | "lookup_reference") {
                     continue;
                 }
                 let reply = self.messages.get(i + 1 + offset).ok_or_else(invalid)?;
-                if get_req_str(reply, "tool_call_id")? != get_req_str(call, "id")? {
+                if get_req_str(reply, "role")? != "tool"
+                    || get_req_str(reply, "tool_call_id")? != get_req_str(call, "id")?
+                {
                     return Err(invalid());
                 }
                 let content = get_req_str(reply, "content")?;
-                let result = parse_json(content.as_bytes()).map_err(|_| invalid())?;
-                if matches!(result.find("results"), Ok(Some(v)) if v.kind() == Kind::Array) {
-                    uses += 1;
-                } else if !matches!(result.find("error"), Ok(Some(_))) {
-                    return Err(invalid());
+                if name == "lookup_reference" && !content.starts_with('{') {
+                    // A corpus revision can change the document. Bind to its
+                    // original receipt, not the text of the new document.
+                    let args = parse_json(get_req_str(function, "arguments")?.as_bytes())
+                        .map_err(|_| invalid())?;
+                    let id = get_req_str(&args, "reference_id")?;
+                    let receipt = receipts.next().ok_or_else(invalid)?;
+                    if receipt.clause_id != pending.clause_id
+                        || receipt.reference_id.as_deref() != Some(id.trim())
+                        || !content.starts_with(&format!("{} — ", id.trim()))
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    let result = parse_json(content.as_bytes()).map_err(|_| invalid())?;
+                    let success = name == "search_corpus"
+                        && matches!(result.find("results"), Ok(Some(v)) if v.kind() == Kind::Array);
+                    if !success {
+                        if matches!(result.find("error"), Ok(Some(_))) {
+                            continue;
+                        }
+                        return Err(invalid());
+                    }
                 }
+                uses = uses.checked_add(1).ok_or_else(invalid)?;
             }
         }
-        u32::try_from(uses).map_err(|_| invalid())
+        if receipts.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(uses)
     }
 
     /// Reconstruct evidence from the loaded inputs and the lookup history.
