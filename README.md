@@ -11,7 +11,7 @@ tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon for c
 
 ## Install
 
-Install tokspur on an Apple silicon Mac with at least 32 GB of unified memory running macOS 26 or later (macOS 27 or later for Metal 4 NAX on M5). Version 0.9.1 selects the default model from your Mac's unified memory. Macs with 32 to under 128 GB default to Qwen4-35B-A3B (Apache 2.0). Macs with 128 GB or more default to Qwen3.8 Flash-Next (Qwen Community License 1.0). Pass `--model qwen4` or `--model flash-next` at any time to choose a model explicitly. `tokspur doctor` reports `selected_model` and `model_licence`.
+Install tokspur on an Apple silicon Mac with at least 32 GB of unified memory running macOS 26 or later (macOS 27 or later for Metal 4 NAX on M5). Macs with 32 to under 128 GB default to Qwen4-35B-A3B (Apache 2.0). Macs with 128 GB or more default to Qwen3.8 Flash-Next (Qwen Community License 1.0). Pass `--model qwen4` or `--model flash-next` at any time to choose a model explicitly. `tokspur doctor` reports `selected_model` and `model_licence`.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -99,7 +99,7 @@ tokspur review --resume "$PWD/review-out"
 tokspur review --resume "$PWD/review-out" --document revised.docx --corpus ./references
 ```
 
-The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.9.0 sh`.
+The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.9.1 sh`.
 
 ## How fast is it?
 
