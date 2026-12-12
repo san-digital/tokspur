@@ -375,7 +375,7 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             const uint32_t eps_bits = std::bit_cast<uint32_t>(policy.rms_epsilon);
             const uint64_t kv_off = uint64_t(base) * k * 2, kv_bytes = uint64_t(steps) * k * 2;
             const auto& ar = s.rows.attention;
-            const bool fuse_qsa_prep = g.qwen4_dflash2_verify() && g.verify_hc_gdn_fused_enabled() &&
+            const bool fuse_qsa_prep = g.verify_m8_fused() && g.verify_hc_gdn_fused_enabled() &&
                 steps >= 2u && steps <= 16u && a.compression == 4u && ik >= 32u && ik <= 128u &&
                 w.attention.query_gains.bytes == uint64_t(a.head_width) * 4ull &&
                 w.attention.key_gains.bytes == uint64_t(a.head_width) * 4ull &&

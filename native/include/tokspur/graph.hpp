@@ -833,6 +833,7 @@ public:
     void configure_verify_nax(bool enabled, bool qwen4_dflash2 = false);
     [[nodiscard]] bool verify_nax() const;
     [[nodiscard]] bool qwen4_dflash2_verify() const;
+    [[nodiscard]] bool verify_m8_fused() const;
     void configure_verify_nax_m8(bool enabled);
     void configure_target_m8_splits(NaxSplitOverrides overrides);
     [[nodiscard]] const std::string& target_m8_split_digest() const;
