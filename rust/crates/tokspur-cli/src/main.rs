@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
-use tokspur_cli::{VERSION, error::CliError, execute, parse_args};
+use tokspur_cli::{VERSION, error::CliError, execute, parse_args_from_env};
 
 // The v0.7.0 updater writes its own launcher, which forwards uninstall to this binary.
 // Use the installer from this active release, including its data and running-server checks.
@@ -72,7 +72,7 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     match args.and_then(|args| match args.split_first() {
         Some((command, options)) if command == "uninstall" => uninstall(options),
-        _ => execute(parse_args(args)?, &mut stdout),
+        _ => execute(parse_args_from_env(args)?, &mut stdout),
     }) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),

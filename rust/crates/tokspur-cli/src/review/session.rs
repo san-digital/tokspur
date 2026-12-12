@@ -313,6 +313,7 @@ pub struct SessionState {
     pub cumulative_elapsed_s: f64,
     pub prompt_tokens_total: u64,
     pub completion_tokens_total: u64,
+    pub reasoning_tokens_total: u64,
     pub thermal_after_requests: Vec<u64>,
 }
 
@@ -358,6 +359,7 @@ impl SessionState {
             cumulative_elapsed_s: 0.0,
             prompt_tokens_total: 0,
             completion_tokens_total: 0,
+            reasoning_tokens_total: 0,
             thermal_after_requests: Vec::new(),
         })
     }
@@ -645,6 +647,7 @@ impl SessionState {
             cumulative_elapsed_s: 0.0,
             prompt_tokens_total: 0,
             completion_tokens_total: 0,
+            reasoning_tokens_total: 0,
             thermal_after_requests: Vec::new(),
         })
     }
@@ -1080,6 +1083,10 @@ impl SessionState {
                 Json::integer(self.completion_tokens_total),
             ),
             (
+                b"reasoning_tokens_total".to_vec(),
+                Json::integer(self.reasoning_tokens_total),
+            ),
+            (
                 b"thermal_after_requests".to_vec(),
                 Json::Array(thermals_json),
             ),
@@ -1278,6 +1285,12 @@ impl SessionState {
             .flatten()
             .and_then(|v| v.unsigned_integer().ok())
             .unwrap_or(0);
+        let reasoning_tokens_total = doc
+            .find("reasoning_tokens_total")
+            .ok()
+            .flatten()
+            .and_then(|v| v.unsigned_integer().ok())
+            .unwrap_or(0);
         let mut thermal_after_requests = Vec::new();
         if let Some(arr) = doc
             .find("thermal_after_requests")
@@ -1309,6 +1322,7 @@ impl SessionState {
             cumulative_elapsed_s,
             prompt_tokens_total,
             completion_tokens_total,
+            reasoning_tokens_total,
             thermal_after_requests,
         })
     }

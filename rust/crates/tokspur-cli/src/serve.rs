@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use tokspur_json::Json;
 use tokspur_sys::fd::pause;
 use tokspur_sys::host::{
-    hw_memsize, list_live_bsd_identities, process_bsd_identity, process_executable_path,
+    effective_host_memsize_bytes, list_live_bsd_identities, process_bsd_identity,
+    process_executable_path,
 };
 use tokspur_sys::net::port_available;
 use tokspur_sys::process::{kill, killpg};
@@ -150,6 +151,8 @@ pub struct ServeOptions {
     pub private_prefix_trace: bool,
     pub prompt_lookup: bool,
     pub telemetry_stdout: bool,
+    pub diagnostic_errors: bool,
+    pub repetition_guard: bool,
     pub request_timeout_seconds: u32,
     pub checkpoint_dir: Option<PathBuf>,
     pub checkpoint_cap_gib: Option<f64>,
@@ -232,6 +235,8 @@ impl Default for ServeOptions {
             private_prefix_trace: false,
             prompt_lookup: false,
             telemetry_stdout: false,
+            diagnostic_errors: false,
+            repetition_guard: false,
             request_timeout_seconds: 3600,
             checkpoint_dir: None,
             checkpoint_cap_gib: None,
@@ -327,6 +332,8 @@ impl fmt::Debug for ServeOptions {
             .field("private_prefix_trace", &self.private_prefix_trace)
             .field("prompt_lookup", &self.prompt_lookup)
             .field("telemetry_stdout", &self.telemetry_stdout)
+            .field("diagnostic_errors", &self.diagnostic_errors)
+            .field("repetition_guard", &self.repetition_guard)
             .field(
                 "checkpoint_dir",
                 &self.checkpoint_dir.as_ref().map(|_| "[redacted]"),
@@ -966,8 +973,17 @@ pub fn build_carrier_flags_with_metal4(
         if opts.prompt_lookup {
             flags.extend(["--native-prompt-lookup".to_owned(), "on".to_owned()]);
         }
+        if opts.private_prefix_trace {
+            flags.extend(["--private-prefix-trace".to_owned(), "on".to_owned()]);
+        }
         if opts.telemetry_stdout {
             flags.extend(["--telemetry-stdout".to_owned(), "on".to_owned()]);
+        }
+        if opts.diagnostic_errors {
+            flags.extend(["--diagnostic-errors".to_owned(), "on".to_owned()]);
+        }
+        if opts.repetition_guard {
+            flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
         }
         return Ok(flags);
     }
@@ -1117,6 +1133,14 @@ pub fn build_carrier_flags_with_metal4(
             ("--native-prefill-final-logits", "on"),
             ("--native-prefill-hc-rows", qwen4_hc_rows),
             (
+                "--native-prefill-swizzle",
+                if opts.prefill_swizzle { "on" } else { "off" },
+            ),
+            (
+                "--native-qsa-prefill-fused",
+                if opts.qsa_prefill_fused { "on" } else { "off" },
+            ),
+            (
                 "--native-hc-consumer-fused",
                 if opts.hc_consumer_fused { "on" } else { "off" },
             ),
@@ -1173,8 +1197,17 @@ pub fn build_carrier_flags_with_metal4(
                 early_commit.to_string(),
             ]);
         }
+        if opts.private_prefix_trace {
+            flags.extend(["--private-prefix-trace".to_owned(), "on".to_owned()]);
+        }
         if opts.telemetry_stdout {
             flags.extend(["--telemetry-stdout".to_owned(), "on".to_owned()]);
+        }
+        if opts.diagnostic_errors {
+            flags.extend(["--diagnostic-errors".to_owned(), "on".to_owned()]);
+        }
+        if opts.repetition_guard {
+            flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
         }
         return Ok(flags);
     }
@@ -1461,6 +1494,14 @@ pub fn build_carrier_flags_with_metal4(
     }
     if opts.telemetry_stdout {
         flags.push("--telemetry-stdout".to_owned());
+        flags.push("on".to_owned());
+    }
+    if opts.diagnostic_errors {
+        flags.push("--diagnostic-errors".to_owned());
+        flags.push("on".to_owned());
+    }
+    if opts.repetition_guard {
+        flags.push("--repetition-guard".to_owned());
         flags.push("on".to_owned());
     }
     let effective_checkpoint_cap = opts.checkpoint_cap_gib.unwrap_or(0.0);
@@ -1961,6 +2002,31 @@ fn resolve_serve_config_port(
         .unwrap_or(18081))
 }
 
+pub(crate) fn check_serve_host_memory(
+    total_mem: u64,
+    required_gib: u64,
+    model: crate::layout::ModelProfile,
+) -> Result<(), CliError> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if total_mem >= required_gib.saturating_mul(GIB) {
+        return Ok(());
+    }
+    let host_gib = total_mem / GIB;
+    if model == crate::layout::ModelProfile::FlashNext && total_mem >= 32 * GIB {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; Flash-Next requires {required_gib} GiB unified memory. Run 'tokspur --model qwen4 serve' for Qwen4-35B-A3B."
+        )))
+    } else if total_mem < 32 * GIB {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; Tokspur requires at least 32 GiB unified memory for Qwen4-35B-A3B (or 128 GiB for Flash-Next)."
+        )))
+    } else {
+        Err(CliError::Validation(format!(
+            "This Mac has {host_gib} GiB unified memory; the selected profile requires {required_gib} GiB unified memory."
+        )))
+    }
+}
+
 /// Runs `tokspur serve [dir] [options]` and returns the process exit code (`0` on `SIGINT`/`SIGTERM` drain, otherwise the child's exit code).
 pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i32, CliError> {
     {
@@ -1972,6 +2038,20 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
     }
 
     let tokspur_base = layout.tokspur_base()?;
+    let total_mem = effective_host_memsize_bytes().map_err(|source| CliError::Io {
+        context: "cannot query hw.memsize".to_owned(),
+        source,
+    })?;
+    let hw_profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
+    let required_gib = hw_profile
+        .find("hardware")
+        .ok()
+        .flatten()
+        .and_then(|h| h.find("unified_memory_gib").ok().flatten())
+        .and_then(|v| v.unsigned_integer().ok())
+        .unwrap_or(128);
+    check_serve_host_memory(total_mem, required_gib, layout.model())?;
+
     let state = private_dir(&tokspur_base, Path::new("state"))?;
     if opts.checkpoint_cap_gib.unwrap_or(0.0) > 0.0 {
         let resolved_ckpt_dir = resolve_checkpoint_dir(opts.checkpoint_dir.as_deref(), &state)?;
@@ -2176,23 +2256,6 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         )));
     }
 
-    let total_mem = hw_memsize().map_err(|source| CliError::Io {
-        context: "cannot query hw.memsize".to_owned(),
-        source,
-    })?;
-    let hw_profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
-    let required_gib = hw_profile
-        .find("hardware")
-        .ok()
-        .flatten()
-        .and_then(|h| h.find("unified_memory_gib").ok().flatten())
-        .and_then(|v| v.unsigned_integer().ok())
-        .unwrap_or(128);
-    if total_mem < required_gib.saturating_mul(1024 * 1024 * 1024) {
-        return Err(CliError::Validation(format!(
-            "The selected profile requires {required_gib} GiB unified memory"
-        )));
-    }
     if effective_opts.native_memory_gib.is_none()
         && layout.model() == crate::layout::ModelProfile::Qwen4
         && let Some(profile_native_gib) = hw_profile

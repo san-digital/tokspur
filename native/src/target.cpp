@@ -1400,6 +1400,112 @@ template<class Anchor> struct ParkedLanes {
         lane_tokens.clear();
     }
 }
+struct ParkedLanePlan {
+    bool skip_without_penalty = false;
+    bool budget_exceeded = false;
+    std::optional<size_t> refresh_exact_index;
+    std::vector<size_t> pre_copy_evictions;
+    uint64_t pre_copy_reclaimed_bytes = 0;
+};
+template<class Anchor>
+[[maybe_unused]] inline ParkedLanePlan plan_parked_lane_admission(
+    const std::vector<Anchor>& lanes,
+    uint64_t current_bytes,
+    uint64_t budget_bytes,
+    std::span<const uint32_t> live_tokens,
+    bool live_has_logits,
+    const TargetSampling& live_sampling,
+    uint64_t needed_bytes,
+    const Request* incoming_reset_job = nullptr) {
+    ParkedLanePlan plan{};
+    const size_t pfx = live_tokens.size();
+    const auto supersedes = [&](const Anchor& old) {
+        return old.lane_sampling.compatible_lane(live_sampling) && old.tokens.size() <= pfx &&
+            std::equal(old.tokens.begin(), old.tokens.end(), live_tokens.begin());
+    };
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& old = lanes[i];
+        if (old.tokens.size() == pfx && supersedes(old) && (!live_has_logits || old.has_logits)) {
+            plan.refresh_exact_index = i;
+            return plan;
+        }
+    }
+    const bool live_matches_incoming = incoming_reset_job &&
+        incoming_reset_job->parked_match(live_tokens, live_has_logits, live_sampling) != ParkedMatch::miss;
+    for (const auto& old : lanes) {
+        if (incoming_reset_job && !live_matches_incoming && supersedes(old) &&
+            incoming_reset_job->parked_match(old.tokens, old.has_logits, old.lane_sampling) != ParkedMatch::miss) {
+            plan.skip_without_penalty = true;
+            return plan;
+        }
+    }
+    if (needed_bytes > budget_bytes) {
+        plan.budget_exceeded = true;
+        return plan;
+    }
+    if (current_bytes + needed_bytes <= budget_bytes) {
+        return plan;
+    }
+    std::vector<bool> chosen(lanes.size(), false);
+    uint64_t projected_bytes = current_bytes;
+    while (projected_bytes + needed_bytes > budget_bytes) {
+        size_t victim = lanes.size();
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (chosen[i] || !supersedes(lanes[i])) continue;
+            if (victim == lanes.size() ||
+                lanes[i].tokens.size() < lanes[victim].tokens.size() ||
+                (lanes[i].tokens.size() == lanes[victim].tokens.size() &&
+                 lanes[i].last_access_tick < lanes[victim].last_access_tick)) {
+                victim = i;
+            }
+        }
+        if (victim == lanes.size()) break;
+        chosen[victim] = true;
+        plan.pre_copy_evictions.push_back(victim);
+        const uint64_t freed = lanes[victim].ram_bytes();
+        plan.pre_copy_reclaimed_bytes += freed;
+        projected_bytes = projected_bytes >= freed ? projected_bytes - freed : 0;
+    }
+    while (projected_bytes + needed_bytes > budget_bytes) {
+        size_t victim = lanes.size();
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (chosen[i] || supersedes(lanes[i])) continue;
+            if (victim == lanes.size() || lanes[i].last_access_tick < lanes[victim].last_access_tick) {
+                victim = i;
+            }
+        }
+        if (victim == lanes.size()) {
+            plan.budget_exceeded = true;
+            plan.pre_copy_evictions.clear();
+            plan.pre_copy_reclaimed_bytes = 0;
+            return plan;
+        }
+        chosen[victim] = true;
+        plan.pre_copy_evictions.push_back(victim);
+        const uint64_t freed = lanes[victim].ram_bytes();
+        plan.pre_copy_reclaimed_bytes += freed;
+        projected_bytes = projected_bytes >= freed ? projected_bytes - freed : 0;
+    }
+    return plan;
+}
+template<class Anchor>
+[[maybe_unused]] inline bool should_park_prompt_boundary(
+    const std::vector<Anchor>& lanes,
+    std::span<const uint32_t> live_tokens,
+    const TargetSampling& live_sampling,
+    uint32_t prefilled_this_turn,
+    uint32_t min_gap = 512) {
+    const size_t pfx = live_tokens.size();
+    if (pfx < min_gap || prefilled_this_turn == 0) return false;
+    size_t best_covered = 0;
+    for (const auto& old : lanes) {
+        if (old.lane_sampling.compatible_lane(live_sampling) && old.tokens.size() <= pfx &&
+            std::equal(old.tokens.begin(), old.tokens.end(), live_tokens.begin())) {
+            best_covered = std::max(best_covered, old.tokens.size());
+        }
+    }
+    return pfx - best_covered >= min_gap;
+}
 Request request(const Json& data, uint32_t position, uint32_t current_splits, uint32_t current_block_formats, bool allow_kernel_experiments,
                 bool has_logits, bool continuable, bool sampling_matches = true,
                 uint32_t current_execution = 0, bool allow_stack_experiments = false, bool replay_prepared = false,
@@ -5501,6 +5607,7 @@ int target_cli(int argc, char** argv) {
         uint8_t chunk_mode = 0xff;
         bool has_mtp = false;
         bool has_logits = false;
+        bool prompt_boundary = false;
         uint64_t stack_bytes = 0, mtp_bytes = 0;
         uint32_t mtp_first = 1, mtp_rows = 0;
         SamplingRng rng{};
@@ -7523,12 +7630,16 @@ int target_cli(int argc, char** argv) {
         anchor.last_access_tick = ++shared_prefix_cache.tick;
         return true;
     };
-    const auto park_live_lane = [&]() {
+    uint32_t prefilled_prompt_tokens_this_turn = 0;
+    const auto park_live_lane = [&](const Request* incoming_reset_job = nullptr,
+                                    uint32_t min_tokens = parked_lane_min_tokens,
+                                    bool is_prompt_boundary = false) {
         if (!parked_lane_budget_bytes || !lane_tokens_valid) return;
         const uint32_t pfx = stack.position();
-        if (pfx < parked_lane_min_tokens) return;
+        if (pfx < min_tokens) return;
         if (lane_tokens.size() != pfx || !sampler.matches(pfx)) { ++parked.skips; return; }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (mtp && mtp->deferred_prime_rows()) flush_mtp_deferred();
         if (mtp && (mtp->deferred_prime_rows() || mtp->next_absolute_position() != pfx)) { ++parked.skips; return; }
         if (dflash2) {
             if (dflash2->deferred_context()) {
@@ -7561,23 +7672,31 @@ int target_cli(int argc, char** argv) {
         const bool has_logits = retained.matches(pfx);
         const uint64_t needed = checked_add(checked_add(stack_bytes, mtp_bytes),
             (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t) + verify_budget_bytes);
-        if (needed > parked_lane_budget_bytes) { fallback_spill_ssd(); ++parked.skips; return; }
-        // Keep a shorter restorable version until all replacement bytes have been copied.
-        const auto supersedes = [&](const SharedPrefixAnchor& old) {
-            return old.lane_sampling.compatible_lane(sampler.options()) && old.tokens.size() <= pfx &&
-                std::equal(old.tokens.begin(), old.tokens.end(), lane_tokens.begin());
-        };
-        uint64_t protected_bytes = 0;
-        for (const auto& old : parked.lanes) if (supersedes(old)) protected_bytes += old.ram_bytes();
-        if (protected_bytes + needed > parked_lane_budget_bytes) { fallback_spill_ssd(); ++parked.skips; return; }
-        while (parked.bytes + needed > parked_lane_budget_bytes) {
-            auto victim = parked.lanes.end();
-            for (auto it = parked.lanes.begin(); it != parked.lanes.end(); ++it) {
-                if (!supersedes(*it) && (victim == parked.lanes.end() || it->last_access_tick < victim->last_access_tick)) victim = it;
+        auto plan = plan_parked_lane_admission(parked.lanes, parked.bytes, parked_lane_budget_bytes,
+            lane_tokens, has_logits, sampler.options(), needed, incoming_reset_job);
+        if (plan.refresh_exact_index) {
+            auto& existing = parked.lanes[*plan.refresh_exact_index];
+            existing.last_access_tick = ++shared_prefix_cache.tick;
+            if (is_prompt_boundary) existing.prompt_boundary = true;
+            prefilled_prompt_tokens_this_turn = 0;
+            return;
+        }
+        if (plan.skip_without_penalty) return;
+        if (plan.budget_exceeded) { fallback_spill_ssd(); ++parked.skips; return; }
+        const auto pre_m = memory();
+        const uint64_t net_needed = needed > plan.pre_copy_reclaimed_bytes ? needed - plan.pre_copy_reclaimed_bytes : 0;
+        if (!cache_allocation_admitted(pre_m, net_needed) || pre_m.free_file < checked_add(net_needed, park_file_reserve)) {
+            fallback_spill_ssd();
+            ++parked.skips;
+            return;
+        }
+        if (!plan.pre_copy_evictions.empty()) {
+            std::sort(plan.pre_copy_evictions.begin(), plan.pre_copy_evictions.end(), std::greater<size_t>());
+            for (const size_t idx : plan.pre_copy_evictions) {
+                parked.bytes -= parked.lanes[idx].ram_bytes();
+                parked.lanes.erase(parked.lanes.begin() + ptrdiff_t(idx));
+                ++parked.evictions;
             }
-            parked.bytes -= victim->ram_bytes();
-            parked.lanes.erase(victim);
-            ++parked.evictions;
         }
         const auto m = memory();
         if (!cache_allocation_admitted(m, needed) || m.free_file < checked_add(needed, park_file_reserve)) {
@@ -7585,12 +7704,17 @@ int target_cli(int argc, char** argv) {
             ++parked.skips;
             return;
         }
+        const auto supersedes = [&](const SharedPrefixAnchor& old) {
+            return old.lane_sampling.compatible_lane(sampler.options()) && old.tokens.size() <= pfx &&
+                std::equal(old.tokens.begin(), old.tokens.end(), lane_tokens.begin());
+        };
         SharedPrefixAnchor lane{};
         lane.tokens = lane_tokens;
         lane.kernel_policy = gpu.kernel_policy();
         lane.chunk_mode = current_chunk_mode_byte();
         lane.has_mtp = has_active_mtp();
         lane.has_logits = has_logits;
+        lane.prompt_boundary = is_prompt_boundary;
         lane.stack_bytes = stack_bytes;
         lane.mtp_bytes = mtp_bytes;
         lane.rng = sampler.random();
@@ -7615,12 +7739,32 @@ int target_cli(int argc, char** argv) {
         parked.lanes.push_back(std::move(lane));
         parked.bytes += parked.lanes.back().ram_bytes();
         for (size_t i = parked.lanes.size() - 1; i-- > 0;) {
-            if (supersedes(parked.lanes[i])) {
+            if (supersedes(parked.lanes[i]) && (is_prompt_boundary || !parked.lanes[i].prompt_boundary)) {
                 parked.bytes -= parked.lanes[i].ram_bytes();
                 parked.lanes.erase(parked.lanes.begin() + ptrdiff_t(i));
             }
         }
         ++parked.parks;
+        prefilled_prompt_tokens_this_turn = 0;
+    };
+    const auto maybe_park_prompt_boundary = [&]() {
+        if (!parked_lane_budget_bytes || !lane_tokens_valid || broker) return;
+#ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
+        if (fixed_operator_screen) return;
+#endif
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        if (carrier_forced_input || carrier_mode != CarrierDiagnosticMode::off) return;
+#endif
+#ifdef TOKSPUR_PRIVATE_KERNEL_SEARCH_CAPTURE
+        if (kernel_search_capture_path) return;
+#endif
+#ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
+        if (task4_profile.has_value()) return;
+#endif
+        if (lane_tokens.size() != stack.position()) return;
+        if (should_park_prompt_boundary(parked.lanes, lane_tokens, sampler.options(), prefilled_prompt_tokens_this_turn, 512)) {
+            park_live_lane(nullptr, 512, true);
+        }
     };
     [[maybe_unused]] bool session_generated_since_reset = false;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
@@ -8064,11 +8208,14 @@ int target_cli(int argc, char** argv) {
                     if (generation_command->abort) {
                         require(!job.generate && job.stops.empty(), "MTP abort cannot execute model work");
                         if (mtp_generation.abort(*generation_command)) ++mtp_discarded_anchors;
-                    } else mtp_generation.admit(*generation_command, job.generate, position, job.stops
+                    } else {
+                        if (generation_command->begin && !job.branch) maybe_park_prompt_boundary();
+                        mtp_generation.admit(*generation_command, job.generate, position, job.stops
 #ifdef TOKSPUR_PRIVATE_MTP_OUTPUT64
-                        , mtp_output_packet_limit.value_or(8)
+                            , mtp_output_packet_limit.value_or(8)
 #endif
-                        );
+                            );
+                    }
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
                     if (!generation_command->abort && generation_command->begin && carrier_mode != CarrierDiagnosticMode::off && !measured_controller) {
                         const auto priming_started = Clock::now();
@@ -8271,7 +8418,8 @@ int target_cli(int argc, char** argv) {
                 }
 #endif
                 if (!ssd_restored_this_request && job.reset) {
-                    park_live_lane();
+                    park_live_lane(&job);
+                    prefilled_prompt_tokens_this_turn = 0;
                     lane_tokens.clear(); lane_tokens_valid = parked_lane_budget_bytes > 0;
                     commit_recent_shared_prefix();
                     shared_prefix_cache.active_tokens.clear();
@@ -8292,7 +8440,8 @@ int target_cli(int argc, char** argv) {
                     if (lookup_active) lookup->reset(); else if (lookup) lookup->invalidate();
                 }
             } else if (job.reset) {
-                park_live_lane();
+                park_live_lane(&job);
+                prefilled_prompt_tokens_this_turn = 0;
                 lane_tokens.clear(); lane_tokens_valid = parked_lane_budget_bytes > 0;
                 commit_recent_shared_prefix();
                 shared_prefix_cache.active_tokens.clear();
@@ -8823,6 +8972,17 @@ int target_cli(int argc, char** argv) {
             const auto prefill_top10_mixture_stats = !job.tokens.empty() ? gpu.prefill_top10_mixture_telemetry() : last_prefill_top10_mixture_stats;
             const uint64_t effective_prefill_dispatches = !job.tokens.empty() ? prefill_dispatches : last_prefill_dispatches;
 #endif
+            if (parked_lane_budget_bytes) {
+                sync_parked_lane_tokens(lane_tokens, lane_tokens_valid, job.tokens, {},
+                    lane_restored, ssd_restored_prefix, stack.position());
+                if (input_at < job.tokens.size()) {
+                    prefilled_prompt_tokens_this_turn += uint32_t(job.tokens.size() - input_at);
+                }
+                if (!job.tokens.empty() && !job.branch &&
+                    (job.generate > 0 || (job.final_logits && job.prefill_final))) {
+                    maybe_park_prompt_boundary();
+                }
+            }
 #ifdef TOKSPUR_PRIVATE_VERIFICATION_COST
             if (verification_cost_manifest) run_verification_cost(verification_cost_manifest->prefixes[verification_cost_prefix++]);
 #endif
@@ -9345,10 +9505,13 @@ int target_cli(int argc, char** argv) {
                     {"lookup_work_limited_queries", Json::integer(lookup->ledger().work_limited_queries)}};
                 fields.insert(fields.end(), report.begin(), report.end()); return Json(std::move(fields));
             };
-            if (!generated.empty()) session_generated_since_reset = true;
-            if (parked_lane_budget_bytes) {
-                sync_parked_lane_tokens(lane_tokens, lane_tokens_valid, job.tokens, generated,
-                    lane_restored, ssd_restored_prefix, stack.position());
+            if (!generated.empty()) {
+                session_generated_since_reset = true;
+                prefilled_prompt_tokens_this_turn = 0;
+            }
+            if (parked_lane_budget_bytes && !generated.empty()) {
+                sync_parked_lane_tokens(lane_tokens, lane_tokens_valid, {}, generated,
+                    0, 0, stack.position());
             }
             const auto lane_report = [&](Json value) {
                 if (!parked_lane_budget_bytes) return value;

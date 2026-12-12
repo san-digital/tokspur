@@ -5,13 +5,13 @@
 
 # Run Qwen on your Mac
 
-tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon. Connect your editor, coding agent or chat client to its OpenAI-compatible API. tokspur processes your prompts on the Mac.
+tokspur runs Qwen4-35B-A3B and Qwen3.8 Flash-Next locally on Apple silicon for coding agents and confidential contract or document review (`tokspur review`). Connect your editor, coding agent or review workflow to the local server. tokspur processes every prompt and clause on your Mac.
 
 [Get started](https://tokspur.com/get-started/) | [Model guide](https://tokspur.com/docs/models/) | [Benchmarks](https://tokspur.com/results/)
 
 ## Install
 
-Install tokspur on an Apple silicon Mac running macOS 26 or later (macOS 27 or later for Metal 4 NAX on M5). Version 0.8.0 includes both Qwen4 and Flash-Next.
+Install tokspur on an Apple silicon Mac with at least 32 GB of unified memory running macOS 26 or later (macOS 27 or later for Metal 4 NAX on M5). Version 0.9.1 selects the default model from your Mac's unified memory. Macs with 32 to under 128 GB default to Qwen4-35B-A3B (Apache 2.0). Macs with 128 GB or more default to Qwen3.8 Flash-Next (Qwen Community License 1.0). Pass `--model qwen4` or `--model flash-next` at any time to choose a model explicitly. `tokspur doctor` reports `selected_model` and `model_licence`.
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -23,6 +23,8 @@ tokspur doctor
 The installer and every update check send one request to tokspur.com so we can count installs and updates. It records the kind of check and the installed version tag, and nothing else. `tokspur update --count-off` turns the count off, as does `TOKSPUR_ANALYTICS=0` when you install. [Privacy](https://tokspur.com/privacy/)
 
 ## Run Qwen4-35B-A3B
+
+Qwen4-35B-A3B (Apache 2.0) is the default model on 32 to under 128 GB Macs. On a 128 GB+ Mac, pass `--model qwen4` to select it explicitly.
 
 ```sh
 tokspur --model qwen4 pull --dflash2
@@ -44,7 +46,7 @@ The drafter you pulled or served last stays selected. `--dflash2-variant default
 
 ## Run Qwen3.8 Flash-Next
 
-Flash-Next is the default model. The 118.2 GB download is built for a 128 GB M5 Max with a 40-core GPU. `pull` checks the files and sets up the server with no extra `adopt`, `configure` or `pack build` step.
+Flash-Next (Qwen Community License 1.0) is the default model on 128 GB+ Macs. The 118.2 GB download is built for a 128 GB M5 Max with a 40-core GPU. `pull` checks the files and sets up the server with no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur pull
@@ -64,7 +66,9 @@ For Japanese, Chinese or Korean prompts with DFlash2, add `--dflash2-vocab-gathe
 
 ## Connect a client
 
-Set the base URL to `http://127.0.0.1:18081/v1`, the model to `tokspur` and the API key to the output of `tokspur key` (or `tokspur --model qwen4 key` for Qwen4). Use `tokspur status` to check local servers and `tokspur stop` to stop them. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
+The local server at `http://127.0.0.1:18081` serves OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses` for Codex CLI) and Anthropic Messages (`/v1/messages` for Claude Code) directly without an external gateway. Responses support `stop` sequences and report `usage.completion_tokens_details.reasoning_tokens`.
+
+Set the base URL to `http://127.0.0.1:18081/v1` (or `http://127.0.0.1:18081` for Anthropic Messages clients), the model to `tokspur` and the API key to the output of `tokspur key` (or `tokspur --model qwen4 key` / `tokspur --model flash-next key`). Use `tokspur status` to check local servers and `tokspur stop` to stop them. The default context is 65,536 tokens, shared between the prompt, tools, chat history and reply. [API reference](https://tokspur.com/docs/api/) | [Editor and agent setup](https://tokspur.com/docs/integrations/)
 
 ## Contract review
 
@@ -80,7 +84,7 @@ To continue an interrupted review in its recorded mode, pass `--resume` (add `--
 tokspur review --resume "$PWD/review-out"
 ```
 
-The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.8.0 sh`.
+The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.9.0 sh`.
 
 ## How fast is it?
 

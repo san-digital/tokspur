@@ -84,6 +84,24 @@ pub const fn tool_arg_validation_policy(value: ToolArgValidation) -> &'static st
     }
 }
 
+/// Sanitises an untrusted JSON key name to at most 64 printable ASCII characters (`0x21..=0x7e` without quotes or backslashes) for safe diagnostic output.
+pub(crate) fn sanitize_diagnostic_key(raw: &[u8]) -> String {
+    let limit = raw.len().min(64);
+    let mut out = String::with_capacity(limit);
+    for &b in &raw[..limit] {
+        if (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\'' | b'\\' | b'`') {
+            out.push(char::from(b));
+        } else {
+            out.push('?');
+        }
+    }
+    if raw.len() > 64 {
+        out.truncate(61);
+        out.push_str("...");
+    }
+    out
+}
+
 /// The C++ `FormatError` raised by serving admission.
 #[derive(Clone)]
 pub enum AdmissionError {
@@ -101,11 +119,101 @@ pub enum AdmissionError {
     PrefixTrace(&'static str),
     /// MTP wire validation refused inside a session.
     Mtp(MtpWireError),
+    /// Structural path annotation preserving exact C++ `Display` and `PartialEq` semantics.
+    Diagnostic {
+        inner: Box<AdmissionError>,
+        path: String,
+        detail: Option<String>,
+    },
+}
+
+impl AdmissionError {
+    fn core(&self) -> &Self {
+        let mut cur = self;
+        while let Self::Diagnostic { inner, .. } = cur {
+            cur = inner;
+        }
+        cur
+    }
+
+    pub fn is_trace_failure(&self) -> bool {
+        matches!(self.core(), Self::PrefixTrace(_) | Self::TracePersist(_))
+    }
+
+    pub(crate) fn with_detail(self, detail: String) -> Self {
+        match self {
+            Self::Diagnostic {
+                inner,
+                path,
+                detail: existing,
+            } => Self::Diagnostic {
+                inner,
+                path,
+                detail: existing.or(Some(detail)),
+            },
+            other => Self::Diagnostic {
+                inner: Box::new(other),
+                path: String::new(),
+                detail: Some(detail),
+            },
+        }
+    }
+
+    pub(crate) fn in_scope(self, segment: &str) -> Self {
+        if segment.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Diagnostic {
+                inner,
+                path,
+                detail,
+            } => {
+                let combined = if path.is_empty() {
+                    segment.to_owned()
+                } else if path.starts_with('[') {
+                    format!("{segment}{path}")
+                } else {
+                    format!("{segment}.{path}")
+                };
+                Self::Diagnostic {
+                    inner,
+                    path: combined,
+                    detail,
+                }
+            }
+            other => Self::Diagnostic {
+                inner: Box::new(other),
+                path: segment.to_owned(),
+                detail: None,
+            },
+        }
+    }
+
+    /// Structural-path-aware diagnostic message without user prompt values, keys or tool arguments.
+    pub fn diagnostic_message(&self) -> String {
+        match self {
+            Self::Diagnostic {
+                inner,
+                path,
+                detail,
+            } => {
+                let reason = inner.to_string();
+                match (path.is_empty(), detail.as_deref()) {
+                    (false, Some(det)) => format!("{path}: {reason} ({det})"),
+                    (false, None) => format!("{path}: {reason}"),
+                    (true, Some(det)) => format!("{reason} ({det})"),
+                    (true, None) => reason,
+                }
+            }
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl PartialEq for AdmissionError {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
+        match (self.core(), other.core()) {
             (Self::Refused(left), Self::Refused(right)) => left == right,
             (Self::Json(left), Self::Json(right)) => left == right,
             (Self::Response(left), Self::Response(right)) => left == right,
@@ -124,7 +232,7 @@ impl Eq for AdmissionError {}
 
 impl fmt::Debug for AdmissionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match self.core() {
             Self::Refused(reason) => formatter.debug_tuple("Refused").field(reason).finish(),
             Self::Json(error) => formatter.debug_tuple("Json").field(error).finish(),
             Self::Response(error) => formatter.debug_tuple("Response").field(error).finish(),
@@ -134,13 +242,14 @@ impl fmt::Debug for AdmissionError {
                 formatter.debug_tuple("PrefixTrace").field(reason).finish()
             }
             Self::Mtp(error) => formatter.debug_tuple("Mtp").field(error).finish(),
+            Self::Diagnostic { .. } => formatter.write_str("Diagnostic(..)"),
         }
     }
 }
 
 impl fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match self.core() {
             Self::Refused(reason) | Self::PrefixTrace(reason) => formatter.write_str(reason),
             Self::Json(error) => error.fmt(formatter),
             Self::Response(error) => error.fmt(formatter),
@@ -150,19 +259,20 @@ impl fmt::Display for AdmissionError {
             Self::Mtp(MtpWireError::MissingField(_)) => formatter.write_str("missing field"),
             Self::Mtp(MtpWireError::Json(error)) => error.fmt(formatter),
             Self::Mtp(MtpWireError::WorkerError(msg)) => formatter.write_str(msg),
+            Self::Diagnostic { .. } => Ok(()),
         }
     }
 }
 
 impl std::error::Error for AdmissionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
+        match self.core() {
             Self::Json(error) => Some(error),
             Self::Response(error) => Some(error),
             Self::Clock(error) => Some(error),
             Self::TracePersist(error) => Some(error.as_ref()),
             Self::Mtp(error) => Some(error),
-            Self::Refused(_) | Self::PrefixTrace(_) => None,
+            Self::Refused(_) | Self::PrefixTrace(_) | Self::Diagnostic { .. } => None,
         }
     }
 }
@@ -190,19 +300,46 @@ pub(crate) fn require(ok: bool, why: &'static str) -> Result<()> {
 }
 
 pub(crate) fn field(value: &Json, key: impl AsRef<[u8]>) -> Result<&Json> {
-    value
-        .find(key)?
-        .ok_or(AdmissionError::Refused("missing required API field"))
+    let key_bytes = key.as_ref();
+    value.find(key_bytes)?.ok_or_else(|| {
+        AdmissionError::Refused("missing required API field")
+            .with_detail(format!("field '{}'", sanitize_diagnostic_key(key_bytes)))
+    })
 }
 
-fn keys(value: &Json, allowed: &[&str]) -> Result<()> {
+pub(crate) fn keys(value: &Json, allowed: &[&str]) -> Result<()> {
     for (key, _) in value.object()? {
-        require(
-            allowed.iter().any(|name| name.as_bytes() == key.as_slice()),
-            "unsupported API/schema field",
-        )?;
+        if !allowed.iter().any(|name| name.as_bytes() == key.as_slice()) {
+            return Err(AdmissionError::Refused("unsupported API/schema field")
+                .with_detail(format!("field '{}'", sanitize_diagnostic_key(key))));
+        }
     }
     Ok(())
+}
+
+pub(crate) fn admit_stop_sequences(value: &Json, allow_string: bool) -> Result<Vec<Vec<u8>>> {
+    let check_one = |item: &Json| -> Result<Vec<u8>> {
+        let bytes = item.string()?;
+        require(
+            !bytes.is_empty() && bytes.len() <= 256 && std::str::from_utf8(bytes).is_ok(),
+            "stop sequence must be 1..256 valid UTF-8 bytes",
+        )?;
+        Ok(bytes.to_vec())
+    };
+    match value {
+        Json::Null => Ok(Vec::new()),
+        Json::String(_) if allow_string => Ok(vec![check_one(value)?]),
+        Json::Array(items) => {
+            require(items.len() <= 16, "stop sequence count bound")?;
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let seq = check_one(item).map_err(|e| e.in_scope(&format!("[{idx}]")))?;
+                out.push(seq);
+            }
+            Ok(out)
+        }
+        _ => Err(AdmissionError::Refused("invalid stop sequences")),
+    }
 }
 
 pub(crate) fn number(value: &Json, low: f64, high: f64) -> Result<f64> {
@@ -389,7 +526,7 @@ fn canonical(value: &Json, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn safe_name(name: &[u8], function: bool) -> Result<()> {
+pub(crate) fn safe_name(name: &[u8], function: bool) -> Result<()> {
     require(
         !name.is_empty() && name.len() <= if function { 64 } else { 1024 },
         "tool name bound",
@@ -409,7 +546,7 @@ fn safe_name(name: &[u8], function: bool) -> Result<()> {
     Ok(())
 }
 
-fn schema_type(schema: &Json) -> Result<&[u8]> {
+pub(crate) fn schema_type(schema: &Json) -> Result<&[u8]> {
     if schema.find("anyOf")?.is_some() {
         return Ok(b"any");
     }
@@ -424,7 +561,7 @@ fn schema_type(schema: &Json) -> Result<&[u8]> {
     Ok(value)
 }
 
-fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
+pub(crate) fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
     require(
         depth <= 16 && {
             *nodes += 1;
@@ -501,8 +638,9 @@ fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
             !alternatives.is_empty() && alternatives.len() <= 8,
             "schema union bound",
         )?;
-        for branch in alternatives {
-            schema_admit(branch, depth + 1, nodes)?;
+        for (idx, branch) in alternatives.iter().enumerate() {
+            schema_admit(branch, depth + 1, nodes)
+                .map_err(|e| e.in_scope(&format!("anyOf[{idx}]")))?;
         }
         return Ok(());
     }
@@ -512,7 +650,8 @@ fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
             require(properties.object()?.len() <= 32, "too many tool parameters")?;
             for (name, child) in properties.object()? {
                 safe_name(name, false)?;
-                schema_admit(child, depth + 1, nodes)?;
+                let prop_seg = format!("properties.{}", sanitize_diagnostic_key(name));
+                schema_admit(child, depth + 1, nodes).map_err(|e| e.in_scope(&prop_seg))?;
             }
         }
         if let Some(additional) = schema.find("additionalProperties")? {
@@ -544,7 +683,8 @@ fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
         )?;
     }
     if kind == b"array" {
-        schema_admit(field(schema, "items")?, depth + 1, nodes)?;
+        let items_schema = field(schema, "items")?;
+        schema_admit(items_schema, depth + 1, nodes).map_err(|e| e.in_scope("items"))?;
         let low = match schema.find("minItems")? {
             Some(low) => Some(low.unsigned_integer()?),
             None => None,
@@ -691,7 +831,7 @@ fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
     Ok(())
 }
 
-fn parameter_type(kind: &[u8]) -> ParameterType {
+pub(crate) fn parameter_type(kind: &[u8]) -> ParameterType {
     match kind {
         b"string" => ParameterType::RawString,
         b"boolean" => ParameterType::Boolean,
@@ -795,7 +935,7 @@ fn thinking_history(message: &Json, role: &[u8], max_request_bytes: usize) -> Re
     )
 }
 
-fn history(
+pub(crate) fn history(
     messages: &Json,
     tools: &[Vec<u8>],
     schemas: &[Json],
@@ -803,160 +943,195 @@ fn history(
     tool_args: ToolArgValidation,
     max_request_bytes: usize,
 ) -> Result<()> {
+    let items = messages
+        .array()
+        .map_err(|e| AdmissionError::from(e).in_scope("messages"))?;
     require(
-        !messages.array()?.is_empty() && messages.array()?.len() <= 4096,
+        !items.is_empty() && items.len() <= 4096,
         "API history bound",
-    )?;
+    )
+    .map_err(|e| e.in_scope("messages"))?;
     let mut pending: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut used: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for message in messages.array()? {
-        keys(
-            message,
-            &[
-                "role",
-                "content",
-                "reasoning_content",
-                "thinking_blocks",
-                "tool_calls",
-                "tool_call_id",
-                "name",
-            ],
-        )?;
-        let role = field(message, "role")?.string()?;
-        require(
-            matches!(
-                role,
-                b"system" | b"developer" | b"user" | b"assistant" | b"tool"
-            ),
-            "unsupported API message role",
-        )?;
-        thinking_history(message, role, max_request_bytes)?;
-        if let Some(content) = message.find("content")? {
-            if content.kind() == Kind::Array {
-                require(content.array()?.len() <= 4096, "text content part bound")?;
-                for part in content.array()? {
-                    keys(part, &["type", "text"])?;
+    for (msg_idx, message) in items.iter().enumerate() {
+        (|| -> Result<()> {
+            keys(
+                message,
+                &[
+                    "role",
+                    "content",
+                    "reasoning_content",
+                    "thinking_blocks",
+                    "tool_calls",
+                    "tool_call_id",
+                    "name",
+                ],
+            )?;
+            let role = field(message, "role")?.string()?;
+            require(
+                matches!(
+                    role,
+                    b"system" | b"developer" | b"user" | b"assistant" | b"tool"
+                ),
+                "unsupported API message role",
+            )
+            .map_err(|e| e.in_scope("role"))?;
+            thinking_history(message, role, max_request_bytes)?;
+            if let Some(content) = message.find("content")? {
+                if content.kind() == Kind::Array {
+                    require(content.array()?.len() <= 4096, "text content part bound")
+                        .map_err(|e| e.in_scope("content"))?;
+                    for (part_idx, part) in content.array()?.iter().enumerate() {
+                        (|| -> Result<()> {
+                            keys(part, &["type", "text"])?;
+                            require(
+                                field(part, "type")?.string()? == b"text",
+                                "only text content parts supported",
+                            )?;
+                            field(part, "text")?.string()?;
+                            Ok(())
+                        })()
+                        .map_err(|e| e.in_scope(&format!("content[{part_idx}]")))?;
+                    }
+                } else {
                     require(
-                        field(part, "type")?.string()? == b"text",
-                        "only text content parts supported",
-                    )?;
-                    field(part, "text")?.string()?;
+                        content.is_null() || content.kind() == Kind::String,
+                        "unsupported message content",
+                    )
+                    .map_err(|e| e.in_scope("content"))?;
                 }
-            } else {
-                require(
-                    content.is_null() || content.kind() == Kind::String,
-                    "unsupported message content",
-                )?;
             }
-        }
-        if role == b"tool" {
-            require(
-                message.find("tool_calls")?.is_none()
-                    && message.find("reasoning_content")?.is_none(),
-                "invalid tool result fields",
-            )?;
-            require(
-                !field(message, "content")?.is_null(),
-                "tool result requires text content",
-            )?;
-            let id = field(message, "tool_call_id")?.string()?;
-            let Some(found) = pending.get(id).cloned() else {
-                return Err(AdmissionError::Refused(
-                    "unsolicited or duplicate tool result",
-                ));
-            };
-            if let Some(name) = message.find("name")? {
+            if role == b"tool" {
                 require(
-                    name.string()? == found.as_slice(),
-                    "tool result name/ID disagreement",
+                    message.find("tool_calls")?.is_none()
+                        && message.find("reasoning_content")?.is_none(),
+                    "invalid tool result fields",
                 )?;
-            }
-            pending.remove(id);
-        } else {
-            require(
-                pending.is_empty(),
-                "missing tool results before next message",
-            )?;
-            require(
-                message.find("tool_call_id")?.is_none() && message.find("name")?.is_none(),
-                "tool identity field outside tool result",
-            )?;
-            if role != b"assistant" {
                 require(
                     !field(message, "content")?.is_null(),
-                    "message requires text content",
+                    "tool result requires text content",
                 )?;
-            }
-            if let Some(reasoning) = message.find("reasoning_content")? {
+                let id = field(message, "tool_call_id")?.string()?;
+                let Some(found) = pending.get(id).cloned() else {
+                    return Err(
+                        AdmissionError::Refused("unsolicited or duplicate tool result")
+                            .in_scope("tool_call_id"),
+                    );
+                };
+                if let Some(name) = message.find("name")? {
+                    require(
+                        name.string()? == found.as_slice(),
+                        "tool result name/ID disagreement",
+                    )?;
+                }
+                pending.remove(id);
+            } else {
                 require(
-                    role == b"assistant"
-                        && (reasoning.is_null() || reasoning.kind() == Kind::String),
-                    "invalid reasoning history",
+                    pending.is_empty(),
+                    "missing tool results before next message",
                 )?;
-            }
-            if let Some(calls) = message.find("tool_calls")? {
                 require(
-                    role == b"assistant"
-                        && !calls.array()?.is_empty()
-                        && calls.array()?.len() <= 128,
-                    "invalid assistant tool history",
+                    message.find("tool_call_id")?.is_none() && message.find("name")?.is_none(),
+                    "tool identity field outside tool result",
                 )?;
-                for call in calls.array()? {
-                    keys(call, &["id", "type", "function", "index"])?;
-                    if let Some(index) = call.find("index")? {
-                        require(
-                            index.unsigned_integer()? < 128,
-                            "historical tool index bound",
-                        )?;
+                if role != b"assistant" {
+                    require(
+                        !field(message, "content")?.is_null(),
+                        "message requires text content",
+                    )?;
+                }
+                if let Some(reasoning) = message.find("reasoning_content")? {
+                    require(
+                        role == b"assistant"
+                            && (reasoning.is_null() || reasoning.kind() == Kind::String),
+                        "invalid reasoning history",
+                    )
+                    .map_err(|e| e.in_scope("reasoning_content"))?;
+                }
+                if let Some(calls) = message.find("tool_calls")? {
+                    require(
+                        role == b"assistant"
+                            && !calls.array()?.is_empty()
+                            && calls.array()?.len() <= 128,
+                        "invalid assistant tool history",
+                    )
+                    .map_err(|e| e.in_scope("tool_calls"))?;
+                    for (call_idx, call) in calls.array()?.iter().enumerate() {
+                        (|| -> Result<()> {
+                            keys(call, &["id", "type", "function", "index"])?;
+                            if let Some(index) = call.find("index")? {
+                                require(
+                                    index.unsigned_integer()? < 128,
+                                    "historical tool index bound",
+                                )?;
+                            }
+                            require(
+                                field(call, "type")?.string()? == b"function",
+                                "unsupported historical call type",
+                            )?;
+                            let id = field(call, "id")?.string()?.to_vec();
+                            require(
+                                !id.is_empty() && id.len() <= 128 && used.insert(id.clone()),
+                                "invalid/duplicate historical tool ID",
+                            )?;
+                            let function = field(call, "function")?;
+                            keys(function, &["name", "arguments"])
+                                .map_err(|e| e.in_scope("function"))?;
+                            let name = field(function, "name")
+                                .map_err(|e| e.in_scope("function"))?
+                                .string()?;
+                            let found = tools.iter().position(|tool| tool.as_slice() == name);
+                            let Some(index) = found else {
+                                return Err(AdmissionError::Refused(
+                                    "historical function absent from admitted tools",
+                                )
+                                .in_scope("function.name"));
+                            };
+                            let arguments =
+                                field(function, "arguments").map_err(|e| e.in_scope("function"))?;
+                            require(
+                                arguments.kind() == Kind::Object
+                                    || arguments.kind() == Kind::String,
+                                "invalid historical tool arguments",
+                            )
+                            .map_err(|e| e.in_scope("function.arguments"))?;
+                            let parsed;
+                            let value = if arguments.kind() == Kind::String {
+                                // The server emits `arguments` from a call of at most 64 KiB, and escaping can grow each byte to six (`\u000a`). Accept everything this server can emit, so a client that echoes it verbatim is not refused on its next turn.
+                                parsed = parse_json_limited(
+                                    arguments.string()?,
+                                    JsonLimits::new(6 * 65536, 65536, 33),
+                                )
+                                .map_err(|e| {
+                                    AdmissionError::from(e).in_scope("function.arguments")
+                                })?;
+                                &parsed
+                            } else {
+                                arguments
+                            };
+                            if tool_args == ToolArgValidation::Executor {
+                                validate_executor_tool_arguments(value)
+                                    .map_err(|e| e.in_scope("function.arguments"))?;
+                            } else {
+                                validate_tool_value_with_policy(&schemas[index], value, tool_enums)
+                                    .map_err(|e| e.in_scope("function.arguments"))?;
+                            }
+                            pending.entry(id).or_insert_with(|| name.to_vec());
+                            Ok(())
+                        })()
+                        .map_err(|e| e.in_scope(&format!("tool_calls[{call_idx}]")))?;
                     }
-                    require(
-                        field(call, "type")?.string()? == b"function",
-                        "unsupported historical call type",
-                    )?;
-                    let id = field(call, "id")?.string()?.to_vec();
-                    require(
-                        !id.is_empty() && id.len() <= 128 && used.insert(id.clone()),
-                        "invalid/duplicate historical tool ID",
-                    )?;
-                    let function = field(call, "function")?;
-                    keys(function, &["name", "arguments"])?;
-                    let name = field(function, "name")?.string()?;
-                    let found = tools.iter().position(|tool| tool.as_slice() == name);
-                    let Some(index) = found else {
-                        return Err(AdmissionError::Refused(
-                            "historical function absent from admitted tools",
-                        ));
-                    };
-                    let arguments = field(function, "arguments")?;
-                    require(
-                        arguments.kind() == Kind::Object || arguments.kind() == Kind::String,
-                        "invalid historical tool arguments",
-                    )?;
-                    let parsed;
-                    let value = if arguments.kind() == Kind::String {
-                        // The server emits `arguments` from a call of at most 64 KiB, and escaping can grow each byte to six (`\u000a`). Accept everything this server can emit, so a client that echoes it verbatim is not refused on its next turn.
-                        parsed = parse_json_limited(
-                            arguments.string()?,
-                            JsonLimits::new(6 * 65536, 65536, 33),
-                        )?;
-                        &parsed
-                    } else {
-                        arguments
-                    };
-                    if tool_args == ToolArgValidation::Executor {
-                        validate_executor_tool_arguments(value)?;
-                    } else {
-                        validate_tool_value_with_policy(&schemas[index], value, tool_enums)?;
-                    }
-                    pending.entry(id).or_insert_with(|| name.to_vec());
                 }
             }
-        }
+            Ok(())
+        })()
+        .map_err(|e| e.in_scope(&format!("messages[{msg_idx}]")))?;
     }
     require(
         pending.is_empty(),
         "request ends with unanswered tool calls",
     )
+    .map_err(|e| e.in_scope("messages"))
 }
 
 /// The response parser's tool manifest, as JSON (`parser_manifest`).
@@ -1338,6 +1513,7 @@ pub struct AdmittedChat {
     pub thinking: bool,
     pub thinking_budget: Option<u32>,
     pub maximum_tokens: u32,
+    pub stop_sequences: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for AdmittedChat {
@@ -1378,10 +1554,10 @@ pub fn admit_chat_with_policies(
 }
 
 /// How many times longer than the received body a request's canonical dump can be. The writer spells every control character as six bytes (`\u000a`) where a client may send two (`\n`), and nothing else grows.
-const DUMP_GROWTH: usize = 3;
+pub(crate) const DUMP_GROWTH: usize = 3;
 
 /// How many bytes shorter than its dump a client could have sent `value`: JSON has a two-byte escape for `\b`, `\t`, `\n`, `\f` and `\r`, which the writer spells as six. Call after a dump has bounded the nesting.
-fn short_escape_savings(value: &Json) -> usize {
+pub(crate) fn short_escape_savings(value: &Json) -> usize {
     fn text(bytes: &[u8]) -> usize {
         4 * bytes
             .iter()
@@ -1457,6 +1633,7 @@ pub(crate) fn admit_chat_for_model(
             "top_k",
             "min_p",
             "seed",
+            "stop",
             "tools",
             "tool_choice",
             "enable_thinking",
@@ -1487,7 +1664,11 @@ pub(crate) fn admit_chat_for_model(
         thinking: true,
         thinking_budget: None,
         maximum_tokens: 8192,
+        stop_sequences: Vec::new(),
     };
+    if let Some(stop) = request.find("stop")? {
+        out.stop_sequences = admit_stop_sequences(stop, true).map_err(|e| e.in_scope("stop"))?;
+    }
     if let Some(n) = request.find("n")? {
         require(n.unsigned_integer()? == 1, "only n=1 is supported")?;
     }
@@ -1688,62 +1869,79 @@ pub(crate) fn admit_chat_for_model(
     let mut declarations: Vec<Json> = Vec::new();
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     if let Some(tools) = request.find("tools")? {
-        require(tools.array()?.len() <= 64, "API tool limit")?;
-        for declaration in tools.array()? {
-            keys(declaration, &["type", "function"])?;
-            require(
-                field(declaration, "type")?.string()? == b"function",
-                "unsupported tool type",
-            )?;
-            let function = field(declaration, "function")?;
-            keys(function, &["name", "description", "parameters", "strict"])?;
-            let name = field(function, "name")?.string()?.to_vec();
-            safe_name(&name, true)?;
-            require(names.insert(name.clone()), "duplicate tool name")?;
-            if let Some(description) = function.find("description")? {
+        let tool_items = tools
+            .array()
+            .map_err(|e| AdmissionError::from(e).in_scope("tools"))?;
+        require(tool_items.len() <= 64, "API tool limit").map_err(|e| e.in_scope("tools"))?;
+        for (tool_idx, declaration) in tool_items.iter().enumerate() {
+            (|| -> Result<()> {
+                keys(declaration, &["type", "function"])?;
                 require(
-                    description.string()?.len() <= 16384,
-                    "tool description bound",
+                    field(declaration, "type")?.string()? == b"function",
+                    "unsupported tool type",
                 )?;
-            }
-            if let Some(strict) = function.find("strict")? {
-                strict.boolean()?;
-            }
-            let schema = match function.find("parameters")? {
-                Some(parameters) => parameters.clone(),
-                None => parse_json(
-                    br#"{"type":"object","properties":{},"additionalProperties":false}"#,
-                )?,
-            };
-            let mut nodes = 0;
-            schema_admit(&schema, 0, &mut nodes)?;
-            require(
-                schema_type(&schema)? == b"object",
-                "function parameters must be object",
-            )?;
-            let mut manifest = ToolSpec {
-                name: name.clone(),
-                parameters: Vec::new(),
-            };
-            let mut required: BTreeSet<Vec<u8>> = BTreeSet::new();
-            if let Some(p) = schema.find("required")? {
-                for value in p.array()? {
-                    required.insert(value.string()?.to_vec());
+                let function = field(declaration, "function")?;
+                keys(function, &["name", "description", "parameters", "strict"])
+                    .map_err(|e| e.in_scope("function"))?;
+                let name = field(function, "name")
+                    .map_err(|e| e.in_scope("function"))?
+                    .string()?
+                    .to_vec();
+                safe_name(&name, true).map_err(|e| e.in_scope("function.name"))?;
+                require(names.insert(name.clone()), "duplicate tool name")
+                    .map_err(|e| e.in_scope("function.name"))?;
+                if let Some(description) = function.find("description")? {
+                    require(
+                        description.string()?.len() <= 16384,
+                        "tool description bound",
+                    )
+                    .map_err(|e| e.in_scope("function.description"))?;
                 }
-            }
-            if let Some(p) = schema.find("properties")? {
-                for (key, value) in p.object()? {
-                    manifest.parameters.push(ParameterSpec {
-                        name: key.clone(),
-                        r#type: parameter_type(schema_type(value)?),
-                        required: required.contains(key),
-                    });
+                if let Some(strict) = function.find("strict")? {
+                    strict
+                        .boolean()
+                        .map_err(|e| AdmissionError::from(e).in_scope("function.strict"))?;
                 }
-            }
-            out.manifest.push(manifest);
-            out.schemas.push(schema);
-            out.names.push(name);
-            declarations.push(declaration.clone());
+                let schema = match function.find("parameters")? {
+                    Some(parameters) => parameters.clone(),
+                    None => parse_json(
+                        br#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                    )?,
+                };
+                let mut nodes = 0;
+                schema_admit(&schema, 0, &mut nodes)
+                    .map_err(|e| e.in_scope("function.parameters"))?;
+                require(
+                    schema_type(&schema)? == b"object",
+                    "function parameters must be object",
+                )
+                .map_err(|e| e.in_scope("function.parameters"))?;
+                let mut manifest = ToolSpec {
+                    name: name.clone(),
+                    parameters: Vec::new(),
+                };
+                let mut required: BTreeSet<Vec<u8>> = BTreeSet::new();
+                if let Some(p) = schema.find("required")? {
+                    for value in p.array()? {
+                        required.insert(value.string()?.to_vec());
+                    }
+                }
+                if let Some(p) = schema.find("properties")? {
+                    for (key, value) in p.object()? {
+                        manifest.parameters.push(ParameterSpec {
+                            name: key.clone(),
+                            r#type: parameter_type(schema_type(value)?),
+                            required: required.contains(key),
+                        });
+                    }
+                }
+                out.manifest.push(manifest);
+                out.schemas.push(schema);
+                out.names.push(name);
+                declarations.push(declaration.clone());
+                Ok(())
+            })()
+            .map_err(|e| e.in_scope(&format!("tools[{tool_idx}]")))?;
         }
     }
     out.tool_choice = b"auto".to_vec();

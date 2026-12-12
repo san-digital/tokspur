@@ -516,3 +516,68 @@ int main(void) {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn effective_host_memsize_honours_env_override_and_preserves_raw_hw_memsize() {
+    if let Some(mode) = std::env::var_os("TOKSPUR_SYS_MEMSIZE_CHILD_MODE") {
+        let mode = mode.to_string_lossy();
+        let raw_hw = host::hw_memsize().unwrap();
+        assert!(raw_hw > 0);
+        match mode.as_ref() {
+            "unset" => {
+                assert_eq!(host::effective_host_memsize().unwrap(), (raw_hw, false));
+                assert_eq!(host::effective_host_memsize_bytes().unwrap(), raw_hw);
+            }
+            "valid_64g" => {
+                let expected = 64u64 * (1 << 30);
+                assert_eq!(host::effective_host_memsize().unwrap(), (expected, true));
+                assert_eq!(host::effective_host_memsize_bytes().unwrap(), expected);
+                // Raw sysctl probe stays untouched even when TOKSPUR_HOST_MEMSIZE_BYTES is set.
+                assert_eq!(host::hw_memsize().unwrap(), raw_hw);
+            }
+            "invalid" => {
+                let err1 = host::effective_host_memsize().unwrap_err();
+                assert_eq!(err1.kind(), ErrorKind::InvalidInput);
+                let err2 = host::effective_host_memsize_bytes().unwrap_err();
+                assert_eq!(err2.kind(), ErrorKind::InvalidInput);
+            }
+            other => panic!("unexpected child mode: {other}"),
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let _guard = SUBPROCESS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let run_child = |mode: &str, override_val: Option<&str>| {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "effective_host_memsize_honours_env_override_and_preserves_raw_hw_memsize",
+            "--nocapture",
+        ])
+        .env("TOKSPUR_SYS_MEMSIZE_CHILD_MODE", mode);
+        match override_val {
+            Some(val) => {
+                cmd.env("TOKSPUR_HOST_MEMSIZE_BYTES", val);
+            }
+            None => {
+                cmd.env_remove("TOKSPUR_HOST_MEMSIZE_BYTES");
+            }
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child mode={mode} override={override_val:?} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run_child("unset", None);
+    run_child("valid_64g", Some(&(64u64 * (1 << 30)).to_string()));
+    for invalid in ["", "0", "-16", "64GiB", "999999999999999999999999999"] {
+        run_child("invalid", Some(invalid));
+    }
+}

@@ -100,6 +100,71 @@ void ResponseParser::fail(std::string_view message) {
     std::erase_if(records_, [](const auto& record) { return record.kind == ResponseKind::tool; });
 }
 
+void ResponseParser::push_pending(std::string_view bytes) {
+    require(bytes.size() <= limits_.bytes - received_, "response byte limit");
+    received_ += bytes.size();
+    pending_.append(bytes);
+}
+
+void ResponseParser::flush_incomplete_utf8() {
+    if (utf8_len_ != 0) {
+        utf8_len_ = 0;
+        utf8_need_ = 0;
+        push_pending("\xef\xbf\xbd");
+    }
+}
+
+void ResponseParser::accept_control_utf8(std::string_view bytes) {
+    static constexpr std::string_view replacement = "\xef\xbf\xbd";
+    const auto valid_step = [](unsigned char first, unsigned len, unsigned char next) {
+        const bool continuation = next >= 0x80 && next <= 0xbf;
+        const bool boundary = len != 1 || !((first == 0xe0 && next < 0xa0) ||
+            (first == 0xed && next > 0x9f) || (first == 0xf0 && next < 0x90) ||
+            (first == 0xf4 && next > 0x8f));
+        return continuation && boundary;
+    };
+    size_t i = 0;
+    while (i < bytes.size()) {
+        const auto b = static_cast<unsigned char>(bytes[i]);
+        if (utf8_len_ != 0) {
+            if (valid_step(utf8_buf_[0], utf8_len_, b)) {
+                utf8_buf_[utf8_len_++] = b;
+                if (utf8_len_ == utf8_need_) {
+                    const auto len = utf8_len_;
+                    const auto seq = utf8_buf_;
+                    utf8_len_ = 0;
+                    utf8_need_ = 0;
+                    push_pending(std::string_view(reinterpret_cast<const char*>(seq.data()), len));
+                } else {
+                    require(utf8_len_ <= limits_.bytes - received_, "response byte limit");
+                }
+                ++i;
+            } else {
+                flush_incomplete_utf8();
+            }
+        } else if (b == 0) {
+            push_pending(replacement);
+            ++i;
+        } else if (b < 0x80) {
+            const char ch = static_cast<char>(b);
+            push_pending(std::string_view(&ch, 1));
+            ++i;
+        } else {
+            const unsigned need = (b >= 0xc2 && b <= 0xdf) ? 2 :
+                (b >= 0xe0 && b <= 0xef) ? 3 : (b >= 0xf0 && b <= 0xf4) ? 4 : 0;
+            if (need != 0) {
+                require(1 <= limits_.bytes - received_, "response byte limit");
+                utf8_buf_[0] = b;
+                utf8_len_ = 1;
+                utf8_need_ = need;
+            } else {
+                push_pending(replacement);
+            }
+            ++i;
+        }
+    }
+}
+
 void ResponseParser::utf8(std::string_view bytes) {
     for (const unsigned char c : bytes) {
         if (remaining_) {
@@ -127,88 +192,109 @@ void ResponseParser::emit(ResponseKind kind, std::string_view value) {
 }
 
 void ResponseParser::parse_call(std::string_view body) {
-    require(calls_.size() < limits_.calls, "response call count limit");
     body = trim(body);
     require(body.starts_with("<function="), "response call lacks function frame");
-    body.remove_prefix(10);
-    const auto close = body.find('>');
-    require(close != std::string_view::npos, "response function name is incomplete");
-    const auto function_name = body.substr(0, close);
-    name(function_name, true);
-    const auto tool = std::find_if(tools_.begin(), tools_.end(), [&](const auto& item) { return item.name == function_name; });
-    require(tool != tools_.end(), "unknown response tool");
-    body.remove_prefix(close + 1);
-    Json::Object arguments;
-    std::set<std::string, std::less<>> seen;
     while (true) {
-        body = trim(body);
-        if (body.starts_with("</function>")) {
+        require(calls_.size() < limits_.calls, "response call count limit");
+        body.remove_prefix(10);
+        const auto close = body.find('>');
+        require(close != std::string_view::npos, "response function name is incomplete");
+        const auto function_name = body.substr(0, close);
+        name(function_name, true);
+        const auto tool = std::find_if(tools_.begin(), tools_.end(), [&](const auto& item) { return item.name == function_name; });
+        require(tool != tools_.end(), "unknown response tool");
+        body.remove_prefix(close + 1);
+        Json::Object arguments;
+        std::set<std::string, std::less<>> seen;
+        while (true) {
+            body = trim(body);
+            if (body.starts_with("</function>")) {
+                body.remove_prefix(11);
+                body = trim(body);
+                break;
+            }
+            require(body.starts_with("<parameter="), "invalid response parameter frame");
             body.remove_prefix(11);
-            require(trim(body).empty(), "data after response function frame");
-            break;
-        }
-        require(body.starts_with("<parameter="), "invalid response parameter frame");
-        body.remove_prefix(11);
-        const auto end = body.find('>');
-        require(end != std::string_view::npos, "incomplete response parameter name");
-        const auto key = body.substr(0, end);
-        name(key, false);
-        require(seen.insert(std::string(key)).second, "duplicate response parameter");
-        const auto spec = std::find_if(tool->parameters.begin(), tool->parameters.end(), [&](const auto& item) { return item.name == key; });
-        require(executor_parameters_ || spec != tool->parameters.end(), "unknown response parameter");
-        body.remove_prefix(end + 1);
-        require(body.starts_with('\n'), "response parameter lacks template newline");
-        body.remove_prefix(1);
-        const auto stop = body.find("\n</parameter>");
-        require(stop != std::string_view::npos, "incomplete response parameter value");
-        const auto framed = body.substr(0, stop);
-        const auto raw = framed;
-        // Token framing lets a value spell the markers, except a leading </parameter>: after the template newline that is the delimiter, and the renderer could not write the value back into history.
-        if (!token_framing_) validate_response_parameter_markers(framed);
-        else require(!framed.starts_with("</parameter>"), "reserved response marker inside parameter");
-        Json value;
-        if (spec != tool->parameters.end() && spec->type == ParameterType::raw_string) value = Json(std::string(raw));
-        else if (spec != tool->parameters.end() && spec->type == ParameterType::json_value) {
-            try { value = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth}); }
-            catch (const FormatError&) { value = Json(std::string(raw)); }
-            finite_numbers(value);
-        }
-        else if (!executor_parameters_) {
-            value = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth});
-            const auto expected = spec->type == ParameterType::boolean ? Json::Kind::boolean :
-                spec->type == ParameterType::number ? Json::Kind::number : spec->type == ParameterType::object ? Json::Kind::object :
-                spec->type == ParameterType::array ? Json::Kind::array : Json::Kind::null_value;
-            require(value.kind() == expected, "wrong response parameter JSON type");
-            finite_numbers(value);
-        } else {
-            bool parsed_ok = false;
-            try {
-                Json candidate = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth});
-                finite_numbers(candidate);
-                if (spec == tool->parameters.end()) {
-                    value = std::move(candidate);
-                    parsed_ok = true;
+            const auto end = body.find('>');
+            require(end != std::string_view::npos, "incomplete response parameter name");
+            const auto key = body.substr(0, end);
+            name(key, false);
+            require(seen.insert(std::string(key)).second, "duplicate response parameter");
+            const auto spec = std::find_if(tool->parameters.begin(), tool->parameters.end(), [&](const auto& item) { return item.name == key; });
+            require(executor_parameters_ || spec != tool->parameters.end(), "unknown response parameter");
+            body.remove_prefix(end + 1);
+            require(body.starts_with('\n'), "response parameter lacks template newline");
+            body.remove_prefix(1);
+            std::string_view framed;
+            std::string_view next_body;
+            if (body.starts_with("</parameter>")) {
+                const auto after = body.substr(12);
+                const auto trimmed = trim(after);
+                if (trimmed.starts_with("</function>") || trimmed.starts_with("<parameter=")) {
+                    framed = {};
+                    next_body = after;
                 } else {
-                    const auto expected = spec->type == ParameterType::boolean ? Json::Kind::boolean :
-                        spec->type == ParameterType::number ? Json::Kind::number : spec->type == ParameterType::object ? Json::Kind::object :
-                        spec->type == ParameterType::array ? Json::Kind::array : Json::Kind::null_value;
-                    if (candidate.kind() == expected) {
+                    const auto stop = body.find("\n</parameter>");
+                    require(stop != std::string_view::npos, "incomplete response parameter value");
+                    framed = body.substr(0, stop);
+                    next_body = body.substr(stop + 13);
+                }
+            } else {
+                const auto stop = body.find("\n</parameter>");
+                require(stop != std::string_view::npos, "incomplete response parameter value");
+                framed = body.substr(0, stop);
+                next_body = body.substr(stop + 13);
+            }
+            const auto raw = framed;
+            // Token framing lets a value spell the markers, except a leading </parameter> followed by non-frame value text, which the renderer could not write back into history.
+            if (!token_framing_) validate_response_parameter_markers(framed);
+            else require(!framed.starts_with("</parameter>"), "reserved response marker inside parameter");
+            Json value;
+            if (spec != tool->parameters.end() && spec->type == ParameterType::raw_string) value = Json(std::string(raw));
+            else if (spec != tool->parameters.end() && spec->type == ParameterType::json_value) {
+                try { value = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth}); }
+                catch (const FormatError&) { value = Json(std::string(raw)); }
+                finite_numbers(value);
+            }
+            else if (!executor_parameters_) {
+                value = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth});
+                const auto expected = spec->type == ParameterType::boolean ? Json::Kind::boolean :
+                    spec->type == ParameterType::number ? Json::Kind::number : spec->type == ParameterType::object ? Json::Kind::object :
+                    spec->type == ParameterType::array ? Json::Kind::array : Json::Kind::null_value;
+                require(value.kind() == expected, "wrong response parameter JSON type");
+                finite_numbers(value);
+            } else {
+                bool parsed_ok = false;
+                try {
+                    Json candidate = parse_json(trim(raw), {limits_.call_bytes, limits_.json_nodes, limits_.json_depth});
+                    finite_numbers(candidate);
+                    if (spec == tool->parameters.end()) {
                         value = std::move(candidate);
                         parsed_ok = true;
+                    } else {
+                        const auto expected = spec->type == ParameterType::boolean ? Json::Kind::boolean :
+                            spec->type == ParameterType::number ? Json::Kind::number : spec->type == ParameterType::object ? Json::Kind::object :
+                            spec->type == ParameterType::array ? Json::Kind::array : Json::Kind::null_value;
+                        if (candidate.kind() == expected) {
+                            value = std::move(candidate);
+                            parsed_ok = true;
+                        }
                     }
-                }
-            } catch (const FormatError&) {}
-            if (!parsed_ok) value = Json(std::string(raw));
+                } catch (const FormatError&) {}
+                if (!parsed_ok) value = Json(std::string(raw));
+            }
+            arguments.emplace_back(std::string(key), std::move(value));
+            body = next_body;
         }
-        arguments.emplace_back(std::string(key), std::move(value));
-        body.remove_prefix(stop + 13);
+        if (!executor_parameters_) {
+            for (const auto& parameter : tool->parameters)
+                require(!parameter.required || seen.contains(parameter.name), "missing required response parameter");
+        }
+        require(records_.size() + calls_.size() < limits_.records, "response record limit");
+        calls_.push_back({ResponseKind::tool, {}, calls_.size(), std::string(function_name), Json(std::move(arguments))});
+        if (body.empty()) break;
+        require(body.starts_with("<function="), "data after response function frame");
     }
-    if (!executor_parameters_) {
-        for (const auto& parameter : tool->parameters)
-            require(!parameter.required || seen.contains(parameter.name), "missing required response parameter");
-    }
-    require(records_.size() + calls_.size() < limits_.records, "response record limit");
-    calls_.push_back({ResponseKind::tool, {}, calls_.size(), std::string(function_name), Json(std::move(arguments))});
 }
 
 bool ResponseParser::LiteralState::controls(char c) {
@@ -249,7 +335,16 @@ void ResponseParser::mark_control() {
 }
 
 ResponseStatus ResponseParser::feed_control(std::string_view bytes) {
-    if (control_tokens_ && std::ranges::find(response_control_markers, bytes) != response_control_markers.end()) mark_control();
+    if (status_ == ResponseStatus::incomplete && control_tokens_ &&
+        std::ranges::find(response_control_markers, bytes) != response_control_markers.end()) {
+        try {
+            if (utf8_len_ != 0) flush_incomplete_utf8();
+        } catch (const FormatError& error) {
+            fail(error.what());
+            return status_;
+        }
+        mark_control();
+    }
     return feed(bytes);
 }
 
@@ -310,7 +405,7 @@ void ResponseParser::process_token_framed(bool final) {
                 const std::array<std::string_view, 2> candidates = mode_ == Mode::thinking ? std::array<std::string_view, 2>{"</think>", ""} :
                     (!thought_ && !visible && !had_calls_ ? std::array<std::string_view, 2>{"<think>", "<tool_call>"} : std::array<std::string_view, 2>{"<tool_call>", ""});
                 for (const auto candidate : candidates) {
-                    if (candidate.empty() || (candidate == "<tool_call>" && tools_.empty())) continue;
+                    if (candidate.empty() || (candidate == "<tool_call>" && (tools_.empty() || !outside_literal))) continue;
                     const auto rest = std::string_view(pending_).substr(i);
                     if (rest.starts_with(candidate)) { position = i; token = candidate; break; }
                     if (!final && candidate.starts_with(rest)) { position = i; held = true; break; }
@@ -386,16 +481,24 @@ ResponseStatus ResponseParser::feed(std::string_view bytes) {
     if (status_ == ResponseStatus::error) return status_;
     if (status_ == ResponseStatus::complete) { fail("input after finished response"); return status_; }
     try {
-        require(bytes.size() <= limits_.bytes - received_, "response byte limit");
-        utf8(bytes);
-        received_ += bytes.size(); pending_.append(bytes);
+        if (control_tokens_) {
+            accept_control_utf8(bytes);
+        } else {
+            require(bytes.size() <= limits_.bytes - received_, "response byte limit");
+            utf8(bytes);
+            received_ += bytes.size(); pending_.append(bytes);
+        }
         process(false);
     } catch (const FormatError& error) { fail(error.what()); }
     return status_;
 }
 
 void ResponseParser::prepare_forced_thinking_close() {
-    if (mode_ == Mode::thinking) {
+    if (status_ == ResponseStatus::incomplete && mode_ == Mode::thinking) {
+        if (control_tokens_ && utf8_len_ != 0) {
+            try { flush_incomplete_utf8(); }
+            catch (const FormatError& error) { fail(error.what()); return; }
+        }
         literal_ = {};
         if (control_tokens_) mark_control();
     }
@@ -403,9 +506,10 @@ void ResponseParser::prepare_forced_thinking_close() {
 
 bool ResponseParser::in_thinking() const noexcept { return mode_ == Mode::thinking; }
 
-bool ResponseParser::has_incomplete_utf8() const noexcept { return remaining_ != 0; }
+bool ResponseParser::has_incomplete_utf8() const noexcept { return remaining_ != 0 || utf8_len_ != 0; }
 
 bool ResponseParser::thinking_ends_with_newline() const noexcept {
+    if (utf8_len_ != 0) return false;
     if (!pending_.empty()) return pending_.back() == '\n';
     for (auto it = records_.rbegin(); it != records_.rend(); ++it) {
         if (it->kind == ResponseKind::thinking) return !it->text.empty() && it->text.back() == '\n';
@@ -416,7 +520,8 @@ bool ResponseParser::thinking_ends_with_newline() const noexcept {
 ResponseStatus ResponseParser::finish() {
     if (status_ != ResponseStatus::incomplete) return status_;
     try {
-        require(remaining_ == 0, "truncated response UTF-8");
+        if (control_tokens_) flush_incomplete_utf8();
+        else require(remaining_ == 0, "truncated response UTF-8");
         // A reserved-marker prefix at end is truncation, not visible content.
         if (!token_framing_) require(held_suffix(pending_, markers) == 0, "truncated response marker");
         process(true);

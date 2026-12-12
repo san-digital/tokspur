@@ -215,6 +215,121 @@ impl fmt::Debug for Command {
     }
 }
 
+/// Host memory, layout manifest and state-root context for default model selection when `--model` is omitted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostModelContext {
+    pub host_memsize_bytes: u64,
+    pub ram_override_explicit: bool,
+    pub host_metal4: bool,
+    pub env_state_root: Option<PathBuf>,
+    pub layout_state_root: Option<PathBuf>,
+    pub has_flash_next_manifest: bool,
+    pub has_qwen4_manifest: bool,
+}
+
+impl fmt::Debug for HostModelContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostModelContext")
+            .field("host_memsize_bytes", &self.host_memsize_bytes)
+            .field("ram_override_explicit", &self.ram_override_explicit)
+            .field("host_metal4", &self.host_metal4)
+            .field(
+                "env_state_root",
+                &self.env_state_root.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "layout_state_root",
+                &self.layout_state_root.as_ref().map(|_| "[redacted]"),
+            )
+            .field("has_flash_next_manifest", &self.has_flash_next_manifest)
+            .field("has_qwen4_manifest", &self.has_qwen4_manifest)
+            .finish()
+    }
+}
+
+impl HostModelContext {
+    /// Probes effective host unified memory, Metal 4 NAX capability, `TOKSPUR_STATE_ROOT` and layout manifests.
+    pub fn from_env() -> Result<Self, CliError> {
+        let (host_memsize_bytes, ram_override_explicit) =
+            tokspur_sys::host::effective_host_memsize().map_err(|source| CliError::Io {
+                context: "cannot query hw.memsize".to_owned(),
+                source,
+            })?;
+        let host_metal4 = tokspur_sys::host::host_supports_metal4();
+        let env_state_root = std::env::var_os("TOKSPUR_STATE_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let (layout_state_root, has_flash_next_manifest, has_qwen4_manifest) =
+            layout::probe_layout_manifests_and_default_state_root();
+        Ok(Self {
+            host_memsize_bytes,
+            ram_override_explicit,
+            host_metal4,
+            env_state_root,
+            layout_state_root,
+            has_flash_next_manifest,
+            has_qwen4_manifest,
+        })
+    }
+}
+
+/// Returns `true` if `<root>/<profile.state_dir_name()>` contains `adoption.json`, `configured.json`, `state/api-key`, or `state/server.json`.
+#[must_use]
+pub fn has_model_state(root: &Path, profile: layout::ModelProfile) -> bool {
+    if layout::validate_clean_absolute_path(root, "state root").is_err()
+        || layout::ensure_no_symlink_components(root, "state root").is_err()
+    {
+        return false;
+    }
+    let base = root.join(profile.state_dir_name());
+    [
+        "adoption.json",
+        "configured.json",
+        "state/api-key",
+        "state/server.json",
+    ]
+    .iter()
+    .any(|rel| {
+        let candidate = base.join(rel);
+        layout::ensure_no_symlink_components(&candidate, "model state").is_ok()
+            && std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file())
+    })
+}
+
+fn resolve_default_model_for_host(
+    explicit_state_root: Option<&Path>,
+    ctx: &HostModelContext,
+) -> layout::ModelProfile {
+    const GIB: u64 = 1 << 30;
+    let effective_state_root = explicit_state_root
+        .or(ctx.env_state_root.as_deref())
+        .or(ctx.layout_state_root.as_deref());
+    if let Some(root) = effective_state_root {
+        let has_flash = has_model_state(root, layout::ModelProfile::FlashNext);
+        let has_qwen4 = has_model_state(root, layout::ModelProfile::Qwen4);
+        if has_flash && !has_qwen4 {
+            return layout::ModelProfile::FlashNext;
+        }
+        if has_qwen4 && !has_flash {
+            return layout::ModelProfile::Qwen4;
+        }
+    }
+    if !ctx.ram_override_explicit {
+        if ctx.has_flash_next_manifest && !ctx.has_qwen4_manifest {
+            return layout::ModelProfile::FlashNext;
+        }
+        if ctx.has_qwen4_manifest && !ctx.has_flash_next_manifest {
+            return layout::ModelProfile::Qwen4;
+        }
+    }
+    if ctx.host_memsize_bytes >= 128 * GIB {
+        layout::ModelProfile::FlashNext
+    } else {
+        layout::ModelProfile::Qwen4
+    }
+}
+
 /// Parsed CLI invocation including optional `--state-root`.
 #[derive(Clone, PartialEq)]
 pub struct CliArgs {
@@ -227,6 +342,7 @@ impl fmt::Debug for CliArgs {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CliArgs")
+            .field("model", &self.model)
             .field(
                 "state_root",
                 &self.state_root.as_ref().map(|_| "[redacted]"),
@@ -450,6 +566,8 @@ options:
   --tool-arg-validation {strict,executor}     OpenAI tool argument schema policy (default: strict)
   --private-prefix-trace                      Opt-in private prefix reuse trace telemetry
   --telemetry-stdout                          Opt-in structured JSONL telemetry on stdout
+  --diagnostic-errors, --no-diagnostic-errors Emit diagnostic error details in HTTP/SSE responses (default: off)
+  --repetition-guard, --no-repetition-guard   Abort degenerate repetitive token loops during generation (default: off)
   --checkpoint-cap-gib, --checkpoint-ssd-budget-gib <gib> SSD checkpoint capacity budget in GiB (0.0..32.0, default: 0.0, opt in with 8.0)
   --checkpoint-dir, --checkpoint-ssd-dir <dir> Custom SSD checkpoint directory (default: .tokspur/state/checkpoints; needs a capacity above 0)
   --checkpoint-floor-gib, --checkpoint-ssd-floor-gib <gib> APFS free space floor in GiB (0.0..100.0, default: 20.0; needs a capacity above 0)
@@ -509,7 +627,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
             Self::Review => REVIEW_HELP_TEXT,
             Self::Pack => PACK_HELP_TEXT,
@@ -532,8 +650,37 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    parse_args_impl(args, host_metal4, None)
+}
+
+pub fn parse_args_for_host<I, S>(args: I, ctx: &HostModelContext) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    parse_args_impl(args, ctx.host_metal4, Some(ctx))
+}
+
+pub fn parse_args_from_env<I, S>(args: I) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let ctx = HostModelContext::from_env()?;
+    parse_args_for_host(args, &ctx)
+}
+
+fn parse_args_impl<I, S>(
+    args: I,
+    host_metal4: bool,
+    host_ctx: Option<&HostModelContext>,
+) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let raw: Vec<String> = args.into_iter().map(Into::into).collect();
-    let mut model = layout::ModelProfile::FlashNext;
+    let mut explicit_model: Option<layout::ModelProfile> = None;
     let mut model_seen = false;
     let mut state_root: Option<PathBuf> = None;
     let mut filtered: Vec<String> = Vec::with_capacity(raw.len());
@@ -553,7 +700,7 @@ where
                         CliError::Usage("--model requires flash-next or qwen4".to_owned())
                     })?
                 };
-                model = match value.to_ascii_lowercase().as_str() {
+                explicit_model = Some(match value.to_ascii_lowercase().as_str() {
                     "flash-next" => layout::ModelProfile::FlashNext,
                     "qwen4" | "qwen4-35b-a3b" => layout::ModelProfile::Qwen4,
                     _ => {
@@ -561,7 +708,7 @@ where
                             "--model requires flash-next or qwen4".to_owned(),
                         ));
                     }
-                };
+                });
             }
             "--state-root" => {
                 idx += 1;
@@ -580,6 +727,12 @@ where
         }
         idx += 1;
     }
+
+    let model = match (explicit_model, host_ctx) {
+        (Some(m), _) => m,
+        (None, Some(ctx)) => resolve_default_model_for_host(state_root.as_deref(), ctx),
+        (None, None) => layout::ModelProfile::FlashNext,
+    };
 
     if filtered.is_empty() {
         return Err(CliError::Usage(HELP_TEXT.to_owned()));
@@ -1060,7 +1213,16 @@ where
                             | "--request-timeout-seconds"
                             | "--tool-enum-validation"
                             | "--tool-arg-validation"
+                            | "--private-prefix-trace"
                             | "--telemetry-stdout"
+                            | "--diagnostic-errors"
+                            | "--no-diagnostic-errors"
+                            | "--repetition-guard"
+                            | "--no-repetition-guard"
+                            | "--prefill-swizzle"
+                            | "--no-prefill-swizzle"
+                            | "--qsa-prefill-fused"
+                            | "--no-qsa-prefill-fused"
                             | "--drain-timeouts-ms"
                             | "--drafter"
                             | "--mtp-depth"
@@ -1747,6 +1909,22 @@ where
                     "--telemetry-stdout" => {
                         forbid_val(flag, inline_val)?;
                         opts.telemetry_stdout = true;
+                    }
+                    "--diagnostic-errors" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.diagnostic_errors = true;
+                    }
+                    "--no-diagnostic-errors" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.diagnostic_errors = false;
+                    }
+                    "--repetition-guard" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.repetition_guard = true;
+                    }
+                    "--no-repetition-guard" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.repetition_guard = false;
                     }
                     "--checkpoint-dir" | "--checkpoint-ssd-dir" => {
                         let val = take_val(flag, inline_val, &mut i, "requires a directory path")?;
@@ -2436,7 +2614,14 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
     match cli.command {
         Command::PrintVersion | Command::PrintHelp(_) | Command::CheckModelConfig(_) => Ok(0),
         Command::Plan => {
-            let profile = read_json_file(&layout.hardware_profile_path())?;
+            let total_mem =
+                tokspur_sys::host::effective_host_memsize_bytes().map_err(|source| {
+                    CliError::Io {
+                        context: "cannot query hw.memsize".to_owned(),
+                        source,
+                    }
+                })?;
+            let profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
             let formatted = format_pretty_sorted_json(&profile)?;
             out.write_all(&formatted).map_err(|source| CliError::Io {
                 context: "stdout write failed".to_owned(),
@@ -2472,7 +2657,14 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
         ),
         Command::Doctor => {
             let tokspur_base = layout.tokspur_base()?;
-            let profile = read_json_file(&layout.hardware_profile_path())?;
+            let total_mem =
+                tokspur_sys::host::effective_host_memsize_bytes().map_err(|source| {
+                    CliError::Io {
+                        context: "cannot query hw.memsize".to_owned(),
+                        source,
+                    }
+                })?;
+            let profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
             let default_port = profile
                 .find("port")
                 .ok()
@@ -2491,12 +2683,10 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
                 })
                 .collect();
 
-            let total_mem = tokspur_sys::host::hw_memsize().map_err(|source| CliError::Io {
-                context: "cannot query hw.memsize".to_owned(),
-                source,
-            })?;
             let summary = Json::new_object([
                 ("host_memory_gib", Json::integer(total_mem / (1 << 30))),
+                ("selected_model", Json::from(layout.model().cli_name())),
+                ("model_licence", Json::from(layout.model().licence_name())),
                 (
                     "selected_hardware_profile",
                     Json::from(layout.model().hardware_profile_for_ram(total_mem)),
@@ -5165,6 +5355,319 @@ mod tests {
             qwen4_explicit_nax_flags
                 .windows(2)
                 .any(|w| w == ["--native-verify-nax", "on"])
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parse_args_for_host_follows_state_manifest_and_ram_precedence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const GIB: u64 = 1 << 30;
+        let base_tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base_tmp.join(format!("tokspur-host-model-ctx-{}", std::process::id()));
+        let _ignored = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let empty_root = root.join("empty-state");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        std::fs::set_permissions(&empty_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mk_ctx =
+            |gib: u64, explicit_ram: bool, state_root: &Path, flash_m: bool, qwen_m: bool| {
+                HostModelContext {
+                    host_memsize_bytes: gib * GIB,
+                    ram_override_explicit: explicit_ram,
+                    host_metal4: true,
+                    env_state_root: None,
+                    layout_state_root: Some(state_root.to_path_buf()),
+                    has_flash_next_manifest: flash_m,
+                    has_qwen4_manifest: qwen_m,
+                }
+            };
+
+        // 1. RAM tiers when both manifests exist and no model state is present.
+        for (gib, expected) in [
+            (16, layout::ModelProfile::Qwen4),
+            (32, layout::ModelProfile::Qwen4),
+            (64, layout::ModelProfile::Qwen4),
+            (127, layout::ModelProfile::Qwen4),
+            (128, layout::ModelProfile::FlashNext),
+            (192, layout::ModelProfile::FlashNext),
+        ] {
+            let ctx = mk_ctx(gib, false, &empty_root, true, true);
+            let parsed = parse_args_for_host(["doctor"], &ctx).unwrap();
+            assert_eq!(parsed.model, expected, "gib={gib}");
+        }
+
+        // 2. Deterministic parse_args / parse_args_with_metal4 stay on FlashNext without probing.
+        assert_eq!(
+            parse_args(["doctor"]).unwrap().model,
+            layout::ModelProfile::FlashNext
+        );
+        assert_eq!(
+            parse_args_with_metal4(["serve", "--checkpoint-cap-gib", "8.0"], false)
+                .unwrap()
+                .model,
+            layout::ModelProfile::FlashNext
+        );
+
+        // 3. Layout manifest fallback when ram_override_explicit == false vs skipped when true.
+        let flash_only_64 = mk_ctx(64, false, &empty_root, true, false);
+        assert_eq!(
+            parse_args_for_host(["doctor"], &flash_only_64)
+                .unwrap()
+                .model,
+            layout::ModelProfile::FlashNext
+        );
+        let flash_only_64_explicit_ram = mk_ctx(64, true, &empty_root, true, false);
+        assert_eq!(
+            parse_args_for_host(["doctor"], &flash_only_64_explicit_ram)
+                .unwrap()
+                .model,
+            layout::ModelProfile::Qwen4
+        );
+        let qwen_only_128 = mk_ctx(128, false, &empty_root, false, true);
+        assert_eq!(
+            parse_args_for_host(["doctor"], &qwen_only_128)
+                .unwrap()
+                .model,
+            layout::ModelProfile::Qwen4
+        );
+
+        // 4. Single-model state-root precedence across each marker file, and dual-model fallthrough.
+        for marker in [
+            "adoption.json",
+            "configured.json",
+            "state/api-key",
+            "state/server.json",
+        ] {
+            let sr = root.join(format!("sr-{}", marker.replace(['/', '.'], "_")));
+            let flash_marker = sr.join(".tokspur").join(marker);
+            std::fs::create_dir_all(flash_marker.parent().unwrap()).unwrap();
+            std::fs::write(&flash_marker, b"{}\n").unwrap();
+
+            // Even on a 64 GiB host with explicit RAM override, single-model FlashNext state wins.
+            let ctx_64 = mk_ctx(64, true, &sr, true, true);
+            assert_eq!(
+                parse_args_for_host(["doctor"], &ctx_64).unwrap().model,
+                layout::ModelProfile::FlashNext,
+                "marker={marker}"
+            );
+            // Explicit --model qwen4 still overrides single-model state.
+            assert_eq!(
+                parse_args_for_host(["--model", "qwen4", "doctor"], &ctx_64)
+                    .unwrap()
+                    .model,
+                layout::ModelProfile::Qwen4
+            );
+
+            // Adding Qwen4 state makes it dual-model, falling back to RAM tier (64 GiB -> Qwen4, 128 GiB -> FlashNext).
+            let qwen_marker = sr.join(".tokspur-qwen4-35b").join(marker);
+            std::fs::create_dir_all(qwen_marker.parent().unwrap()).unwrap();
+            std::fs::write(&qwen_marker, b"{}\n").unwrap();
+            assert_eq!(
+                parse_args_for_host(["doctor"], &ctx_64).unwrap().model,
+                layout::ModelProfile::Qwen4
+            );
+            let ctx_128 = mk_ctx(128, true, &sr, true, true);
+            assert_eq!(
+                parse_args_for_host(["doctor"], &ctx_128).unwrap().model,
+                layout::ModelProfile::FlashNext
+            );
+        }
+
+        // Single-model Qwen4 state on a 128 GiB host selects Qwen4; --state-root overrides layout_state_root.
+        let qwen_sr = root.join("qwen-only-sr");
+        std::fs::create_dir_all(qwen_sr.join(".tokspur-qwen4-35b")).unwrap();
+        std::fs::write(qwen_sr.join(".tokspur-qwen4-35b/configured.json"), b"{}\n").unwrap();
+        let ctx_128_empty_layout = mk_ctx(128, true, &empty_root, true, true);
+        assert_eq!(
+            parse_args_for_host(
+                ["--state-root", qwen_sr.to_str().unwrap(), "doctor"],
+                &ctx_128_empty_layout
+            )
+            .unwrap()
+            .model,
+            layout::ModelProfile::Qwen4
+        );
+
+        let _ignored = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn diagnostic_errors_repetition_guard_and_qwen4_prefill_trace_flags_forward_cleanly() {
+        let state_dir = Path::new("/tmp/state");
+        let df_path = Path::new("/tmp/qwen4-df");
+        let mtp_path = Path::new("/tmp/mtp.gguf");
+
+        // 1. Omitted by default on both FlashNext and Qwen4 (Direct, MTP, DFlash2).
+        let Command::Serve(flash_default) = parse_args(["serve"]).unwrap().command else {
+            panic!("expected Serve");
+        };
+        let flash_default_flags = serve::build_carrier_flags(
+            &flash_default,
+            serve::SpeculativeAsset::MtpSidecar(mtp_path),
+            state_dir,
+        )
+        .unwrap();
+        assert!(
+            !flash_default_flags
+                .iter()
+                .any(|f| f == "--diagnostic-errors" || f == "--repetition-guard")
+        );
+
+        let Command::Serve(qwen_default) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/qwen4-df",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        let qwen_default_flags = serve::build_carrier_flags(
+            &qwen_default,
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            state_dir,
+        )
+        .unwrap();
+        assert!(!qwen_default_flags.iter().any(|f| {
+            f == "--diagnostic-errors" || f == "--repetition-guard" || f == "--private-prefix-trace"
+        }));
+        assert!(
+            qwen_default_flags
+                .windows(2)
+                .any(|w| w == ["--native-prefill-swizzle", "on"])
+        );
+        assert!(
+            qwen_default_flags
+                .windows(2)
+                .any(|w| w == ["--native-qsa-prefill-fused", "on"])
+        );
+
+        // 2. Enabled on FlashNext, and --no-* toggles back off.
+        let Command::Serve(flash_on) =
+            parse_args(["serve", "--diagnostic-errors", "--repetition-guard"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected Serve");
+        };
+        let flash_on_flags = serve::build_carrier_flags(
+            &flash_on,
+            serve::SpeculativeAsset::MtpSidecar(mtp_path),
+            state_dir,
+        )
+        .unwrap();
+        assert!(
+            flash_on_flags
+                .windows(2)
+                .any(|w| w == ["--diagnostic-errors", "on"])
+        );
+        assert!(
+            flash_on_flags
+                .windows(2)
+                .any(|w| w == ["--repetition-guard", "on"])
+        );
+
+        let Command::Serve(flash_toggled_off) = parse_args([
+            "serve",
+            "--diagnostic-errors",
+            "--no-diagnostic-errors",
+            "--repetition-guard",
+            "--no-repetition-guard",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        let flash_off_flags = serve::build_carrier_flags(
+            &flash_toggled_off,
+            serve::SpeculativeAsset::MtpSidecar(mtp_path),
+            state_dir,
+        )
+        .unwrap();
+        assert!(
+            !flash_off_flags
+                .iter()
+                .any(|f| f == "--diagnostic-errors" || f == "--repetition-guard")
+        );
+
+        // 3. Enabled on Qwen4 DFlash2/MTP along with --no-prefill-swizzle, --no-qsa-prefill-fused, --private-prefix-trace.
+        let Command::Serve(qwen_custom) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/qwen4-df",
+            "--no-prefill-swizzle",
+            "--no-qsa-prefill-fused",
+            "--private-prefix-trace",
+            "--diagnostic-errors",
+            "--repetition-guard",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        let qwen_custom_flags = serve::build_carrier_flags(
+            &qwen_custom,
+            serve::SpeculativeAsset::Qwen4DFlash2(df_path),
+            state_dir,
+        )
+        .unwrap();
+        for pair in [
+            ["--native-prefill-swizzle", "off"],
+            ["--native-qsa-prefill-fused", "off"],
+            ["--private-prefix-trace", "on"],
+            ["--diagnostic-errors", "on"],
+            ["--repetition-guard", "on"],
+        ] {
+            assert!(
+                qwen_custom_flags.windows(2).any(|w| w == pair),
+                "missing {pair:?} in {qwen_custom_flags:?}"
+            );
+        }
+
+        // 4. Qwen4 direct mode (--drafter off) also forwards --diagnostic-errors and --repetition-guard.
+        let Command::Serve(qwen_direct) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "off",
+            "--diagnostic-errors",
+            "--repetition-guard",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        let qwen_direct_flags =
+            serve::build_carrier_flags(&qwen_direct, serve::SpeculativeAsset::Off, state_dir)
+                .unwrap();
+        assert!(
+            qwen_direct_flags
+                .windows(2)
+                .any(|w| w == ["--diagnostic-errors", "on"])
+        );
+        assert!(
+            qwen_direct_flags
+                .windows(2)
+                .any(|w| w == ["--repetition-guard", "on"])
         );
     }
 }

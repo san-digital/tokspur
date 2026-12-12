@@ -23,15 +23,22 @@ use tokspur_text::sha256::{hex, sha256};
 use tokspur_wire::worker::{CallbackFailed, OwnedWorker, WorkerError, WorkerOptions};
 
 use crate::admission::{
-    AdmissionError, ToolArgValidation, ToolEnumValidation, admit_chat_for_model,
+    AdmissionError, AdmittedChat, ToolArgValidation, ToolEnumValidation, admit_chat_for_model,
     parse_tool_arg_validation, parse_tool_enum_validation, tool_arg_validation_name,
     tool_arg_validation_policy, tool_enum_validation_name, tool_enum_validation_policy,
     validate_worker_ready,
 };
 use crate::http::{Connection, HttpError, JSON_RESPONSE_BYTES, Limits, Listener};
 use crate::native_text::{NativeText, TextError};
-use crate::request_timing::{DeltaKinds, Outcome, RequestTiming, delta_kinds, emits_record};
-use crate::session::{ServeCodec, ServeError, ServeSession, ServeSink, SessionOptions};
+use crate::protocols::{
+    ApiProtocol, admit_messages_for_model, admit_responses_for_model, anthropic_error_json,
+};
+use crate::request_timing::{
+    DeltaKinds, Outcome, PhaseStamps, RequestTiming, delta_kinds, emits_record,
+};
+use crate::session::{
+    EventChunkSink, ServeCodec, ServeError, ServeSession, ServeSink, SessionOptions,
+};
 
 const TOKENIZER_PIN: &str = tokspur_text::assets::TOKENIZER_SHA256;
 const TEMPLATE_PIN: &str = tokspur_text::assets::TEMPLATE_SHA256;
@@ -621,6 +628,15 @@ fn error_json(message: &[u8], kind: &str) -> Json {
     )])
 }
 
+fn format_endpoint_error(is_anthropic: bool, message: &[u8], kind: &str) -> Json {
+    let message = &message[..message.len().min(2048)];
+    if is_anthropic {
+        anthropic_error_json(message, kind)
+    } else {
+        error_json(message, kind)
+    }
+}
+
 struct Options {
     worker: WorkerOptions,
     tokenizer: PathBuf,
@@ -635,6 +651,8 @@ struct Options {
     tool_enums: ToolEnumValidation,
     tool_args: ToolArgValidation,
     mtp_first_output_packet: Option<u32>,
+    repetition_guard: bool,
+    diagnostic_errors: bool,
 }
 
 fn integer(text: &str, low: u32, high: u32) -> Result<u32> {
@@ -659,6 +677,8 @@ fn options(args: &[OsString]) -> Result<Options> {
         tool_enums: ToolEnumValidation::Strict,
         tool_args: ToolArgValidation::Strict,
         mtp_first_output_packet: None,
+        repetition_guard: false,
+        diagnostic_errors: false,
     };
     let mut seen = BTreeSet::new();
     let mut allow = false;
@@ -1324,6 +1344,20 @@ fn options(args: &[OsString]) -> Result<Options> {
             "--native-memory-gib" | "--memory-budget-gib" => {
                 out.worker.native_memory_gib = Some(integer(value, 24, 96)?);
             }
+            "--repetition-guard" => {
+                require(
+                    value == "on" || value == "off",
+                    "repetition-guard must be off or on",
+                )?;
+                out.repetition_guard = value == "on";
+            }
+            "--diagnostic-errors" => {
+                require(
+                    value == "on" || value == "off",
+                    "diagnostic-errors must be off or on",
+                )?;
+                out.diagnostic_errors = value == "on";
+            }
             _ => return Err(ServerError::Refused("unknown server option")),
         }
         i += 1;
@@ -1716,11 +1750,14 @@ fn pack_startup_message(ready: &Json, requested_pack: bool) -> &'static [u8] {
 
 struct Job {
     connection: Connection,
-    request: Json,
+    protocol: ApiProtocol,
+    admitted: AdmittedChat,
     /// The accept instant; only the opt-in `request_timing` record reads it.
     arrival: Instant,
     deadline: Instant,
 }
+
+type CountPromptFn<'a> = &'a (dyn Fn(&Json) -> Result<u64> + Sync);
 
 /// Startup choices the readiness line and routing read.
 struct Serving<'a> {
@@ -1747,6 +1784,9 @@ struct Serving<'a> {
     #[cfg(feature = "fast-math")]
     fast_channel: Option<bool>,
     authorization: &'a str,
+    raw_api_key: &'a str,
+    diagnostic_errors: bool,
+    count_prompt_tokens: Option<CountPromptFn<'a>>,
     request_seconds: u32,
     available: &'a AtomicBool,
     pending: &'a Mutex<Option<Job>>,
@@ -1922,6 +1962,19 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     }
     let tokenizer = Arc::new(tokenizer);
     let renderer = Arc::new(renderer);
+    let (count_renderer, count_encoder) = (Arc::clone(&renderer), Arc::clone(&tokenizer));
+    let count_vocab = admission.vocabulary;
+    let count_prompt = move |render_json: &Json| -> Result<u64> {
+        let rendered = count_renderer
+            .render(render_json)
+            .map_err(|error| ServerError::Chat(Box::new(error)))?;
+        let ids = count_encoder.encode_rendered(&rendered)?;
+        require(!ids.is_empty(), "empty rendered prompt")?;
+        for &id in &ids {
+            require(id < count_vocab, "rendered token outside vocabulary")?;
+        }
+        Ok(ids.len() as u64)
+    };
     let (encoder, decoder) = (Arc::clone(&tokenizer), Arc::clone(&tokenizer));
     let codec = ServeCodec {
         render: Box::new(move |input| {
@@ -1943,6 +1996,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         control_ids,
         nonordinary_ids: tokenizer.nonordinary_token_ids(),
     };
+    let diagnostic_errors = config.diagnostic_errors;
     let mut session = ServeSession::new(
         codec,
         SessionOptions {
@@ -1976,13 +2030,15 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
             overlap_prefill,
             lane_parking,
             context_length,
+            repetition_guard: config.repetition_guard,
         },
     )?;
     let shutdown = AtomicBool::new(false);
     let available = AtomicBool::new(true);
     let pending: Mutex<Option<Job>> = Mutex::new(None);
     let condition = Condvar::new();
-    let authorization = format!("Bearer {}", state.key);
+    let raw_api_key = state.key.clone();
+    let authorization = format!("Bearer {raw_api_key}");
     let serving = Serving {
         listener: &listener,
         ready_value: &ready_value,
@@ -2007,6 +2063,9 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         #[cfg(feature = "fast-math")]
         fast_channel,
         authorization: &authorization,
+        raw_api_key: &raw_api_key,
+        diagnostic_errors,
+        count_prompt_tokens: Some(&count_prompt),
         request_seconds: config.request_seconds,
         available: &available,
         pending: &pending,
@@ -2028,6 +2087,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
                 state_ref,
                 prefix_trace,
                 telemetry_stdout,
+                diagnostic_errors,
             );
         });
         let result = serving.publish_and_accept();
@@ -2064,6 +2124,7 @@ fn generation_loop(
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
     telemetry_stdout: bool,
+    diagnostic_errors: bool,
 ) {
     loop {
         let job;
@@ -2101,6 +2162,7 @@ fn generation_loop(
                 state,
                 prefix_trace,
                 telemetry_stdout,
+                diagnostic_errors,
             );
         }
     }
@@ -2156,9 +2218,7 @@ impl From<ServerError> for JobError {
 fn trace_failure(error: &JobError) -> bool {
     matches!(
         error,
-        JobError::Serve(ServeError::Admission(
-            AdmissionError::PrefixTrace(_) | AdmissionError::TracePersist(_)
-        ))
+        JobError::Serve(ServeError::Admission(adm)) if adm.is_trace_failure()
     )
 }
 
@@ -2206,9 +2266,12 @@ fn run_job(
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
     telemetry_stdout: bool,
+    diagnostic_errors: bool,
 ) {
     let streaming = Cell::new(false);
     let target_started = Cell::new(false);
+    let protocol = job.protocol;
+    let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
     let connection = RefCell::new(job.connection);
     let deadline = job.deadline;
     session.set_phase_stamps(telemetry_stdout);
@@ -2216,11 +2279,7 @@ fn run_job(
         RefCell::new(RequestTiming::new(
             job.arrival,
             Instant::now(),
-            job.request
-                .find("stream")
-                .ok()
-                .flatten()
-                .is_some_and(|stream| matches!(stream, Json::Bool(true))),
+            job.admitted.stream,
         ))
     });
     let timed_id = RefCell::new(None::<String>);
@@ -2234,7 +2293,7 @@ fn run_job(
         if cancelled() {
             return Err(JobError::Refused("queued request cancelled or expired"));
         }
-        let response_id = format!("chatcmpl-{}", random_hex(16)?);
+        let response_id = protocol.format_response_id(&random_hex(16)?);
         if timing.is_some() {
             *timed_id.borrow_mut() = Some(response_id.clone());
         }
@@ -2248,14 +2307,17 @@ fn run_job(
                     .request(request, deadline, Some(&mut probe), Some(&mut sink))
                     .map_err(ServeError::from)
             };
-        let mut chunk = |event: &Json| -> std::result::Result<(), ServeError> {
+        let mut send_sse = |event_name: Option<&'static [u8]>,
+                            event: &Json|
+         -> std::result::Result<(), ServeError> {
             let mut connection = connection.borrow_mut();
             let write_start = timing.as_ref().map(|_| Instant::now());
             if !streaming.get() {
                 connection.begin_sse(deadline.min(Instant::now() + Duration::from_secs(5)))?;
                 streaming.set(true);
             }
-            connection.send_sse_data(
+            connection.send_sse_event(
+                event_name,
                 &event.dump_limited(1024 * 1024)?,
                 deadline.min(Instant::now() + Duration::from_secs(5)),
             )?;
@@ -2275,7 +2337,7 @@ fn run_job(
         let mut is_cancelled = || cancelled();
         let mut new_seed = random_word;
         let mut sink = ServeSink {
-            chunk: Some(&mut chunk),
+            chunk: None,
             cancelled: &mut is_cancelled,
             new_seed: &mut new_seed,
             prefix_trace: if prefix_trace {
@@ -2284,15 +2346,24 @@ fn run_job(
                 None
             },
         };
-        let result =
-            session.complete(&job.request, response_id.as_bytes(), &mut target, &mut sink)?;
+        let named: EventChunkSink<'_> = &mut send_sse;
+        let result = session.complete_admitted(
+            &job.admitted,
+            protocol,
+            response_id.as_bytes(),
+            &mut target,
+            &mut sink,
+            Some(named),
+        )?;
         let mut connection = connection.borrow_mut();
         let write_start = timing.as_ref().map(|_| Instant::now());
         if streaming.get() {
-            connection.send_sse_data(
-                b"[DONE]",
-                deadline.min(Instant::now() + Duration::from_secs(5)),
-            )?;
+            if protocol == ApiProtocol::ChatCompletions {
+                connection.send_sse_data(
+                    b"[DONE]",
+                    deadline.min(Instant::now() + Duration::from_secs(5)),
+                )?;
+            }
             connection.finish_sse(deadline.min(Instant::now() + Duration::from_secs(5)))?;
             if let (Some(timing), Some(start)) = (timing.as_ref(), write_start) {
                 timing
@@ -2364,6 +2435,17 @@ fn run_job(
         session.invalidate();
     }
     available.store(worker.alive(), Ordering::SeqCst);
+    let timing_msg = match &error {
+        JobError::Serve(ServeError::Admission(adm)) if !target_started.get() => {
+            adm.diagnostic_message()
+        }
+        _ => error.to_string(),
+    };
+    let client_msg = if !target_started.get() && diagnostic_errors {
+        timing_msg.clone()
+    } else {
+        error.to_string()
+    };
     let mut connection = connection.borrow_mut();
     if !connection.disconnected()
         && !shutdown.load(Ordering::SeqCst)
@@ -2371,13 +2453,20 @@ fn run_job(
     {
         let reply_deadline = Instant::now() + Duration::from_secs(2);
         let kind = failure_kind(&error, target_started.get());
-        let Ok(payload) = error_json(error.to_string().as_bytes(), kind).dump_limited(8192) else {
+        let Ok(payload) =
+            format_endpoint_error(is_anthropic, client_msg.as_bytes(), kind).dump_limited(8192)
+        else {
             // The C++ builds this payload outside its inner try: std::terminate.
             std::process::abort();
         };
         let sent = if streaming.get() {
+            let err_event = if is_anthropic {
+                Some(b"error".as_slice())
+            } else {
+                None
+            };
             connection
-                .send_sse_data(&payload, reply_deadline)
+                .send_sse_event(err_event, &payload, reply_deadline)
                 .and_then(|()| connection.finish_sse(reply_deadline))
         } else {
             let status = failure_status(&error, Instant::now() >= deadline, target_started.get());
@@ -2389,9 +2478,8 @@ fn run_job(
     }
     drop(connection);
     if let Some(failure) = failure {
-        // The same type and message the error reply carries, whether or not the client was still there to read it.
         let kind = failure_kind(&error, target_started.get());
-        print_timing(session, failure, Some((kind, error.to_string().as_bytes())));
+        print_timing(session, failure, Some((kind, timing_msg.as_bytes())));
     }
 }
 
@@ -2416,31 +2504,44 @@ type Arrival = (
 
 /// A routing failure, handled like the C++ inner `catch` clauses.
 enum Failure {
-    Http(HttpError),
-    Other,
+    Http {
+        is_anthropic: bool,
+        error: HttpError,
+    },
+    BadRequest {
+        protocol: ApiProtocol,
+        diag_msg: String,
+        stream: bool,
+    },
 }
 
-impl From<HttpError> for Failure {
-    fn from(error: HttpError) -> Self {
-        Self::Http(error)
-    }
+enum PostEndpoint {
+    Generate(ApiProtocol),
+    CountTokens,
 }
 
-impl From<JsonError> for Failure {
-    fn from(_: JsonError) -> Self {
-        Self::Other
-    }
-}
-
-impl From<AdmissionError> for Failure {
-    fn from(_: AdmissionError) -> Self {
-        Self::Other
-    }
-}
-
-fn answer(connection: &mut Connection, code: i32, body: &Json) -> std::result::Result<(), Failure> {
-    let body = body.dump_limited(8192)?;
-    connection.send_json(code, &body, Instant::now() + Duration::from_secs(2))?;
+fn answer(
+    connection: &mut Connection,
+    code: i32,
+    body: &Json,
+    is_anthropic: bool,
+) -> std::result::Result<(), Failure> {
+    let protocol = if is_anthropic {
+        ApiProtocol::AnthropicMessages
+    } else {
+        ApiProtocol::ChatCompletions
+    };
+    let body = body.dump_limited(8192).map_err(|err| Failure::BadRequest {
+        protocol,
+        diag_msg: err.to_string(),
+        stream: false,
+    })?;
+    connection
+        .send_json(code, &body, Instant::now() + Duration::from_secs(2))
+        .map_err(|error| Failure::Http {
+            is_anthropic,
+            error,
+        })?;
     Ok(())
 }
 
@@ -2804,7 +2905,7 @@ impl Serving<'_> {
         read: std::result::Result<crate::http::Request, HttpError>,
     ) -> Result<()> {
         let routed = match self.route(&mut connection, read) {
-            Ok(Some(input)) => self.enqueue(connection, input, arrival),
+            Ok(Some((protocol, admitted))) => self.enqueue(connection, protocol, admitted, arrival),
             Ok(None) => Ok(()),
             Err(failure) => Err((connection, failure)),
         };
@@ -2813,18 +2914,49 @@ impl Serving<'_> {
         };
         let deadline = Instant::now() + Duration::from_secs(1);
         let sent = match failure {
-            Failure::Http(error) if error.disconnected() => Ok(()),
-            Failure::Http(error) => {
+            Failure::Http { error, .. } if error.disconnected() => Ok(()),
+            Failure::Http {
+                is_anthropic,
+                error,
+            } => {
                 let status = if error.status() != 0 {
                     error.status()
                 } else {
                     400
                 };
-                let body = error_json(b"invalid or timed-out HTTP request", "http_error").dump()?;
+                let body = format_endpoint_error(
+                    is_anthropic,
+                    b"invalid or timed-out HTTP request",
+                    "http_error",
+                )
+                .dump_limited(8192)?;
                 connection.send_json(status, &body, deadline)
             }
-            Failure::Other => {
-                let body = error_json(b"invalid chat request", "invalid_request_error").dump()?;
+            Failure::BadRequest {
+                protocol,
+                diag_msg,
+                stream,
+            } => {
+                if emits_record(self.telemetry_stdout, Outcome::Refused) {
+                    let now = Instant::now();
+                    let record = RequestTiming::new(arrival, now, stream).record_with_error(
+                        None,
+                        Outcome::Refused,
+                        Some(("invalid_request_error", diag_msg.as_bytes())),
+                        &PhaseStamps::default(),
+                        now,
+                    );
+                    drop(print_line(&record));
+                }
+                let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
+                let client_bytes = if self.diagnostic_errors {
+                    diag_msg.as_bytes()
+                } else {
+                    protocol.default_bad_request_message()
+                };
+                let body =
+                    format_endpoint_error(is_anthropic, client_bytes, "invalid_request_error")
+                        .dump_limited(8192)?;
                 connection.send_json(400, &body, deadline)
             }
         };
@@ -2834,13 +2966,15 @@ impl Serving<'_> {
         Ok(())
     }
 
-    /// Queues an admitted chat, or answers 429 (under the queue lock, as the C++ does). A failed answer is handled like any routing failure.
+    /// Queues an admitted request, or answers 429 (under the queue lock, as the C++ does). A failed answer is handled like any routing failure.
     fn enqueue(
         &self,
         mut connection: Connection,
-        input: Json,
+        protocol: ApiProtocol,
+        admitted: AdmittedChat,
         arrival: Instant,
     ) -> std::result::Result<(), (Connection, Failure)> {
+        let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
         let Ok(mut slot) = self.pending.lock() else {
             std::process::abort();
         };
@@ -2848,14 +2982,20 @@ impl Serving<'_> {
             let answered = answer(
                 &mut connection,
                 429,
-                &error_json(b"one waiting request already admitted", "queue_full"),
+                &format_endpoint_error(
+                    is_anthropic,
+                    b"one waiting request already admitted",
+                    "queue_full",
+                ),
+                is_anthropic,
             );
             drop(slot);
             return answered.map_err(|failure| (connection, failure));
         }
         *slot = Some(Job {
             connection,
-            request: input,
+            protocol,
+            admitted,
             arrival,
             deadline: arrival + Duration::from_secs(u64::from(self.request_seconds)),
         });
@@ -2863,14 +3003,36 @@ impl Serving<'_> {
         Ok(())
     }
 
-    /// One request's routing (the C++ inner `try`). `Some` is an admitted chat for the generation thread; `None` means it was answered here.
+    /// One request's routing (the C++ inner `try`). `Some` is an admitted request for the generation thread; `None` means it was answered here.
     fn route(
         &self,
         connection: &mut Connection,
         read: std::result::Result<crate::http::Request, HttpError>,
-    ) -> std::result::Result<Option<Json>, Failure> {
-        let request = read?;
-        if !equal_secret(
+    ) -> std::result::Result<Option<(ApiProtocol, AdmittedChat)>, Failure> {
+        let request = read.map_err(|error| Failure::Http {
+            is_anthropic: false,
+            error,
+        })?;
+        let (route_path, _query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+        let is_anthropic = route_path == "/v1/messages" || route_path.starts_with("/v1/messages/");
+        if is_anthropic {
+            let auth_hdr = request.header("authorization");
+            let x_api_key = request.header("x-api-key");
+            let has_any = !auth_hdr.is_empty() || !x_api_key.is_empty();
+            let bearer_ok = auth_hdr.is_empty()
+                || equal_secret(auth_hdr.as_bytes(), self.authorization.as_bytes());
+            let x_key_ok = x_api_key.is_empty()
+                || equal_secret(x_api_key.as_bytes(), self.raw_api_key.as_bytes());
+            if !has_any || !bearer_ok || !x_key_ok {
+                answer(
+                    connection,
+                    401,
+                    &anthropic_error_json(b"invalid API credentials", "authentication_error"),
+                    true,
+                )?;
+                return Ok(None);
+            }
+        } else if !equal_secret(
             request.header("authorization").as_bytes(),
             self.authorization.as_bytes(),
         ) {
@@ -2878,6 +3040,7 @@ impl Serving<'_> {
                 connection,
                 401,
                 &error_json(b"invalid API credentials", "authentication_error"),
+                false,
             )?;
             return Ok(None);
         }
@@ -2885,10 +3048,12 @@ impl Serving<'_> {
             answer(
                 connection,
                 403,
-                &error_json(
+                &format_endpoint_error(
+                    is_anthropic,
                     b"cross-origin browser access is not enabled; use the trusted local client proxy",
                     "origin_refused",
                 ),
+                is_anthropic,
             )?;
             return Ok(None);
         }
@@ -2901,7 +3066,7 @@ impl Serving<'_> {
                 ),
                 ("model", Json::from(self.alias)),
             ]);
-            answer(connection, if live { 200 } else { 503 }, &status)?;
+            answer(connection, if live { 200 } else { 503 }, &status, false)?;
             return Ok(None);
         }
         if request.method == "GET" && request.path == "/v1/models" {
@@ -2917,49 +3082,151 @@ impl Serving<'_> {
                     ])]),
                 ),
             ]);
-            answer(connection, 200, &models)?;
+            answer(connection, 200, &models, false)?;
             return Ok(None);
         }
-        if request.method != "POST" || request.path != "/v1/chat/completions" {
+        let endpoint = if request.method == "POST" && request.path == "/v1/chat/completions" {
+            Some(PostEndpoint::Generate(ApiProtocol::ChatCompletions))
+        } else if request.method == "POST" && request.path == "/v1/responses" {
+            Some(PostEndpoint::Generate(ApiProtocol::OpenAiResponses))
+        } else if request.method == "POST" && route_path == "/v1/messages" {
+            Some(PostEndpoint::Generate(ApiProtocol::AnthropicMessages))
+        } else if request.method == "POST" && route_path == "/v1/messages/count_tokens" {
+            Some(PostEndpoint::CountTokens)
+        } else {
+            None
+        };
+        let Some(endpoint) = endpoint else {
             answer(
                 connection,
                 404,
-                &error_json(b"unknown endpoint", "not_found"),
+                &format_endpoint_error(is_anthropic, b"unknown endpoint", "not_found"),
+                is_anthropic,
             )?;
             return Ok(None);
-        }
+        };
         let content_type = request.header("content-type");
         if !json_content_type(content_type) {
             answer(
                 connection,
                 415,
-                &error_json(b"application/json required", "unsupported_media_type"),
-            )?;
-            return Ok(None);
-        }
-        if !self.available.load(Ordering::SeqCst) {
-            answer(
-                connection,
-                503,
-                &error_json(
-                    b"owned worker is unavailable; no automatic restart or generation retry",
-                    "worker_unavailable",
+                &format_endpoint_error(
+                    is_anthropic,
+                    b"application/json required",
+                    "unsupported_media_type",
                 ),
+                is_anthropic,
             )?;
             return Ok(None);
         }
         let (max_bytes, max_values) = crate::admission::context_request_limits(self.context_length)
             .unwrap_or((1024 * 1024, 150_000));
-        let input = parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))?;
-        admit_chat_for_model(
-            &input,
-            self.alias.as_bytes(),
-            self.tool_enums,
-            self.tool_args,
-            self.context_length,
-            self.qwen4,
-        )?; // No mutation on invalid admission.
-        Ok(Some(input))
+        match endpoint {
+            PostEndpoint::CountTokens => {
+                let input =
+                    parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))
+                        .map_err(|err| Failure::BadRequest {
+                        protocol: ApiProtocol::AnthropicMessages,
+                        diag_msg: err.to_string(),
+                        stream: false,
+                    })?;
+                let admitted = admit_messages_for_model(
+                    &input,
+                    self.alias.as_bytes(),
+                    self.tool_enums,
+                    self.tool_args,
+                    self.context_length,
+                    self.qwen4,
+                    true,
+                )
+                .map_err(|err| Failure::BadRequest {
+                    protocol: ApiProtocol::AnthropicMessages,
+                    diag_msg: err.diagnostic_message(),
+                    stream: false,
+                })?;
+                let Some(counter) = self.count_prompt_tokens else {
+                    answer(
+                        connection,
+                        500,
+                        &anthropic_error_json(b"token counter unavailable", "api_error"),
+                        true,
+                    )?;
+                    return Ok(None);
+                };
+                let tokens = counter(&admitted.render).map_err(|err| Failure::BadRequest {
+                    protocol: ApiProtocol::AnthropicMessages,
+                    diag_msg: err.to_string(),
+                    stream: false,
+                })?;
+                answer(
+                    connection,
+                    200,
+                    &Json::new_object([("input_tokens", Json::integer(tokens))]),
+                    true,
+                )?;
+                Ok(None)
+            }
+            PostEndpoint::Generate(protocol) => {
+                if !self.available.load(Ordering::SeqCst) {
+                    answer(
+                        connection,
+                        503,
+                        &format_endpoint_error(
+                            is_anthropic,
+                            b"owned worker is unavailable; no automatic restart or generation retry",
+                            "worker_unavailable",
+                        ),
+                        is_anthropic,
+                    )?;
+                    return Ok(None);
+                }
+                let input =
+                    parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))
+                        .map_err(|err| Failure::BadRequest {
+                        protocol,
+                        diag_msg: err.to_string(),
+                        stream: false,
+                    })?;
+                let stream_flag = input
+                    .find("stream")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| matches!(v, Json::Bool(true)));
+                let admitted = match protocol {
+                    ApiProtocol::ChatCompletions => admit_chat_for_model(
+                        &input,
+                        self.alias.as_bytes(),
+                        self.tool_enums,
+                        self.tool_args,
+                        self.context_length,
+                        self.qwen4,
+                    ),
+                    ApiProtocol::AnthropicMessages => admit_messages_for_model(
+                        &input,
+                        self.alias.as_bytes(),
+                        self.tool_enums,
+                        self.tool_args,
+                        self.context_length,
+                        self.qwen4,
+                        false,
+                    ),
+                    ApiProtocol::OpenAiResponses => admit_responses_for_model(
+                        &input,
+                        self.alias.as_bytes(),
+                        self.tool_enums,
+                        self.tool_args,
+                        self.context_length,
+                        self.qwen4,
+                    ),
+                }
+                .map_err(|err| Failure::BadRequest {
+                    protocol,
+                    diag_msg: err.diagnostic_message(),
+                    stream: stream_flag,
+                })?;
+                Ok(Some((protocol, admitted)))
+            }
+        }
     }
 }
 
@@ -3466,6 +3733,9 @@ mod tests {
                 #[cfg(feature = "fast-math")]
                 fast_channel: None,
                 authorization: "Bearer test",
+                raw_api_key: "test",
+                diagnostic_errors: false,
+                count_prompt_tokens: None,
                 request_seconds: 600,
                 available: &available,
                 pending: &pending,
@@ -3541,6 +3811,9 @@ mod tests {
                 #[cfg(feature = "fast-math")]
                 fast_channel: None,
                 authorization: "Bearer test",
+                raw_api_key: "test",
+                diagnostic_errors: false,
+                count_prompt_tokens: None,
                 request_seconds: 600,
                 available: &available,
                 pending: &pending,
@@ -3749,6 +4022,284 @@ mod tests {
             assert_eq!(answered(peer), "");
         }
     }
+
+    #[test]
+    fn repetition_guard_and_diagnostic_errors_cli_flags_parse_and_refuse_invalid_values() {
+        let base = |extra: &[&str]| -> Vec<OsString> {
+            let mut v: Vec<OsString> = [
+                "/tmp/tokspur-server",
+                "--allow-full-model",
+                "true",
+                "--worker",
+                "/tmp/worker",
+                "--tokenizer",
+                "/tmp/tokenizer.json",
+                "--template",
+                "/tmp/chat_template.jinja",
+                "--state-dir",
+                "/tmp/state",
+                "/tmp/model.gguf",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+            v.extend(extra.iter().map(OsString::from));
+            v
+        };
+
+        let defaults = options(&base(&[])).unwrap();
+        assert!(!defaults.repetition_guard);
+        assert!(!defaults.diagnostic_errors);
+
+        let enabled = options(&base(&[
+            "--repetition-guard",
+            "on",
+            "--diagnostic-errors",
+            "on",
+        ]))
+        .unwrap();
+        assert!(enabled.repetition_guard);
+        assert!(enabled.diagnostic_errors);
+
+        let explicit_off = options(&base(&[
+            "--repetition-guard",
+            "off",
+            "--diagnostic-errors",
+            "off",
+        ]))
+        .unwrap();
+        assert!(!explicit_off.repetition_guard);
+        assert!(!explicit_off.diagnostic_errors);
+
+        let bad_rep = options(&base(&["--repetition-guard", "auto"]))
+            .err()
+            .expect("expected refusal");
+        assert_eq!(bad_rep.to_string(), "repetition-guard must be off or on");
+
+        let bad_diag = options(&base(&["--diagnostic-errors", "verbose"]))
+            .err()
+            .expect("expected refusal");
+        assert_eq!(bad_diag.to_string(), "diagnostic-errors must be off or on");
+    }
+
+    #[test]
+    fn messages_and_responses_http_routing_auth_count_tokens_and_diagnostic_errors() {
+        let listener = Listener::new(0, 1).unwrap();
+        let ready = tokspur_json::parse_json(br#"{"event":"ready"}"#).unwrap();
+        let available = AtomicBool::new(true);
+        let pending: Mutex<Option<Job>> = Mutex::new(None);
+        let condition = Condvar::new();
+        let counter_calls = std::sync::atomic::AtomicUsize::new(0);
+        let counter = |render_json: &Json| -> Result<u64> {
+            counter_calls.fetch_add(1, Ordering::SeqCst);
+            let msgs = render_json
+                .find("messages")
+                .unwrap()
+                .unwrap()
+                .array()
+                .unwrap();
+            let tools = render_json.find("tools").unwrap().unwrap().array().unwrap();
+            Ok((msgs.len() * 10 + tools.len() * 5) as u64)
+        };
+
+        let send_raw = |serving: &Serving<'_>, raw_http: &str| -> String {
+            let (mut server_conn, mut peer) = peered();
+            peer.write_all(raw_http.as_bytes()).unwrap();
+            let read = server_conn.read_request(Instant::now() + Duration::from_secs(1));
+            serving
+                .route_connection(server_conn, Instant::now(), read)
+                .unwrap();
+            let mut slot = pending.lock().unwrap();
+            if let Some(job) = slot.take() {
+                let mut conn = job.connection;
+                let ack = Json::new_object([
+                    (
+                        "queued_protocol",
+                        Json::from(match job.protocol {
+                            ApiProtocol::ChatCompletions => "chat",
+                            ApiProtocol::AnthropicMessages => "messages",
+                            ApiProtocol::OpenAiResponses => "responses",
+                        }),
+                    ),
+                    ("stream", Json::Bool(job.admitted.stream)),
+                    (
+                        "max_tokens",
+                        Json::integer(u64::from(job.admitted.maximum_tokens)),
+                    ),
+                ]);
+                conn.send_json(
+                    200,
+                    &ack.dump().unwrap(),
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+            }
+            drop(slot);
+            answered(peer)
+        };
+
+        let make_serving = |diagnostic_errors: bool| Serving {
+            listener: &listener,
+            ready_value: &ready,
+            telemetry_stdout: false,
+            worker_pid: None,
+            guardian_pid: None,
+            alias: "tokspur",
+            qwen4: true,
+            stack_execution: "direct",
+            tool_enums: ToolEnumValidation::Strict,
+            tool_args: ToolArgValidation::Strict,
+            mtp_first_output_packet: None,
+            checkpoint_slots: 0,
+            checkpoint_budget: 0,
+            context_length: 65_536,
+            #[cfg(feature = "verify8")]
+            verify8: false,
+            #[cfg(feature = "branch8")]
+            branch8: false,
+            #[cfg(feature = "qsa-stage-v8")]
+            stage8_present: false,
+            #[cfg(feature = "fast-math")]
+            fast_channel: None,
+            authorization: "Bearer secret-token",
+            raw_api_key: "secret-token",
+            diagnostic_errors,
+            count_prompt_tokens: Some(&counter),
+            request_seconds: 600,
+            available: &available,
+            pending: &pending,
+            condition: &condition,
+        };
+
+        let serving_terse = make_serving(false);
+
+        // 1. `/v1/messages?beta=true` accepts `x-api-key` + `anthropic-version` + `anthropic-beta`.
+        let body =
+            r#"{"model":"tokspur","max_tokens":128,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-token\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: claude-code-20250219\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw(&serving_terse, &req);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains(r#""queued_protocol":"messages""#), "{resp}");
+
+        // 2. `/v1/messages` also accepts `Authorization: Bearer`, but rejects dual-header mismatch with Anthropic envelope.
+        let req_bearer = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp_bearer = send_raw(&serving_terse, &req_bearer);
+        assert!(
+            resp_bearer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{resp_bearer}"
+        );
+
+        let req_mismatch = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nx-api-key: wrong-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp_mismatch = send_raw(&serving_terse, &req_mismatch);
+        assert!(
+            resp_mismatch.starts_with("HTTP/1.1 401 "),
+            "{resp_mismatch}"
+        );
+        assert!(
+            resp_mismatch.ends_with(
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid API credentials"}}"#
+            ),
+            "{resp_mismatch}"
+        );
+
+        // 3. `/v1/messages/count_tokens?beta=true` succeeds without `max_tokens` even when `available == false`!
+        available.store(false, Ordering::SeqCst);
+        let count_body = r#"{"model":"tokspur","system":"be brief","tools":[{"name":"ls","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"user","content":"count me"}]}"#;
+        let count_req = format!(
+            "POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{count_body}",
+            count_body.len()
+        );
+        let count_resp = send_raw(&serving_terse, &count_req);
+        assert!(
+            count_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{count_resp}"
+        );
+        assert!(
+            count_resp.ends_with(r#"{"input_tokens":25}"#),
+            "{count_resp}"
+        );
+        assert_eq!(counter_calls.load(Ordering::SeqCst), 1);
+
+        // Meanwhile generation on `/v1/messages` returns 503 `overloaded_error` in Anthropic format when worker is unavailable.
+        let unavail_resp = send_raw(&serving_terse, &req);
+        assert!(unavail_resp.starts_with("HTTP/1.1 503 "), "{unavail_resp}");
+        assert!(
+            unavail_resp.contains(r#""type":"overloaded_error""#),
+            "{unavail_resp}"
+        );
+        available.store(true, Ordering::SeqCst);
+
+        // 4. `/v1/responses` routes onto `ApiProtocol::OpenAiResponses`.
+        let responses_body = r#"{"model":"tokspur","input":"hello codex","max_output_tokens":64}"#;
+        let responses_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{responses_body}",
+            responses_body.len()
+        );
+        let responses_ok = send_raw(&serving_terse, &responses_req);
+        assert!(
+            responses_ok.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{responses_ok}"
+        );
+        assert!(
+            responses_ok.contains(r#""queued_protocol":"responses""#),
+            "{responses_ok}"
+        );
+
+        // 5. `--diagnostic-errors off` vs `on` across all 3 endpoints, never leaking user prompt values.
+        let bad_chat = r#"{"model":"tokspur","messages":[{"role":"user","content":"TOP_SECRET_PROMPT_99","surprise_key":"SECRET_VAL"}]}"#;
+        let bad_msg = r#"{"model":"tokspur","max_tokens":64,"messages":[{"role":"user","content":"TOP_SECRET_PROMPT_99","surprise_key":"SECRET_VAL"}]}"#;
+        let bad_resp = r#"{"model":"tokspur","input":[{"type":"message","role":"user","content":"TOP_SECRET_PROMPT_99","surprise_key":"SECRET_VAL"}]}"#;
+
+        let post = |path: &str, payload: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+
+        let terse_chat = send_raw(&serving_terse, &post("/v1/chat/completions", bad_chat));
+        assert!(
+            terse_chat.contains(r#""message":"invalid chat request""#),
+            "{terse_chat}"
+        );
+
+        let terse_msg = send_raw(&serving_terse, &post("/v1/messages", bad_msg));
+        assert!(
+            terse_msg.ends_with(
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid messages request"}}"#
+            ),
+            "{terse_msg}"
+        );
+
+        let terse_resp = send_raw(&serving_terse, &post("/v1/responses", bad_resp));
+        assert!(
+            terse_resp.contains(r#""message":"invalid responses request""#),
+            "{terse_resp}"
+        );
+
+        let serving_diag = make_serving(true);
+        for (path, payload, expected_path) in [
+            ("/v1/chat/completions", bad_chat, "messages[0]:"),
+            ("/v1/messages", bad_msg, "messages[0]:"),
+            ("/v1/responses", bad_resp, "input[0]:"),
+        ] {
+            let diag = send_raw(&serving_diag, &post(path, payload));
+            assert!(diag.starts_with("HTTP/1.1 400 "), "{diag}");
+            assert!(diag.contains(expected_path), "{diag}");
+            assert!(diag.contains("surprise_key"), "{diag}");
+            assert!(!diag.contains("TOP_SECRET_PROMPT_99"), "{diag}");
+            assert!(!diag.contains("SECRET_VAL"), "{diag}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3805,6 +4356,9 @@ mod readiness_network_tests {
                 #[cfg(feature = "fast-math")]
                 fast_channel: None,
                 authorization: "Bearer test",
+                raw_api_key: "test",
+                diagnostic_errors: false,
+                count_prompt_tokens: None,
                 request_seconds: 3600,
                 available: &available,
                 pending: &pending,

@@ -1,6 +1,6 @@
 //! Host memory, live process discovery and `RUSAGE_INFO_V4` footprint inspection over Darwin `sysctl` and `libproc`.
 
-use std::ffi::{CStr, OsString, c_char, c_int, c_uint};
+use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_uint};
 use std::fmt;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
@@ -102,6 +102,44 @@ pub fn hw_memsize() -> io::Result<u64> {
         ));
     }
     Ok(bytes)
+}
+
+const HOST_MEMSIZE_OVERRIDE_ENV: &str = "TOKSPUR_HOST_MEMSIZE_BYTES";
+
+fn parse_host_memsize_override(raw: &OsStr) -> io::Result<u64> {
+    let text = raw.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TOKSPUR_HOST_MEMSIZE_BYTES must be valid UTF-8",
+        )
+    })?;
+    let bytes = text.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TOKSPUR_HOST_MEMSIZE_BYTES must be a positive 64-bit byte count",
+        )
+    })?;
+    if bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TOKSPUR_HOST_MEMSIZE_BYTES must be greater than zero",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Queries the effective host unified memory in bytes along with whether `TOKSPUR_HOST_MEMSIZE_BYTES` supplied an explicit override.
+pub fn effective_host_memsize() -> io::Result<(u64, bool)> {
+    if let Some(raw) = std::env::var_os(HOST_MEMSIZE_OVERRIDE_ENV) {
+        let bytes = parse_host_memsize_override(&raw)?;
+        return Ok((bytes, true));
+    }
+    hw_memsize().map(|bytes| (bytes, false))
+}
+
+/// Queries the effective host unified memory in bytes, checking `TOKSPUR_HOST_MEMSIZE_BYTES` before `hw_memsize()`.
+pub fn effective_host_memsize_bytes() -> io::Result<u64> {
+    effective_host_memsize().map(|(bytes, _)| bytes)
 }
 
 /// Whether the default Metal GPU supports Metal 4 NAX tensor operations (`MTLGPUFamilyMetal4` on `MTLGPUFamilyApple10`+, i.e. M5+).
@@ -565,6 +603,34 @@ mod tests {
                 OsString::from("--flag"),
                 OsString::from("value")
             ]
+        );
+    }
+
+    #[test]
+    fn parse_host_memsize_override_validates_positive_byte_counts() {
+        assert_eq!(
+            parse_host_memsize_override(OsStr::new("17179869184")).ok(),
+            Some(16 * (1 << 30))
+        );
+        assert_eq!(
+            parse_host_memsize_override(OsStr::new("68719476736")).ok(),
+            Some(64 * (1 << 30))
+        );
+        assert_eq!(
+            parse_host_memsize_override(OsStr::new("137438953472")).ok(),
+            Some(128 * (1 << 30))
+        );
+        for bad in ["", "0", "-1", "64GiB", "999999999999999999999999999"] {
+            let err = parse_host_memsize_override(OsStr::new(bad));
+            assert!(
+                err.is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput),
+                "expected InvalidInput for {bad:?}"
+            );
+        }
+        let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(
+            parse_host_memsize_override(&non_utf8)
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput)
         );
     }
 }

@@ -4458,3 +4458,613 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
     assert_eq!(served_dir(&argv_file), local_dir);
     assert_eq!(requested_paths().len(), 7);
 }
+
+#[test]
+fn host_ram_override_selects_default_model_enforces_16gib_refusals_and_reports_licence() {
+    const GIB: u64 = 1 << 30;
+    let checkout_root = fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap(),
+    )
+    .unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_tokspur"));
+    let tmp = TempDir::new("ram-tiers");
+
+    let run = |ram_bytes: &str, state_root: &Path, args: &[&str]| -> Output {
+        Command::new(bin)
+            .current_dir(tmp.path())
+            .env("TOKSPUR_ROOT", &checkout_root)
+            .env("TOKSPUR_HOST_MEMSIZE_BYTES", ram_bytes)
+            .arg("--state-root")
+            .arg(state_root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. 16 GiB: doctor/plan/status/stop/help exit 0 with Qwen4 selected; pull and serve refuse with guidance.
+    let sr_16 = tmp.path().join("sr-16");
+    fs::create_dir_all(&sr_16).unwrap();
+    fs::set_permissions(&sr_16, fs::Permissions::from_mode(0o700)).unwrap();
+    let mem_16 = (16 * GIB).to_string();
+
+    let doc_16_out = run(&mem_16, &sr_16, &["doctor"]);
+    assert_eq!(
+        doc_16_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_16_out.stderr)
+    );
+    let doc_16 = parse_json(&doc_16_out.stdout).unwrap();
+    assert_eq!(
+        doc_16
+            .find("host_memory_gib")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        16
+    );
+    assert_eq!(
+        doc_16
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"qwen4"
+    );
+    assert_eq!(
+        doc_16
+            .find("model_licence")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"Apache-2.0"
+    );
+    assert_eq!(
+        doc_16
+            .find("selected_hardware_profile")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"qwen4-32gb.json"
+    );
+
+    for read_only in [&["plan"][..], &["status", "--json"], &["stop"], &["--help"]] {
+        let ro_out = run(&mem_16, &sr_16, read_only);
+        assert_eq!(
+            ro_out.status.code(),
+            Some(0),
+            "read-only {read_only:?} failed: {}",
+            String::from_utf8_lossy(&ro_out.stderr)
+        );
+    }
+
+    let pull_16 = run(&mem_16, &sr_16, &["pull"]);
+    assert_eq!(pull_16.status.code(), Some(1));
+    let pull_16_err = String::from_utf8_lossy(&pull_16.stderr);
+    assert!(
+        pull_16_err.contains("16 GiB")
+            && pull_16_err.contains("32 GiB")
+            && pull_16_err.contains("Qwen4")
+            && pull_16_err.contains("128 GiB")
+            && pull_16_err.contains("--allow-unsupported-host"),
+        "unexpected pull_16 stderr: {pull_16_err}"
+    );
+
+    let serve_16 = run(&mem_16, &sr_16, &["serve"]);
+    assert_eq!(serve_16.status.code(), Some(1));
+    let serve_16_err = String::from_utf8_lossy(&serve_16.stderr);
+    assert!(
+        serve_16_err.contains("16 GiB")
+            && serve_16_err.contains("32 GiB")
+            && serve_16_err.contains("Qwen4")
+            && serve_16_err.contains("128 GiB"),
+        "unexpected serve_16 stderr: {serve_16_err}"
+    );
+
+    // 2. 64 GiB: defaults to qwen4 / Apache-2.0 / m5-max-64.json; explicit --model flash-next serve refuses with guidance.
+    let sr_64 = tmp.path().join("sr-64");
+    fs::create_dir_all(&sr_64).unwrap();
+    fs::set_permissions(&sr_64, fs::Permissions::from_mode(0o700)).unwrap();
+    let mem_64 = (64 * GIB).to_string();
+
+    let doc_64_out = run(&mem_64, &sr_64, &["doctor"]);
+    assert_eq!(doc_64_out.status.code(), Some(0));
+    let doc_64 = parse_json(&doc_64_out.stdout).unwrap();
+    assert_eq!(
+        doc_64
+            .find("host_memory_gib")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        64
+    );
+    assert_eq!(
+        doc_64
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"qwen4"
+    );
+    assert_eq!(
+        doc_64
+            .find("model_licence")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"Apache-2.0"
+    );
+    assert_eq!(
+        doc_64
+            .find("selected_hardware_profile")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"m5-max-64.json"
+    );
+
+    let plan_64_out = run(&mem_64, &sr_64, &["plan"]);
+    assert_eq!(plan_64_out.status.code(), Some(0));
+    let plan_64 = parse_json(&plan_64_out.stdout).unwrap();
+    assert_eq!(
+        plan_64
+            .find("native_memory_gib")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        48
+    );
+
+    let flash_on_64 = run(&mem_64, &sr_64, &["--model", "flash-next", "serve"]);
+    assert_eq!(flash_on_64.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&flash_on_64.stderr).contains("tokspur --model qwen4"),
+        "stderr={}",
+        String::from_utf8_lossy(&flash_on_64.stderr)
+    );
+
+    // 3. 128 GiB: defaults to flash-next / Qwen Community License 1.0; explicit --model qwen4 switches to Apache-2.0.
+    let sr_128 = tmp.path().join("sr-128");
+    fs::create_dir_all(&sr_128).unwrap();
+    fs::set_permissions(&sr_128, fs::Permissions::from_mode(0o700)).unwrap();
+    let mem_128 = (128 * GIB).to_string();
+
+    let doc_128_out = run(&mem_128, &sr_128, &["doctor"]);
+    assert_eq!(doc_128_out.status.code(), Some(0));
+    let doc_128 = parse_json(&doc_128_out.stdout).unwrap();
+    assert_eq!(
+        doc_128
+            .find("host_memory_gib")
+            .unwrap()
+            .unwrap()
+            .unsigned_integer()
+            .unwrap(),
+        128
+    );
+    assert_eq!(
+        doc_128
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"flash-next"
+    );
+    assert_eq!(
+        doc_128
+            .find("model_licence")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"Qwen Community License 1.0"
+    );
+
+    let explicit_qwen_128 = run(&mem_128, &sr_128, &["--model", "qwen4", "doctor"]);
+    assert_eq!(explicit_qwen_128.status.code(), Some(0));
+    let explicit_qwen_doc = parse_json(&explicit_qwen_128.stdout).unwrap();
+    assert_eq!(
+        explicit_qwen_doc
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"qwen4"
+    );
+    assert_eq!(
+        explicit_qwen_doc
+            .find("model_licence")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"Apache-2.0"
+    );
+
+    // 4. Single-model state-root precedence overrides host RAM tier when --model is omitted.
+    let sr_flash_single = tmp.path().join("sr-flash-single");
+    fs::create_dir_all(sr_flash_single.join(".tokspur")).unwrap();
+    fs::set_permissions(&sr_flash_single, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        sr_flash_single.join(".tokspur"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    write_mode(
+        &sr_flash_single.join(".tokspur/configured.json"),
+        b"{\"port\":18081}\n",
+        0o600,
+    );
+    let flash_single_out = run(&mem_64, &sr_flash_single, &["doctor"]);
+    assert_eq!(flash_single_out.status.code(), Some(0));
+    let flash_single_doc = parse_json(&flash_single_out.stdout).unwrap();
+    assert_eq!(
+        flash_single_doc
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"flash-next"
+    );
+    assert!(
+        flash_single_doc
+            .find("configured")
+            .unwrap()
+            .unwrap()
+            .boolean()
+            .unwrap()
+    );
+
+    let sr_qwen_single = tmp.path().join("sr-qwen-single");
+    fs::create_dir_all(sr_qwen_single.join(".tokspur-qwen4-35b")).unwrap();
+    fs::set_permissions(&sr_qwen_single, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        sr_qwen_single.join(".tokspur-qwen4-35b"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    write_mode(
+        &sr_qwen_single.join(".tokspur-qwen4-35b/configured.json"),
+        b"{\"port\":18081}\n",
+        0o600,
+    );
+    let qwen_single_out = run(&mem_128, &sr_qwen_single, &["doctor"]);
+    assert_eq!(qwen_single_out.status.code(), Some(0));
+    let qwen_single_doc = parse_json(&qwen_single_out.stdout).unwrap();
+    assert_eq!(
+        qwen_single_doc
+            .find("selected_model")
+            .unwrap()
+            .unwrap()
+            .string()
+            .unwrap(),
+        b"qwen4"
+    );
+
+    // 5. Invalid TOKSPUR_HOST_MEMSIZE_BYTES fails closed.
+    for bad in ["0", "not-bytes"] {
+        let bad_out = run(bad, &sr_64, &["doctor"]);
+        assert_eq!(bad_out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&bad_out.stderr).contains("TOKSPUR_HOST_MEMSIZE_BYTES"),
+            "stderr={}",
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn serve_subprocess_forwards_diagnostic_and_repetition_flags_and_pull_prints_licences() {
+    let _serial = SERVE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fixture = SyntheticCheckout::create("diag-rep-and-licences");
+
+    // Add Qwen4 synthetic profiles so both models can pull in this synthetic checkout.
+    let qwen_rev = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e";
+    let qwen_df_rev = "84fb99ec6b85c4a41d8007d53a6d41d835ae1d00";
+    let qwen_shard = b"synthetic-qwen4-shard\n".to_vec();
+    let qwen_df_cfg = b"{\"architectures\":[\"DFlash2\"]}\n".to_vec();
+    let qwen_df_st = b"synthetic-qwen4-dflash2\n".to_vec();
+    let qwen_assets = Json::new_object([
+        ("schema", Json::integer(1)),
+        (
+            "target",
+            Json::new_object([
+                ("repo", Json::from("ggml-org/Qwen4-35B-A3B-GGUF")),
+                ("revision", Json::from(qwen_rev)),
+                (
+                    "files",
+                    Json::Array(vec![Json::new_object([
+                        ("name", Json::from("Qwen4-35B-A3B-Q4_K-00001-of-00001.gguf")),
+                        ("size", Json::integer(qwen_shard.len() as u64)),
+                        ("sha256", Json::from(sha256_bytes(&qwen_shard))),
+                    ])]),
+                ),
+            ]),
+        ),
+        (
+            "draft",
+            Json::new_object([
+                ("repo", Json::from("ggml-org/Qwen4-35B-A3B-GGUF")),
+                ("revision", Json::from(qwen_rev)),
+                ("optional", Json::Bool(true)),
+                (
+                    "files",
+                    Json::Array(vec![Json::new_object([
+                        ("name", Json::from("Qwen4-35B-A3B-Q4_K-00001-of-00001.gguf")),
+                        ("size", Json::integer(qwen_shard.len() as u64)),
+                        ("sha256", Json::from(sha256_bytes(&qwen_shard))),
+                    ])]),
+                ),
+            ]),
+        ),
+        (
+            "dflash2_draft",
+            Json::new_object([
+                (
+                    "repo",
+                    Json::from("san-digital/Qwen4-35B-A3B-tokspur-DFlash2"),
+                ),
+                ("revision", Json::from(qwen_df_rev)),
+                (
+                    "files",
+                    Json::Array(vec![
+                        Json::new_object([
+                            ("name", Json::from("config.json")),
+                            ("size", Json::integer(qwen_df_cfg.len() as u64)),
+                            ("sha256", Json::from(sha256_bytes(&qwen_df_cfg))),
+                        ]),
+                        Json::new_object([
+                            ("name", Json::from("model.safetensors")),
+                            ("size", Json::integer(qwen_df_st.len() as u64)),
+                            ("sha256", Json::from(sha256_bytes(&qwen_df_st))),
+                        ]),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    write_mode(
+        &fixture.root.join("profiles/qwen4-35b-assets.json"),
+        &dump_json(&qwen_assets),
+        0o644,
+    );
+    let qwen_hw = Json::new_object([
+        ("schema", Json::integer(1)),
+        ("name", Json::from("m5-max-64-qwen4")),
+        (
+            "hardware",
+            Json::new_object([("unified_memory_gib", Json::integer(32))]),
+        ),
+        ("native_memory_gib", Json::integer(48)),
+        ("port", Json::integer(18081)),
+        ("public_model", Json::from("tokspur")),
+    ]);
+    write_mode(
+        &fixture.root.join("profiles/m5-max-64.json"),
+        &dump_json(&qwen_hw),
+        0o644,
+    );
+    write_mode(
+        &fixture.root.join("profiles/qwen4-35b-target.json"),
+        b"{\"schema\": 1}\n",
+        0o644,
+    );
+    fixture.refresh_build_manifest();
+
+    // Fake loopback Hugging Face server for Qwen4 and FlashNext pull licence checks.
+    let flash_rev = "766911a6b7369840a91dbcd95f9f997acaab6cd6";
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for i in 0..4 {
+        routes.insert(
+            format!(
+                "/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/{flash_rev}/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000{}-of-00004.gguf",
+                i + 1
+            ),
+            format!("synthetic-gguf-shard-{i}\n").into_bytes(),
+        );
+    }
+    routes.insert(
+        format!(
+            "/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/{flash_rev}/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+        ),
+        b"synthetic-mtp-sidecar\n".to_vec(),
+    );
+    routes.insert(
+        format!(
+            "/ggml-org/Qwen4-35B-A3B-GGUF/resolve/{qwen_rev}/Qwen4-35B-A3B-Q4_K-00001-of-00001.gguf"
+        ),
+        qwen_shard,
+    );
+    routes.insert(
+        format!("/san-digital/Qwen4-35B-A3B-tokspur-DFlash2/resolve/{qwen_df_rev}/config.json"),
+        qwen_df_cfg,
+    );
+    routes.insert(
+        format!(
+            "/san-digital/Qwen4-35B-A3B-tokspur-DFlash2/resolve/{qwen_df_rev}/model.safetensors"
+        ),
+        qwen_df_st,
+    );
+
+    let routes = Arc::new(routes);
+    let stop_http = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let routes_bg = Arc::clone(&routes);
+    let stop_bg = Arc::clone(&stop_http);
+    let http_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let _ignored = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(body) = routes_bg.get(&path) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ignored = stream.write_all(hdr.as_bytes());
+                        let _ignored = stream.write_all(body);
+                    } else {
+                        let _ignored = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let port1 = free_loopback_port();
+    let qwen_pull = Command::new(fixture.cli_bin())
+        .env("TOKSPUR_HF_BASE_URL", &base_url)
+        .env("TOKSPUR_HOST_MEMSIZE_BYTES", (64u64 << 30).to_string())
+        .args(["pull", "--dflash2", "--port", &port1.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        qwen_pull.status.success(),
+        "qwen pull stderr={}",
+        String::from_utf8_lossy(&qwen_pull.stderr)
+    );
+    let qwen_pull_stdout = String::from_utf8_lossy(&qwen_pull.stdout);
+    assert!(
+        qwen_pull_stdout.contains("Model licence: Apache-2.0"),
+        "stdout={qwen_pull_stdout}"
+    );
+
+    let flash_sr = fixture._tmp.path().join("flash-sr");
+    fs::create_dir_all(&flash_sr).unwrap();
+    fs::set_permissions(&flash_sr, fs::Permissions::from_mode(0o700)).unwrap();
+    let port2 = free_loopback_port();
+    let flash_pull = Command::new(fixture.cli_bin())
+        .env("TOKSPUR_HF_BASE_URL", &base_url)
+        .env("TOKSPUR_HOST_MEMSIZE_BYTES", (128u64 << 30).to_string())
+        .arg("--state-root")
+        .arg(&flash_sr)
+        .args(["pull", "--port", &port2.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        flash_pull.status.success(),
+        "flash pull stderr={}",
+        String::from_utf8_lossy(&flash_pull.stderr)
+    );
+    let flash_pull_stdout = String::from_utf8_lossy(&flash_pull.stdout);
+    assert!(
+        flash_pull_stdout.contains("Model licence: Qwen Community License 1.0"),
+        "stdout={flash_pull_stdout}"
+    );
+
+    stop_http.store(true, Ordering::Relaxed);
+    let _ignored = http_thread.join();
+
+    // Verify serve subprocess forwards --diagnostic-errors on and --repetition-guard on to tokspur-server.
+    let argv_default = fixture._tmp.path().join("srv-default.argv");
+    let out_default = output_serve_retrying_transient_workers(
+        || {
+            let mut cmd = Command::new(fixture.cli_bin());
+            cmd.arg("--state-root")
+                .arg(&flash_sr)
+                .args([
+                    "--model",
+                    "flash-next",
+                    "serve",
+                    "--raw-gguf",
+                    "--port",
+                    &free_loopback_port().to_string(),
+                    "--drain-timeouts-ms",
+                    "300,300,300,300",
+                ])
+                .env("TOKSPUR_HOST_MEMSIZE_BYTES", (128u64 << 30).to_string())
+                .env("TOKSPUR_FAKE_SERVER_MODE", "exit_code")
+                .env("TOKSPUR_FAKE_EXIT_CODE", "0")
+                .env("TOKSPUR_FAKE_SERVER_ARGV_FILE", &argv_default);
+            cmd
+        },
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        out_default.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_default.stderr)
+    );
+    let default_lines = fs::read_to_string(&argv_default).unwrap();
+    assert!(!default_lines.lines().any(|l| l == "--diagnostic-errors"));
+    assert!(!default_lines.lines().any(|l| l == "--repetition-guard"));
+
+    let argv_enabled = fixture._tmp.path().join("srv-enabled.argv");
+    let out_enabled = output_serve_retrying_transient_workers(
+        || {
+            let mut cmd = Command::new(fixture.cli_bin());
+            cmd.arg("--state-root")
+                .arg(&flash_sr)
+                .args([
+                    "--model",
+                    "flash-next",
+                    "serve",
+                    "--raw-gguf",
+                    "--diagnostic-errors",
+                    "--repetition-guard",
+                    "--port",
+                    &free_loopback_port().to_string(),
+                    "--drain-timeouts-ms",
+                    "300,300,300,300",
+                ])
+                .env("TOKSPUR_HOST_MEMSIZE_BYTES", (128u64 << 30).to_string())
+                .env("TOKSPUR_FAKE_SERVER_MODE", "exit_code")
+                .env("TOKSPUR_FAKE_EXIT_CODE", "0")
+                .env("TOKSPUR_FAKE_SERVER_ARGV_FILE", &argv_enabled);
+            cmd
+        },
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        out_enabled.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_enabled.stderr)
+    );
+    let enabled_text = fs::read_to_string(&argv_enabled).unwrap();
+    let enabled_vec: Vec<&str> = enabled_text.lines().collect();
+    assert!(
+        enabled_vec
+            .windows(2)
+            .any(|w| w == ["--diagnostic-errors", "on"])
+    );
+    assert!(
+        enabled_vec
+            .windows(2)
+            .any(|w| w == ["--repetition-guard", "on"])
+    );
+}

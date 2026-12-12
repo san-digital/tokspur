@@ -29,6 +29,7 @@ pub struct TurnUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub reasoning_tokens: u64,
 }
 
 /// Complete, validated chat-completion turn reconstructed from SSE or JSON.
@@ -678,10 +679,19 @@ fn extract_usage(u_obj: &Json) -> TurnUsage {
         .flatten()
         .and_then(|v| v.unsigned_integer().ok())
         .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
+    let reasoning_tokens = u_obj
+        .find("completion_tokens_details")
+        .ok()
+        .flatten()
+        .filter(|v| v.kind() == Kind::Object)
+        .and_then(|d| d.find("reasoning_tokens").ok().flatten())
+        .and_then(|v| v.unsigned_integer().ok())
+        .unwrap_or(0);
     TurnUsage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        reasoning_tokens,
     }
 }
 
@@ -734,6 +744,13 @@ fn build_normalized_response_json(
                 Json::integer(u.completion_tokens),
             ),
             (b"total_tokens".to_vec(), Json::integer(u.total_tokens)),
+            (
+                b"completion_tokens_details".to_vec(),
+                Json::Object(vec![(
+                    b"reasoning_tokens".to_vec(),
+                    Json::integer(u.reasoning_tokens),
+                )]),
+            ),
         ])
     });
 
@@ -784,6 +801,54 @@ mod tests {
         assert_eq!(turn.tool_calls[0].arguments, "{\"clause_id\":\"1\"}");
         assert_eq!(turn.usage.prompt_tokens, 120);
         assert_eq!(turn.usage.completion_tokens, 45);
+        assert_eq!(turn.usage.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn extracts_reasoning_tokens_from_sse_and_buffered_json_responses() {
+        let sse = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":30,\"total_tokens\":80,\"completion_tokens_details\":{\"reasoning_tokens\":19}}}\n\ndata: [DONE]\n\n";
+        let mut sse_wire =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        sse_wire.extend_from_slice(&chunked_encode(&[sse]));
+        let mut sse_cursor = Cursor::new(sse_wire);
+        let ChatTurnOutcome::Completed(sse_turn) =
+            parse_http_response(&mut sse_cursor, true).unwrap()
+        else {
+            panic!("expected Completed SSE turn");
+        };
+        assert_eq!(sse_turn.usage.reasoning_tokens, 19);
+        assert_eq!(
+            sse_turn
+                .normalized_response
+                .find("usage")
+                .unwrap()
+                .unwrap()
+                .find("completion_tokens_details")
+                .unwrap()
+                .unwrap()
+                .find("reasoning_tokens")
+                .unwrap()
+                .unwrap()
+                .unsigned_integer()
+                .unwrap(),
+            19
+        );
+
+        let body = b"{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":12,\"total_tokens\":22,\"completion_tokens_details\":{\"reasoning_tokens\":7}}}";
+        let mut json_wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        json_wire.extend_from_slice(body);
+        let mut json_cursor = Cursor::new(json_wire);
+        let ChatTurnOutcome::Completed(json_turn) =
+            parse_http_response(&mut json_cursor, false).unwrap()
+        else {
+            panic!("expected Completed JSON turn");
+        };
+        assert_eq!(json_turn.usage.reasoning_tokens, 7);
     }
 
     #[test]
