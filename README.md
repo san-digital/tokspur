@@ -82,7 +82,7 @@ Detailed notes are the default. Start a session with `--evidence-ledger` to requ
 tokspur review --document agreement.pdf --session "$PWD/review-out" --evidence-ledger
 ```
 
-Add `--corpus <file-or-dir>` to search local statutes, policies or standards with `search_corpus` and retrieve them with `lookup_reference`. A ledger finding can cite a retrieved policy span such as `S01.P1` alongside `C01.S1`. Only the contract can establish a contractual limit, responsibility or power.
+Add `--corpus <file-or-dir>` to search local statutes, policies or standards with `search_corpus` and retrieve them with `lookup_reference`. A ledger finding can cite a retrieved policy span such as `S01.P1` alongside `C01.S1`. When you compare a policy with the agreement, name the source of each requirement. The ledger checks claims about liability limits, control and decision rights against the cited sentences. It distinguishes the parties and checks whether the text grants or denies a right. These wording checks cannot establish legal accuracy.
 
 Use `--rubric policy.json` to set the reviewer role, introduction, required checks, extra acronyms for Japanese prose, reference lookup limits per clause and individual checks on claims and wording.
 
@@ -90,7 +90,7 @@ Use `--rubric policy.json` to set the reviewer role, introduction, required chec
 tokspur review --document agreement.docx --corpus ./references --rubric policy.json --session "$PWD/review-out" --evidence-ledger
 ```
 
-Pass `--resume` to continue with the saved inputs and rubric. Add `--document` or `--clauses` to review new or revised clauses. If the session already has a corpus, add `--corpus` to refresh it. The client reopens ledger notes that cite changed or removed references and keeps unaffected notes. You can update the agreement and corpus together. If either input fails validation, the previous checkpoint remains available.
+Pass `--resume` to continue with the saved inputs and rubric. Add `--document` or `--clauses` to review new or revised clauses. If the session already has a corpus, add `--corpus` to refresh it. The client reopens ledger notes that cite changed or removed references and keeps unaffected notes. Restoring an earlier corpus makes previously retrieved references available again when their IDs and text match. Refreshing a corpus keeps the current clause’s remaining lookup allowance. You can update the agreement and corpus together. If either input fails validation, the previous checkpoint remains available.
 
 To import an archived stock session, pass `--legacy-history request.json` with `--session`.
 

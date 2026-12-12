@@ -2,7 +2,7 @@
 //! canonical `<DOC_ID>.P1..Pn` span segmentation, and session persistence (`--corpus <path>`).
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -238,6 +238,7 @@ pub struct Corpus {
     pub documents: Vec<CorpusDocument>,
     pub corpus_sha256: String,
     canonical_bytes: Vec<u8>,
+    by_id: HashMap<String, usize>,
 }
 
 struct RawCorpusEntry {
@@ -306,10 +307,10 @@ impl Corpus {
             ));
         }
         let mut budget = CorpusBudget::default();
-        let mut seen = BTreeSet::new();
-        for doc in &documents {
+        let mut by_id = HashMap::with_capacity(documents.len());
+        for (index, doc) in documents.iter().enumerate() {
             budget.charge(&doc.title, &doc.text, doc.spans.len())?;
-            if !seen.insert(doc.id.as_str()) {
+            if by_id.insert(doc.id.clone(), index).is_some() {
                 return Err(CliError::Validation(format!(
                     "duplicate corpus document id '{}'",
                     doc.id
@@ -329,11 +330,12 @@ impl Corpus {
             documents,
             corpus_sha256,
             canonical_bytes,
+            by_id,
         })
     }
 
     pub fn get(&self, reference_id: &str) -> Option<&CorpusDocument> {
-        self.documents.iter().find(|d| d.id == reference_id)
+        self.documents.get(*self.by_id.get(reference_id)?)
     }
 
     pub(super) fn checkpoint_bytes(&self) -> &[u8] {

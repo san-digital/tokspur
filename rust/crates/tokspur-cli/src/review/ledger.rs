@@ -1,6 +1,8 @@
 //! Evidence-ledger segmentation, span verification, prose validation, and grounding guards.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod claims;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use tokspur_json::{Json, Kind, parse_json};
@@ -108,23 +110,53 @@ pub struct ClauseRegistry {
     pub clause_sha256: String,
     pub spans: Vec<EvidenceSpan>,
     pub extra_sources: Vec<RetrievedSource>,
+    // Derived only from the ordered data. The checkpoint never supplies indices.
+    source_indices: HashMap<String, usize>,
+    span_ids: HashSet<String>,
 }
 
 impl ClauseRegistry {
-    /// Merges retrieved corpus reference spans into this clause registry, deduplicating by span `id`.
+    pub(super) fn from_parts(
+        clause_id: String,
+        title: String,
+        clause_text: String,
+        clause_sha256: String,
+        spans: Vec<EvidenceSpan>,
+        extra_sources: Vec<RetrievedSource>,
+    ) -> Self {
+        let source_indices = extra_sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| (source.source_id.clone(), i))
+            .collect();
+        let span_ids = spans.iter().map(|s| s.id.clone()).collect();
+        Self {
+            clause_id,
+            title,
+            clause_text,
+            clause_sha256,
+            spans,
+            extra_sources,
+            source_indices,
+            span_ids,
+        }
+    }
+
+    pub(super) fn has_reference(&self, id: &str) -> bool {
+        self.source_indices.contains_key(id)
+    }
+
+    /// Preserve retrieval order while indexing each new ID just once.
     pub fn merge_reference_spans(&mut self, source: RetrievedSource, spans: &[EvidenceSpan]) {
-        if let Some(existing_src) = self
-            .extra_sources
-            .iter_mut()
-            .find(|s| s.source_id == source.source_id)
-        {
-            *existing_src = source;
+        if let Some(&index) = self.source_indices.get(&source.source_id) {
+            self.extra_sources[index] = source;
         } else {
+            self.source_indices
+                .insert(source.source_id.clone(), self.extra_sources.len());
             self.extra_sources.push(source);
         }
-        let mut ids: BTreeSet<_> = self.spans.iter().map(|span| span.id.clone()).collect();
         for span in spans {
-            if ids.insert(span.id.clone()) {
+            if self.span_ids.insert(span.id.clone()) {
                 self.spans.push(span.clone());
             }
         }
@@ -262,14 +294,14 @@ pub fn clause_evidence(
         });
     }
 
-    let registry = ClauseRegistry {
-        clause_id: clause_id.to_owned(),
-        title: title.to_owned(),
-        clause_text: text.to_owned(),
+    let registry = ClauseRegistry::from_parts(
+        clause_id.to_owned(),
+        title.to_owned(),
+        text.to_owned(),
         clause_sha256,
         spans,
-        extra_sources: Vec::new(),
-    };
+        Vec::new(),
+    );
     verify_registry_against_clause(&registry, text)?;
     Ok(registry)
 }
@@ -652,18 +684,17 @@ pub(super) fn render_ledger_json(
 
         // References may support a separate policy rule, but only this
         // clause can grant authority, allocate control or state a cap.
-        let contract: Vec<_> = cited_spans
+        let (contract, references): (Vec<_>, Vec<_>) = cited_spans
             .iter()
             .copied()
-            .filter(|span| span.clause_id == expected_clause_id)
-            .collect();
+            .partition(|span| span.clause_id == expected_clause_id);
         if contract.is_empty() {
             return Err(
                 "cite the current contract clause for each finding, alongside any policy evidence"
                     .to_owned(),
             );
         }
-        check_claim_with_guards(issue_raw, &contract, &active_rubric.guards)?;
+        claims::check(issue_raw, &contract, &references, &active_rubric.guards)?;
 
         for id in &evidence_ids {
             if !ordered_used_ids.iter().any(|existing| existing == id) {
@@ -1153,89 +1184,11 @@ pub fn check_claim_with_guards(
     cited: &[&EvidenceSpan],
     guards: &RubricGuards,
 ) -> Result<(), String> {
-    if !guards.require_express_cap_for_unlimited
-        && !guards.forbid_fault_attribution
-        && !guards.require_express_authority
-    {
-        return Ok(());
-    }
-
-    let mut source = String::new();
-    for (idx, span) in cited.iter().enumerate() {
-        if idx > 0 {
-            source.push('\n');
-        }
-        source.push_str(&span.quote);
-    }
-
-    let issue_en = ascii_lower_normalized(issue);
-    let source_en = ascii_lower_normalized(&source);
-    let issue_words = tokenize_english_words(&issue_en);
-    let source_words = tokenize_english_words(&source_en);
-
-    // 1. Cap overstatement guard
-    if guards.require_express_cap_for_unlimited {
-        let unscoped_no_cap = has_en_no_cap(&issue_words) && !has_en_clause_scope(&issue_words);
-        if (has_absolute_cap(issue, &issue_words) || unscoped_no_cap)
-            && !has_explicit_no_cap(&source, &source_words)
-        {
-            return Err(
-                "The evidence does not state unlimited liability. Describe any missing cap as an omission in this clause."
-                    .to_owned(),
-            );
-        }
-    }
-
-    // 2. Cause / staffing control guard
-    if guards.forbid_fault_attribution
-        && has_control_assertion(issue, &issue_words)
-        && !has_control_assertion(&source, &source_words)
-    {
-        return Err(
-            "The evidence does not establish who controls the cause. Describe the contractual allocation of risk."
-                .to_owned(),
-        );
-    }
-
-    if guards.require_express_authority {
-        // 3. Decision / determination authority (referral vs express grant vs silence)
-        if has_decision_authority_claim(issue, &issue_words)
-            && !has_express_decision_authority(&source, &source_words)
-        {
-            if has_referral_or_reporting(&source, &source_words) {
-                return Err(
-                    "The evidence describes referral or reporting. State the referral and its risk without assigning decision authority."
-                        .to_owned(),
-                );
-            }
-            return Err(
-                "The evidence does not state who may choose, approve or decide. Describe any unspecified decision authority as an omission in this clause."
-                    .to_owned(),
-            );
-        }
-
-        // 4a. Choice / selection / designation authority (e.g. third-party depository selection)
-        if has_choice_authority_claim(issue, &issue_words)
-            && !has_express_choice_authority(&source, &source_words)
-        {
-            return Err(
-                "The evidence does not state who may choose, approve or decide. Describe any unspecified selection rule as an omission in this clause."
-                    .to_owned(),
-            );
-        }
-
-        // 4b. Approval / consent / authorisation power
-        if has_approval_authority_claim(issue, &issue_words)
-            && !has_express_approval_authority(&source, &source_words)
-        {
-            return Err(
-                "The evidence does not state who may choose, approve or decide. Describe any unspecified approval rule as an omission in this clause."
-                    .to_owned(),
-            );
-        }
-    }
-
-    Ok(())
+    let (contract, references): (Vec<_>, Vec<_>) = cited
+        .iter()
+        .copied()
+        .partition(|span| parse_positive_clause_number(&span.clause_id).is_some());
+    claims::check(issue, &contract, &references, guards)
 }
 
 fn ascii_lower_normalized(text: &str) -> String {
@@ -1277,32 +1230,42 @@ fn contains_word_seq(words: &[&str], seq: &[&str]) -> bool {
 }
 
 fn has_absolute_cap(raw: &str, words: &[&str]) -> bool {
-    if words.contains(&"uncapped") {
-        return true;
-    }
-    for (idx, &w) in words.iter().enumerate() {
-        if w == "unlimited"
-            && let Some(&next) = words.get(idx + 1)
-            && matches!(
-                next,
-                "liability" | "indemnity" | "indemnification" | "payment" | "payments" | "exposure"
-            )
-        {
-            return true;
-        }
-    }
-    const JA_PATTERNS: &[&str] = &[
-        "責任が無制限",
-        "責任は無制限",
-        "補償が無制限",
-        "補償は無制限",
-        "賠償が無制限",
-        "賠償は無制限",
-        "無制限の責任",
-        "無制限の補償",
-        "無制限の賠償",
-    ];
-    JA_PATTERNS.iter().any(|pat| raw.contains(pat))
+    words.contains(&"uncapped")
+        || (words.contains(&"unlimited")
+            && words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "liability"
+                        | "indemnity"
+                        | "indemnification"
+                        | "payment"
+                        | "payments"
+                        | "exposure"
+                )
+            }))
+        || contains_word_seq(words, &["no", "upper", "limit"])
+        || contains_word_seq(words, &["without", "an", "upper", "limit"])
+        || [
+            "無制限",
+            "上限がない",
+            "上限はありません",
+            "上限がありません",
+            "上限額がない",
+            "上限額はない",
+            "上限を設定しない",
+            "上限を設けていない",
+            "上限はない",
+            "上限なし",
+            "上限のない",
+            "上限を設けない",
+            "上限を定めない",
+            "上限がなく",
+            "上限はなく",
+            "上限を設けず",
+            "限度額がない",
+        ]
+        .iter()
+        .any(|pat| raw.contains(pat))
 }
 
 fn has_en_no_cap(words: &[&str]) -> bool {
@@ -1355,10 +1318,12 @@ fn has_en_clause_scope(words: &[&str]) -> bool {
 }
 
 fn has_explicit_no_cap(raw: &str, words: &[&str]) -> bool {
-    if words.contains(&"uncapped") {
+    if has_absolute_cap(raw, words) {
         return true;
     }
-    if contains_word_seq(words, &["no", "cap", "applies"])
+    if contains_word_seq(words, &["has", "no", "cap"])
+        || contains_word_seq(words, &["has", "no", "liability", "cap"])
+        || contains_word_seq(words, &["no", "cap", "applies"])
         || contains_word_seq(words, &["no", "liability", "cap", "applies"])
     {
         return true;
@@ -1378,23 +1343,32 @@ fn has_explicit_no_cap(raw: &str, words: &[&str]) -> bool {
             return true;
         }
     }
-    const JA_EXPLICIT: &[&str] = &["上限を設けない", "上限はない", "上限を定めない", "無制限"];
-    JA_EXPLICIT.iter().any(|pat| raw.contains(pat))
+    false
 }
 
 fn has_control_assertion(raw: &str, words: &[&str]) -> bool {
     for i in 0..words.len() {
+        if matches!(words[i], "supplier" | "vendor" | "customer" | "buyer")
+            && (matches!(words.get(i + 1), Some(&"controls" | &"control"))
+                || words[i + 1..].starts_with(&["does", "control"])
+                || words[i + 1..].starts_with(&["has", "control", "over"]))
+        {
+            return true;
+        }
         if !matches!(words[i], "is" | "are" | "remain" | "remains") {
             continue;
         }
         let mut j = i + 1;
+        if words[j..].starts_with(&["controlled", "by"]) {
+            return true;
+        }
         if words
             .get(j)
             .is_some_and(|w| matches!(*w, "entirely" | "necessarily"))
         {
             j += 1;
         }
-        if words.get(j) != Some(&"within") {
+        if !matches!(words.get(j), Some(&"within" | &"under")) {
             continue;
         }
         j += 1;
@@ -1435,6 +1409,8 @@ fn has_control_assertion(raw: &str, words: &[&str]) -> bool {
     const SUFFIXES: &[&str] = &[
         "の管理下にある",
         "の管理下にあり",
+        "の合理的な管理下にある",
+        "の合理的な管理下にあり",
         "の合理的管理下にある",
         "の合理的管理下にあり",
         "の支配下にある",
@@ -1577,10 +1553,21 @@ fn has_english_delegation_pattern(words: &[&str], nouns: &[&str], verbs: &[&str]
         // `(supplier|customer|vendor|buyer) [alone|unilaterally|freely|may|can] <verb>`
         if PARTIES.contains(&words[i]) && !preceded_by_english_negation_or_omission(words, i) {
             let mut j = i + 1;
-            while words
-                .get(j)
-                .is_some_and(|m| matches!(*m, "alone" | "unilaterally" | "freely" | "may" | "can"))
-            {
+            while words.get(j).is_some_and(|m| {
+                matches!(
+                    *m,
+                    "alone"
+                        | "unilaterally"
+                        | "freely"
+                        | "may"
+                        | "can"
+                        | "must"
+                        | "shall"
+                        | "will"
+                        | "does"
+                        | "do"
+                )
+            }) {
                 j += 1;
             }
             if words.get(j).is_some_and(|v| verbs.contains(v)) {
@@ -1856,6 +1843,18 @@ fn has_express_choice_authority(raw: &str, words: &[&str]) -> bool {
 }
 
 fn has_approval_authority_claim(raw: &str, words: &[&str]) -> bool {
+    if words.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                "approval" | "consent",
+                "is",
+                "required" | "mandatory" | "necessary"
+            ]
+        )
+    }) {
+        return true;
+    }
     if has_english_delegation_pattern(
         words,
         &[
@@ -1935,7 +1934,7 @@ fn has_approval_authority_claim(raw: &str, words: &[&str]) -> bool {
     const PARTIES: &[&str] = &["供給者の", "受注者の", "発注者の", "顧客の", "乙の", "甲の"];
     const MODS: &[&str] = &["", "事前", "書面", "事前の書面"];
     const NOUNS: &[&str] = &["承認", "承諾", "同意", "許可"];
-    const REQ_TAILS: &[&str] = &["を要する", "を要し", "が必要とされ", "を条件と"];
+    const REQ_TAILS: &[&str] = &["を要する", "を要し", "が必要", "を必要と", "を条件と"];
     for party in PARTIES {
         for m in MODS {
             for noun in NOUNS {

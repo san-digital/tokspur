@@ -200,7 +200,7 @@ pub fn run_review(
         if let Some(expected) = &loaded.corpus_sha256 {
             loaded.corpus = Some(Corpus::load_from_session_dir(&session_dir, expected)?);
         }
-        loaded.validate_restored_evidence()?;
+        loaded.validate_restored_evidence(opts.corpus_path.is_some())?;
         if let Some(req_mode) = opts.explicit_mode
             && req_mode != loaded.mode
         {
@@ -246,6 +246,10 @@ pub fn run_review(
             )?);
             loaded.document_format = ingested.format;
             loaded.reconcile_clauses(ingested.clauses)?;
+        }
+        if opts.corpus_path.is_some() || opts.document_path.is_some() || opts.clauses_path.is_some()
+        {
+            loaded.refresh_pending_registry()?;
         }
         apply_optional_control_overrides(&mut loaded.controls, opts);
         loaded

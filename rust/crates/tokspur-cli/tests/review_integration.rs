@@ -2505,3 +2505,133 @@ fn revised_earlier_clause_displaces_pending_lookup() {
     );
     fs::remove_dir_all(work).unwrap();
 }
+
+#[test]
+fn reverting_a_corpus_restores_evidence_and_keeps_the_spent_allowance() {
+    for ledger in [true, false] {
+        let work = clean_temp_dir(if ledger {
+            "revert-ledger"
+        } else {
+            "revert-stock"
+        });
+        let root = write_key_and_state(&work);
+        let session = work.join("out");
+        let checkpoint = session.join("session.json");
+        let agreement = work.join("agreement.txt");
+        let policy = work.join("policy.txt");
+        let budget = work.join("budget.json");
+        fs::write(&agreement, "Notice is required.").unwrap();
+        fs::write(&budget, r#"{"max_reference_lookups_per_clause":2}"#).unwrap();
+        let run = |server: MockServer, new_session: bool, text: Option<&str>| {
+            let mut cmd = tokspur_cmd();
+            cmd.arg("--state-root").arg(&root).arg("review").args([
+                "--port",
+                &server.port.to_string(),
+                "--max-rejections",
+                "1",
+            ]);
+            if new_session {
+                cmd.arg("--session")
+                    .arg(&session)
+                    .arg("--document")
+                    .arg(&agreement)
+                    .arg("--rubric")
+                    .arg(&budget)
+                    .args(["--language", "english"]);
+                if ledger {
+                    cmd.arg("--evidence-ledger");
+                }
+            } else {
+                cmd.arg("--resume").arg(&session);
+            }
+            if let Some(contents) = text {
+                fs::write(&policy, contents).unwrap();
+                cmd.arg("--corpus").arg(&policy);
+            }
+            let result = cmd.output().unwrap();
+            let requests = server.finish();
+            assert!(
+                !requests.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.status.success()
+        };
+        let mut calls = Vec::new();
+        if !ledger {
+            calls.push(MockReply::SseToolCall {
+                call_id: "start".into(),
+                name: "lookup_clause".into(),
+                arguments: r#"{"clause_id":"1"}"#.into(),
+            });
+        }
+        calls.push(MockReply::SseBatchToolCalls(vec![
+            (
+                "q".into(),
+                "search_corpus".into(),
+                r#"{"query":"notice"}"#.into(),
+            ),
+            (
+                "r".into(),
+                "lookup_reference".into(),
+                r#"{"reference_id":"S01"}"#.into(),
+            ),
+        ]));
+        calls.push(MockReply::SseInterruptedError);
+        let original = "Provide written notice.";
+        assert!(!run(MockServer::start(calls), true, Some(original)));
+        for (text, expected) in [("Log all calls.", false), (original, true)] {
+            assert!(!run(
+                MockServer::start(vec![MockReply::SseInterruptedError]),
+                false,
+                Some(text)
+            ));
+            let raw = fs::read_to_string(&checkpoint).unwrap();
+            let json = parse_json(raw.as_bytes()).unwrap();
+            let pending = json.find("pending_lookup").unwrap().unwrap();
+            assert_eq!(
+                pending
+                    .find("reference_lookups")
+                    .unwrap()
+                    .unwrap()
+                    .unsigned_integer()
+                    .unwrap(),
+                2
+            );
+            let spans = pending.find("spans").unwrap().unwrap().array().unwrap();
+            assert_eq!(spans.len(), if expected { 2 } else { 1 });
+            // A missing or lowered counter must not restore either spent tool call.
+            let changed = if ledger {
+                raw.replace(r#""reference_lookups": 2,"#, "")
+            } else {
+                raw.replace(r#""reference_lookups": 2"#, r#""reference_lookups": 0"#)
+            };
+            assert_ne!(raw, changed);
+            fs::write(&checkpoint, changed).unwrap();
+        }
+        let excess = MockReply::SseToolCall {
+            call_id: "over".into(),
+            name: "search_corpus".into(),
+            arguments: r#"{"query":"notice"}"#.into(),
+        };
+        assert!(!run(MockServer::start(vec![excess]), false, None));
+        let raw = fs::read_to_string(&checkpoint).unwrap();
+        assert!(raw.contains("Reference lookup limit (2) reached"));
+        let save = MockReply::SseToolCall {
+            call_id: "save".into(),
+            name: "save_note".into(),
+            arguments: if ledger {
+                ledger_args(
+                    "1",
+                    "The delivery method is unclear.",
+                    "Require written notice.",
+                    &["C01.S1", "S01.P1"],
+                )
+            } else {
+                r#"{"clause_id":"1","risk":"medium","body":"Require written notice."}"#.into()
+            },
+        };
+        assert!(run(MockServer::start(vec![save]), false, None));
+        fs::remove_dir_all(work).unwrap();
+    }
+}

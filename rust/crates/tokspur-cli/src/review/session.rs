@@ -935,26 +935,20 @@ impl SessionState {
         }
         self.notes = kept_notes;
 
-        if let Some(pending) = &self.pending_lookup {
-            let stale_ref = self
+        // A corpus change does not start a new clause or renew its allowance.
+        // Only displace the lookup if a previously saved clause reopened first.
+        if let Some(pending) = &self.pending_lookup
+            && self
                 .next_pending_clause()
                 .is_none_or(|c| c.id != pending.clause_id)
-                || pending.registry.extra_sources.iter().any(|src| {
-                    updated.get(&src.source_id).is_none_or(|doc| {
-                        doc.source_sha256 != src.text_sha256
-                            || doc.text != src.text
-                            || doc.title != src.title
-                    })
-                });
-            if stale_ref {
-                self.revisions.push(RevisionEvent {
-                    clause_id: pending.clause_id.clone(),
-                    old_sha256: self.corpus_sha256.clone().unwrap_or_default(),
-                    new_sha256: updated.corpus_sha256.clone(),
-                    invalidated: "pending_lookup_corpus".to_owned(),
-                });
-                self.pending_lookup = None;
-            }
+        {
+            self.revisions.push(RevisionEvent {
+                clause_id: pending.clause_id.clone(),
+                old_sha256: self.corpus_sha256.clone().unwrap_or_default(),
+                new_sha256: updated.corpus_sha256.clone(),
+                invalidated: "pending_lookup_corpus".to_owned(),
+            });
+            self.pending_lookup = None;
         }
 
         self.corpus_sha256 = Some(updated.corpus_sha256.clone());
@@ -965,43 +959,125 @@ impl SessionState {
     /// this session whose `source_sha256` still matches the active corpus into `registry`, so
     /// subsequent clauses can cite references already visible in `messages` without redundant lookups.
     pub fn merge_session_retrieved_references(&self, registry: &mut ClauseRegistry) {
-        self.merge_references_before(registry, None);
+        self.merge_references_before(registry, None, None);
     }
 
-    fn merge_references_before(&self, registry: &mut ClauseRegistry, before: Option<u32>) {
+    fn merge_references_before(
+        &self,
+        registry: &mut ClauseRegistry,
+        before: Option<u32>,
+        subset: Option<&ClauseRegistry>,
+    ) {
         let Some(corpus) = self.corpus.as_ref() else {
             return;
         };
-        let mut merged = BTreeSet::new();
         for receipt in &self.lookups {
             if receipt.origin == "corpus"
                 && (1..=self.turns_completed).contains(&receipt.turn)
                 && before.is_none_or(|turn| receipt.turn < turn)
                 && let Some(ref_id) = receipt.reference_id.as_deref()
-                && let Some(doc) = corpus.documents.iter().find(|d| d.id == ref_id)
+                && let Some(doc) = corpus.get(ref_id)
                 && doc.source_sha256 == receipt.text_sha256
-                && merged.insert(ref_id)
+                && !registry.has_reference(ref_id)
+                && subset.is_none_or(|stored| stored.has_reference(ref_id))
             {
                 registry.merge_reference_spans(doc.to_retrieved_source(), &doc.spans);
             }
         }
     }
 
+    fn registry_for(
+        &self,
+        clause: &ClauseInput,
+        before: Option<u32>,
+        subset: Option<&ClauseRegistry>,
+    ) -> Result<ClauseRegistry, CliError> {
+        let mut registry = clause_evidence(
+            &clause.id,
+            &clause.title,
+            &clause.text,
+            self.language.japanese_labels(),
+        )
+        .map_err(CliError::Validation)?;
+        self.merge_references_before(&mut registry, before, subset);
+        Ok(registry)
+    }
+
+    /// Rebuild only after validating the saved evidence and reconciling both inputs.
+    pub(super) fn refresh_pending_registry(&mut self) -> Result<(), CliError> {
+        if let Some(pending) = &self.pending_lookup {
+            let clause = self
+                .next_pending_clause()
+                .filter(|c| c.id == pending.clause_id)
+                .ok_or_else(|| {
+                    CliError::Validation("pending lookup has no matching clause".to_owned())
+                })?;
+            let registry = self.registry_for(clause, None, None)?;
+            if let Some(pending) = &mut self.pending_lookup {
+                pending.registry = registry;
+            }
+        }
+        Ok(())
+    }
+
+    // A lookup receipt records a successful retrieval. A successful search has
+    // a results array in the matching tool reply, including for zero hits.
+    fn recorded_reference_uses(&self, pending: &PendingLookup) -> Result<u32, CliError> {
+        if self.corpus.is_none() {
+            return Ok(0);
+        }
+        let invalid = || CliError::Validation("invalid pending corpus lookup history".to_owned());
+        let start = self
+            .lookups
+            .iter()
+            .rposition(|l| {
+                l.origin != "corpus"
+                    && l.clause_id == pending.clause_id
+                    && l.text_sha256 == pending.registry.clause_sha256
+            })
+            .ok_or_else(invalid)?;
+        let mut uses = self.lookups[start + 1..]
+            .iter()
+            .filter(|l| l.origin == "corpus" && l.clause_id == pending.clause_id)
+            .count();
+        let anchor = self.messages.iter().position(|m| {
+            matches!(m.find("tool_call_id"), Ok(Some(id)) if json_str(id) == Some(&pending.call_id))
+        }).ok_or_else(invalid)?;
+        for (i, msg) in self.messages.iter().enumerate().skip(anchor + 1) {
+            let Some(calls) = msg.find("tool_calls").map_err(|_| invalid())? else {
+                continue;
+            };
+            for (offset, call) in calls.array().map_err(|_| invalid())?.iter().enumerate() {
+                let function = call
+                    .find("function")
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                if get_req_str(function, "name")? != "search_corpus" {
+                    continue;
+                }
+                let reply = self.messages.get(i + 1 + offset).ok_or_else(invalid)?;
+                if get_req_str(reply, "tool_call_id")? != get_req_str(call, "id")? {
+                    return Err(invalid());
+                }
+                let content = get_req_str(reply, "content")?;
+                let result = parse_json(content.as_bytes()).map_err(|_| invalid())?;
+                if matches!(result.find("results"), Ok(Some(v)) if v.kind() == Kind::Array) {
+                    uses += 1;
+                } else if !matches!(result.find("error"), Ok(Some(_))) {
+                    return Err(invalid());
+                }
+            }
+        }
+        u32::try_from(uses).map_err(|_| invalid())
+    }
+
     /// Reconstruct evidence from the loaded inputs and the lookup history.
     /// A reference first retrieved after a save cannot authorise that save.
-    pub(super) fn validate_restored_evidence(&mut self) -> Result<(), CliError> {
+    pub(super) fn validate_restored_evidence(
+        &mut self,
+        refreshing_corpus: bool,
+    ) -> Result<(), CliError> {
         let clauses: BTreeMap<_, _> = self.clauses.iter().map(|c| (c.id.as_str(), c)).collect();
-        let registry_for = |clause: &ClauseInput, before| {
-            let mut registry = clause_evidence(
-                &clause.id,
-                &clause.title,
-                &clause.text,
-                self.language.japanese_labels(),
-            )
-            .map_err(CliError::Validation)?;
-            self.merge_references_before(&mut registry, before);
-            Ok::<_, CliError>(registry)
-        };
         let mut seen = BTreeSet::new();
         for saved in &self.notes {
             let clause = clauses.get(saved.clause_id()).ok_or_else(|| {
@@ -1013,7 +1089,7 @@ impl SessionState {
                 ));
             }
             if let SavedNote::Ledger { note, turn, .. } = saved {
-                let registry = registry_for(clause, Some(*turn))?;
+                let registry = self.registry_for(clause, Some(*turn), None)?;
                 let args = Json::Object(vec![
                     (b"clause_id".to_vec(), Json::from(note.clause_id.as_str())),
                     (b"risk".to_vec(), Json::from(note.risk.as_str())),
@@ -1039,12 +1115,20 @@ impl SessionState {
             let clause = clauses.get(pending.clause_id.as_str()).ok_or_else(|| {
                 CliError::Validation("pending lookup has no matching clause".to_owned())
             })?;
-            let registry = registry_for(clause, None)?;
+            // Older clients could omit references on A -> B -> A after a
+            // corpus invalidation. During explicit recovery every retained
+            // source still needs an exact match to an authorised receipt.
+            let recover = refreshing_corpus
+                && self.revisions.iter().any(|rev| {
+                    rev.clause_id == clause.id && rev.invalidated == "pending_lookup_corpus"
+                });
+            let registry = self.registry_for(clause, None, recover.then_some(&pending.registry))?;
             if registry != pending.registry {
                 return Err(CliError::Validation(
                     "pending evidence differs from the clause or retrieved references".to_owned(),
                 ));
             }
+            let uses = self.recorded_reference_uses(pending)?;
             if self
                 .next_pending_clause()
                 .is_none_or(|c| c.id != pending.clause_id)
@@ -1052,6 +1136,7 @@ impl SessionState {
                 self.pending_lookup = None;
             } else if let Some(pending) = &mut self.pending_lookup {
                 pending.registry = registry;
+                pending.reference_lookups = pending.reference_lookups.max(uses);
             }
         }
         Ok(())
@@ -2692,14 +2777,14 @@ fn parse_pending_lookup(obj: &Json, clauses: &[ClauseInput]) -> Result<PendingLo
         call_id,
         origin,
         reference_lookups,
-        registry: ClauseRegistry {
+        registry: ClauseRegistry::from_parts(
             clause_id,
             title,
             clause_text,
             clause_sha256,
             spans,
             extra_sources,
-        },
+        ),
     })
 }
 

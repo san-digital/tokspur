@@ -429,6 +429,8 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
         ));
     }
 
+    let before_directory = &zip_bytes[..cd_offset];
+    let mut extents = Vec::new();
     let mut cursor = cd_offset;
     let mut inspected = 0usize;
     let mut document = None;
@@ -466,118 +468,103 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
             ));
         }
         let entry_name = &zip_bytes[name_start..name_end];
-        if entry_name == target_name {
-            if document.is_some() {
-                return Err(CliError::Validation(
-                    "duplicate DOCX word/document.xml entry".to_owned(),
-                ));
-            }
-            if (flags & 0x0001) != 0 {
-                return Err(CliError::Validation(
-                    "encrypted DOCX archives are not supported".to_owned(),
-                ));
-            }
-            if uncomp_size > DEFAULT_MAX_DECOMPRESSED_BYTES {
-                return Err(CliError::Validation(
-                    "DOCX document.xml exceeds maximum decompressed size limit".to_owned(),
-                ));
-            }
-            if zip_bytes.get(local_offset..local_offset + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
-                return Err(CliError::Validation(
-                    "invalid DOCX file: missing Local File Header".to_owned(),
-                ));
-            }
-            let local_name_len =
-                usize::from(read_u16_le(zip_bytes, local_offset + 26).ok_or_else(|| {
-                    CliError::Validation("truncated DOCX Local File Header".to_owned())
-                })?);
-            let local_extra_len =
-                usize::from(read_u16_le(zip_bytes, local_offset + 28).unwrap_or(0));
-            let local_name_start = local_offset + 30;
-            if read_u16_le(zip_bytes, local_offset + 6) != Some(flags)
-                || read_u16_le(zip_bytes, local_offset + 8) != Some(method)
-                || zip_bytes.get(local_name_start..local_name_start + local_name_len)
-                    != Some(entry_name)
-            {
-                return Err(CliError::Validation(
-                    "DOCX local name, flags or method disagree with Central Directory".to_owned(),
-                ));
-            }
-            let data_start = local_offset
-                .checked_add(30)
-                .and_then(|v| v.checked_add(local_name_len))
-                .and_then(|v| v.checked_add(local_extra_len))
-                .ok_or_else(|| {
-                    CliError::Validation("DOCX local data offset overflow".to_owned())
-                })?;
-            let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
-                CliError::Validation("DOCX compressed payload size overflow".to_owned())
-            })?;
-            // The central record supplies authoritative sizes for streaming writers.
-            // With bit 3 set, local fields can be deferred and the descriptor can
-            // have a signature or start immediately with the CRC.
-            let before_directory = &zip_bytes[..cd_offset];
-            let metadata = &zip_bytes[cursor + 16..cursor + 28];
-            let local = &zip_bytes[local_offset + 14..local_offset + 26];
-            let deferred = flags & 8 != 0;
-            for (field, expected) in local
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(metadata.as_chunks::<4>().0)
-            {
-                if field != expected && !(deferred && *field == [0; 4]) {
-                    return Err(CliError::Validation(
-                        "DOCX local CRC or sizes disagree with Central Directory".to_owned(),
-                    ));
-                }
-            }
-            if deferred {
-                let descriptor = before_directory.get(data_end..).unwrap_or_default();
-                let signed = descriptor.strip_prefix(b"PK\x07\x08");
-                if !descriptor.starts_with(metadata)
-                    && !signed.is_some_and(|d| d.starts_with(metadata))
-                {
-                    return Err(CliError::Validation(
-                        "invalid DOCX data descriptor".to_owned(),
-                    ));
-                }
-            }
-            let Some(comp_slice) = before_directory.get(data_start..data_end) else {
-                return Err(CliError::Validation(
-                    "DOCX compressed payload overlaps or exceeds Central Directory".to_owned(),
-                ));
-            };
-
-            let decompressed = match method {
-                0 if comp_size == uncomp_size => comp_slice.to_vec(),
-                0 => {
-                    return Err(CliError::Validation(
-                        "invalid stored DOCX entry sizes".to_owned(),
-                    ));
-                }
-                8 => inflate_raw(comp_slice, uncomp_size).map_err(|err| {
-                    CliError::Validation(format!("failed to inflate DOCX entry: {err}"))
-                })?,
-                other => {
-                    return Err(CliError::Validation(format!(
-                        "unsupported DOCX ZIP compression method {other} (expected 0 stored or 8 deflate)"
-                    )));
-                }
-            };
-            if decompressed.len() != uncomp_size {
-                return Err(CliError::Validation(
-                    "DOCX entry decompressed size does not match Central Directory".to_owned(),
-                ));
-            }
-            if crc32_ieee(&decompressed) != expected_crc {
-                return Err(CliError::Validation(
-                    "DOCX entry CRC-32 checksum mismatch".to_owned(),
-                ));
-            }
-            document = Some(decompressed);
+        if flags & 1 != 0 {
+            return Err(CliError::Validation(
+                "encrypted DOCX archives are not supported".to_owned(),
+            ));
         }
-
+        if method == 0 && comp_size != uncomp_size {
+            return Err(CliError::Validation(
+                "invalid stored DOCX entry sizes".to_owned(),
+            ));
+        }
+        if before_directory
+            .get(local_offset..local_offset + 30)
+            .is_none()
+        {
+            return Err(CliError::Validation(
+                "truncated DOCX Local File Header".to_owned(),
+            ));
+        }
+        if zip_bytes.get(local_offset..local_offset + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+            return Err(CliError::Validation(
+                "invalid DOCX file: missing Local File Header".to_owned(),
+            ));
+        }
+        let local_name_len =
+            usize::from(read_u16_le(zip_bytes, local_offset + 26).ok_or_else(|| {
+                CliError::Validation("truncated DOCX Local File Header".to_owned())
+            })?);
+        let local_extra_len = usize::from(read_u16_le(zip_bytes, local_offset + 28).unwrap_or(0));
+        let local_name_start = local_offset + 30;
+        if read_u16_le(zip_bytes, local_offset + 6) != Some(flags)
+            || read_u16_le(zip_bytes, local_offset + 8) != Some(method)
+            || zip_bytes.get(local_name_start..local_name_start + local_name_len)
+                != Some(entry_name)
+        {
+            return Err(CliError::Validation(
+                "DOCX local name, flags or method disagree with Central Directory".to_owned(),
+            ));
+        }
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| CliError::Validation("DOCX local data offset overflow".to_owned()))?;
+        let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
+            CliError::Validation("DOCX compressed payload size overflow".to_owned())
+        })?;
+        // The central record supplies authoritative sizes for streaming writers.
+        // With bit 3 set, local fields can be deferred and the descriptor can
+        // have a signature or start immediately with the CRC.
+        let metadata = &zip_bytes[cursor + 16..cursor + 28];
+        let local = &zip_bytes[local_offset + 14..local_offset + 26];
+        let deferred = flags & 8 != 0;
+        for (field, expected) in local
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(metadata.as_chunks::<4>().0)
+        {
+            if field != expected && !(deferred && *field == [0; 4]) {
+                return Err(CliError::Validation(
+                    "DOCX local CRC or sizes disagree with Central Directory".to_owned(),
+                ));
+            }
+        }
+        let Some(payload) = before_directory.get(data_start..data_end) else {
+            return Err(CliError::Validation(
+                "DOCX compressed payload overlaps or exceeds Central Directory".to_owned(),
+            ));
+        };
+        let descriptor_len = if deferred {
+            let descriptor = &before_directory[data_end..];
+            if descriptor
+                .strip_prefix(b"PK\x07\x08")
+                .is_some_and(|d| d.starts_with(metadata))
+            {
+                16
+            } else if descriptor.starts_with(metadata) {
+                12
+            } else {
+                return Err(CliError::Validation(
+                    "invalid DOCX data descriptor".to_owned(),
+                ));
+            }
+        } else {
+            0
+        };
+        // The matched descriptor is wholly within before_directory.
+        extents.push((local_offset, data_end + descriptor_len));
+        if entry_name == target_name
+            && document
+                .replace((method, payload, uncomp_size, expected_crc))
+                .is_some()
+        {
+            return Err(CliError::Validation(
+                "duplicate DOCX word/document.xml entry".to_owned(),
+            ));
+        }
         cursor = next_cursor;
         inspected += 1;
     }
@@ -587,11 +574,45 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
             "inconsistent DOCX Central Directory count".to_owned(),
         ));
     }
-    document.ok_or_else(|| {
+    // Central Directory order need not match local header order. Validate the
+    // entire layout before inflating even the selected part.
+    extents.sort_unstable();
+    if extents.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(CliError::Validation(
+            "overlapping DOCX ZIP members".to_owned(),
+        ));
+    }
+    let (method, comp_slice, uncomp_size, expected_crc) = document.ok_or_else(|| {
         CliError::Validation(
             "invalid DOCX file: word/document.xml not found in ZIP Central Directory".to_owned(),
         )
-    })
+    })?;
+    if uncomp_size > DEFAULT_MAX_DECOMPRESSED_BYTES {
+        return Err(CliError::Validation(
+            "DOCX document.xml exceeds maximum decompressed size limit".to_owned(),
+        ));
+    }
+    let decompressed = match method {
+        0 => comp_slice.to_vec(),
+        8 => inflate_raw(comp_slice, uncomp_size)
+            .map_err(|err| CliError::Validation(format!("failed to inflate DOCX entry: {err}")))?,
+        other => {
+            return Err(CliError::Validation(format!(
+                "unsupported DOCX ZIP compression method {other} (expected 0 stored or 8 deflate)"
+            )));
+        }
+    };
+    if decompressed.len() != uncomp_size {
+        return Err(CliError::Validation(
+            "DOCX entry decompressed size does not match Central Directory".to_owned(),
+        ));
+    }
+    if crc32_ieee(&decompressed) != expected_crc {
+        return Err(CliError::Validation(
+            "DOCX entry CRC-32 checksum mismatch".to_owned(),
+        ));
+    }
+    Ok(decompressed)
 }
 
 fn decode_xml_entities(input: &str) -> String {
@@ -1626,7 +1647,9 @@ fn parse_xref_chain(
                 break;
             };
             if first_id < 0 || count < 0 {
-                break;
+                return Err(CliError::Validation(
+                    "negative PDF xref interval".to_owned(),
+                ));
             }
             let first_id = u32::try_from(first_id)
                 .map_err(|_| CliError::Validation("PDF xref object ID overflow".to_owned()))?;
@@ -2826,7 +2849,11 @@ fn interpret_content_stream(
     let mut state_stack: Vec<GraphicsState> = Vec::new();
     let mut tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm = tm;
-    let mut in_text = false;
+    enum TextObject {
+        Outside,
+        Open,
+    }
+    let mut text_object = TextObject::Outside;
     let mut operands: Vec<PdfVal> = Vec::new();
 
     let mut lex = PdfLexer::new(content, 0);
@@ -2860,12 +2887,20 @@ fn interpret_content_stream(
                         }
                     }
                     b"BT" => {
-                        in_text = true;
+                        if matches!(text_object, TextObject::Open) {
+                            return Err(CliError::Validation("nested PDF BT".to_owned()));
+                        }
+                        text_object = TextObject::Open;
                         tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                         tlm = tm;
                     }
-                    b"ET" => in_text = false,
-                    b"Tj" | b"TJ" | b"'" | b"\"" if !in_text => {
+                    b"ET" => {
+                        if matches!(text_object, TextObject::Outside) {
+                            return Err(CliError::Validation("unmatched PDF ET".to_owned()));
+                        }
+                        text_object = TextObject::Outside;
+                    }
+                    b"Tj" | b"TJ" | b"'" | b"\"" if matches!(text_object, TextObject::Outside) => {
                         return Err(CliError::Validation("PDF text outside BT/ET".to_owned()));
                     }
                     b"Tf" => {
@@ -3071,6 +3106,9 @@ fn interpret_content_stream(
                 operands.clear();
             }
         }
+    }
+    if matches!(text_object, TextObject::Open) {
+        return Err(CliError::Validation("unclosed PDF BT".to_owned()));
     }
     Ok(())
 }
@@ -4451,6 +4489,9 @@ ET";
 
         for (content, reason) in [
             ("BT (Delivery is due.) Tj ET )", "unexpected PDF delimiter"),
+            ("BT BT (nested) Tj ET ET", "nested PDF BT"),
+            ("ET BT (extra) Tj ET", "unmatched PDF ET"),
+            ("BT (open) Tj", "unclosed PDF BT"),
             ("(Delivery is due.) Tj", "outside BT/ET"),
             ("BT ET [(Delivery)] TJ", "outside BT/ET"),
         ] {
@@ -4516,8 +4557,8 @@ ET";
 
     #[test]
     fn xref_intervals_and_acyclic_page_depth_are_bounded() {
-        for first in [i64::MAX, i64::from(u32::MAX)] {
-            let xref = format!("xref\n{first} 2\n");
+        for (first, count) in [(i64::MAX, 2), (i64::from(u32::MAX), 2), (-1, 1), (0, -1)] {
+            let xref = format!("xref\n{first} {count}\n");
             assert!(parse_xref_chain(xref.as_bytes(), 0, &mut BTreeMap::new(), &mut None).is_err());
         }
         let mut doc = PdfDocument {
@@ -4543,6 +4584,47 @@ ET";
                 0
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn docx_checks_other_members_even_when_the_document_is_listed_first() {
+        let name = b"word/document.xml";
+        let mut aux = build_docx_zip("other", false, false);
+        let split = aux.len() - 22 - 46 - name.len();
+        aux[30] = b'x';
+        aux[split + 46] = b'x';
+        let doc = build_docx_zip("terms", true, true);
+        let cd = doc.len() - 22 - 46 - name.len();
+        let mut zip = aux[..split].to_vec();
+        zip.extend_from_slice(&doc[..cd]);
+        let start = zip.len();
+        zip.extend_from_slice(&doc[cd..doc.len() - 22]);
+        zip[start + 42..start + 46].copy_from_slice(&(split as u32).to_le_bytes());
+        let other = zip.len();
+        zip.extend_from_slice(&aux[split..aux.len() - 22]);
+        let end = zip.len();
+        zip.extend_from_slice(&doc[doc.len() - 22..]);
+        zip[end + 8..end + 12].copy_from_slice(&[2, 0, 2, 0]);
+        zip[end + 12..end + 16].copy_from_slice(&((end - start) as u32).to_le_bytes());
+        zip[end + 16..end + 20].copy_from_slice(&(start as u32).to_le_bytes());
+        assert_eq!(extract_zip_entry(&zip, name).unwrap(), b"terms");
+        for idx in [6, 8, 14, 30] {
+            let mut bad = zip.clone();
+            bad[idx] ^= 1;
+            assert!(extract_zip_entry(&bad, name).is_err());
+        }
+        // Include the next header's first byte in an otherwise coherent member.
+        let crc = crc32_ieee(&zip[split - 5..=split]);
+        for pos in [14, other + 16] {
+            zip[pos..pos + 4].copy_from_slice(&crc.to_le_bytes());
+            zip[pos + 4..pos + 12].copy_from_slice(&[6, 0, 0, 0, 6, 0, 0, 0]);
+        }
+        assert!(
+            extract_zip_entry(&zip, name)
+                .unwrap_err()
+                .to_string()
+                .contains("overlapping")
         );
     }
 
