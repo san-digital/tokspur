@@ -72,13 +72,19 @@ Set the base URL to `http://127.0.0.1:18081/v1` (or `http://127.0.0.1:18081` for
 
 ## Contract review
 
-`tokspur review` runs a clause-by-clause review against a running local server from a JSON array of `{id, title, text}` clauses. Detailed notes are the default. Pass `--evidence-ledger` when starting a new session to load each clause in the client, request up to six short findings linked to canonical sentence IDs, check language and factual grounding before saving, and write verbatim citations to `notes.json` and `notes.md`.
+`tokspur review` runs a clause-by-clause review against a running local server from either a `--document` agreement file (`.md`, `.txt`, `.docx` or text-layer `.pdf`) or a `--clauses` JSON array of `{id, title, text}` objects. When you pass `--document`, tokspur segments the agreement into sequential clauses and writes `clauses.extracted.json` with source byte, paragraph and page provenance. Detailed notes are the default. Pass `--evidence-ledger` when starting a new session to load each clause in the client, request up to six short findings linked to canonical sentence IDs, check language and factual grounding before saving, and write verbatim citations to `notes.json` and `notes.md`.
 
 ```sh
-tokspur review --clauses clauses.json --session "$PWD/review-out" --evidence-ledger
+tokspur review --document agreement.pdf --session "$PWD/review-out" --evidence-ledger
 ```
 
-To continue an interrupted review in its recorded mode, pass `--resume` (add `--clauses clauses.json` if you edited any clauses, or `--legacy-history request.json` with `--session` to continue an archived stock session).
+Add `--corpus <file-or-dir>` to attach local statutes, policies or standards for `search_corpus` and `lookup_reference`, so findings can cite retrieved reference spans (`S01.P1`) alongside contract spans (`C01.S1`). Add `--rubric policy.json` to set a reviewer role, custom introduction, required checks, extra allowed acronyms for Japanese prose, per-clause reference lookup limits and guard switches.
+
+```sh
+tokspur review --document agreement.docx --corpus ./references --rubric policy.json --session "$PWD/review-out" --evidence-ledger
+```
+
+To continue an interrupted review in its recorded mode, pass `--resume`. Add `--document` or `--clauses` on resume to re-check only the clauses whose text changed, or pass `--legacy-history request.json` with `--session` to import an archived stock session.
 
 ```sh
 tokspur review --resume "$PWD/review-out"

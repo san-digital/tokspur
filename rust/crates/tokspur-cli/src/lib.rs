@@ -458,7 +458,7 @@ Verify build-manifest.json or staged package provenance and launch artefacts.
 ";
 
 const REVIEW_HELP_TEXT: &str = "\
-usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] review (--session <dir> --clauses <clauses.json> | --resume <dir> [--clauses <clauses.json>]) [options]
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] review (--session <dir> (--clauses <file> | --document <file>) | --resume <dir> [--clauses <file> | --document <file>]) [options]
 
 Run or resume a clause-by-clause contract review against a running local tokspur server.
 Stock detailed-note mode is the default. Pass --evidence-ledger when starting a new review
@@ -469,6 +469,9 @@ options:
   --session <dir>             New private directory to create or populate with review state
   --resume <dir>              Resume an existing review session in its persisted mode
   --clauses <file>            JSON array of {id, title, text} clauses (on --resume, reconciles revisions)
+  --document <file>           Agreement file (.md, .markdown, .txt, .text, .docx or .pdf) to segment into clauses
+  --corpus <path>             Local reference corpus JSON file or directory for search_corpus and lookup_reference
+  --rubric <file>             Domain review rubric JSON policy (role, introduction, required_checks, acronyms, guards)
   --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
   --no-evidence-ledger        Explicitly select stock review mode at session start
   --legacy-history <file>     Import an archived stock chat-completion request JSON into --session
@@ -2177,6 +2180,27 @@ where
                         }
                         opts.clauses_path = Some(PathBuf::from(v));
                     }
+                    "--document" => {
+                        let v = value("requires a document file path (.md, .txt, .docx or .pdf)")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--document cannot be empty".to_owned()));
+                        }
+                        opts.document_path = Some(PathBuf::from(v));
+                    }
+                    "--corpus" => {
+                        let v = value("requires a corpus JSON file or directory path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--corpus cannot be empty".to_owned()));
+                        }
+                        opts.corpus_path = Some(PathBuf::from(v));
+                    }
+                    "--rubric" => {
+                        let v = value("requires a rubric policy JSON file path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage("--rubric cannot be empty".to_owned()));
+                        }
+                        opts.rubric_path = Some(PathBuf::from(v));
+                    }
                     "--session" => {
                         let v = value("requires a session directory path")?;
                         if v.is_empty() {
@@ -2376,9 +2400,19 @@ where
                     "tokspur review requires --session <dir> or --resume <dir>".to_owned(),
                 ));
             }
-            if opts.resume_dir.is_none() && opts.clauses_path.is_none() {
+            if opts.clauses_path.is_some() && opts.document_path.is_some() {
                 return Err(CliError::Usage(
-                    "starting a review requires --clauses <clauses.json>".to_owned(),
+                    "pass either --clauses <clauses.json> or --document <file>, not both"
+                        .to_owned(),
+                ));
+            }
+            if opts.resume_dir.is_none()
+                && opts.clauses_path.is_none()
+                && opts.document_path.is_none()
+            {
+                return Err(CliError::Usage(
+                    "starting a review requires --clauses <clauses.json> or --document <file>"
+                        .to_owned(),
                 ));
             }
             if opts.warmup_count > 0 && opts.warmup_request_path.is_none() {

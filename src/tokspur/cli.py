@@ -1677,6 +1677,22 @@ def _resolve_default_model(
     return selected, total_mem, eff_state_root
 
 
+def _first_subcommand(argv: list[str]) -> str | None:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--model", "--state-root"):
+            i += 2
+            continue
+        if arg.startswith(("--model=", "--state-root=")):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return arg
+    return None
+
+
 def main() -> None:
     if os.environ.get("TOKSPUR_CLI_IMPL") == "python" and any(
         arg.split("=", 1)[0]
@@ -1696,7 +1712,11 @@ def main() -> None:
             "tokspur: invalid TOKSPUR_CLI_IMPL (expected rust or python)\n"
         )
         raise SystemExit(2)
-    if mode == "rust" or sys.argv[1:2] == ["check-model-config"]:
+    if (
+        mode == "rust"
+        or sys.argv[1:2] == ["check-model-config"]
+        or _first_subcommand(sys.argv[1:]) in ("check-model-config", "review")
+    ):
         rust_bin = ROOT / "build/rust-fast-math/release/tokspur"
         if not rust_bin.is_file():
             sys.stderr.write(
@@ -1718,6 +1738,10 @@ def main() -> None:
     sub.add_parser(
         "check-model-config",
         help="Compare a local config.json with the Flash-Next text profile",
+    )
+    sub.add_parser(
+        "review",
+        help="Run or resume a clause-by-clause contract review (--document, --corpus, --rubric, --evidence-ledger)",
     )
     p_pull = sub.add_parser(
         "pull",

@@ -1,10 +1,12 @@
 //! Evidence-ledger segmentation, span verification, prose validation, and grounding guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use tokspur_json::{Json, Kind, parse_json};
 use tokspur_text::sha256::{Sha256, hex};
+
+use crate::review::rubric::{Rubric, RubricGuards, check_forbidden_phrases};
 
 /// Required output language for a clause's findings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +63,7 @@ impl ReviewLanguage {
     }
 }
 
-/// One retrieved, verbatim sentence span within a clause.
+/// One retrieved, verbatim sentence span within a clause or reference document.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EvidenceSpan {
     pub id: String,
@@ -73,6 +75,7 @@ pub struct EvidenceSpan {
     pub char_start: usize,
     pub char_end: usize,
     pub span_sha256: String,
+    pub source_sha256: String,
 }
 
 impl fmt::Debug for EvidenceSpan {
@@ -87,7 +90,16 @@ impl fmt::Debug for EvidenceSpan {
     }
 }
 
-/// Canonical evidence registry for a single retrieved clause revision.
+/// One retrieved corpus reference document attached to a clause's active lookup registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetrievedSource {
+    pub source_id: String,
+    pub title: String,
+    pub text: String,
+    pub text_sha256: String,
+}
+
+/// Canonical evidence registry for a single retrieved clause revision (and any retrieved corpus documents).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClauseRegistry {
     pub clause_id: String,
@@ -95,6 +107,27 @@ pub struct ClauseRegistry {
     pub clause_text: String,
     pub clause_sha256: String,
     pub spans: Vec<EvidenceSpan>,
+    pub extra_sources: Vec<RetrievedSource>,
+}
+
+impl ClauseRegistry {
+    /// Merges retrieved corpus reference spans into this clause registry, deduplicating by span `id`.
+    pub fn merge_reference_spans(&mut self, source: RetrievedSource, spans: &[EvidenceSpan]) {
+        if let Some(existing_src) = self
+            .extra_sources
+            .iter_mut()
+            .find(|s| s.source_id == source.source_id)
+        {
+            *existing_src = source;
+        } else {
+            self.extra_sources.push(source);
+        }
+        for span in spans {
+            if !self.spans.iter().any(|existing| existing.id == span.id) {
+                self.spans.push(span.clone());
+            }
+        }
+    }
 }
 
 impl fmt::Debug for ClauseRegistry {
@@ -104,6 +137,7 @@ impl fmt::Debug for ClauseRegistry {
             .field("clause_id", &self.clause_id)
             .field("clause_sha256", &self.clause_sha256)
             .field("spans", &self.spans.len())
+            .field("extra_sources", &self.extra_sources.len())
             .finish()
     }
 }
@@ -120,6 +154,8 @@ pub struct ValidatedFinding {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RenderedCitation {
     pub id: String,
+    pub source_id: String,
+    pub source_sha256: String,
     pub label: String,
     pub quote: String,
     pub byte_start: usize,
@@ -192,6 +228,7 @@ pub fn clause_evidence(
         return Err("invalid clause evidence".to_owned());
     }
 
+    let clause_sha256 = sha256_hex(text.as_bytes());
     let mut spans = Vec::with_capacity(raw_ranges.len());
     for (idx, (byte_start, byte_end)) in raw_ranges.into_iter().enumerate() {
         let Some(slice) = text.get(byte_start..byte_end) else {
@@ -212,6 +249,7 @@ pub fn clause_evidence(
             char_start,
             char_end,
             span_sha256: sha256_hex(slice.as_bytes()),
+            source_sha256: clause_sha256.clone(),
         });
     }
 
@@ -219,8 +257,9 @@ pub fn clause_evidence(
         clause_id: clause_id.to_owned(),
         title: title.to_owned(),
         clause_text: text.to_owned(),
-        clause_sha256: sha256_hex(text.as_bytes()),
+        clause_sha256,
         spans,
+        extra_sources: Vec::new(),
     };
     verify_registry_against_clause(&registry, text)?;
     Ok(registry)
@@ -254,7 +293,7 @@ fn trim_whitespace_range(text: &str, start: usize, end: usize) -> Option<(usize,
     Some((start + lead, start + lead + tail))
 }
 
-fn split_sentence_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn split_sentence_byte_ranges(text: &str) -> Vec<(usize, usize)> {
     let Some((window_start, window_end)) = trim_whitespace_range(text, 0, text.len()) else {
         return Vec::new();
     };
@@ -330,7 +369,8 @@ fn split_sentence_byte_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Verifies that `registry` and every span in it match `current_clause_text` byte for byte.
+/// Verifies that `registry` and every contract or retrieved corpus span in it match their
+/// respective source text byte for byte.
 pub fn verify_registry_against_clause(
     registry: &ClauseRegistry,
     current_clause_text: &str,
@@ -342,26 +382,59 @@ pub fn verify_registry_against_clause(
     if registry.clause_sha256 != actual_clause_sha || registry.clause_text != current_clause_text {
         return Err("clause text changed since evidence was retrieved".to_owned());
     }
-    let mut seen_ids = BTreeSet::new();
-    for span in &registry.spans {
-        if span.clause_id != registry.clause_id {
-            return Err("evidence span belongs to another clause".to_owned());
+    let mut extra_map: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for src in &registry.extra_sources {
+        if src.source_id == registry.clause_id {
+            return Err("extra reference source collides with contract clause ID".to_owned());
         }
+        if sha256_hex(src.text.as_bytes()) != src.text_sha256 {
+            return Err("retrieved reference text changed since lookup".to_owned());
+        }
+        if extra_map
+            .insert(
+                src.source_id.as_str(),
+                (src.text.as_str(), src.text_sha256.as_str()),
+            )
+            .is_some()
+        {
+            return Err("duplicate retrieved reference source in registry".to_owned());
+        }
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut has_clause_span = false;
+    for span in &registry.spans {
         if !seen_ids.insert(span.id.as_str()) {
             return Err("duplicate evidence ID in registry".to_owned());
         }
-        if span.byte_start >= span.byte_end || span.byte_end > current_clause_text.len() {
+        let (target_text, expected_source_sha) = if span.clause_id == registry.clause_id {
+            has_clause_span = true;
+            (current_clause_text, actual_clause_sha.as_str())
+        } else if let Some(&(ref_text, ref_sha)) = extra_map.get(span.clause_id.as_str()) {
+            (ref_text, ref_sha)
+        } else {
+            return Err(
+                "evidence span belongs to another clause or unretrieved reference".to_owned(),
+            );
+        };
+        if !span.source_sha256.is_empty() && span.source_sha256 != expected_source_sha {
+            return Err("evidence span source digest mismatch".to_owned());
+        }
+        if span.byte_start >= span.byte_end || span.byte_end > target_text.len() {
             return Err("evidence span byte offsets are out of bounds".to_owned());
         }
-        let Some(slice) = current_clause_text.get(span.byte_start..span.byte_end) else {
+        let Some(slice) = target_text.get(span.byte_start..span.byte_end) else {
             return Err("evidence span does not fall on UTF-8 boundaries".to_owned());
         };
         if slice != span.quote {
-            return Err("evidence span quote differs from current clause text".to_owned());
+            return Err("evidence span quote differs from source text".to_owned());
         }
         if sha256_hex(slice.as_bytes()) != span.span_sha256 {
-            return Err("evidence span digest differs from current clause text".to_owned());
+            return Err("evidence span digest differs from source text".to_owned());
         }
+    }
+    if !has_clause_span {
+        return Err("clause evidence registry contains no contract clause spans".to_owned());
     }
     Ok(())
 }
@@ -421,7 +494,9 @@ pub fn resolve_spans<'a>(
     let mut resolved = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(found) = spans.iter().find(|span| &span.id == id) else {
-            return Err("citation refers to evidence not returned by the lookup".to_owned());
+            return Err(format!(
+                "citation '{id}' refers to evidence not returned by the lookup; cite only returned clause IDs or call lookup_reference first"
+            ));
         };
         resolved.push(found);
     }
@@ -438,6 +513,8 @@ pub fn render_citations(
         .into_iter()
         .map(|item| RenderedCitation {
             id: item.id.clone(),
+            source_id: item.clause_id.clone(),
+            source_sha256: item.source_sha256.clone(),
             label: item.label.clone(),
             quote: item.quote.clone(),
             byte_start: item.byte_start,
@@ -456,6 +533,36 @@ pub fn render_note(
     review_lang: ReviewLanguage,
     guard_prose: bool,
 ) -> Result<RenderedLedgerNote, String> {
+    let policy = Rubric {
+        guards: if guard_prose {
+            RubricGuards::default()
+        } else {
+            RubricGuards::all_disabled()
+        },
+        ..Rubric::default()
+    };
+    render_note_with_rubric(
+        raw_arguments,
+        expected_clause_id,
+        registry,
+        current_clause_text,
+        review_lang,
+        Some(&policy),
+    )
+}
+
+/// Validates a `save_note` JSON argument string against `registry` and an optional `Rubric` policy.
+pub fn render_note_with_rubric(
+    raw_arguments: &str,
+    expected_clause_id: &str,
+    registry: &ClauseRegistry,
+    current_clause_text: &str,
+    review_lang: ReviewLanguage,
+    rubric: Option<&Rubric>,
+) -> Result<RenderedLedgerNote, String> {
+    let default_rubric = Rubric::default();
+    let active_rubric = rubric.unwrap_or(&default_rubric);
+
     if registry.clause_id != expected_clause_id {
         return Err("look up the current clause before saving it".to_owned());
     }
@@ -545,20 +652,28 @@ pub fn render_note(
                     "write every issue and replacement for clause {expected_clause_id} in {lang_name}"
                 ));
             }
-            if guard_prose
+            if active_rubric.guards.guard_prose
                 && clause_lang == ClauseLanguage::Japanese
-                && !stray_latin_words(text, &cited_quotes).is_empty()
+                && !stray_latin_words_with_allowlist(
+                    text,
+                    &cited_quotes,
+                    &active_rubric.allowed_acronyms,
+                )
+                .is_empty()
             {
                 return Err(
                     "issue と replacement は普通の英単語を混ぜず、日本語の文章で記述してください。"
                         .to_owned(),
                 );
             }
+            check_forbidden_phrases(
+                &format!("finding {key}"),
+                text,
+                &active_rubric.guards.forbid_phrases,
+            )?;
         }
 
-        if guard_prose {
-            check_claim(issue_raw, &cited_spans)?;
-        }
+        check_claim_with_guards(issue_raw, &cited_spans, &active_rubric.guards)?;
 
         for id in &evidence_ids {
             if !ordered_used_ids.iter().any(|existing| existing == id) {
@@ -575,7 +690,23 @@ pub fn render_note(
 
     let citations = render_citations(&ordered_used_ids, &registry.spans, true)?;
     for cited in &citations {
-        if current_clause_text.get(cited.byte_start..cited.byte_end) != Some(cited.quote.as_str()) {
+        let source_text = if cited.source_id == expected_clause_id {
+            current_clause_text
+        } else if let Some(extra) = registry
+            .extra_sources
+            .iter()
+            .find(|s| s.source_id == cited.source_id)
+        {
+            if !cited.source_sha256.is_empty() && cited.source_sha256 != extra.text_sha256 {
+                return Err("rendered reference citation failed digest verification".to_owned());
+            }
+            extra.text.as_str()
+        } else {
+            return Err("rendered citation refers to unknown source".to_owned());
+        };
+        if source_text.get(cited.byte_start..cited.byte_end) != Some(cited.quote.as_str())
+            || sha256_hex(cited.quote.as_bytes()) != cited.span_sha256
+        {
             return Err("rendered citation failed span verification".to_owned());
         }
     }
@@ -685,6 +816,10 @@ fn count_ascii_latin(text: &str) -> usize {
     text.chars().filter(char::is_ascii_alphabetic).count()
 }
 
+pub(crate) fn fold_fullwidth_ascii_pub(text: &str) -> String {
+    fold_fullwidth_ascii(text)
+}
+
 /// Normalises fullwidth ASCII printable scalars (`U+FF01..=U+FF5E`) to ASCII (`0x21..=0x7E`),
 /// matching Unicode NFKC on fullwidth Latin letters, digits, and punctuation.
 fn fold_fullwidth_ascii(text: &str) -> String {
@@ -771,6 +906,23 @@ fn contains_canonical_id(text: &str) -> bool {
                     if k > j + 2 && (k == bytes.len() || !is_word_byte(bytes[k])) {
                         return true;
                     }
+                }
+            }
+            // Check `[A-Z][A-Z0-9]{0,15}\.P\d+` corpus span IDs (case-insensitive)
+            let mut rp = i + 1;
+            while rp < bytes.len() && bytes[rp].is_ascii_alphanumeric() && (rp - i) <= 15 {
+                rp += 1;
+            }
+            if rp + 1 < bytes.len()
+                && bytes[rp] == b'.'
+                && bytes[rp + 1].eq_ignore_ascii_case(&b'p')
+            {
+                let mut rk = rp + 2;
+                while rk < bytes.len() && bytes[rk].is_ascii_digit() {
+                    rk += 1;
+                }
+                if rk > rp + 2 && (rk == bytes.len() || !is_word_byte(bytes[rk])) {
+                    return true;
                 }
             }
             // Check `[A-Z]\d+#\d+(?:\.\d+)*` (case-insensitive)
@@ -919,6 +1071,15 @@ const ALLOWED_MIXED_ACRONYMS: &[&str] = &[
 /// `cited_quotes`. Uppercase acronyms (`API`, `SLA`, `S3`, `ISO27001`, `SHA-256`) and curated
 /// mixed-case technical identifiers (`IPv4`, `OAuth`, `SaaS`, `mTLS`) are allowed.
 pub fn stray_latin_words(text: &str, cited_quotes: &[&str]) -> Vec<String> {
+    stray_latin_words_with_allowlist(text, cited_quotes, &[])
+}
+
+/// Like [`stray_latin_words`], with additional rubric-configured `extra_allowed` mixed/ASCII tokens.
+pub fn stray_latin_words_with_allowlist(
+    text: &str,
+    cited_quotes: &[&str],
+    extra_allowed: &[String],
+) -> Vec<String> {
     let without_verbatim = strip_verbatim_cited_quotations(text, cited_quotes);
     let folded = fold_fullwidth_ascii(&without_verbatim);
     let bytes = folded.as_bytes();
@@ -930,6 +1091,25 @@ pub fn stray_latin_words(text: &str, cited_quotes: &[&str]) -> Vec<String> {
             i += 1;
             continue;
         }
+        // Check multi-character rubric allowlist entries (including dotted/hyphenated forms like `Next.js`).
+        let mut matched_multi = None;
+        for allowed in extra_allowed {
+            let len = allowed.len();
+            if len > 0
+                && bytes.get(i..i + len) == Some(allowed.as_bytes())
+                && bytes
+                    .get(i + len)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            {
+                matched_multi = Some(len);
+                break;
+            }
+        }
+        if let Some(advance) = matched_multi {
+            i += advance;
+            continue;
+        }
+
         let start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
             i += 1;
@@ -938,7 +1118,9 @@ pub fn stray_latin_words(text: &str, cited_quotes: &[&str]) -> Vec<String> {
         if !token.bytes().any(|b| b.is_ascii_alphabetic()) {
             continue;
         }
-        if ALLOWED_MIXED_ACRONYMS.contains(&token) {
+        if ALLOWED_MIXED_ACRONYMS.contains(&token)
+            || extra_allowed.iter().any(|allowed| allowed == token)
+        {
             continue;
         }
         let all_letters_upper = token
@@ -972,6 +1154,22 @@ pub fn stray_latin_words(text: &str, cited_quotes: &[&str]) -> Vec<String> {
 /// 3. Referral/reporting vs decision authority;
 /// 4. Express support requirement for claims about who may choose, approve, or decide.
 pub fn check_claim(issue: &str, cited: &[&EvidenceSpan]) -> Result<(), String> {
+    check_claim_with_guards(issue, cited, &RubricGuards::default())
+}
+
+/// Checks factual assertions against `cited` using the active [`RubricGuards`] toggles.
+pub fn check_claim_with_guards(
+    issue: &str,
+    cited: &[&EvidenceSpan],
+    guards: &RubricGuards,
+) -> Result<(), String> {
+    if !guards.require_express_cap_for_unlimited
+        && !guards.forbid_fault_attribution
+        && !guards.require_express_authority
+    {
+        return Ok(());
+    }
+
     let mut source = String::new();
     for (idx, span) in cited.iter().enumerate() {
         if idx > 0 {
@@ -986,18 +1184,22 @@ pub fn check_claim(issue: &str, cited: &[&EvidenceSpan]) -> Result<(), String> {
     let source_words = tokenize_english_words(&source_en);
 
     // 1. Cap overstatement guard
-    let unscoped_no_cap = has_en_no_cap(&issue_words) && !has_en_clause_scope(&issue_words);
-    if (has_absolute_cap(issue, &issue_words) || unscoped_no_cap)
-        && !has_explicit_no_cap(&source, &source_words)
-    {
-        return Err(
-            "The evidence does not state unlimited liability. Describe any missing cap as an omission in this clause."
-                .to_owned(),
-        );
+    if guards.require_express_cap_for_unlimited {
+        let unscoped_no_cap = has_en_no_cap(&issue_words) && !has_en_clause_scope(&issue_words);
+        if (has_absolute_cap(issue, &issue_words) || unscoped_no_cap)
+            && !has_explicit_no_cap(&source, &source_words)
+        {
+            return Err(
+                "The evidence does not state unlimited liability. Describe any missing cap as an omission in this clause."
+                    .to_owned(),
+            );
+        }
     }
 
     // 2. Cause / staffing control guard
-    if has_control_assertion(issue, &issue_words) && !has_control_assertion(&source, &source_words)
+    if guards.forbid_fault_attribution
+        && has_control_assertion(issue, &issue_words)
+        && !has_control_assertion(&source, &source_words)
     {
         return Err(
             "The evidence does not establish who controls the cause. Describe the contractual allocation of risk."
@@ -1005,40 +1207,42 @@ pub fn check_claim(issue: &str, cited: &[&EvidenceSpan]) -> Result<(), String> {
         );
     }
 
-    // 3. Decision / determination authority (referral vs express grant vs silence)
-    if has_decision_authority_claim(issue, &issue_words)
-        && !has_express_decision_authority(&source, &source_words)
-    {
-        if has_referral_or_reporting(&source, &source_words) {
+    if guards.require_express_authority {
+        // 3. Decision / determination authority (referral vs express grant vs silence)
+        if has_decision_authority_claim(issue, &issue_words)
+            && !has_express_decision_authority(&source, &source_words)
+        {
+            if has_referral_or_reporting(&source, &source_words) {
+                return Err(
+                    "The evidence describes referral or reporting. State the referral and its risk without assigning decision authority."
+                        .to_owned(),
+                );
+            }
             return Err(
-                "The evidence describes referral or reporting. State the referral and its risk without assigning decision authority."
+                "The evidence does not state who may choose, approve or decide. Describe any unspecified decision authority as an omission in this clause."
                     .to_owned(),
             );
         }
-        return Err(
-            "The evidence does not state who may choose, approve or decide. Describe any unspecified decision authority as an omission in this clause."
-                .to_owned(),
-        );
-    }
 
-    // 4a. Choice / selection / designation authority (e.g. third-party depository selection)
-    if has_choice_authority_claim(issue, &issue_words)
-        && !has_express_choice_authority(&source, &source_words)
-    {
-        return Err(
-            "The evidence does not state who may choose, approve or decide. Describe any unspecified selection rule as an omission in this clause."
-                .to_owned(),
-        );
-    }
+        // 4a. Choice / selection / designation authority (e.g. third-party depository selection)
+        if has_choice_authority_claim(issue, &issue_words)
+            && !has_express_choice_authority(&source, &source_words)
+        {
+            return Err(
+                "The evidence does not state who may choose, approve or decide. Describe any unspecified selection rule as an omission in this clause."
+                    .to_owned(),
+            );
+        }
 
-    // 4b. Approval / consent / authorisation power
-    if has_approval_authority_claim(issue, &issue_words)
-        && !has_express_approval_authority(&source, &source_words)
-    {
-        return Err(
-            "The evidence does not state who may choose, approve or decide. Describe any unspecified approval rule as an omission in this clause."
-                .to_owned(),
-        );
+        // 4b. Approval / consent / authorisation power
+        if has_approval_authority_claim(issue, &issue_words)
+            && !has_express_approval_authority(&source, &source_words)
+        {
+            return Err(
+                "The evidence does not state who may choose, approve or decide. Describe any unspecified approval rule as an omission in this clause."
+                    .to_owned(),
+            );
+        }
     }
 
     Ok(())
@@ -2274,5 +2478,146 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn corpus_reference_spans_verify_and_inline_corpus_ids_are_rejected() {
+        let clause_text = "個人データの漏えい時は速やかに甲へ通知する。";
+        let mut reg = clause_evidence("1", "漏えい通知", clause_text, true).unwrap();
+
+        let corpus_doc = crate::review::corpus::CorpusDocument::build(
+            "S01".to_owned(),
+            "個人情報取扱基準".to_owned(),
+            "漏えい発覚から72時間以内に書面で報告しなければならない。".to_owned(),
+        )
+        .unwrap();
+        reg.merge_reference_spans(corpus_doc.to_retrieved_source(), &corpus_doc.spans);
+        reg.merge_reference_spans(corpus_doc.to_retrieved_source(), &corpus_doc.spans); // deduplicated
+        assert_eq!(reg.spans.len(), 2);
+
+        // Inline S01.P1 or R02.P3 in prose must be rejected!
+        for bad_inline in [
+            "基準S01.P1の72時間上限が契約条文に明記されていない。",
+            "基準Ｒ０２．Ｐ３に照らして期限が不明確である。",
+        ] {
+            let bad = note_json(
+                "1",
+                "high",
+                bad_inline,
+                "72時間以内の通知義務を明記する。",
+                &["C01.S1", "S01.P1"],
+            );
+            let err = render_note(&bad, "1", &reg, clause_text, ReviewLanguage::Japanese, true)
+                .unwrap_err();
+            assert_eq!(err, "put all citations in evidence_ids");
+        }
+
+        // Unretrieved S02.P1 must be rejected!
+        let unretrieved = note_json(
+            "1",
+            "high",
+            "通知期限が速やかにとしか定められていない。",
+            "72時間以内の書面通知を定める。",
+            &["C01.S1", "S02.P1"],
+        );
+        assert!(
+            render_note(
+                &unretrieved,
+                "1",
+                &reg,
+                clause_text,
+                ReviewLanguage::Japanese,
+                true
+            )
+            .is_err()
+        );
+
+        // Proper citation in evidence_ids citing both C01.S1 and S01.P1 passes and renders both!
+        let good = note_json(
+            "1",
+            "high",
+            "通知期限が速やかにとしか定められておらず、72時間以内の書面報告基準を満たさないおそれがある。",
+            "発覚から72時間以内に書面で報告する義務を定める。",
+            &["C01.S1", "S01.P1"],
+        );
+        let rendered = render_note(
+            &good,
+            "1",
+            &reg,
+            clause_text,
+            ReviewLanguage::Japanese,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rendered.citations.len(), 2);
+        assert_eq!(rendered.citations[0].id, "C01.S1");
+        assert_eq!(rendered.citations[1].id, "S01.P1");
+        assert_eq!(rendered.citations[1].source_id, "S01");
+        assert!(rendered.body.contains("[C01.S1] [S01.P1]"));
+    }
+
+    #[test]
+    fn rubric_acronyms_guard_toggles_and_forbid_phrases_take_effect() {
+        let ja_text = "乙は認証基盤を運用し、第三者機関に手順書を預託する。";
+        let reg_ja = clause_evidence("2", "認証と預託", ja_text, true).unwrap();
+
+        // Without custom rubric, mixed-case `eIDAS` and `k8s` are rejected as stray Latin words.
+        let with_custom_terms = note_json(
+            "2",
+            "high",
+            "eIDAS準拠およびk8s基盤の監査証跡要件と、第三者機関の選定権限が乙に委ねられている。",
+            "監査要件と双方合意による選定を明記する。",
+            &["C02.S1"],
+        );
+        assert!(
+            render_note(
+                &with_custom_terms,
+                "2",
+                &reg_ja,
+                ja_text,
+                ReviewLanguage::Japanese,
+                true
+            )
+            .is_err()
+        );
+
+        // Rubric allowing `eIDAS` + `k8s` and disabling `require_express_authority` permits it!
+        let mut rubric = Rubric {
+            allowed_acronyms: vec!["eIDAS".to_owned(), "k8s".to_owned()],
+            ..Rubric::default()
+        };
+        rubric.guards.require_express_authority = false;
+        rubric.guards.forbid_phrases = vec!["絶対安全".to_owned()];
+
+        assert!(
+            render_note_with_rubric(
+                &with_custom_terms,
+                "2",
+                &reg_ja,
+                ja_text,
+                ReviewLanguage::Japanese,
+                Some(&rubric),
+            )
+            .is_ok()
+        );
+
+        // `forbid_phrases` rejects forbidden substring with actionable message.
+        let forbidden = note_json(
+            "2",
+            "medium",
+            "絶対安全とはいえない運用体制となっている。",
+            "監査基準を定める。",
+            &["C02.S1"],
+        );
+        let f_err = render_note_with_rubric(
+            &forbidden,
+            "2",
+            &reg_ja,
+            ja_text,
+            ReviewLanguage::Japanese,
+            Some(&rubric),
+        )
+        .unwrap_err();
+        assert!(f_err.contains("絶対安全"), "err={f_err}");
     }
 }
