@@ -11,6 +11,8 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <string>
 #include <random>
 #include <span>
 #include <utility>
@@ -484,6 +486,333 @@ void test_sticky_nonfinite_guards(const char* metallib) {
     check(g.memory().live_bytes == initial_bytes, "test_sticky_nonfinite_guards leaked GPU buffers");
 }
 
+uint16_t f32_to_bf16_bits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (((bits >> 23) & 0xffu) == 0xffu) return uint16_t((bits >> 16) | ((bits & 0x7fffffu) ? 1u : 0u));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return uint16_t(bits >> 16);
+}
+
+std::vector<uint16_t> make_bf16_matrix(uint32_t rows, uint32_t cols, uint32_t seed) {
+    std::vector<uint16_t> out(size_t(rows) * cols);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.125f);
+    for (uint16_t& v : out) v = f32_to_bf16_bits(dist(rng));
+    return out;
+}
+
+struct ErrorPeaks {
+    double absolute = 0.0;
+    double nmse = 0.0;
+};
+
+void assert_close_f32(ErrorPeaks& peaks, std::span<const float> a, std::span<const float> b, float abs_tol, const char* what) {
+    check(a.size() == b.size(), what);
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float limit = std::max(abs_tol, 2e-6f * std::fabs(a[i]));
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > limit) {
+            std::cerr << what << " mismatch at " << i << ": baseline=" << a[i] << " fused=" << b[i]
+                      << " diff=" << std::fabs(a[i] - b[i]) << " limit=" << limit << '\n';
+            throw FormatError(what);
+        }
+        const double d = double(a[i]) - double(b[i]);
+        peaks.absolute = std::max(peaks.absolute, std::fabs(d));
+        err2 += d * d;
+        ref2 += double(a[i]) * double(a[i]);
+    }
+    const double nmse = ref2 > 0.0 ? err2 / ref2 : (err2 == 0.0 ? 0.0 : std::numeric_limits<double>::infinity());
+    peaks.nmse = std::max(peaks.nmse, nmse);
+    if (nmse > 1e-12) {
+        std::cerr << what << " NMSE too high: " << nmse << '\n';
+        throw FormatError(what);
+    }
+}
+
+void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
+    {
+        MetalGraph probe(metallib, 64ull << 20);
+        if (!probe.supports_metal4()) return;
+    }
+    constexpr ResidualShape rshape{4u, 2560u, 320u};
+    constexpr uint32_t stream_width = rshape.branches * rshape.channels; // 10240
+    constexpr uint32_t max_steps = 8u;
+    constexpr float eps = 1e-6f;
+
+    // Small Q8 projections use four K splits. At model dimensions the combined
+    // GDN and QSA tile counts (256 and 208) each require a single K pass.
+    const uint32_t qkv = model_shape ? 10240u : 1024u;
+    const uint32_t gate = model_shape ? 6144u : 512u;
+    const uint32_t kv_down = model_shape ? 12288u : 512u;
+    const uint32_t q_down = 512u;
+    const uint32_t value = model_shape ? 512u : 1024u;
+    const uint32_t index_cols = model_shape ? rshape.channels : 512u;
+    const uint32_t index_query = model_shape ? 512u : 1536u;
+    const uint32_t index_key = model_shape ? 128u : 512u;
+
+    auto pack_lanes = [](const std::vector<std::byte>& gguf, uint32_t cols) {
+        std::vector<std::byte> packed(gguf.size(), std::byte{0});
+        lanes::pack_rows(lanes::row_layout(8, cols), gguf, packed);
+        return packed;
+    };
+
+    const auto down_bytes = pack_lanes(make_q8_gguf_matrix(rshape.rank, stream_width, 0xA01u), stream_width);
+    const auto up_bytes = pack_lanes(make_q8_gguf_matrix(stream_width, rshape.rank, 0xA02u), rshape.rank);
+    const auto out_bytes = pack_lanes(make_q8_gguf_matrix(4096u, rshape.channels, 0xA03u), rshape.channels);
+    const auto seg2_w0_bytes = pack_lanes(make_q8_gguf_matrix(qkv, rshape.channels, 0xA04u), rshape.channels);
+    const auto seg2_w1_bytes = pack_lanes(make_q8_gguf_matrix(gate, rshape.channels, 0xA05u), rshape.channels);
+    const auto seg3_w0_bytes = pack_lanes(make_q8_gguf_matrix(kv_down, rshape.channels, 0xA06u), rshape.channels);
+    const auto seg3_w1_bytes = pack_lanes(make_q8_gguf_matrix(q_down, rshape.channels, 0xA07u), rshape.channels);
+    const auto seg3_w2_bytes = pack_lanes(make_q8_gguf_matrix(value, rshape.channels, 0xA08u), rshape.channels);
+    const auto gate_bytes = pack_lanes(make_q8_gguf_matrix(512u, rshape.channels, 0xA09u), rshape.channels);
+    const auto swiglu_up_bytes = pack_lanes(make_q8_gguf_matrix(512u, rshape.channels, 0xA0Au), rshape.channels);
+    const auto bf16_w0_vec = make_bf16_matrix(index_query, index_cols, 0xA0Bu);
+    const auto bf16_w1_vec = make_bf16_matrix(index_key, index_cols, 0xA0Cu);
+
+    const auto gains_f32 = make_f32_vector(stream_width, 0xB01u, 0.5f);
+    const auto inject_f32 = make_f32_vector(size_t(rshape.branches) * stream_width, 0xB02u, 0.05f);
+    const auto streams_f32 = make_f32_vector(size_t(max_steps) * stream_width, 0xB03u, 0.75f);
+    const auto x2560_f32 = make_f32_vector(size_t(max_steps) * rshape.channels, 0xB04u, 0.6f);
+    const auto index_x_f32 = model_shape ? x2560_f32 : make_f32_vector(size_t(max_steps) * index_cols, 0xB05u, 0.6f);
+    const auto w_exp_f32 = make_f32_vector(512u * rshape.channels, 0xB06u, 0.05f);
+    const auto w_sh_f32 = make_f32_vector(rshape.channels, 0xB07u, 0.05f);
+
+    struct M8Outputs {
+        std::vector<float> hc_in, hc_sc, final_mix, final_log;
+        std::vector<float> seg2_0, seg2_1, seg3_0, seg3_1, seg3_2;
+        std::vector<float> swiglu, bf16_0, bf16_1, router_exp, router_sh;
+        uint64_t hc_read_disp = 0, final_disp = 0;
+    };
+
+    auto run_arm = [&](bool fused_m8, uint32_t steps) {
+        MetalGraph g(metallib, 512ull << 20);
+        g.configure_block_gemv(1u);
+        g.configure_small_gemv(16u);
+        g.configure_q8_tile64_cache(true);
+        g.configure_verify_nax(true, false);
+        g.configure_verify_nax_m8(true);
+        g.configure_verify_hc_gdn_fused(fused_m8);
+        check(g.verify_m8_fused() == fused_m8, "verify_m8_fused() state mismatch");
+        g.prepare_q8_matvec_many_all();
+        g.prepare_gdn_chunk();
+        g.prepare_hc_rows();
+        const std::array<std::pair<uint32_t, PrefillWeightLayout>, 0> no_moe{};
+        g.prepare_verify_nax(no_moe);
+        g.prepare_verify_hc_gdn_fused();
+
+        auto upload_lane_q8 = [&](const std::vector<std::byte>& bytes, uint32_t cols, uint32_t rows, const char* tag) {
+            const auto v = g.upload(bytes, tag, true);
+            g.register_lane_matrix(v, {8u, cols, rows, 1u});
+            check(g.has_q8_tile64_entry(v, cols, rows), "missing q8_tile64 entry");
+            return v;
+        };
+
+        const auto w_down = upload_lane_q8(down_bytes, stream_width, rshape.rank, "m8.down");
+        const auto w_up = upload_lane_q8(up_bytes, rshape.rank, stream_width, "m8.up");
+        const auto w_out = upload_lane_q8(out_bytes, rshape.channels, 4096u, "m8.out");
+        const auto w_s20 = upload_lane_q8(seg2_w0_bytes, rshape.channels, qkv, "m8.s20");
+        const auto w_s21 = upload_lane_q8(seg2_w1_bytes, rshape.channels, gate, "m8.s21");
+        const auto w_s30 = upload_lane_q8(seg3_w0_bytes, rshape.channels, kv_down, "m8.s30");
+        const auto w_s31 = upload_lane_q8(seg3_w1_bytes, rshape.channels, q_down, "m8.s31");
+        const auto w_s32 = upload_lane_q8(seg3_w2_bytes, rshape.channels, value, "m8.s32");
+        const auto w_gate = upload_lane_q8(gate_bytes, rshape.channels, 512u, "m8.gate");
+        const auto w_sup = upload_lane_q8(swiglu_up_bytes, rshape.channels, 512u, "m8.sup");
+        const auto w_bf0 = g.upload(std::as_bytes(std::span(bf16_w0_vec)), "m8.bf0", true);
+        const auto w_bf1 = g.upload(std::as_bytes(std::span(bf16_w1_vec)), "m8.bf1", true);
+        const auto w_gains = g.upload(std::as_bytes(std::span(gains_f32)), "m8.gains", true);
+        const auto w_inject = g.upload(std::as_bytes(std::span(inject_f32)), "m8.inject", true);
+        const auto w_exp = g.upload(std::as_bytes(std::span(w_exp_f32)), "m8.exp", true);
+        const auto w_sh = g.upload(std::as_bytes(std::span(w_sh_f32)), "m8.sh", true);
+
+        const ResidualWeights rw{w_gains, GpuMatrix{w_down, 8u}, GpuMatrix{w_up, 8u}, GpuMatrix{w_inject, 0u}};
+        const MixerWeights mw{w_gains, GpuMatrix{w_down, 8u}, GpuMatrix{w_up, 8u}};
+        ResidualScratch rs{
+            g.zeros(uint64_t(max_steps) * stream_width * 4u, "m8.rnorm"),
+            g.zeros(uint64_t(max_steps) * rshape.rank * 4u, "m8.rbot"),
+            g.zeros(uint64_t(max_steps) * stream_width * 4u, "m8.rsc"),
+            g.zeros(uint64_t(max_steps) * 16u * rshape.branches * 4u, "m8.rinj"),
+            g.zeros(uint64_t(max_steps) * rshape.channels * 4u, "m8.rin"),
+            g.zeros(uint64_t(max_steps) * rshape.branches * 4u, "m8.rscales"),
+        };
+
+        const auto streams_gpu = g.upload(std::as_bytes(std::span(streams_f32)), "m8.streams", false);
+        const auto x2560_gpu = g.upload(std::as_bytes(std::span(x2560_f32)), "m8.x2560", false);
+        const auto index_x_gpu = g.upload(std::as_bytes(std::span(index_x_f32)), "m8.index_x", false);
+        const auto final_mix_gpu = g.zeros(uint64_t(max_steps) * rshape.channels * 4u, "m8.fmix");
+        const auto final_log_gpu = g.zeros(uint64_t(max_steps) * 4096u * 4u, "m8.flog");
+        const auto y_s20 = g.zeros(uint64_t(max_steps) * qkv * 4u, "m8.ys20");
+        const auto y_s21 = g.zeros(uint64_t(max_steps) * gate * 4u, "m8.ys21");
+        const auto y_s30 = g.zeros(uint64_t(max_steps) * kv_down * 4u, "m8.ys30");
+        const auto y_s31 = g.zeros(uint64_t(max_steps) * q_down * 4u, "m8.ys31");
+        const auto y_s32 = g.zeros(uint64_t(max_steps) * value * 4u, "m8.ys32");
+        const auto y_swi = g.zeros(uint64_t(max_steps) * 512u * 4u, "m8.yswi");
+        const auto y_bf0 = g.zeros(uint64_t(max_steps) * index_query * 4u, "m8.ybf0");
+        const auto y_bf1 = g.zeros(uint64_t(max_steps) * index_key * 4u, "m8.ybf1");
+        const auto y_rexp = g.zeros(uint64_t(max_steps) * 512u * 4u, "m8.yrexp");
+        const auto y_rsh = g.zeros(uint64_t(max_steps) * 4u, "m8.yrsh");
+
+        const GpuRowsF32 in2560{g.slice(x2560_gpu, 0, uint64_t(steps) * rshape.channels * 4u), steps, rshape.channels, rshape.channels * 4ull};
+        const GpuRowsF32 index_input{g.slice(index_x_gpu, 0, uint64_t(steps) * index_cols * 4u), steps, index_cols, index_cols * 4ull};
+        const GpuRowsF32 out_s20{g.slice(y_s20, 0, uint64_t(steps) * qkv * 4u), steps, qkv, qkv * 4ull};
+        const GpuRowsF32 out_s21{g.slice(y_s21, 0, uint64_t(steps) * gate * 4u), steps, gate, gate * 4ull};
+        const GpuRowsF32 out_s30{g.slice(y_s30, 0, uint64_t(steps) * kv_down * 4u), steps, kv_down, kv_down * 4ull};
+        const GpuRowsF32 out_s31{g.slice(y_s31, 0, uint64_t(steps) * q_down * 4u), steps, q_down, q_down * 4ull};
+        const GpuRowsF32 out_s32{g.slice(y_s32, 0, uint64_t(steps) * value * 4u), steps, value, value * 4ull};
+        const GpuRowsF32 out_swi{g.slice(y_swi, 0, uint64_t(steps) * 512u * 4u), steps, 512u, 512u * 4ull};
+        const GpuRowsF32 out_bf0{g.slice(y_bf0, 0, uint64_t(steps) * index_query * 4u), steps, index_query, index_query * 4ull};
+        const GpuRowsF32 out_bf1{g.slice(y_bf1, 0, uint64_t(steps) * index_key * 4u), steps, index_key, index_key * 4ull};
+        const GpuRowsF32 out_rexp{g.slice(y_rexp, 0, uint64_t(steps) * 512u * 4u), steps, 512u, 512u * 4ull};
+        const GpuRowsF32 out_rsh{g.slice(y_rsh, 0, uint64_t(steps) * 4u), steps, 1u, 4ull};
+
+        M8Outputs res;
+        res.hc_read_disp = verify_nax_residual_read_dispatches(g, rw, rshape, steps);
+        res.final_disp = verify_nax_final_dispatches(g, mw, GpuMatrix{w_out, 8u}, rs, rshape, 4096u, steps);
+
+        g.begin();
+        {
+            VerifyNaxScopeGuard scope(g, true);
+            encode_verify_nax_residual_read(g, rw, rs, streams_gpu, rshape, steps, eps);
+            encode_verify_nax_final_logits(g, mw, GpuMatrix{w_out, 8u}, rs, streams_gpu, final_mix_gpu, final_log_gpu,
+                                           rshape, 4096u, steps, eps);
+        }
+        const auto hc_batch = g.submit();
+        check(hc_batch.dispatches == res.hc_read_disp + res.final_disp,
+              "Flash-Next m8 verify_nax HC/final dispatch prediction differed from submitted dispatches");
+
+        g.begin();
+        {
+            VerifyNaxScopeGuard scope(g, true);
+            g.verify_nax_dense_q8_swiglu(w_gate, w_sup, in2560, out_swi);
+            if (fused_m8) {
+                g.verify_nax_dense_q8_seg3(w_s20, w_s21, GpuView{}, in2560, out_s20, out_s21, GpuRowsF32{});
+                g.verify_nax_dense_q8_seg3(w_s30, w_s31, w_s32, in2560, out_s30, out_s31, out_s32);
+                g.verify_nax_bf16_seg2(w_bf0, w_bf1, index_input, out_bf0, out_bf1);
+                g.verify_fused_expert_and_shared_gate_f32(w_exp, w_sh, in2560, out_rexp, out_rsh);
+            } else {
+                g.nax_m8_dense_q8(w_s20, in2560, out_s20);
+                g.nax_m8_dense_q8(w_s21, in2560, out_s21);
+                g.nax_m8_dense_q8(w_s30, in2560, out_s30);
+                g.nax_m8_dense_q8(w_s31, in2560, out_s31);
+                g.nax_m8_dense_q8(w_s32, in2560, out_s32);
+                g.verify_nax_bf16(w_bf0, index_input, out_bf0);
+                g.verify_nax_bf16(w_bf1, index_input, out_bf1);
+                g.verify_fused_expert_gate_f32(w_exp, in2560, out_rexp);
+                g.verify_fused_shared_logit_f32(w_sh, in2560, out_rsh);
+            }
+        }
+        const auto seg_batch = g.submit();
+        check(seg_batch.dispatches == (fused_m8 ? 5ull : 10ull), "unexpected segment/router dispatch count");
+
+        auto read_vec = [&](GpuView v, size_t elems) {
+            std::vector<float> host(elems);
+            g.read(g.slice(v, 0, elems * 4u), std::as_writable_bytes(std::span(host)));
+            return host;
+        };
+        res.hc_in = read_vec(rs.input, size_t(steps) * rshape.channels);
+        res.hc_sc = read_vec(rs.scales, size_t(steps) * rshape.branches);
+        res.final_mix = read_vec(final_mix_gpu, size_t(steps) * rshape.channels);
+        res.final_log = read_vec(final_log_gpu, size_t(steps) * 4096u);
+        res.seg2_0 = read_vec(y_s20, size_t(steps) * qkv);
+        res.seg2_1 = read_vec(y_s21, size_t(steps) * gate);
+        res.seg3_0 = read_vec(y_s30, size_t(steps) * kv_down);
+        res.seg3_1 = read_vec(y_s31, size_t(steps) * q_down);
+        res.seg3_2 = read_vec(y_s32, size_t(steps) * value);
+        res.swiglu = read_vec(y_swi, size_t(steps) * 512u);
+        res.bf16_0 = read_vec(y_bf0, size_t(steps) * index_query);
+        res.bf16_1 = read_vec(y_bf1, size_t(steps) * index_key);
+        res.router_exp = read_vec(y_rexp, size_t(steps) * 512u);
+        res.router_sh = read_vec(y_rsh, steps);
+
+        if (fused_m8 && steps == 4u) {
+            for (size_t which = 0; which < 4; ++which) {
+                std::array views{in2560, out_s30, out_s31, out_s32};
+                views[which].stride_bytes -= sizeof(float);
+                g.begin();
+                {
+                    VerifyNaxScopeGuard scope(g, true);
+                    rejects([&] {
+                        g.verify_nax_dense_q8_seg3(w_s30, w_s31, w_s32, views[0], views[1], views[2], views[3]);
+                    }, "segmented Q8 accepted overlapping rows");
+                }
+                g.abort();
+            }
+            auto bad_x2560 = x2560_f32;
+            bad_x2560[2u * rshape.channels + 17u] = std::numeric_limits<float>::quiet_NaN();
+            g.write(x2560_gpu, std::as_bytes(std::span(bad_x2560)));
+            rejects([&] {
+                g.begin();
+                VerifyNaxScopeGuard scope(g, true);
+                g.verify_nax_dense_q8_seg3(w_s30, w_s31, w_s32, in2560, out_s30, out_s31, out_s32);
+                static_cast<void>(g.submit());
+            }, "nax_m8_dense_q8_seg3_t64_bf16 accepted NaN input");
+
+            auto bad_index_x = index_x_f32;
+            bad_index_x[1u * index_cols + 9u] = std::numeric_limits<float>::infinity();
+            g.write(index_x_gpu, std::as_bytes(std::span(bad_index_x)));
+            rejects([&] {
+                g.begin();
+                VerifyNaxScopeGuard scope(g, true);
+                g.verify_nax_bf16_seg2(w_bf0, w_bf1, index_input, out_bf0, out_bf1);
+                static_cast<void>(g.submit());
+            }, "nax_m8_dense_bf16_seg2_bf16 accepted Inf input");
+
+            auto bad_streams = streams_f32;
+            bad_streams[3u * stream_width + 99u] = std::numeric_limits<float>::quiet_NaN();
+            g.write(streams_gpu, std::as_bytes(std::span(bad_streams)));
+            rejects([&] {
+                g.begin();
+                VerifyNaxScopeGuard scope(g, true);
+                g.verify_nax_hc_up_gated_mix_q8(w_up,
+                    GpuRowsF32{g.slice(rs.bottleneck, 0, uint64_t(steps) * rshape.rank * 4u), steps, rshape.rank, rshape.rank * 4ull},
+                    g.slice(streams_gpu, 0, uint64_t(steps) * stream_width * 4u),
+                    GpuRowsF32{g.slice(rs.input, 0, uint64_t(steps) * rshape.channels * 4u), steps, rshape.channels, rshape.channels * 4ull},
+                    rshape.branches);
+                static_cast<void>(g.submit());
+            }, "nax_m8_hc_up_gated_mix_q8_t64_bf16 accepted NaN normalized stream");
+        }
+        return res;
+    };
+
+    std::map<std::string, ErrorPeaks> peaks;
+    for (uint32_t steps = 2; steps <= max_steps; ++steps) {
+        const auto ref = run_arm(false, steps);
+        const auto fus = run_arm(true, steps);
+        check(fus.hc_read_disp < ref.hc_read_disp && fus.final_disp < ref.final_disp,
+              "Flash-Next m8 fused HC/final did not reduce dispatches");
+        auto exact = [&](const char* name, auto field) {
+            assert_exact_f32(ref.*field, fus.*field, name);
+        };
+        exact("hc_in", &M8Outputs::hc_in);
+        exact("hc_sc", &M8Outputs::hc_sc);
+        exact("final_mix", &M8Outputs::final_mix);
+        exact("final_log", &M8Outputs::final_log);
+        exact("router_exp", &M8Outputs::router_exp);
+        exact("router_sh", &M8Outputs::router_sh);
+
+        // Combining tiles can change split-K reduction order. Check both
+        // per-element absolute/relative tolerance and normalised squared error.
+        auto close = [&](const char* name, auto field) {
+            assert_close_f32(peaks[name], ref.*field, fus.*field, 6e-5f, name);
+        };
+        close("seg2_0", &M8Outputs::seg2_0);
+        close("seg2_1", &M8Outputs::seg2_1);
+        close("seg3_0", &M8Outputs::seg3_0);
+        close("seg3_1", &M8Outputs::seg3_1);
+        close("seg3_2", &M8Outputs::seg3_2);
+        close("swiglu", &M8Outputs::swiglu);
+        close("bf16_0", &M8Outputs::bf16_0);
+        close("bf16_1", &M8Outputs::bf16_1);
+    }
+    std::cout << "verify_m8_fused [" << (model_shape ? "Flash-Next dimensions" : "small projections")
+              << ", m=2..8] 0-ULP exact: hc_in hc_sc final_mix final_log router_exp router_sh"
+              << " (peak_abs=0 peak_nmse=0)\n";
+    for (const auto& [name, peak] : peaks) {
+        std::cout << "  tolerance check " << name << " peak_abs=" << peak.absolute
+                  << " peak_nmse=" << peak.nmse << '\n';
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -494,6 +823,8 @@ int main(int argc, char** argv) {
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 1u);
         test_packed_hc_split(argv[1]);
         test_sticky_nonfinite_guards(argv[1]);
+        test_flash_next_m8_fused_parity(argv[1], false);
+        test_flash_next_m8_fused_parity(argv[1], true);
         std::cout << "verify_hc_gdn_fused: all layouts, split policies, step widths and non-finite guards passed\n";
         return 0;
     } catch (const std::exception& error) {

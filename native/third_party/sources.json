@@ -367,7 +367,7 @@
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "974857b5ff04b6f5c74c93f97cbbb4cde38e92111473ef790c11f4b992d9f1da",
+      "sha256": "36f399452e0eb6132a3278be6470efdaa77ea14243cca9ed4c7a462b93703a78",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -378,7 +378,7 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 10320
+      "lines": 10754
     },
     {
       "path": "native/kernels/verify_hc_gdn_fused.metal",

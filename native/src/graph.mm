@@ -1743,6 +1743,7 @@ struct MetalGraph::Impl {
                 std::strcmp(name, "nax_m8_dense_q8_t64_f32stage") == 0 ||
                 std::strcmp(name, "nax_m8_hc_down_inject_split_t64_f32") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_seg3_t64_f32stage") == 0 ||
+                std::strcmp(name, "nax_m8_dense_q8_seg3_t64_bf16") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_t64") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_t64_bf16in") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_swiglu_t64") == 0 ||
@@ -6413,6 +6414,10 @@ bool MetalGraph::verify_nax_m8() const {
     impl_->thread_check();
     return impl_->verify_nax_m8;
 }
+bool MetalGraph::verify_m8_fused() const {
+    const auto& p = *impl_; p.thread_check();
+    return p.verify_nax && p.verify_nax_m8 && (p.qwen4_dflash2_verify || p.verify_hc_gdn_fused);
+}
 bool MetalGraph::verify_nax_active() const {
     const auto& p = *impl_; p.thread_check();
     return p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope;
@@ -6459,6 +6464,11 @@ void MetalGraph::prepare_verify_nax(std::span<const std::pair<uint32_t, PrefillW
     }
     const auto bf16_m8 = p.pipeline("nax_verify_bf16_m8", uint32_t(-1), 128);
     const auto nax_bf16_m8 = p.pipeline(p.qwen4_dflash2_verify ? "nax_m8_dense_bf16_f32stage" : "nax_m8_dense_bf16", uint32_t(-1), 128);
+    if (p.verify_nax_m8) {
+        const auto bf16_seg2 = p.pipeline("nax_m8_dense_bf16_seg2_bf16", uint32_t(-1), 128);
+        require(bf16_seg2.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
+            "verify NAX BF16 seg2 threadgroup memory exceeds device capability");
+    }
     if (p.qwen4_dflash2_verify && p.verify_nax_m8) {
         static_cast<void>(p.pipeline("nax_m8_hc_up_gated_mix_bf16_f32", uint32_t(-1), 128));
         static_cast<void>(p.pipeline("nax_m8_hc_down_inject_split_bf16_f32", uint32_t(-1), 128));
@@ -6543,6 +6553,17 @@ void MetalGraph::prepare_verify_nax(std::span<const std::pair<uint32_t, PrefillW
     prepare_qsa_prefill();
 #endif
     if (p.q8_tile64_cache) {
+        if (p.verify_nax_m8) {
+            const auto t64_df = p.pipeline("nax_m8_dense_q8_t64_dflash", uint32_t(-1), 128);
+            const auto t64_sw_df = p.pipeline("nax_m8_dense_q8_swiglu_t64_dflash", uint32_t(-1), 128);
+            const auto t64_seg3_bf16 = p.pipeline("nax_m8_dense_q8_seg3_t64_bf16", uint32_t(-1), 64);
+            const auto t64_hc_up_bf16 = p.pipeline("nax_m8_hc_up_gated_mix_q8_t64_bf16", uint32_t(-1), 128);
+            require(t64_df.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
+                t64_sw_df.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
+                t64_seg3_bf16.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
+                t64_hc_up_bf16.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
+                "verify NAX M8 fused Q8_tile64 threadgroup memory exceeds device capability");
+        }
         if (p.qwen4_dflash2_verify && p.verify_nax_m8) {
             static_cast<void>(p.pipeline("nax_m8_dense_q8_t64_f32stage", uint32_t(-1), 128));
             static_cast<void>(p.pipeline("nax_m8_hc_down_inject_split_t64_f32", uint32_t(-1), 128));
@@ -6606,9 +6627,11 @@ void MetalGraph::nax_m8_dense_q8(GpuView matrix, GpuRowsF32 input, GpuRowsF32 ou
                 : 1u));
             const GroupedMmArgs args{input.columns, output.columns, row_bytes, scale_bits, splits, input.rows, 1u, mode,
                 matrix_bytes, input.stride_bytes, output.stride_bytes};
-            const bool qwen4_dflash = p.qwen4_dflash2_verify && p.dflash2_scope && input.rows <= 8u;
-            const char* t64_k = input.rows <= 8u ? (qwen4_dflash ? "nax_m8_dense_q8_t64_dflash" : "nax_m8_dense_q8_t64") : "nax_m16_dense_q8_t64";
-            const uint32_t t64_threads = (qwen4_target || qwen4_dflash) ? 128u : 64u;
+            const bool fused_m8_target = !qwen4_target && p.verify_nax_m8 && p.verify_hc_gdn_fused && p.verify_nax_scope && input.rows <= 8u;
+            const bool fast_dflash = (p.qwen4_dflash2_verify || (p.verify_nax_m8 && p.verify_hc_gdn_fused)) && p.dflash2_scope && input.rows <= 8u;
+            const bool use_t64_128 = fast_dflash || (fused_m8_target && (output.columns < 2560u || (output.columns <= 4096u && input.rows <= 6u)));
+            const char* t64_k = input.rows <= 8u ? (use_t64_128 ? "nax_m8_dense_q8_t64_dflash" : "nax_m8_dense_q8_t64") : "nax_m16_dense_q8_t64";
+            const uint32_t t64_threads = (qwen4_target || use_t64_128) ? 128u : 64u;
             if (qwen4_target) t64_k = "nax_m8_dense_q8_t64_f32stage";
             p.select(t64_k, uint32_t(-1), {input.columns, output.columns, input.rows, uint32_t(layout)}, t64_threads);
             p.bind(entry->plane0, 0); p.bind(entry->meta, 1); p.bind(input.view, 2); p.bind(output.view, 3, true); p.parameter(args, 4);
@@ -6857,9 +6880,10 @@ void MetalGraph::verify_nax_dense_q8_swiglu(GpuView gate_matrix, GpuView up_matr
                 : 1u));
             const GroupedMmArgs args{input.columns, output.columns, row_bytes, 1u, splits, input.rows, 1u, 0u,
                 matrix_bytes, input.stride_bytes, output.stride_bytes};
+            const bool fused_m8_sw = !p.qwen4_dflash2_verify && p.verify_nax_m8 && p.verify_hc_gdn_fused && input.rows <= 8u;
             const char* t64_k = p.qwen4_dflash2_verify ? "nax_m8_dense_q8_swiglu_t64_f32stage" :
-                (input.rows <= 8u ? "nax_m8_dense_q8_swiglu_t64" : "nax_m16_dense_q8_swiglu_t64");
-            const uint32_t sw_threads = p.qwen4_dflash2_verify ? 128u : 64u;
+                (input.rows <= 8u ? (fused_m8_sw ? "nax_m8_dense_q8_swiglu_t64_dflash" : "nax_m8_dense_q8_swiglu_t64") : "nax_m16_dense_q8_swiglu_t64");
+            const uint32_t sw_threads = (p.qwen4_dflash2_verify || fused_m8_sw) ? 128u : 64u;
             p.select(t64_k, uint32_t(-1), {input.columns, output.columns, input.rows, uint32_t(g_layout)}, sw_threads);
             p.bind(ge->plane0, 0); p.bind(ge->meta, 1); p.bind(ue->plane0, 2); p.bind(ue->meta, 3);
             p.bind(input.view, 4); p.bind(output.view, 5, true); p.parameter(args, 6);
@@ -6921,15 +6945,21 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
     };
     static_assert(sizeof(NaxSeg3Q8Args) == 72, "NaxSeg3Q8Args ABI");
     auto& p = *impl_; p.active();
-    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope && p.verify_nax_m8 && p.qwen4_dflash2_verify &&
+    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope && p.verify_nax_m8 &&
+        (p.qwen4_dflash2_verify || p.verify_hc_gdn_fused) &&
         !p.recording && !p.compatible_pipelines,
-        "verify NAX dense Q8 seg3 requires prepared active Qwen4 verify NAX m8 scope and direct batches");
+        "verify NAX dense Q8 seg3 requires prepared active fused verify NAX m8 scope and direct batches");
     const bool has_seg2 = out2.rows > 0u;
     require(input.rows >= 1u && input.rows <= 8u && out0.rows == input.rows && out1.rows == input.rows &&
         (!has_seg2 || out2.rows == input.rows) &&
         input.columns >= 32u && input.columns <= 65536u && (input.columns % 32u) == 0u &&
         out0.columns >= 1u && out1.columns >= 1u && (!has_seg2 || out2.columns >= 1u),
         "verify NAX dense Q8 seg3 geometry mismatch");
+    const auto valid_stride = [](GpuRowsF32 rows) {
+        return rows.rows <= 1u || rows.stride_bytes >= uint64_t(rows.columns) * sizeof(float);
+    };
+    require(valid_stride(input) && valid_stride(out0) && valid_stride(out1) && (!has_seg2 || valid_stride(out2)),
+        "verify NAX dense Q8 seg3 row stride is smaller than a row");
     const auto* e0 = p.q8_tile64_entry(w0, input.columns, out0.columns);
     const auto* e1 = p.q8_tile64_entry(w1, input.columns, out1.columns);
     const auto* e2 = has_seg2 ? p.q8_tile64_entry(w2, input.columns, out2.columns) : e1;
@@ -6957,18 +6987,20 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
     const uint32_t nt1 = (out1.columns + 63u) / 64u;
     const uint32_t nt2 = has_seg2 ? ((out2.columns + 63u) / 64u) : 0u;
     const uint32_t total_nt = nt0 + nt1 + nt2;
-    const bool can_split = total_nt > 0u && total_nt <= 192u && input.columns >= 2048u &&
-        ((input.columns / 32u) % 2u) == 0u &&
-        p.verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes;
-    const uint32_t splits = can_split ? 2u : 1u;
+    const uint32_t blocks = input.columns / 32u;
+    const bool has_split_scratch = p.verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes;
+    const uint32_t splits = (has_split_scratch && total_nt > 0u && total_nt <= 80u && input.columns >= 2048u && (blocks % 4u) == 0u)
+        ? 4u
+        : ((has_split_scratch && total_nt > 0u && total_nt <= 192u && input.columns >= 2048u && (blocks % 2u) == 0u) ? 2u : 1u);
     const NaxSeg3Q8Args args{
         input.columns, input.rows, out0.columns, out1.columns,
         has_seg2 ? out2.columns : 0u, nt0, nt1, nt2,
         splits, 0u,
         input.stride_bytes, out0.stride_bytes, out1.stride_bytes, has_seg2 ? out2.stride_bytes : 0ull
     };
-    const char* kname = "nax_m8_dense_q8_seg3_t64_f32stage";
-    p.select(kname, uint32_t(-1), {input.columns, out0.columns + out1.columns + (has_seg2 ? out2.columns : 0u), input.rows, splits}, 128);
+    const char* kname = p.qwen4_dflash2_verify ? "nax_m8_dense_q8_seg3_t64_f32stage" : "nax_m8_dense_q8_seg3_t64_bf16";
+    const uint32_t seg3_threads = p.qwen4_dflash2_verify ? 128u : 64u;
+    p.select(kname, uint32_t(-1), {input.columns, out0.columns + out1.columns + (has_seg2 ? out2.columns : 0u), input.rows, splits}, seg3_threads);
     p.bind(e0->plane0, 0); p.bind(e0->meta, 1);
     p.bind(e1->plane0, 2); p.bind(e1->meta, 3);
     p.bind(e2->plane0, 4); p.bind(e2->meta, 5);
@@ -6992,7 +7024,7 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
         p.bind(idle, 12, false);
         p.bind(idle, 13, false);
     }
-    p.dispatch(true, MTLSizeMake(total_nt, splits, 1), MTLSizeMake(128, 1, 1));
+    p.dispatch(true, MTLSizeMake(total_nt, splits, 1), MTLSizeMake(seg3_threads, 1, 1));
 }
 void MetalGraph::verify_nax_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, float silu_scale) {
     auto& p = *impl_; p.active();
@@ -7063,9 +7095,10 @@ void MetalGraph::verify_nax_bf16_seg2(GpuView w0, GpuView w1, GpuRowsF32 input, 
     };
     static_assert(sizeof(NaxSeg2Bf16Args) == 56, "NaxSeg2Bf16Args ABI");
     auto& p = *impl_; p.active();
-    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope && p.verify_nax_m8 && p.qwen4_dflash2_verify &&
+    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope && p.verify_nax_m8 &&
+        (p.qwen4_dflash2_verify || p.verify_hc_gdn_fused) &&
         !p.recording && !p.compatible_pipelines,
-        "verify NAX BF16 seg2 requires prepared active Qwen4 m8 verify scope");
+        "verify NAX BF16 seg2 requires prepared active fused m8 verify scope");
     require(input.rows >= 1u && input.rows <= 8u && out0.rows == input.rows && out1.rows == input.rows &&
         input.columns >= 128u && input.columns <= 65536u && (input.columns % 128u) == 0u &&
         out0.columns >= 1u && out1.columns >= 1u &&
@@ -7105,7 +7138,8 @@ void MetalGraph::verify_nax_bf16_seg2(GpuView w0, GpuView w1, GpuRowsF32 input, 
         nt0, nt1, splits, 0u,
         input.stride_bytes, out0.stride_bytes, out1.stride_bytes
     };
-    p.select("nax_m8_dense_bf16_seg2_f32stage", uint32_t(-1), {input.columns, out0.columns + out1.columns, input.rows, splits}, 128);
+    p.select(p.qwen4_dflash2_verify ? "nax_m8_dense_bf16_seg2_f32stage" : "nax_m8_dense_bf16_seg2_bf16",
+        uint32_t(-1), {input.columns, out0.columns + out1.columns, input.rows, splits}, 128);
     p.bind(w0, 0); p.bind(w1, 1); p.bind(input.view, 2); p.bind(out0.view, 3, true); p.bind(out1.view, 4, true);
     p.parameter(args, 5);
     if (splits > 1u) {
@@ -7259,7 +7293,8 @@ void MetalGraph::verify_nax_hc_up_gated_mix_q8(GpuView up_matrix, GpuRowsF32 bot
     GpuView normalized, GpuRowsF32 output, uint32_t branches) {
     auto& p = *impl_; p.active();
     const uint32_t width = checked_mul(branches, output.columns);
-    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_m8 && p.qwen4_dflash2_verify &&
+    require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_m8 &&
+        (p.qwen4_dflash2_verify || p.verify_hc_gdn_fused) &&
         p.verify_nax_scope && !p.recording && !p.compatible_pipelines &&
         bottleneck.rows >= 1 && bottleneck.rows <= 8 && bottleneck.rows == output.rows &&
         branches == 4u && output.columns >= 64 && output.columns % 64 == 0 &&
@@ -7283,7 +7318,8 @@ void MetalGraph::verify_nax_hc_up_gated_mix_q8(GpuView up_matrix, GpuRowsF32 bot
     validate_disjoint(std::array{up_matrix, bottleneck.view, normalized}, std::array{output.view});
     const GroupedMmArgs args{bottleneck.columns, output.columns, row_bytes, branches, 1u, bottleneck.rows, 1u, 0u,
         matrix_bytes, bottleneck.stride_bytes, output.stride_bytes};
-    p.select("nax_m8_hc_up_gated_mix_q8_t64_f32", uint32_t(-1), {bottleneck.columns, output.columns, bottleneck.rows, branches}, 128);
+    p.select(p.qwen4_dflash2_verify ? "nax_m8_hc_up_gated_mix_q8_t64_f32" : "nax_m8_hc_up_gated_mix_q8_t64_bf16",
+        uint32_t(-1), {bottleneck.columns, output.columns, bottleneck.rows, branches}, 128);
     p.bind(entry->plane0, 0); p.bind(entry->meta, 1); p.bind(bottleneck.view, 2); p.bind(normalized, 3);
     p.bind(output.view, 4, true); p.parameter(args, 5);
     p.dispatch(true, MTLSizeMake(output.columns / 16u, 1, 1), MTLSizeMake(128, 1, 1));
@@ -11578,9 +11614,9 @@ void MetalGraph::dflash2_gate_up_swiglu(GpuView gate_matrix, GpuView up_matrix, 
                     input.columns, output.columns, row_bytes, 1u, splits, input.rows, 1u, 0u,
                     matrix_bytes, input.stride_bytes, output.stride_bytes
                 };
-                const bool qwen4_dflash_sw = p.qwen4_dflash2_verify && input.rows <= 8u;
-                const char* t64_k = input.rows <= 8u ? (qwen4_dflash_sw ? "nax_m8_dense_q8_swiglu_t64_dflash" : "nax_m8_dense_q8_swiglu_t64") : "nax_m16_dense_q8_swiglu_t64";
-                const uint32_t dsw_threads = qwen4_dflash_sw ? 128u : 64u;
+                const bool fast_dflash_sw = (p.qwen4_dflash2_verify || (p.verify_nax_m8 && p.verify_hc_gdn_fused)) && input.rows <= 8u;
+                const char* t64_k = input.rows <= 8u ? (fast_dflash_sw ? "nax_m8_dense_q8_swiglu_t64_dflash" : "nax_m8_dense_q8_swiglu_t64") : "nax_m16_dense_q8_swiglu_t64";
+                const uint32_t dsw_threads = fast_dflash_sw ? 128u : 64u;
                 p.select(t64_k, uint32_t(-1), {input.columns, output.columns, input.rows, uint32_t(g_layout)}, dsw_threads);
                 p.bind(ge->plane0, 0); p.bind(ge->meta, 1); p.bind(ue->plane0, 2); p.bind(ue->meta, 3);
                 p.bind(input.view, 4); p.bind(output.view, 5, true); p.parameter(args, 6);
