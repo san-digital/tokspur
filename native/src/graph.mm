@@ -6955,6 +6955,11 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
         input.columns >= 32u && input.columns <= 65536u && (input.columns % 32u) == 0u &&
         out0.columns >= 1u && out1.columns >= 1u && (!has_seg2 || out2.columns >= 1u),
         "verify NAX dense Q8 seg3 geometry mismatch");
+    const auto valid_stride = [](GpuRowsF32 rows) {
+        return rows.rows <= 1u || rows.stride_bytes >= uint64_t(rows.columns) * sizeof(float);
+    };
+    require(valid_stride(input) && valid_stride(out0) && valid_stride(out1) && (!has_seg2 || valid_stride(out2)),
+        "verify NAX dense Q8 seg3 row stride is smaller than a row");
     const auto* e0 = p.q8_tile64_entry(w0, input.columns, out0.columns);
     const auto* e1 = p.q8_tile64_entry(w1, input.columns, out1.columns);
     const auto* e2 = has_seg2 ? p.q8_tile64_entry(w2, input.columns, out2.columns) : e1;
