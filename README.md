@@ -72,22 +72,31 @@ Set the base URL to `http://127.0.0.1:18081/v1` (or `http://127.0.0.1:18081` for
 
 ## Contract review
 
-`tokspur review` runs a clause-by-clause review against a running local server from either a `--document` agreement file (`.md`, `.txt`, `.docx` or text-layer `.pdf`) or a `--clauses` JSON array of `{id, title, text}` objects. When you pass `--document`, tokspur segments the agreement into sequential clauses and writes `clauses.extracted.json` with source byte, paragraph and page provenance. Detailed notes are the default. Pass `--evidence-ledger` when starting a new session to load each clause in the client, request up to six short findings linked to canonical sentence IDs, check language and factual grounding before saving, and write verbatim citations to `notes.json` and `notes.md`.
+`tokspur review` reviews a contract clause by clause against a running local server. Pass an agreement as `--document` (Markdown, plain text, DOCX or a PDF with a text layer) or supply a JSON array of `{id, title, text}` objects with `--clauses`.
+
+With `--document`, tokspur assigns clause IDs `"1"`, `"2"` and so on. It writes `clauses.extracted.json` with the SHA-256 digest of the raw file bytes. Byte offsets and paragraph numbers refer to the extracted, normalised UTF-8 text. PDF page ranges identify the original pages.
+
+Detailed notes are the default. Start a session with `--evidence-ledger` to request up to six findings per clause. Each finding must cite a sentence from the current clause. For example, `C01.S1` identifies the first sentence of clause `"1"`. The client checks the evidence and writes verbatim citations to `notes.json` and `notes.md`.
 
 ```sh
 tokspur review --document agreement.pdf --session "$PWD/review-out" --evidence-ledger
 ```
 
-Add `--corpus <file-or-dir>` to attach local statutes, policies or standards for `search_corpus` and `lookup_reference`, so findings can cite retrieved reference spans (`S01.P1`) alongside contract spans (`C01.S1`). Add `--rubric policy.json` to set a reviewer role, custom introduction, required checks, extra allowed acronyms for Japanese prose, per-clause reference lookup limits and guard switches.
+Add `--corpus <file-or-dir>` to search local statutes, policies or standards with `search_corpus` and retrieve them with `lookup_reference`. A ledger finding can cite a retrieved policy span such as `S01.P1` alongside `C01.S1`. Only the contract can establish a contractual limit, responsibility or power.
+
+Use `--rubric policy.json` to set the reviewer role, introduction, required checks, extra acronyms for Japanese prose, reference lookup limits per clause and individual checks on claims and wording.
 
 ```sh
 tokspur review --document agreement.docx --corpus ./references --rubric policy.json --session "$PWD/review-out" --evidence-ledger
 ```
 
-To continue an interrupted review in its recorded mode, pass `--resume`. Add `--document` or `--clauses` on resume to re-check only the clauses whose text changed, or pass `--legacy-history request.json` with `--session` to import an archived stock session.
+Pass `--resume` to continue with the saved inputs and rubric. Add `--document` or `--clauses` to review new or revised clauses. If the session already has a corpus, add `--corpus` to refresh it. The client reopens ledger notes that cite changed or removed references and keeps unaffected notes. You can update the agreement and corpus together. If either input fails validation, the previous checkpoint remains available.
+
+To import an archived stock session, pass `--legacy-history request.json` with `--session`.
 
 ```sh
 tokspur review --resume "$PWD/review-out"
+tokspur review --resume "$PWD/review-out" --document revised.docx --corpus ./references
 ```
 
 The chosen mode stays fixed for that session directory. To return to stock detailed notes, start a new session directory without `--evidence-ledger` (or with `--no-evidence-ledger`). To roll the installed binary back to an earlier signed release, run `curl -fsSL https://tokspur.com/install.sh | TOKSPUR_VERSION=v0.9.0 sh`.

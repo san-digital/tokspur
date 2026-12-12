@@ -122,8 +122,9 @@ impl ClauseRegistry {
         } else {
             self.extra_sources.push(source);
         }
+        let mut ids: BTreeSet<_> = self.spans.iter().map(|span| span.id.clone()).collect();
         for span in spans {
-            if !self.spans.iter().any(|existing| existing.id == span.id) {
+            if ids.insert(span.id.clone()) {
                 self.spans.push(span.clone());
             }
         }
@@ -223,21 +224,29 @@ pub fn clause_evidence(
         format!("Clause {clause_id} — {title}")
     };
 
-    let raw_ranges = split_sentence_byte_ranges(text);
+    let raw_ranges = sentence_ranges(text, MAX_SPANS)?;
+    if raw_ranges.len().saturating_mul(label.len()) > tokspur_json::JsonLimits::default().bytes {
+        return Err("clause labels exceed evidence size limit".to_owned());
+    }
     if raw_ranges.is_empty() {
         return Err("invalid clause evidence".to_owned());
     }
 
     let clause_sha256 = sha256_hex(text.as_bytes());
     let mut spans = Vec::with_capacity(raw_ranges.len());
-    for (idx, (byte_start, byte_end)) in raw_ranges.into_iter().enumerate() {
+    for (
+        idx,
+        SentenceRange {
+            byte_start,
+            byte_end,
+            char_start,
+            char_end,
+        },
+    ) in raw_ranges.into_iter().enumerate()
+    {
         let Some(slice) = text.get(byte_start..byte_end) else {
             return Err("sentence span fell outside clause text".to_owned());
         };
-        let char_start = text
-            .get(..byte_start)
-            .map_or(0, |prefix| prefix.chars().count());
-        let char_end = char_start + slice.chars().count();
         let span_num = idx + 1;
         spans.push(EvidenceSpan {
             id: format!("C{clause_num:02}.S{span_num}"),
@@ -265,108 +274,57 @@ pub fn clause_evidence(
     Ok(registry)
 }
 
-fn trim_whitespace_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
-    let slice = text.get(start..end)?;
-    let mut lead = 0usize;
-    for ch in slice.chars() {
-        if ch.is_whitespace() {
-            lead += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    let rest = slice.get(lead..)?;
-    if rest.is_empty() {
-        return None;
-    }
-    let mut tail = rest.len();
-    for ch in rest.chars().rev() {
-        if ch.is_whitespace() {
-            tail -= ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if tail == 0 {
-        return None;
-    }
-    Some((start + lead, start + lead + tail))
+pub(super) const MAX_SPANS: usize = 16_384;
+
+pub(super) struct SentenceRange {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub char_start: usize,
+    pub char_end: usize,
 }
 
-pub(crate) fn split_sentence_byte_ranges(text: &str) -> Vec<(usize, usize)> {
-    let Some((window_start, window_end)) = trim_whitespace_range(text, 0, text.len()) else {
-        return Vec::new();
-    };
+/// Byte and Unicode scalar positions advance together, including whitespace in
+/// gaps. Delimiters inside English abbreviations do not end a sentence.
+pub(super) fn sentence_ranges(text: &str, limit: usize) -> Result<Vec<SentenceRange>, String> {
     let mut ranges = Vec::new();
-    let mut seg_start = window_start;
-    let mut cursor = window_start;
-
-    while cursor < window_end {
-        let Some(tail) = text.get(cursor..window_end) else {
-            break;
-        };
-        let Some(ch) = tail.chars().next() else {
-            break;
-        };
-        let after = cursor + ch.len_utf8();
-        let is_ascii_stop = matches!(ch, '.' | '!' | '?');
-        let is_cjk_stop = matches!(ch, '。' | '！' | '？');
-
-        if is_cjk_stop {
-            if let Some(trimmed) = trim_whitespace_range(text, seg_start, after) {
-                ranges.push(trimmed);
-            }
-            let mut skip = after;
-            while let Some(rem) = text.get(skip..window_end) {
-                let Some(ws) = rem.chars().next() else {
-                    break;
-                };
-                if ws.is_whitespace() {
-                    skip += ws.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            seg_start = skip;
-            cursor = skip;
+    let mut chars = text.char_indices().enumerate().peekable();
+    let mut start = None;
+    let mut end = (0, 0);
+    while let Some((scalar, (byte, ch))) = chars.next() {
+        if ch.is_whitespace() {
             continue;
         }
-
-        if is_ascii_stop {
-            let followed_by_ws = text
-                .get(after..window_end)
-                .and_then(|rem| rem.chars().next())
-                .is_some_and(char::is_whitespace);
-            if followed_by_ws {
-                if let Some(trimmed) = trim_whitespace_range(text, seg_start, after) {
-                    ranges.push(trimmed);
-                }
-                let mut skip = after;
-                while let Some(rem) = text.get(skip..window_end) {
-                    let Some(ws) = rem.chars().next() else {
-                        break;
-                    };
-                    if ws.is_whitespace() {
-                        skip += ws.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                seg_start = skip;
-                cursor = skip;
-                continue;
+        start.get_or_insert((byte, scalar));
+        end = (byte + ch.len_utf8(), scalar + 1);
+        let stop = matches!(ch, '。' | '！' | '？')
+            || matches!(ch, '.' | '!' | '?')
+                && chars
+                    .peek()
+                    .is_none_or(|(_, (_, next))| next.is_whitespace());
+        if stop && let Some((byte_start, char_start)) = start.take() {
+            if ranges.len() >= limit {
+                return Err("too many evidence spans".to_owned());
             }
+            ranges.push(SentenceRange {
+                byte_start,
+                byte_end: end.0,
+                char_start,
+                char_end: end.1,
+            });
         }
-
-        cursor = after;
     }
-
-    if seg_start < window_end
-        && let Some(trimmed) = trim_whitespace_range(text, seg_start, window_end)
-    {
-        ranges.push(trimmed);
+    if let Some((byte_start, char_start)) = start {
+        if ranges.len() >= limit {
+            return Err("too many evidence spans".to_owned());
+        }
+        ranges.push(SentenceRange {
+            byte_start,
+            byte_end: end.0,
+            char_start,
+            char_end: end.1,
+        });
     }
-    ranges
+    Ok(ranges)
 }
 
 /// Verifies that `registry` and every contract or retrieved corpus span in it match their
@@ -560,6 +518,27 @@ pub fn render_note_with_rubric(
     review_lang: ReviewLanguage,
     rubric: Option<&Rubric>,
 ) -> Result<RenderedLedgerNote, String> {
+    let parsed = parse_json(raw_arguments.as_bytes())
+        .map_err(|_| "use the save_note argument schema".to_owned())?;
+    render_ledger_json(
+        &parsed,
+        expected_clause_id,
+        registry,
+        current_clause_text,
+        review_lang,
+        rubric,
+    )
+}
+
+/// Use the same checks for a fresh tool call and a stored finding on resume.
+pub(super) fn render_ledger_json(
+    parsed: &Json,
+    expected_clause_id: &str,
+    registry: &ClauseRegistry,
+    current_clause_text: &str,
+    review_lang: ReviewLanguage,
+    rubric: Option<&Rubric>,
+) -> Result<RenderedLedgerNote, String> {
     let default_rubric = Rubric::default();
     let active_rubric = rubric.unwrap_or(&default_rubric);
 
@@ -571,8 +550,6 @@ pub fn render_note_with_rubric(
         return Err("invalid clause evidence".to_owned());
     };
 
-    let parsed = parse_json(raw_arguments.as_bytes())
-        .map_err(|_| "use the save_note argument schema".to_owned())?;
     let fields = parsed
         .object()
         .map_err(|_| "use the save_note argument schema".to_owned())?;
@@ -580,11 +557,11 @@ pub fn render_note_with_rubric(
         return Err("use the save_note argument schema".to_owned());
     }
 
-    let arg_clause_id = required_str_field(&parsed, "clause_id")?;
+    let arg_clause_id = required_str_field(parsed, "clause_id")?;
     if arg_clause_id != expected_clause_id {
         return Err("look up the current clause before saving it".to_owned());
     }
-    let risk = required_str_field(&parsed, "risk")?;
+    let risk = required_str_field(parsed, "risk")?;
     if !matches!(risk, "low" | "medium" | "high") {
         return Err("invalid risk".to_owned());
     }
@@ -673,7 +650,20 @@ pub fn render_note_with_rubric(
             )?;
         }
 
-        check_claim_with_guards(issue_raw, &cited_spans, &active_rubric.guards)?;
+        // References may support a separate policy rule, but only this
+        // clause can grant authority, allocate control or state a cap.
+        let contract: Vec<_> = cited_spans
+            .iter()
+            .copied()
+            .filter(|span| span.clause_id == expected_clause_id)
+            .collect();
+        if contract.is_empty() {
+            return Err(
+                "cite the current contract clause for each finding, alongside any policy evidence"
+                    .to_owned(),
+            );
+        }
+        check_claim_with_guards(issue_raw, &contract, &active_rubric.guards)?;
 
         for id in &evidence_ids {
             if !ordered_used_ids.iter().any(|existing| existing == id) {
@@ -2619,5 +2609,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(f_err.contains("絶対安全"), "err={f_err}");
+    }
+
+    #[test]
+    fn policy_cannot_supply_a_missing_contractual_term() {
+        let silent = "The Customer indemnifies the Supplier for third-party claims.";
+        let express = "The Customer's indemnity applies without any liability cap.";
+        let policy = crate::review::corpus::CorpusDocument::build(
+            "S01".into(),
+            "Policy".into(),
+            express.into(),
+        )
+        .unwrap();
+        let check = |text: &str, ids: &[&str], issue: &str| {
+            let mut reg = clause_evidence("1", "Indemnity", text, false).unwrap();
+            reg.merge_reference_spans(policy.to_retrieved_source(), &policy.spans);
+            let args = note_json("1", "high", issue, "Define a limit.", ids);
+            render_note(&args, "1", &reg, text, ReviewLanguage::English, true)
+        };
+        let issue = "The indemnity is uncapped.";
+        let mixed = &["C01.S1", "S01.P1"];
+        assert!(check(silent, &["C01.S1"], issue).is_err());
+        assert!(check(silent, mixed, issue).is_err());
+        assert!(check(silent, &["S01.P1"], issue).is_err());
+        assert!(check(express, &["C01.S1"], issue).is_ok());
+        assert!(
+            check(
+                silent,
+                mixed,
+                "The clause leaves the cap unclear compared with the policy."
+            )
+            .is_ok()
+        );
     }
 }

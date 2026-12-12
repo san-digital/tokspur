@@ -1726,6 +1726,22 @@ fn corpus_json_and_directory_multi_turn_lookup_budget_and_resume_persistence() {
             .unwrap()
     );
     assert!(session_dir.join("corpus.json").is_file());
+    let pending = session_dir.join("session.json");
+    let before = fs::read_to_string(&pending).unwrap();
+    let altered = before.replace(r#""id": "S01.P1""#, r#""id": "S01.P8""#);
+    assert_ne!(before, altered);
+    fs::write(&pending, &altered).unwrap();
+    let refused = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state_root)
+        .args(["review", "--resume"])
+        .arg(&session_dir)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("pending evidence differs"));
+    assert_eq!(fs::read_to_string(&pending).unwrap(), altered);
+    fs::write(&pending, before).unwrap();
 
     // Server 2 (resumed WITHOUT passing --corpus or --rubric again — must reload from session_dir!):
     // Turn 1: attempts 3rd corpus call (exceeds budget 2!) -> receives budget error instructing save_note
@@ -2114,6 +2130,8 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
     .unwrap();
 
     // 1. Stock mode with --corpus exposes lookup_clause, search_corpus, lookup_reference, and save_note.
+    let budget = work.join("stock-policy.json");
+    fs::write(&budget, r#"{"max_reference_lookups_per_clause":2}"#).unwrap();
     let srv_stock = MockServer::start(vec![
         MockReply::SseToolCall {
             call_id: "st_look_c1".to_owned(),
@@ -2131,6 +2149,12 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
             arguments: r#"{"reference_id":"S01"}"#.to_owned(),
         },
         MockReply::SseToolCall {
+            call_id: "st_repeat".into(), name: "lookup_clause".into(), arguments: r#"{"clause_id":"1"}"#.into(),
+        },
+        MockReply::SseToolCall {
+            call_id: "st_excess".into(), name: "lookup_reference".into(), arguments: r#"{"reference_id":"S01"}"#.into(),
+        },
+        MockReply::SseToolCall {
             call_id: "st_save".to_owned(),
             name: "save_note".to_owned(),
             arguments: r#"{"clause_id":"1","risk":"high","body":"Prompt reporting lacks the 72-hour written requirement in S01."}"#.to_owned(),
@@ -2146,6 +2170,8 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
             clauses_path.to_str().unwrap(),
             "--corpus",
             corpus_path.to_str().unwrap(),
+            "--rubric",
+            budget.to_str().unwrap(),
             "--session",
             stock_session.to_str().unwrap(),
             "--port",
@@ -2158,7 +2184,17 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
         "stock corpus review failed: {}",
         String::from_utf8_lossy(&out_stock.stderr)
     );
-    let _ = srv_stock.finish();
+    let requests = srv_stock.finish();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.iter().all(|req| {
+        req.find("parallel_tool_calls")
+            .unwrap()
+            .unwrap()
+            .boolean()
+            .unwrap()
+    }));
+    let session = fs::read_to_string(stock_session.join("session.json")).unwrap();
+    assert!(session.contains("Reference lookup limit (2) reached"));
 
     // 2. Evidence-ledger session citing S01.P1, followed by --resume --corpus <revised> invalidating the stale citation!
     let srv_led1 = MockServer::start(vec![
@@ -2258,4 +2294,214 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
     );
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn invalid_revision_and_inconsistent_ledger_leave_the_checkpoint_intact() {
+    let work = clean_temp_dir("review-integrity");
+    let state_root = write_key_and_state(&work);
+    let session = work.join("out");
+    let policy = work.join("policy.txt");
+    let rubric = work.join("rubric.json");
+    let document = work.join("terms.md");
+    fs::write(&policy, "Written notice is required within 72 hours.").unwrap();
+    fs::write(
+        &rubric,
+        r#"{"guards":{"require_express_cap_for_unlimited":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &document,
+        "# Agreement\r\n\r\n## First\r\n\r\nNotice is required.",
+    )
+    .unwrap();
+    let server = MockServer::start(vec![
+        MockReply::SseToolCall {
+            call_id: "read".into(),
+            name: "lookup_reference".into(),
+            arguments: r#"{"reference_id":"S01"}"#.into(),
+        },
+        MockReply::SseToolCall {
+            call_id: "save".into(),
+            name: "save_note".into(),
+            arguments: ledger_args(
+                "1",
+                "The clause omits the policy deadline.",
+                "Require written notice within 72 hours.",
+                &["C01.S1", "S01.P1"],
+            ),
+        },
+    ]);
+    let mut start = tokspur_cmd();
+    let result = start
+        .arg("--state-root")
+        .arg(&state_root)
+        .args(["review", "--evidence-ledger", "--document"])
+        .arg(&document)
+        .arg("--session")
+        .arg(&session)
+        .arg("--corpus")
+        .arg(&policy)
+        .arg("--rubric")
+        .arg(&rubric)
+        .arg("--port")
+        .arg(server.port.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(server.finish().len(), 2);
+    let resume = || {
+        let mut command = tokspur_cmd();
+        command
+            .arg("--state-root")
+            .arg(&state_root)
+            .args(["review", "--resume"])
+            .arg(&session);
+        command
+    };
+    let snapshot = || {
+        [
+            "session.json",
+            "corpus.json",
+            "clauses.extracted.json",
+            "notes.json",
+            "notes.md",
+            "live.json",
+        ]
+        .map(|name| fs::read(session.join(name)).unwrap())
+    };
+    let original = snapshot();
+    let invalid = work.join("invalid.pdf");
+    fs::write(&invalid, "invalid").unwrap();
+    fs::write(&policy, "Updated policy.").unwrap();
+    let failed = resume()
+        .arg("--corpus")
+        .arg(&policy)
+        .arg("--document")
+        .arg(&invalid)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(original, snapshot());
+
+    // Both files fit their individual input limits. Their serialised
+    // checkpoints exceed the limits used by a subsequent plain resume.
+    let large = work.join("large.txt");
+    for (document_path, corpus_path, words) in
+        [(&large, &policy, 1_200_000), (&document, &large, 1_677_680)]
+    {
+        fs::write(&large, "word ".repeat(words)).unwrap();
+        let failed = resume()
+            .arg("--corpus")
+            .arg(corpus_path)
+            .arg("--document")
+            .arg(document_path)
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && message.contains("byte limit"),
+            "{message}"
+        );
+        assert!(original == snapshot());
+    }
+
+    let file = session.join("session.json");
+    for (path, value) in [
+        (
+            "rubric/guards/require_express_cap_for_unlimited",
+            Json::from(false),
+        ),
+        ("notes/0/body", Json::from("Edited note")),
+        ("notes/0/citations/1/quote", Json::from("Edited quote")),
+        ("notes/0/citations/1/byte_end", Json::integer(3)),
+        ("notes/0/citations/1/span_sha256", Json::from("edited")),
+        ("notes/0/findings/0/evidence_ids/1", Json::from("S01.P9")),
+        ("lookups/1/text_sha256", Json::from("edited")),
+        ("lookups/1/turn", Json::integer(3)),
+    ] {
+        let mut json = parse_json(&original[0]).unwrap();
+        let mut item = &mut json;
+        for component in path.split('/') {
+            item = match item {
+                Json::Object(fields) => {
+                    &mut fields
+                        .iter_mut()
+                        .find(|(name, _)| name.as_slice() == component.as_bytes())
+                        .unwrap()
+                        .1
+                }
+                Json::Array(values) => &mut values[component.parse::<usize>().unwrap()],
+                _ => unreachable!(),
+            };
+        }
+        *item = value;
+        fs::write(&file, json.dump().unwrap()).unwrap();
+        assert!(!resume().output().unwrap().status.success(), "{path}");
+        fs::write(&file, &original[0]).unwrap();
+        assert_eq!(original, snapshot(), "{path}");
+    }
+    assert!(resume().output().unwrap().status.success());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn revised_earlier_clause_displaces_pending_lookup() {
+    let work = clean_temp_dir("review-pending");
+    let state_root = write_key_and_state(&work);
+    let document = work.join("agreement.md");
+    let session = work.join("out");
+    let text =
+        "# Agreement\n\n## First\n\nNotice is required.\n\n## Second\n\nLogs must be retained.";
+    fs::write(&document, text).unwrap();
+    let save = |id: &str| MockReply::SseToolCall {
+        call_id: format!("save-{id}"),
+        name: "save_note".into(),
+        arguments: ledger_args(
+            id,
+            "The clause lacks a deadline.",
+            "Specify a deadline.",
+            &[&format!("C0{id}.S1")],
+        ),
+    };
+    for (initial, replies) in [
+        (true, vec![save("1"), MockReply::SseInterruptedError]),
+        (false, vec![save("1"), save("2")]),
+    ] {
+        let server = MockServer::start(replies);
+        let mut cmd = tokspur_cmd();
+        cmd.arg("--state-root").arg(&state_root).arg("review");
+        if initial {
+            cmd.args(["--evidence-ledger", "--session"]).arg(&session);
+        } else {
+            fs::write(&document, text.replace("Notice is", "Written notice is")).unwrap();
+            cmd.arg("--resume").arg(&session);
+        }
+        let out = cmd
+            .arg("--document")
+            .arg(&document)
+            .arg("--port")
+            .arg(server.port.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            !initial,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(server.finish().len(), 2);
+    }
+    let notes = parse_json(&fs::read(session.join("notes.json")).unwrap()).unwrap();
+    assert_eq!(notes.array().unwrap().len(), 2);
+    assert!(
+        fs::read_to_string(session.join("notes.md"))
+            .unwrap()
+            .contains("Written notice is required.")
+    );
+    fs::remove_dir_all(work).unwrap();
 }

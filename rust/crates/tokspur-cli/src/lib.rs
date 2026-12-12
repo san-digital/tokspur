@@ -470,7 +470,8 @@ options:
   --resume <dir>              Resume an existing review session in its persisted mode
   --clauses <file>            JSON array of {id, title, text} clauses (on --resume, reconciles revisions)
   --document <file>           Agreement file (.md, .markdown, .txt, .text, .docx or .pdf) to segment into clauses
-  --corpus <path>             Local reference corpus JSON file or directory for search_corpus and lookup_reference
+  --corpus <path>             Reference file or directory for search_corpus and lookup_reference
+                              On --resume, update an existing corpus and recheck affected ledger notes
   --rubric <file>             Domain review rubric JSON policy (role, introduction, required_checks, acronyms, guards)
   --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
   --no-evidence-ledger        Explicitly select stock review mode at session start

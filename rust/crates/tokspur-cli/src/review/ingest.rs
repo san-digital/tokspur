@@ -70,7 +70,8 @@ impl DocumentFormat {
     }
 }
 
-/// Exact source provenance for a segmented clause.
+/// The digest covers the raw file. Byte and paragraph offsets address
+/// the normalised, extracted UTF-8 text, with page numbers for PDFs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClauseProvenance {
     pub source_format: String,
@@ -236,10 +237,7 @@ fn read_and_extract_lines(
             MAX_DOCUMENT_FILE_BYTES / (1024 * 1024)
         )));
     }
-    let raw_bytes = fs::read(path).map_err(|source| CliError::Io {
-        context: "cannot read document file".to_owned(),
-        source,
-    })?;
+    let raw_bytes = crate::state::read_bounded(path, MAX_DOCUMENT_FILE_BYTES as usize)?;
     let source_sha256 = sha256_hex(&raw_bytes);
     let (canonical_text, lines) = extract_lines_from_bytes(format, &raw_bytes)?;
     Ok((format, source_sha256, canonical_text, lines))
@@ -433,7 +431,8 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
 
     let mut cursor = cd_offset;
     let mut inspected = 0usize;
-    while cursor < cd_end && inspected < total_entries.max(1) {
+    let mut document = None;
+    while cursor < cd_end && inspected < total_entries {
         if zip_bytes.get(cursor..cursor + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
             return Err(CliError::Validation(
                 "invalid DOCX file: corrupt Central Directory entry header".to_owned(),
@@ -468,6 +467,11 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
         }
         let entry_name = &zip_bytes[name_start..name_end];
         if entry_name == target_name {
+            if document.is_some() {
+                return Err(CliError::Validation(
+                    "duplicate DOCX word/document.xml entry".to_owned(),
+                ));
+            }
             if (flags & 0x0001) != 0 {
                 return Err(CliError::Validation(
                     "encrypted DOCX archives are not supported".to_owned(),
@@ -489,6 +493,16 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
                 })?);
             let local_extra_len =
                 usize::from(read_u16_le(zip_bytes, local_offset + 28).unwrap_or(0));
+            let local_name_start = local_offset + 30;
+            if read_u16_le(zip_bytes, local_offset + 6) != Some(flags)
+                || read_u16_le(zip_bytes, local_offset + 8) != Some(method)
+                || zip_bytes.get(local_name_start..local_name_start + local_name_len)
+                    != Some(entry_name)
+            {
+                return Err(CliError::Validation(
+                    "DOCX local name, flags or method disagree with Central Directory".to_owned(),
+                ));
+            }
             let data_start = local_offset
                 .checked_add(30)
                 .and_then(|v| v.checked_add(local_name_len))
@@ -499,15 +513,50 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
             let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
                 CliError::Validation("DOCX compressed payload size overflow".to_owned())
             })?;
-            let Some(comp_slice) = zip_bytes.get(data_start..data_end) else {
+            // The central record supplies authoritative sizes for streaming writers.
+            // With bit 3 set, local fields can be deferred and the descriptor can
+            // have a signature or start immediately with the CRC.
+            let before_directory = &zip_bytes[..cd_offset];
+            let metadata = &zip_bytes[cursor + 16..cursor + 28];
+            let local = &zip_bytes[local_offset + 14..local_offset + 26];
+            let deferred = flags & 8 != 0;
+            for (field, expected) in local
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(metadata.as_chunks::<4>().0)
+            {
+                if field != expected && !(deferred && *field == [0; 4]) {
+                    return Err(CliError::Validation(
+                        "DOCX local CRC or sizes disagree with Central Directory".to_owned(),
+                    ));
+                }
+            }
+            if deferred {
+                let descriptor = before_directory.get(data_end..).unwrap_or_default();
+                let signed = descriptor.strip_prefix(b"PK\x07\x08");
+                if !descriptor.starts_with(metadata)
+                    && !signed.is_some_and(|d| d.starts_with(metadata))
+                {
+                    return Err(CliError::Validation(
+                        "invalid DOCX data descriptor".to_owned(),
+                    ));
+                }
+            }
+            let Some(comp_slice) = before_directory.get(data_start..data_end) else {
                 return Err(CliError::Validation(
-                    "DOCX compressed payload extends past end of archive".to_owned(),
+                    "DOCX compressed payload overlaps or exceeds Central Directory".to_owned(),
                 ));
             };
 
             let decompressed = match method {
-                0 => comp_slice.to_vec(),
-                8 => inflate_raw(comp_slice, DEFAULT_MAX_DECOMPRESSED_BYTES).map_err(|err| {
+                0 if comp_size == uncomp_size => comp_slice.to_vec(),
+                0 => {
+                    return Err(CliError::Validation(
+                        "invalid stored DOCX entry sizes".to_owned(),
+                    ));
+                }
+                8 => inflate_raw(comp_slice, uncomp_size).map_err(|err| {
                     CliError::Validation(format!("failed to inflate DOCX entry: {err}"))
                 })?,
                 other => {
@@ -526,16 +575,23 @@ fn extract_zip_entry(zip_bytes: &[u8], target_name: &[u8]) -> Result<Vec<u8>, Cl
                     "DOCX entry CRC-32 checksum mismatch".to_owned(),
                 ));
             }
-            return Ok(decompressed);
+            document = Some(decompressed);
         }
 
         cursor = next_cursor;
         inspected += 1;
     }
 
-    Err(CliError::Validation(
-        "invalid DOCX file: word/document.xml not found in ZIP Central Directory".to_owned(),
-    ))
+    if inspected != total_entries || cursor != cd_end {
+        return Err(CliError::Validation(
+            "inconsistent DOCX Central Directory count".to_owned(),
+        ));
+    }
+    document.ok_or_else(|| {
+        CliError::Validation(
+            "invalid DOCX file: word/document.xml not found in ZIP Central Directory".to_owned(),
+        )
+    })
 }
 
 fn decode_xml_entities(input: &str) -> String {
@@ -930,6 +986,9 @@ impl<'a> PdfLexer<'a> {
                     }
                     self.pos += 1;
                 }
+                if self.pos == start {
+                    return Err(CliError::Validation("unexpected PDF delimiter".to_owned()));
+                }
                 let word = &self.buf[start..self.pos];
                 if word == b"true" || word == b"false" {
                     return Ok(Some(PdfTok::Val(PdfVal::Bool)));
@@ -1226,13 +1285,51 @@ fn advance_past_endstream(buf: &[u8], data_end: usize) -> usize {
     }
 }
 
+const MAX_PAGE_TREE_DEPTH: usize = 64;
+
+// All pages, fonts and nested forms share these allowances. Repeated mappings
+// count even when a later insertion replaces an existing code.
+struct PdfBudget {
+    streams: usize,
+    mappings: usize,
+    expanded: usize,
+    text: usize,
+}
+
+impl Default for PdfBudget {
+    fn default() -> Self {
+        Self {
+            streams: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            mappings: 1_048_576,
+            expanded: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            text: DEFAULT_MAX_DECOMPRESSED_BYTES,
+        }
+    }
+}
+
+impl PdfBudget {
+    fn charge(remaining: &mut usize, bytes: usize) -> Result<(), CliError> {
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| CliError::Validation("PDF expansion budget exceeded".to_owned()))?;
+        Ok(())
+    }
+
+    fn mapping(&mut self, key_len: usize, target_len: usize) -> Result<(), CliError> {
+        Self::charge(&mut self.mappings, 1)?;
+        Self::charge(&mut self.expanded, key_len)?;
+        // Pre-charge the target before copying it, including each bfrange step.
+        Self::charge(&mut self.expanded, target_len)
+    }
+}
+
 struct PdfDocument {
     objects: BTreeMap<u32, PdfVal>,
     root_id: u32,
 }
 
 impl PdfDocument {
-    fn parse(pdf: &[u8]) -> Result<Self, CliError> {
+    fn parse(pdf: &[u8], budget: &mut PdfBudget) -> Result<Self, CliError> {
         let header_window = &pdf[..pdf.len().min(1024)];
         if !header_window.windows(5).any(|w| w == b"%PDF-") {
             return Err(CliError::Validation(
@@ -1351,9 +1448,9 @@ impl PdfDocument {
                 obj_streams.push((id, dict.clone(), raw_data.clone()));
             }
         }
-        let mut decompress_budget = DEFAULT_MAX_DECOMPRESSED_BYTES;
+
         for (_, dict, raw_data) in obj_streams {
-            let decoded = decode_pdf_stream(&dict, &raw_data, &objects, &mut decompress_budget)?;
+            let decoded = decode_pdf_stream(&dict, &raw_data, &objects, &mut budget.streams)?;
             let count = dict_get(&dict, b"N")
                 .and_then(PdfVal::as_int)
                 .and_then(|n| usize::try_from(n).ok())
@@ -1531,6 +1628,15 @@ fn parse_xref_chain(
             if first_id < 0 || count < 0 {
                 break;
             }
+            let first_id = u32::try_from(first_id)
+                .map_err(|_| CliError::Validation("PDF xref object ID overflow".to_owned()))?;
+            let count = u32::try_from(count)
+                .map_err(|_| CliError::Validation("PDF xref count overflow".to_owned()))?;
+            if count > 0 && first_id.checked_add(count - 1).is_none() {
+                return Err(CliError::Validation(
+                    "PDF xref interval overflow".to_owned(),
+                ));
+            }
             for idx in 0..count {
                 let Ok(Some(PdfTok::Val(PdfVal::Int(byte_off)))) = lex.next_token(0) else {
                     break;
@@ -1543,8 +1649,8 @@ fn parse_xref_chain(
                 };
                 if flag == b"n"
                     && byte_off > 0
-                    && let (Ok(oid), Ok(off)) =
-                        (u32::try_from(first_id + idx), usize::try_from(byte_off))
+                    && let Some(oid) = first_id.checked_add(idx)
+                    && let Ok(off) = usize::try_from(byte_off)
                     && !objects.contains_key(&oid)
                     && let Some((parsed_id, after_hdr)) = match_obj_header(pdf, off)
                     && parsed_id == oid
@@ -1657,32 +1763,34 @@ fn decode_pdf_stream(
 }
 
 fn apply_pdf_predictor(data: &[u8], parms: &[(Vec<u8>, PdfVal)]) -> Result<Vec<u8>, CliError> {
-    let predictor = dict_get(parms, b"Predictor")
-        .and_then(PdfVal::as_int)
-        .unwrap_or(1);
-    if predictor <= 1 {
+    const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
+    let invalid = || CliError::Validation("invalid or incomplete PDF predictor row".to_owned());
+    let component = |key: &[u8], default| match dict_get(parms, key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid),
+    };
+    let predictor = component(b"Predictor", 1)?;
+    if predictor == 1 {
         return Ok(data.to_vec());
     }
-    let columns = dict_get(parms, b"Columns")
-        .and_then(PdfVal::as_int)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1)
-        .max(1);
-    let colors = dict_get(parms, b"Colors")
-        .and_then(PdfVal::as_int)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1)
-        .max(1);
-    let bpc = dict_get(parms, b"BitsPerComponent")
-        .and_then(PdfVal::as_int)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(8)
-        .max(1);
-
-    let bpp = (colors.saturating_mul(bpc)).div_ceil(8).max(1);
-    let row_bytes = (columns.saturating_mul(colors).saturating_mul(bpc)).div_ceil(8);
-    if row_bytes == 0 {
-        return Ok(data.to_vec());
+    let columns = component(b"Columns", 1)?;
+    let colors = component(b"Colors", 1)?;
+    let bpc = component(b"BitsPerComponent", 8)?;
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) || !matches!(predictor, 2 | 10..=15) {
+        return Err(invalid());
+    }
+    let bits = colors.checked_mul(bpc).ok_or_else(invalid)?;
+    let bpp = bits.div_ceil(8);
+    let row_bytes = columns.checked_mul(bits).ok_or_else(invalid)?.div_ceil(8);
+    let stride = row_bytes
+        .checked_add(usize::from(predictor >= 10))
+        .ok_or_else(invalid)?;
+    if row_bytes > MAX_ROW_BYTES || data.len() < stride || !data.len().is_multiple_of(stride) {
+        return Err(invalid());
     }
 
     if predictor == 2 {
@@ -1696,53 +1804,39 @@ fn apply_pdf_predictor(data: &[u8], parms: &[(Vec<u8>, PdfVal)]) -> Result<Vec<u
         return Ok(out);
     }
 
-    if predictor >= 10 {
-        // PNG predictors (1-byte filter code prefix per scanline)
-        let stride = row_bytes + 1;
-        let mut out = Vec::with_capacity(data.len());
-        let mut prev_row = vec![0u8; row_bytes];
-        for raw_line in data.chunks(stride) {
-            if raw_line.is_empty() {
-                break;
-            }
-            let filter_type = raw_line[0];
-            let payload = &raw_line[1..];
-            let mut cur_row = vec![0u8; payload.len()];
-            for i in 0..payload.len() {
-                let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
-                let up = prev_row.get(i).copied().unwrap_or(0);
-                let up_left = if i >= bpp {
-                    prev_row.get(i - bpp).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                cur_row[i] = match filter_type {
-                    0 => payload[i],
-                    1 => payload[i].wrapping_add(left),
-                    2 => payload[i].wrapping_add(up),
-                    3 => {
-                        let avg = ((u16::from(left) + u16::from(up)) / 2) as u8;
-                        payload[i].wrapping_add(avg)
-                    }
-                    4 => payload[i].wrapping_add(paeth_predictor(left, up, up_left)),
-                    other => {
-                        return Err(CliError::Validation(format!(
-                            "unsupported PNG predictor row filter {other} in PDF stream"
-                        )));
-                    }
-                };
-            }
-            out.extend_from_slice(&cur_row);
-            prev_row.fill(0);
-            let copy_len = cur_row.len().min(row_bytes);
-            prev_row[..copy_len].copy_from_slice(&cur_row[..copy_len]);
+    // PNG predictors use one filter byte per complete scanline. Read
+    // neighbours directly from the decoded rows to avoid per-row allocations.
+    let mut out = Vec::with_capacity(data.len() - data.len() / stride);
+    for raw_line in data.chunks_exact(stride) {
+        for (i, &byte) in raw_line[1..].iter().enumerate() {
+            let pos = out.len();
+            let left = if i >= bpp { out[pos - bpp] } else { 0 };
+            let up = if pos >= row_bytes {
+                out[pos - row_bytes]
+            } else {
+                0
+            };
+            let up_left = if pos >= row_bytes && i >= bpp {
+                out[pos - row_bytes - bpp]
+            } else {
+                0
+            };
+            let delta = match raw_line[0] {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => paeth_predictor(left, up, up_left),
+                other => {
+                    return Err(CliError::Validation(format!(
+                        "unsupported PNG predictor row filter {other} in PDF stream"
+                    )));
+                }
+            };
+            out.push(byte.wrapping_add(delta));
         }
-        return Ok(out);
     }
-
-    Err(CliError::Validation(format!(
-        "unsupported PDF stream Predictor {predictor}"
-    )))
+    Ok(out)
 }
 
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
@@ -1900,7 +1994,7 @@ impl FontDecoder {
     fn from_font_dict(
         font_dict: &[(Vec<u8>, PdfVal)],
         doc: &PdfDocument,
-        budget: &mut usize,
+        budget: &mut PdfBudget,
     ) -> Result<Self, CliError> {
         let mut decoder = Self::default();
         let subtype = dict_get(font_dict, b"Subtype").and_then(PdfVal::as_name);
@@ -1937,7 +2031,7 @@ impl FontDecoder {
                                     {
                                         decoder.differences.insert(byte_code, mapped);
                                     }
-                                    cur_code += 1;
+                                    cur_code = cur_code.saturating_add(1);
                                 }
                                 _ => {}
                             }
@@ -1951,14 +2045,19 @@ impl FontDecoder {
         if let Some(PdfVal::Stream { dict, raw_data }) =
             dict_get(font_dict, b"ToUnicode").and_then(|v| doc.resolve(v))
         {
-            let cmap_bytes = decode_pdf_stream(dict, raw_data, &doc.objects, budget)?;
-            parse_tounicode_cmap(&cmap_bytes, &mut decoder.cmap, &mut decoder.code_lengths)?;
+            let cmap_bytes = decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
+            parse_tounicode_cmap(
+                &cmap_bytes,
+                &mut decoder.cmap,
+                &mut decoder.code_lengths,
+                budget,
+            )?;
         }
 
         Ok(decoder)
     }
 
-    fn decode_bytes(&self, bytes: &[u8]) -> String {
+    fn decode_bytes(&self, bytes: &[u8], budget: &mut PdfBudget) -> Result<String, CliError> {
         if !self.cmap.is_empty() {
             let mut out = String::new();
             let mut pos = 0usize;
@@ -1968,6 +2067,7 @@ impl FontDecoder {
                     if let Some(key) = bytes.get(pos..pos + len)
                         && let Some(mapped) = self.cmap.get(key)
                     {
+                        PdfBudget::charge(&mut budget.text, mapped.len())?;
                         out.push_str(mapped);
                         pos += len;
                         matched = true;
@@ -1980,16 +2080,19 @@ impl FontDecoder {
                         if let Some(ch) = char::from_u32(u32::from(code))
                             && !ch.is_control()
                         {
+                            PdfBudget::charge(&mut budget.text, ch.len_utf8())?;
                             out.push(ch);
                         }
                         pos += 2;
                     } else {
-                        out.push_str(&self.decode_single_latin_byte(bytes[pos]));
+                        let mapped = self.decode_single_latin_byte(bytes[pos]);
+                        PdfBudget::charge(&mut budget.text, mapped.len())?;
+                        out.push_str(&mapped);
                         pos += 1;
                     }
                 }
             }
-            return out;
+            return Ok(out);
         }
 
         if self.is_two_byte_cid && bytes.len().is_multiple_of(2) {
@@ -2002,17 +2105,20 @@ impl FontDecoder {
                 if let Ok(ch) = decoded
                     && ch != '\0'
                 {
+                    PdfBudget::charge(&mut budget.text, ch.len_utf8())?;
                     out.push(ch);
                 }
             }
-            return out;
+            return Ok(out);
         }
 
         let mut out = String::with_capacity(bytes.len());
         for &b in bytes {
-            out.push_str(&self.decode_single_latin_byte(b));
+            let mapped = self.decode_single_latin_byte(b);
+            PdfBudget::charge(&mut budget.text, mapped.len())?;
+            out.push_str(&mapped);
         }
-        out
+        Ok(out)
     }
 
     fn decode_single_latin_byte(&self, b: u8) -> String {
@@ -2035,9 +2141,15 @@ fn parse_tounicode_cmap(
     cmap_bytes: &[u8],
     cmap: &mut BTreeMap<Vec<u8>, String>,
     code_lengths: &mut Vec<usize>,
+    budget: &mut PdfBudget,
 ) -> Result<(), CliError> {
     let mut lex = PdfLexer::new(cmap_bytes, 0);
     let mut lengths_set = BTreeSet::new();
+    let mut insert = |key, decoded: String, budget: &mut PdfBudget| -> Result<(), CliError> {
+        PdfBudget::charge(&mut budget.expanded, decoded.len())?;
+        cmap.insert(key, decoded);
+        Ok(())
+    };
 
     while let Some(tok) = lex.next_token(0)? {
         let PdfTok::Keyword(kw) = tok else {
@@ -2071,14 +2183,16 @@ fn parse_tounicode_cmap(
                         }
                         match lex.next_token(0)? {
                             Some(PdfTok::Val(PdfVal::Str(dst))) => {
+                                budget.mapping(src.len(), dst.len())?;
                                 let decoded = decode_cmap_utf16be(&dst);
                                 lengths_set.insert(src.len());
-                                cmap.insert(src, decoded);
+                                insert(src, decoded, budget)?;
                             }
                             Some(PdfTok::Val(PdfVal::Name(gname))) => {
                                 if let Some(decoded) = decode_glyph_name(&gname) {
+                                    budget.mapping(src.len(), gname.len())?;
                                     lengths_set.insert(src.len());
-                                    cmap.insert(src, decoded);
+                                    insert(src, decoded, budget)?;
                                 }
                             }
                             _ => {}
@@ -2117,8 +2231,9 @@ fn parse_tounicode_cmap(
                             PdfTok::Val(PdfVal::Str(dst_base)) => {
                                 for delta in 0..=span {
                                     let key = u32_to_be_len(start_code + delta, key_len);
+                                    budget.mapping(key_len, dst_base.len())?;
                                     let dst_shifted = increment_cmap_target(&dst_base, delta);
-                                    cmap.insert(key, decode_cmap_utf16be(&dst_shifted));
+                                    insert(key, decode_cmap_utf16be(&dst_shifted), budget)?;
                                 }
                             }
                             PdfTok::Val(PdfVal::Array(arr)) => {
@@ -2131,7 +2246,8 @@ fn parse_tounicode_cmap(
                                     }
                                     if let PdfVal::Str(dst_item) = item {
                                         let key = u32_to_be_len(start_code + delta, key_len);
-                                        cmap.insert(key, decode_cmap_utf16be(dst_item));
+                                        budget.mapping(key_len, dst_item.len())?;
+                                        insert(key, decode_cmap_utf16be(dst_item), budget)?;
                                     }
                                 }
                             }
@@ -2372,7 +2488,8 @@ fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
 }
 
 fn extract_pdf_lines(raw_bytes: &[u8]) -> Result<(String, Vec<DocLine>), CliError> {
-    let doc = PdfDocument::parse(raw_bytes)?;
+    let mut budget = PdfBudget::default();
+    let doc = PdfDocument::parse(raw_bytes, &mut budget)?;
     let catalog = doc
         .get_obj(doc.root_id)
         .and_then(PdfVal::as_dict)
@@ -2383,14 +2500,13 @@ fn extract_pdf_lines(raw_bytes: &[u8]) -> Result<(String, Vec<DocLine>), CliErro
 
     let mut page_dicts: Vec<PdfPageEntry> = Vec::new();
     let mut visited = BTreeSet::new();
-    collect_pdf_pages(&doc, pages_ref, None, &mut visited, &mut page_dicts)?;
+    collect_pdf_pages(&doc, pages_ref, None, &mut visited, &mut page_dicts, 0)?;
     if page_dicts.is_empty() {
         return Err(CliError::Validation(
             "PDF document contains zero pages".to_owned(),
         ));
     }
 
-    let mut budget = DEFAULT_MAX_DECOMPRESSED_BYTES;
     let mut canonical = String::new();
     let mut all_lines = Vec::new();
 
@@ -2413,6 +2529,11 @@ fn extract_pdf_lines(raw_bytes: &[u8]) -> Result<(String, Vec<DocLine>), CliErro
                 } else {
                     canonical.push('\n');
                 }
+            }
+            if line_text.len() > DEFAULT_MAX_DECOMPRESSED_BYTES.saturating_sub(canonical.len()) {
+                return Err(CliError::Validation(
+                    "PDF extracted text exceeds byte limit".to_owned(),
+                ));
             }
             let byte_start = canonical.len();
             canonical.push_str(&line_text);
@@ -2444,7 +2565,13 @@ fn collect_pdf_pages(
     inherited_resources: Option<&[(Vec<u8>, PdfVal)]>,
     visited: &mut BTreeSet<u32>,
     out: &mut Vec<PdfPageEntry>,
+    depth: usize,
 ) -> Result<(), CliError> {
+    if depth > MAX_PAGE_TREE_DEPTH {
+        return Err(CliError::Validation(
+            "PDF page tree depth exceeded".to_owned(),
+        ));
+    }
     if let PdfVal::Ref(oid) = node_val
         && !visited.insert(*oid)
     {
@@ -2464,7 +2591,7 @@ fn collect_pdf_pages(
         && node_type != Some(b"Page")
     {
         for kid in kids {
-            collect_pdf_pages(doc, kid, node_res.as_deref(), visited, out)?;
+            collect_pdf_pages(doc, kid, node_res.as_deref(), visited, out, depth + 1)?;
         }
         return Ok(());
     }
@@ -2522,7 +2649,7 @@ fn resolve_merged_resources(
 fn build_font_table(
     doc: &PdfDocument,
     resources: Option<&[(Vec<u8>, PdfVal)]>,
-    budget: &mut usize,
+    budget: &mut PdfBudget,
 ) -> Result<BTreeMap<Vec<u8>, FontDecoder>, CliError> {
     let mut fonts = BTreeMap::new();
     let Some(res) = resources else {
@@ -2547,7 +2674,7 @@ fn extract_single_page_lines(
     doc: &PdfDocument,
     page_dict: &[(Vec<u8>, PdfVal)],
     resources: Option<&[(Vec<u8>, PdfVal)]>,
-    budget: &mut usize,
+    budget: &mut PdfBudget,
 ) -> Result<Vec<(String, bool)>, CliError> {
     let Some(contents_val) = dict_get(page_dict, b"Contents").and_then(|v| doc.resolve(v)) else {
         return Ok(Vec::new());
@@ -2556,7 +2683,7 @@ fn extract_single_page_lines(
     let mut content_bytes = Vec::new();
     match contents_val {
         PdfVal::Stream { dict, raw_data } => {
-            content_bytes = decode_pdf_stream(dict, raw_data, &doc.objects, budget)?;
+            content_bytes = decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
         }
         PdfVal::Array(streams) => {
             for item in streams {
@@ -2564,7 +2691,8 @@ fn extract_single_page_lines(
                     if !content_bytes.is_empty() {
                         content_bytes.push(b'\n');
                     }
-                    let chunk = decode_pdf_stream(dict, raw_data, &doc.objects, budget)?;
+                    let chunk =
+                        decode_pdf_stream(dict, raw_data, &doc.objects, &mut budget.streams)?;
                     content_bytes.extend_from_slice(&chunk);
                 }
             }
@@ -2689,7 +2817,7 @@ fn interpret_content_stream(
     content: &[u8],
     resources: Option<&[(Vec<u8>, PdfVal)]>,
     fonts: &BTreeMap<Vec<u8>, FontDecoder>,
-    budget: &mut usize,
+    budget: &mut PdfBudget,
     form_depth: usize,
     collector: &mut PageTextCollector,
 ) -> Result<(), CliError> {
@@ -2698,6 +2826,7 @@ fn interpret_content_stream(
     let mut state_stack: Vec<GraphicsState> = Vec::new();
     let mut tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm = tm;
+    let mut in_text = false;
     let mut operands: Vec<PdfVal> = Vec::new();
 
     let mut lex = PdfLexer::new(content, 0);
@@ -2731,10 +2860,14 @@ fn interpret_content_stream(
                         }
                     }
                     b"BT" => {
+                        in_text = true;
                         tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                         tlm = tm;
                     }
-                    b"ET" => {}
+                    b"ET" => in_text = false,
+                    b"Tj" | b"TJ" | b"'" | b"\"" if !in_text => {
+                        return Err(CliError::Validation("PDF text outside BT/ET".to_owned()));
+                    }
                     b"Tf" => {
                         if operands.len() >= 2 {
                             let size = operands[operands.len() - 1].as_f64().unwrap_or(12.0);
@@ -2800,7 +2933,7 @@ fn interpret_content_stream(
                     b"Tj" => {
                         if let Some(PdfVal::Str(raw_s)) = operands.last() {
                             let font = active_font(&state, fonts, &default_font);
-                            let decoded = font.decode_bytes(raw_s);
+                            let decoded = font.decode_bytes(raw_s, budget)?;
                             if !decoded.is_empty() {
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
@@ -2820,7 +2953,7 @@ fn interpret_content_stream(
                         collector.break_line(false);
                         if let Some(PdfVal::Str(raw_s)) = operands.last() {
                             let font = active_font(&state, fonts, &default_font);
-                            let decoded = font.decode_bytes(raw_s);
+                            let decoded = font.decode_bytes(raw_s, budget)?;
                             if !decoded.is_empty() {
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
@@ -2848,7 +2981,7 @@ fn interpret_content_stream(
                         collector.break_line(false);
                         if let Some(PdfVal::Str(raw_s)) = operands.last() {
                             let font = active_font(&state, fonts, &default_font);
-                            let decoded = font.decode_bytes(raw_s);
+                            let decoded = font.decode_bytes(raw_s, budget)?;
                             if !decoded.is_empty() {
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
@@ -2868,7 +3001,7 @@ fn interpret_content_stream(
                             for item in items {
                                 match item {
                                     PdfVal::Str(raw_s) => {
-                                        let decoded = font.decode_bytes(raw_s);
+                                        let decoded = font.decode_bytes(raw_s, budget)?;
                                         if pending_adj_em.abs() > 1e-6 {
                                             collector.adjust_kerning(
                                                 Some(&decoded),
@@ -2909,8 +3042,12 @@ fn interpret_content_stream(
                                 dict_get(xobjs, xobj_name).and_then(|v| doc.resolve(v))
                             && dict_get(dict, b"Subtype").and_then(PdfVal::as_name) == Some(b"Form")
                         {
-                            let form_bytes =
-                                decode_pdf_stream(dict, raw_data, &doc.objects, budget)?;
+                            let form_bytes = decode_pdf_stream(
+                                dict,
+                                raw_data,
+                                &doc.objects,
+                                &mut budget.streams,
+                            )?;
                             let form_res = resolve_merged_resources(doc, dict, Some(res));
                             let form_fonts = build_font_table(doc, form_res.as_deref(), budget)?;
                             let active_fonts = if form_fonts.is_empty() {
@@ -4128,6 +4265,7 @@ This Agreement is made between Customer and Supplier.\r\n\r\n\
             "検査期間は5暦日とし、<書面>で通知する。"
         );
         let p2 = doc.clauses[1].provenance.as_ref().unwrap();
+        assert_eq!(p2.source_sha256, sha256_hex(&docx_bytes));
         assert_eq!(p2.paragraph_start, Some(3));
         assert_eq!(p2.paragraph_end, Some(5));
         assert!(doc.canonical_text[p2.byte_start..p2.byte_end].contains(&doc.clauses[1].text));
@@ -4280,5 +4418,161 @@ ET";
             .unwrap_err()
             .to_string();
         assert!(empty_err.contains("no extractable text"), "err={empty_err}");
+    }
+
+    #[test]
+    fn raw_digest_and_normalised_offsets_are_distinct() {
+        let bytes = b"  Terms. \r\n\r\n  Notice is due.\r\n";
+        let doc = ingest_document_bytes(DocumentFormat::Text, bytes).unwrap();
+        let clause = &doc.clauses[1];
+        let source = clause.provenance.as_ref().unwrap();
+        assert_eq!(source.source_sha256, sha256_hex(bytes));
+        assert_eq!(clause.id, "2");
+        assert_eq!(source.paragraph_start, Some(2));
+        assert_eq!(
+            &doc.canonical_text[source.byte_start..source.byte_end],
+            "Notice is due."
+        );
+        assert_ne!(
+            &bytes[source.byte_start..source.byte_end],
+            b"Notice is due."
+        );
+    }
+
+    #[test]
+    fn pdf_tokens_advance_and_unmatched_delimiters_fail() {
+        for first in 0..=u8::MAX {
+            let input = [first];
+            let mut lex = PdfLexer::new(&input, 0);
+            if let Ok(Some(_)) = lex.next_token(0) {
+                assert!(lex.pos > 0, "lexer stalled at byte {first}");
+            }
+        }
+
+        for (content, reason) in [
+            ("BT (Delivery is due.) Tj ET )", "unexpected PDF delimiter"),
+            ("(Delivery is due.) Tj", "outside BT/ET"),
+            ("BT ET [(Delivery)] TJ", "outside BT/ET"),
+        ] {
+            let pdf = format!(
+                "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Contents 4 0 R >> endobj\n4 0 obj << /Length {} >>\nstream\n{content}\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
+                content.len()
+            );
+            let err = ingest_document_bytes(DocumentFormat::Pdf, pdf.as_bytes()).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn predictor_requires_whole_bounded_rows() {
+        let mut params = vec![
+            (b"Predictor".to_vec(), PdfVal::Int(12)),
+            (b"Columns".to_vec(), PdfVal::Int(2)),
+        ];
+        assert_eq!(apply_pdf_predictor(&[0, 1, 2], &params).unwrap(), [1, 2]);
+        assert_eq!(
+            apply_pdf_predictor(&[0, 1, 2, 1, 2, 3, 2, 1, 1, 3, 1, 1, 4, 2, 1], &params).unwrap(),
+            [1, 2, 2, 5, 3, 6, 2, 5, 4, 6]
+        );
+        for partial in [&[][..], &[0, 1], &[0, 1, 2, 0]] {
+            assert!(apply_pdf_predictor(partial, &params).is_err());
+        }
+        params[0].1 = PdfVal::Int(2);
+        assert!(apply_pdf_predictor(&[0], &params).is_err());
+        params[1].1 = PdfVal::Int(i64::MAX);
+        assert!(apply_pdf_predictor(&[0, 1], &params).is_err());
+    }
+
+    #[test]
+    fn cmap_and_output_budgets_accumulate_across_fonts_and_strings() {
+        let mut budget = PdfBudget {
+            mappings: 2,
+            text: 2,
+            ..PdfBudget::default()
+        };
+        let mut font = FontDecoder::default();
+        let range = b"1 beginbfrange <01> <02> <0041> endbfrange";
+        parse_tounicode_cmap(range, &mut font.cmap, &mut font.code_lengths, &mut budget).unwrap();
+        assert!(
+            parse_tounicode_cmap(
+                b"1 beginbfchar <03> <0043> endbfchar",
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut budget
+            )
+            .is_err()
+        );
+        assert_eq!(font.decode_bytes(&[1, 2], &mut budget).unwrap(), "AB");
+        assert!(font.decode_bytes(&[1], &mut budget).is_err());
+        let mut budget = PdfBudget {
+            expanded: 7,
+            ..PdfBudget::default()
+        };
+        assert!(
+            parse_tounicode_cmap(range, &mut BTreeMap::new(), &mut Vec::new(), &mut budget)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn xref_intervals_and_acyclic_page_depth_are_bounded() {
+        for first in [i64::MAX, i64::from(u32::MAX)] {
+            let xref = format!("xref\n{first} 2\n");
+            assert!(parse_xref_chain(xref.as_bytes(), 0, &mut BTreeMap::new(), &mut None).is_err());
+        }
+        let mut doc = PdfDocument {
+            objects: BTreeMap::new(),
+            root_id: 1,
+        };
+        for id in 1..=MAX_PAGE_TREE_DEPTH as u32 + 1 {
+            doc.objects.insert(
+                id,
+                PdfVal::Dict(vec![(
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::Ref(id + 1)]),
+                )]),
+            );
+        }
+        assert!(
+            collect_pdf_pages(
+                &doc,
+                &PdfVal::Ref(1),
+                None,
+                &mut BTreeSet::new(),
+                &mut Vec::new(),
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn docx_requires_consistent_headers_descriptor_and_unique_document() {
+        let zip = build_docx_zip("terms", true, true);
+        let name = b"word/document.xml";
+        let end = zip.len() - 22;
+        let cd = read_u32_le(&zip, end + 16).unwrap() as usize;
+        for idx in [6, 8, 14, 18, 22, 30, cd - 1, cd - 12] {
+            let mut bad = zip.clone();
+            bad[idx] ^= 1;
+            assert!(extract_zip_entry(&bad, name).is_err(), "offset {idx}");
+        }
+        let mut unsigned = zip.clone();
+        unsigned.drain(cd - 16..cd - 12);
+        unsigned[end + 12..end + 16].copy_from_slice(&((cd - 4) as u32).to_le_bytes());
+        assert_eq!(extract_zip_entry(&unsigned, name).unwrap(), b"terms");
+
+        let mut duplicate = zip[..end].to_vec();
+        duplicate.extend_from_slice(&zip[cd..end]);
+        let offset = duplicate.len();
+        duplicate.extend_from_slice(&zip[end..]);
+        duplicate[offset + 8..offset + 12].copy_from_slice(&[2, 0, 2, 0]);
+        duplicate[offset + 12..offset + 16].copy_from_slice(&((offset - cd) as u32).to_le_bytes());
+        assert!(
+            extract_zip_entry(&duplicate, name)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
     }
 }

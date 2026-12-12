@@ -1741,7 +1741,7 @@ def main() -> None:
     )
     sub.add_parser(
         "review",
-        help="Run or resume a clause-by-clause contract review (--document, --corpus, --rubric, --evidence-ledger)",
+        help="Review a contract with --document, --corpus, --rubric and --evidence-ledger, or update inputs with --resume",
     )
     p_pull = sub.add_parser(
         "pull",

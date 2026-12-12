@@ -190,9 +190,17 @@ pub fn run_review(
     let _lock = SessionLock::acquire(&session_dir)?;
     let session_file = session_dir.join("session.json");
 
+    // Hold updated inputs in memory until every validation and serialisation
+    // step has succeeded, including the first pending ledger lookup.
+    let mut extracted = None;
     let mut session = if is_resume {
+        ensure_no_symlink_components(&session_file, "review session file")?;
         let doc = read_json_file(&session_file)?;
         let mut loaded = SessionState::from_session_json(&doc)?;
+        if let Some(expected) = &loaded.corpus_sha256 {
+            loaded.corpus = Some(Corpus::load_from_session_dir(&session_dir, expected)?);
+        }
+        loaded.validate_restored_evidence()?;
         if let Some(req_mode) = opts.explicit_mode
             && req_mode != loaded.mode
         {
@@ -223,12 +231,7 @@ pub fn run_review(
             }
             let corpus_abs = resolve_clean_path(corpus_rel, "corpus path")?;
             let updated_corpus = load_corpus_path(&corpus_abs)?;
-            updated_corpus.persist_to_session_dir(&session_dir)?;
             loaded.reconcile_corpus(updated_corpus);
-        } else if let Some(expected_corpus_sha) = loaded.corpus_sha256.clone() {
-            let reloaded_corpus =
-                Corpus::load_from_session_dir(&session_dir, &expected_corpus_sha)?;
-            loaded.corpus = Some(reloaded_corpus);
         }
         if let Some(clauses_rel) = &opts.clauses_path {
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
@@ -238,13 +241,13 @@ pub fn run_review(
         } else if let Some(doc_rel) = &opts.document_path {
             let doc_abs = resolve_clean_path(doc_rel, "document file")?;
             let ingested = ingest_document_file(&doc_abs)?;
-            let extracted_bytes = format_pretty_sorted_json(&ingested.to_extracted_clauses_json())?;
-            write_private_atomic(&session_dir, "clauses.extracted.json", &extracted_bytes)?;
+            extracted = Some(format_pretty_sorted_json(
+                &ingested.to_extracted_clauses_json(),
+            )?);
             loaded.document_format = ingested.format;
             loaded.reconcile_clauses(ingested.clauses)?;
         }
         apply_optional_control_overrides(&mut loaded.controls, opts);
-        loaded.persist_checkpoint(&session_dir)?;
         loaded
     } else {
         if session_file.exists() {
@@ -256,8 +259,9 @@ pub fn run_review(
         let (document_format, clauses) = if let Some(doc_rel) = &opts.document_path {
             let doc_abs = resolve_clean_path(doc_rel, "document file")?;
             let ingested = ingest_document_file(&doc_abs)?;
-            let extracted_bytes = format_pretty_sorted_json(&ingested.to_extracted_clauses_json())?;
-            write_private_atomic(&session_dir, "clauses.extracted.json", &extracted_bytes)?;
+            extracted = Some(format_pretty_sorted_json(
+                &ingested.to_extracted_clauses_json(),
+            )?);
             (ingested.format, ingested.clauses)
         } else if let Some(clauses_rel) = &opts.clauses_path {
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
@@ -274,9 +278,7 @@ pub fn run_review(
 
         let corpus = if let Some(corpus_rel) = &opts.corpus_path {
             let corpus_abs = resolve_clean_path(corpus_rel, "corpus path")?;
-            let loaded_corpus = load_corpus_path(&corpus_abs)?;
-            loaded_corpus.persist_to_session_dir(&session_dir)?;
-            Some(loaded_corpus)
+            Some(load_corpus_path(&corpus_abs)?)
         } else {
             None
         };
@@ -294,7 +296,7 @@ pub fn run_review(
         let mut controls = RequestControls::default();
         apply_optional_control_overrides(&mut controls, opts);
 
-        let created = if let Some(legacy_rel) = &opts.legacy_history_path {
+        if let Some(legacy_rel) = &opts.legacy_history_path {
             let legacy_abs = resolve_clean_path(legacy_rel, "legacy history file")?;
             ensure_no_symlink_components(&legacy_abs, "legacy history file")?;
             let legacy_doc = read_json_file(&legacy_abs)?;
@@ -326,10 +328,16 @@ pub fn run_review(
                 corpus,
                 rubric_pair,
             )?
-        };
-        created.persist_checkpoint(&session_dir)?;
-        created
+        }
     };
+    if session.mode == ReviewMode::EvidenceLedger {
+        session.ensure_ledger_client_lookup(session.turns_completed.saturating_add(1))?;
+    }
+    session.persist_with_inputs(
+        &session_dir,
+        extracted.as_deref(),
+        opts.corpus_path.is_some(),
+    )?;
 
     let thermal_before = host_thermal_state().unwrap_or(0);
 
@@ -650,6 +658,14 @@ fn handle_single_tool_call(
             .ok_or_else(|| format!("Look up the current clause {}.", current_clause.id))?;
         if requested_id != current_clause.id {
             return Err(format!("Look up the current clause {}.", current_clause.id));
+        }
+        if session
+            .pending_lookup
+            .as_ref()
+            .is_some_and(|p| p.clause_id == current_clause.id)
+        {
+            // Re-reading a clause must not renew its reference allowance.
+            return Ok(current_clause.text.clone());
         }
         let mut registry = clause_evidence(
             &current_clause.id,

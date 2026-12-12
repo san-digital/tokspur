@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
@@ -329,17 +329,35 @@ pub(crate) fn write_private_bytes(
     Ok(target_path)
 }
 
-pub fn read_json_file(path: &Path) -> Result<Json, CliError> {
-    let bytes = fs::read(path).map_err(|source| CliError::Io {
-        context: format!(
-            "cannot read {}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("JSON file")
-        ),
+/// Bound both the allocation and the read, even if the file grows after stat.
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, CliError> {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let io_error = |source| CliError::Io {
+        context: format!("cannot read {name}"),
         source,
-    })?;
-    parse_json_limited(&bytes, JsonLimits::new(MAX_JSON_FILE, 500_000, 64)).map_err(|source| {
+    };
+    let too_large = || CliError::Validation(format!("{name} exceeds {limit} byte input limit"));
+    let file = File::open(path).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len();
+    if len > limit as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub fn read_json_file(path: &Path) -> Result<Json, CliError> {
+    parse_state_json(&read_bounded(path, MAX_JSON_FILE)?)
+}
+
+pub(crate) fn parse_state_json(bytes: &[u8]) -> Result<Json, CliError> {
+    parse_json_limited(bytes, JsonLimits::new(MAX_JSON_FILE, 500_000, 64)).map_err(|source| {
         CliError::Json {
             context: "invalid JSON document",
             source,

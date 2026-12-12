@@ -6,19 +6,56 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use tokspur_json::{Json, Kind, parse_json};
+use tokspur_json::{Json, JsonLimits, Kind, parse_json};
 
 use crate::error::CliError;
 use crate::layout::ensure_no_symlink_components;
 use crate::review::ingest::extract_document_text;
 use crate::review::ledger::{
-    EvidenceSpan, RetrievedSource, fold_fullwidth_ascii_pub, json_str, sha256_hex,
-    split_sentence_byte_ranges, tagged_source,
+    EvidenceSpan, MAX_SPANS, RetrievedSource, SentenceRange, fold_fullwidth_ascii_pub, json_str,
+    sentence_ranges, sha256_hex, tagged_source,
 };
 use crate::review::session::write_private_atomic;
 use crate::state::{format_pretty_sorted_json, read_json_file};
 
-pub const CORPUS_SCHEMA: u64 = 1;
+pub const CORPUS_SCHEMA: u64 = 2;
+
+const MAX_CORPUS_INPUT: u64 = 64 * 1024 * 1024;
+const MAX_DOCUMENTS: usize = 4096;
+
+struct CorpusBudget {
+    text: usize,
+    labels: usize,
+    spans: usize,
+}
+
+impl Default for CorpusBudget {
+    fn default() -> Self {
+        Self {
+            text: JsonLimits::default().bytes,
+            labels: JsonLimits::default().bytes,
+            spans: MAX_SPANS,
+        }
+    }
+}
+
+impl CorpusBudget {
+    fn charge(&mut self, title: &str, text: &str, count: usize) -> Result<(), CliError> {
+        let exceeded =
+            || CliError::Validation("corpus exceeds the aggregate text or span limit".to_owned());
+        self.text = self
+            .text
+            .checked_sub(text.len())
+            .and_then(|n| n.checked_sub(title.len()))
+            .ok_or_else(exceeded)?;
+        self.labels = self
+            .labels
+            .checked_sub(title.len().saturating_mul(count))
+            .ok_or_else(exceeded)?;
+        self.spans = self.spans.checked_sub(count).ok_or_else(exceeded)?;
+        Ok(())
+    }
+}
 
 /// Validates an explicit corpus document identifier:
 /// - Must match `^[A-Z][A-Z0-9]{0,15}$`
@@ -55,6 +92,15 @@ pub struct CorpusDocument {
 
 impl CorpusDocument {
     pub fn build(id: String, title: String, text: String) -> Result<Self, CliError> {
+        Self::build_bounded(id, title, text, &mut CorpusBudget::default())
+    }
+
+    fn build_bounded(
+        id: String,
+        title: String,
+        text: String,
+        budget: &mut CorpusBudget,
+    ) -> Result<Self, CliError> {
         if !is_valid_corpus_doc_id(&id) {
             return Err(CliError::Validation(format!(
                 "invalid corpus document id '{id}'; expected ^[A-Z][A-Z0-9]{{0,15}}$ and not C followed solely by digits"
@@ -72,7 +118,8 @@ impl CorpusDocument {
             )));
         }
 
-        let ranges = split_sentence_byte_ranges(&text);
+        let ranges = sentence_ranges(&text, budget.spans).map_err(CliError::Validation)?;
+        budget.charge(&clean_title, &text, ranges.len())?;
         if ranges.is_empty() {
             return Err(CliError::Validation(format!(
                 "corpus document '{id}' contains no extractable sentence spans"
@@ -82,16 +129,21 @@ impl CorpusDocument {
         let source_sha256 = sha256_hex(text.as_bytes());
         let label = format!("{id} — {clean_title}");
         let mut spans = Vec::with_capacity(ranges.len());
-        for (idx, (byte_start, byte_end)) in ranges.into_iter().enumerate() {
+        for (
+            idx,
+            SentenceRange {
+                byte_start,
+                byte_end,
+                char_start,
+                char_end,
+            },
+        ) in ranges.into_iter().enumerate()
+        {
             let slice = text.get(byte_start..byte_end).ok_or_else(|| {
                 CliError::Validation(format!(
                     "corpus document '{id}' sentence span fell outside UTF-8 boundaries"
                 ))
             })?;
-            let char_start = text
-                .get(..byte_start)
-                .map_or(0, |prefix| prefix.chars().count());
-            let char_end = char_start + slice.chars().count();
             let span_num = idx + 1;
             spans.push(EvidenceSpan {
                 id: format!("{id}.P{span_num}"),
@@ -202,6 +254,10 @@ impl Corpus {
             ));
         }
 
+        if entries.len() > MAX_DOCUMENTS {
+            return Err(CliError::Validation("too many corpus documents".to_owned()));
+        }
+        let mut budget = CorpusBudget::default();
         let mut used_ids = BTreeSet::new();
         for entry in &entries {
             if let Some(id) = &entry.explicit_id {
@@ -232,7 +288,12 @@ impl Corpus {
                     }
                 }
             };
-            documents.push(CorpusDocument::build(assigned_id, entry.title, entry.text)?);
+            documents.push(CorpusDocument::build_bounded(
+                assigned_id,
+                entry.title,
+                entry.text,
+                &mut budget,
+            )?);
         }
 
         Self::from_documents(documents)
@@ -244,8 +305,10 @@ impl Corpus {
                 "corpus must contain at least one reference document".to_owned(),
             ));
         }
+        let mut budget = CorpusBudget::default();
         let mut seen = BTreeSet::new();
         for doc in &documents {
+            budget.charge(&doc.title, &doc.text, doc.spans.len())?;
             if !seen.insert(doc.id.as_str()) {
                 return Err(CliError::Validation(format!(
                     "duplicate corpus document id '{}'",
@@ -254,8 +317,13 @@ impl Corpus {
             }
             doc.verify_integrity().map_err(CliError::Validation)?;
         }
-        let json_doc = serialize_corpus_json(&documents);
+        let json_doc = serialize_corpus_json(&documents, CORPUS_SCHEMA);
         let canonical_bytes = format_pretty_sorted_json(&json_doc)?;
+        // Exercise the actual reader's byte, node and depth limits before publication.
+        parse_json(&canonical_bytes).map_err(|source| CliError::Json {
+            context: "corpus cannot be saved within the JSON reader limits",
+            source,
+        })?;
         let corpus_sha256 = sha256_hex(&canonical_bytes);
         Ok(Self {
             documents,
@@ -266,6 +334,10 @@ impl Corpus {
 
     pub fn get(&self, reference_id: &str) -> Option<&CorpusDocument> {
         self.documents.iter().find(|d| d.id == reference_id)
+    }
+
+    pub(super) fn checkpoint_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
     }
 
     /// Writes `<session_dir>/corpus.json` atomically (`0600`).
@@ -289,10 +361,7 @@ impl Corpus {
                 "persisted corpus.json must be a regular file".to_owned(),
             ));
         }
-        let raw_bytes = fs::read(&corpus_path).map_err(|source| CliError::Io {
-            context: "cannot read persisted corpus.json".to_owned(),
-            source,
-        })?;
+        let raw_bytes = crate::state::read_bounded(&corpus_path, JsonLimits::default().bytes)?;
         let actual_sha = sha256_hex(&raw_bytes);
         if actual_sha != expected_sha256 {
             return Err(CliError::Validation(
@@ -304,7 +373,15 @@ impl Corpus {
             source,
         })?;
         let entries = parse_corpus_json_entries(&parsed)?;
-        let loaded = Self::from_raw_entries(entries)?;
+        let mut loaded = Self::from_raw_entries(entries)?;
+        // The first format duplicated every quote in the span index.
+        // Accept it only if the full original representation can be regenerated.
+        if loaded.corpus_sha256 != expected_sha256
+            && format_pretty_sorted_json(&serialize_corpus_json(&loaded.documents, 1))? == raw_bytes
+        {
+            loaded.canonical_bytes = raw_bytes;
+            loaded.corpus_sha256 = actual_sha;
+        }
         if loaded.corpus_sha256 != expected_sha256 {
             return Err(CliError::Validation(
                 "reloaded corpus canonical digest differs from session.json corpus_sha256"
@@ -486,6 +563,7 @@ pub fn load_corpus_path(path: &Path) -> Result<Corpus, CliError> {
             source,
         })?;
         let mut sorted_files = Vec::new();
+        let mut remaining_input = MAX_CORPUS_INPUT;
         for dir_entry in read_dir {
             let entry = dir_entry.map_err(|source| CliError::Io {
                 context: "cannot inspect corpus directory entry".to_owned(),
@@ -520,6 +598,17 @@ pub fn load_corpus_path(path: &Path) -> Result<Corpus, CliError> {
                 ext.as_str(),
                 "json" | "md" | "markdown" | "txt" | "text" | "docx" | "pdf"
             ) {
+                remaining_input =
+                    remaining_input
+                        .checked_sub(entry_meta.len())
+                        .ok_or_else(|| {
+                            CliError::Validation(
+                                "corpus exceeds aggregate input byte limit".to_owned(),
+                            )
+                        })?;
+                if sorted_files.len() >= MAX_DOCUMENTS {
+                    return Err(CliError::Validation("too many corpus files".to_owned()));
+                }
                 sorted_files.push((name_str.to_owned(), entry_path));
             }
         }
@@ -532,9 +621,22 @@ pub fn load_corpus_path(path: &Path) -> Result<Corpus, CliError> {
         }
 
         let mut all_entries = Vec::new();
+        let mut remaining_text = JsonLimits::default().bytes;
         for (_, file_path) in sorted_files {
-            let mut file_entries = load_single_corpus_file(&file_path)?;
-            all_entries.append(&mut file_entries);
+            for entry in load_single_corpus_file(&file_path)? {
+                remaining_text = remaining_text
+                    .checked_sub(entry.text.len())
+                    .and_then(|n| n.checked_sub(entry.title.len()))
+                    .ok_or_else(|| {
+                        CliError::Validation(
+                            "corpus exceeds aggregate normalised byte limit".to_owned(),
+                        )
+                    })?;
+                if all_entries.len() >= MAX_DOCUMENTS {
+                    return Err(CliError::Validation("too many corpus documents".to_owned()));
+                }
+                all_entries.push(entry);
+            }
         }
         return Corpus::from_raw_entries(all_entries);
     }
@@ -667,7 +769,7 @@ fn parse_single_corpus_obj(item: &Json) -> Result<RawCorpusEntry, CliError> {
     })
 }
 
-fn serialize_corpus_json(documents: &[CorpusDocument]) -> Json {
+fn serialize_corpus_json(documents: &[CorpusDocument], schema: u64) -> Json {
     let docs_json: Vec<Json> = documents
         .iter()
         .map(|doc| {
@@ -675,11 +777,10 @@ fn serialize_corpus_json(documents: &[CorpusDocument]) -> Json {
                 .spans
                 .iter()
                 .map(|s| {
-                    Json::Object(vec![
+                    let mut fields = vec![
                         (b"id".to_vec(), Json::from(s.id.as_str())),
                         (b"clause_id".to_vec(), Json::from(s.clause_id.as_str())),
                         (b"label".to_vec(), Json::from(s.label.as_str())),
-                        (b"quote".to_vec(), Json::from(s.quote.as_str())),
                         (b"byte_start".to_vec(), Json::integer(s.byte_start as u64)),
                         (b"byte_end".to_vec(), Json::integer(s.byte_end as u64)),
                         (b"char_start".to_vec(), Json::integer(s.char_start as u64)),
@@ -689,7 +790,11 @@ fn serialize_corpus_json(documents: &[CorpusDocument]) -> Json {
                             b"source_sha256".to_vec(),
                             Json::from(s.source_sha256.as_str()),
                         ),
-                    ])
+                    ];
+                    if schema == 1 {
+                        fields.push((b"quote".to_vec(), Json::from(s.quote.as_str())));
+                    }
+                    Json::Object(fields)
                 })
                 .collect();
             Json::Object(vec![
@@ -706,7 +811,7 @@ fn serialize_corpus_json(documents: &[CorpusDocument]) -> Json {
         .collect();
 
     Json::Object(vec![
-        (b"schema".to_vec(), Json::integer(CORPUS_SCHEMA)),
+        (b"schema".to_vec(), Json::integer(schema)),
         (b"documents".to_vec(), Json::Array(docs_json)),
     ])
 }
@@ -918,5 +1023,55 @@ mod tests {
         assert_eq!(looked_doc.id, "S01");
         assert!(payload.contains("[S01.P1]"));
         assert!(payload.contains("[S01.P2]"));
+    }
+
+    #[test]
+    fn multilingual_span_offsets_include_gaps_at_scale() {
+        let block = "  é.　日本！  ";
+        for n in [512, 1024] {
+            let text = block.repeat(n);
+            let document =
+                CorpusDocument::build("S01".into(), "Terms".into(), text.clone()).unwrap();
+            let clause =
+                crate::review::ledger::clause_evidence("1", "Terms", &text, false).unwrap();
+            for spans in [&document.spans, &clause.spans] {
+                assert_eq!(spans.len(), 2 * n);
+                for (i, pair) in spans.as_chunks::<2>().0.iter().enumerate() {
+                    let c = i * block.chars().count();
+                    let b = i * block.len();
+                    assert_eq!((pair[0].char_start, pair[0].char_end), (c + 2, c + 4));
+                    assert_eq!((pair[1].char_start, pair[1].char_end), (c + 5, c + 8));
+                    assert_eq!((pair[1].byte_start, pair[1].byte_end), (b + 8, b + 17));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_limits_apply_across_documents() {
+        let mut budget = CorpusBudget {
+            text: 24,
+            labels: 20,
+            spans: 3,
+        };
+        assert!(
+            CorpusDocument::build_bounded(
+                "S01".into(),
+                "A".into(),
+                "One. Two.".into(),
+                &mut budget
+            )
+            .is_ok()
+        );
+        assert!(
+            CorpusDocument::build_bounded(
+                "S02".into(),
+                "B".into(),
+                "One. Two.".into(),
+                &mut budget
+            )
+            .is_err()
+        );
+        assert!(budget.charge("B", "excessive text length", 1).is_err());
     }
 }
