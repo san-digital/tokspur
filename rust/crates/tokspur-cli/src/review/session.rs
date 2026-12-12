@@ -17,12 +17,18 @@ use tokspur_sys::random_bytes;
 
 use crate::error::CliError;
 use crate::layout::ensure_no_symlink_components;
+use crate::review::corpus::Corpus;
+use crate::review::ingest::{ClauseProvenance, DocumentFormat};
 use crate::review::ledger::{
     ClauseLanguage, ClauseRegistry, EvidenceSpan, RenderedCitation, RenderedLedgerNote,
-    ReviewLanguage, ValidatedFinding, clause_evidence, contains_japanese, json_str,
-    ledger_lookup_result, parse_positive_clause_number, sha256_hex, verify_registry_against_clause,
+    RetrievedSource, ReviewLanguage, ValidatedFinding, clause_evidence, contains_japanese,
+    json_str, ledger_lookup_result, parse_positive_clause_number, render_ledger_json, sha256_hex,
+    verify_registry_against_clause,
 };
-use crate::state::{format_pretty_sorted_json, open_nofollow_dir, read_json_file};
+use crate::review::rubric::{
+    DEFAULT_MAX_REFERENCE_LOOKUPS_PER_CLAUSE, Rubric, RubricGuards, check_forbidden_phrases,
+};
+use crate::state::{format_pretty_sorted_json, open_nofollow_dir, parse_state_json, read_bounded};
 
 pub const SESSION_SCHEMA: u64 = 1;
 
@@ -69,12 +75,31 @@ impl ReviewMode {
 }
 
 /// One input clause in the contract under review.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClauseInput {
     pub id: String,
     pub title: String,
     pub text: String,
     pub text_sha256: String,
+    pub provenance: Option<ClauseProvenance>,
+}
+
+impl ClauseInput {
+    pub fn to_clause_json(&self) -> Json {
+        let mut fields = vec![
+            (b"id".to_vec(), Json::from(self.id.as_str())),
+            (b"title".to_vec(), Json::from(self.title.as_str())),
+            (b"text".to_vec(), Json::from(self.text.as_str())),
+            (
+                b"text_sha256".to_vec(),
+                Json::from(self.text_sha256.as_str()),
+            ),
+        ];
+        if let Some(prov) = &self.provenance {
+            fields.push((b"provenance".to_vec(), prov.to_json()));
+        }
+        Json::Object(fields)
+    }
 }
 
 /// Sampling and generation parameters persisted across `--resume`.
@@ -113,6 +138,7 @@ pub struct PendingLookup {
     pub clause_id: String,
     pub call_id: String,
     pub origin: String,
+    pub reference_lookups: u32,
     pub registry: ClauseRegistry,
 }
 
@@ -122,6 +148,7 @@ pub struct LookupReceipt {
     pub clause_id: String,
     pub origin: String,
     pub text_sha256: String,
+    pub reference_id: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -155,6 +182,28 @@ pub enum SavedNote {
         turn: u32,
         elapsed_s: f64,
     },
+}
+
+impl RenderedLedgerNote {
+    fn findings_json(&self) -> Json {
+        let findings: Vec<Json> = self
+            .findings
+            .iter()
+            .map(|f| {
+                let ids: Vec<Json> = f
+                    .evidence_ids
+                    .iter()
+                    .map(|id| Json::from(id.as_str()))
+                    .collect();
+                Json::Object(vec![
+                    (b"issue".to_vec(), Json::from(f.issue.as_str())),
+                    (b"replacement".to_vec(), Json::from(f.replacement.as_str())),
+                    (b"evidence_ids".to_vec(), Json::Array(ids)),
+                ])
+            })
+            .collect();
+        Json::Array(findings)
+    }
 }
 
 impl SavedNote {
@@ -204,28 +253,17 @@ impl SavedNote {
                 turn,
                 elapsed_s,
             } => {
-                let findings: Vec<Json> = note
-                    .findings
-                    .iter()
-                    .map(|f| {
-                        let ids: Vec<Json> = f
-                            .evidence_ids
-                            .iter()
-                            .map(|id| Json::from(id.as_str()))
-                            .collect();
-                        Json::Object(vec![
-                            (b"issue".to_vec(), Json::from(f.issue.as_str())),
-                            (b"replacement".to_vec(), Json::from(f.replacement.as_str())),
-                            (b"evidence_ids".to_vec(), Json::Array(ids)),
-                        ])
-                    })
-                    .collect();
                 let citations: Vec<Json> = note
                     .citations
                     .iter()
                     .map(|c| {
                         Json::Object(vec![
                             (b"id".to_vec(), Json::from(c.id.as_str())),
+                            (b"source_id".to_vec(), Json::from(c.source_id.as_str())),
+                            (
+                                b"source_sha256".to_vec(),
+                                Json::from(c.source_sha256.as_str()),
+                            ),
                             (b"label".to_vec(), Json::from(c.label.as_str())),
                             (b"quote".to_vec(), Json::from(c.quote.as_str())),
                             (b"byte_start".to_vec(), Json::integer(c.byte_start as u64)),
@@ -241,7 +279,7 @@ impl SavedNote {
                         Json::from(note.clause_sha256.as_str()),
                     ),
                     (b"risk".to_vec(), Json::from(note.risk.as_str())),
-                    (b"findings".to_vec(), Json::Array(findings)),
+                    (b"findings".to_vec(), note.findings_json()),
                     (b"citations".to_vec(), Json::Array(citations)),
                     (b"body".to_vec(), Json::from(note.body.as_str())),
                     (b"turn".to_vec(), Json::integer(u64::from(*turn))),
@@ -299,8 +337,13 @@ impl SessionLock {
 pub struct SessionState {
     pub mode: ReviewMode,
     pub language: ReviewLanguage,
+    pub document_format: DocumentFormat,
     pub clauses: Vec<ClauseInput>,
     pub controls: RequestControls,
+    pub corpus: Option<Corpus>,
+    pub corpus_sha256: Option<String>,
+    pub rubric: Option<Rubric>,
+    pub rubric_sha256: Option<String>,
     pub tools: Json,
     pub messages: Vec<Json>,
     pub pending_lookup: Option<PendingLookup>,
@@ -324,14 +367,40 @@ impl SessionState {
         clauses: Vec<ClauseInput>,
         controls: RequestControls,
     ) -> Result<Self, CliError> {
+        Self::new_with_options(
+            mode,
+            language,
+            DocumentFormat::ClausesJson,
+            clauses,
+            controls,
+            None,
+            None,
+        )
+    }
+
+    pub fn new_with_options(
+        mode: ReviewMode,
+        language: ReviewLanguage,
+        document_format: DocumentFormat,
+        clauses: Vec<ClauseInput>,
+        controls: RequestControls,
+        corpus: Option<Corpus>,
+        rubric_pair: Option<(Rubric, String)>,
+    ) -> Result<Self, CliError> {
         if clauses.is_empty() {
             return Err(CliError::Validation(
                 "clauses file must contain at least one clause".to_owned(),
             ));
         }
-        let system_prompt = build_system_prompt(mode, language);
+        let has_corpus = corpus.is_some();
+        let corpus_sha256 = corpus.as_ref().map(|c| c.corpus_sha256.clone());
+        let (rubric, rubric_sha256) = match rubric_pair {
+            Some((r, sha)) => (Some(r), Some(sha)),
+            None => (None, None),
+        };
+        let system_prompt = build_system_prompt(mode, language, has_corpus, rubric.as_ref());
         let user_prompt = build_user_prompt(&clauses, language);
-        let tools = build_tools_schema(mode);
+        let tools = build_tools_schema_with_corpus(mode, has_corpus);
         let messages = vec![
             Json::Object(vec![
                 (b"role".to_vec(), Json::from("system")),
@@ -345,8 +414,13 @@ impl SessionState {
         Ok(Self {
             mode,
             language,
+            document_format,
             clauses,
             controls,
+            corpus,
+            corpus_sha256,
+            rubric,
+            rubric_sha256,
             tools,
             messages,
             pending_lookup: None,
@@ -362,6 +436,20 @@ impl SessionState {
             reasoning_tokens_total: 0,
             thermal_after_requests: Vec::new(),
         })
+    }
+
+    pub fn effective_guards(&self) -> RubricGuards {
+        self.rubric
+            .as_ref()
+            .map(|r| r.guards.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn max_reference_lookups_per_clause(&self) -> u32 {
+        self.rubric.as_ref().map_or(
+            DEFAULT_MAX_REFERENCE_LOOKUPS_PER_CLAUSE,
+            Rubric::effective_max_reference_lookups,
+        )
     }
 
     /// Imports an archived/legacy OpenAI chat-completion request JSON (`messages` + optional `tools`)
@@ -513,6 +601,7 @@ impl SessionState {
                             clause_id: cid.to_owned(),
                             origin: "model".to_owned(),
                             text_sha256: sha,
+                            reference_id: None,
                         });
                         pending_lookup_candidate =
                             Some((cid.to_owned(), tool_call_id.to_owned(), content.to_owned()));
@@ -617,6 +706,7 @@ impl SessionState {
                 clause_id: pcid,
                 call_id,
                 origin: "model".to_owned(),
+                reference_lookups: 0,
                 registry,
             });
         }
@@ -633,8 +723,13 @@ impl SessionState {
         Ok(Self {
             mode: ReviewMode::Stock,
             language,
+            document_format: DocumentFormat::ClausesJson,
             clauses,
             controls,
+            corpus: None,
+            corpus_sha256: None,
+            rubric: None,
+            rubric_sha256: None,
             tools,
             messages: messages_arr.clone(),
             pending_lookup,
@@ -689,6 +784,11 @@ impl SessionState {
                 "revised clauses file must contain at least one clause".to_owned(),
             ));
         }
+        let titles: BTreeMap<_, _> = self
+            .clauses
+            .iter()
+            .map(|c| (c.id.as_str(), c.title.as_str()))
+            .collect();
         let updated_map: BTreeMap<&str, &ClauseInput> =
             updated.iter().map(|c| (c.id.as_str(), c)).collect();
 
@@ -704,15 +804,25 @@ impl SessionState {
                 });
                 continue;
             };
-            let mut valid = note.clause_sha256() == current.text_sha256;
+            let mut valid = note.clause_sha256() == current.text_sha256
+                && titles.get(cid.as_str()).copied() == Some(current.title.as_str());
             if valid
                 && let SavedNote::Ledger {
                     note: ledger_note, ..
                 } = &note
             {
                 valid = ledger_note.citations.iter().all(|c| {
-                    current.text.get(c.byte_start..c.byte_end) == Some(c.quote.as_str())
-                        && sha256_hex(c.quote.as_bytes()) == c.span_sha256
+                    if c.source_id == cid {
+                        current.text.get(c.byte_start..c.byte_end) == Some(c.quote.as_str())
+                            && sha256_hex(c.quote.as_bytes()) == c.span_sha256
+                    } else if let Some(corpus) = &self.corpus
+                        && let Some(doc) = corpus.get(&c.source_id)
+                    {
+                        doc.text.get(c.byte_start..c.byte_end) == Some(c.quote.as_str())
+                            && sha256_hex(c.quote.as_bytes()) == c.span_sha256
+                    } else {
+                        sha256_hex(c.quote.as_bytes()) == c.span_sha256
+                    }
                 });
             }
             if valid {
@@ -728,14 +838,22 @@ impl SessionState {
         }
         self.notes = kept_notes;
 
+        let saved: BTreeSet<_> = self.notes.iter().map(SavedNote::clause_id).collect();
+        let next_id = updated
+            .iter()
+            .find(|c| !saved.contains(c.id.as_str()))
+            .map(|c| c.id.as_str());
         if let Some(pending) = &self.pending_lookup {
-            let stale = match updated_map.get(pending.clause_id.as_str()) {
-                None => true,
-                Some(current) => {
-                    pending.registry.clause_sha256 != current.text_sha256
-                        || verify_registry_against_clause(&pending.registry, &current.text).is_err()
-                }
-            };
+            let stale = Some(pending.clause_id.as_str()) != next_id
+                || match updated_map.get(pending.clause_id.as_str()) {
+                    None => true,
+                    Some(current) => {
+                        pending.registry.title != current.title
+                            || pending.registry.clause_sha256 != current.text_sha256
+                            || verify_registry_against_clause(&pending.registry, &current.text)
+                                .is_err()
+                    }
+                };
             if stale {
                 let new_sha = updated_map
                     .get(pending.clause_id.as_str())
@@ -761,6 +879,370 @@ impl SessionState {
         Ok(())
     }
 
+    /// Reconciles persisted state against a revised reference corpus on `--resume --corpus <path>`.
+    pub fn reconcile_corpus(&mut self, updated: Corpus) {
+        if self.corpus_sha256.as_deref() == Some(updated.corpus_sha256.as_str()) {
+            self.corpus = Some(updated);
+            return;
+        }
+        let mut kept_notes = Vec::with_capacity(self.notes.len());
+        for note in self.notes.drain(..) {
+            let cid = note.clause_id().to_owned();
+            let mut valid = true;
+            let mut old_ref_sha = String::new();
+            let mut new_ref_sha = String::new();
+            if let SavedNote::Ledger {
+                note: ledger_note, ..
+            } = &note
+            {
+                for cited in &ledger_note.citations {
+                    if cited.source_id == cid {
+                        continue;
+                    }
+                    let Some(doc) = updated.get(&cited.source_id) else {
+                        valid = false;
+                        old_ref_sha = cited.source_sha256.clone();
+                        new_ref_sha = "removed".to_owned();
+                        break;
+                    };
+                    if !doc
+                        .spans
+                        .iter()
+                        .any(|span| span.id == cited.id && span.label == cited.label)
+                        || doc.text.get(cited.byte_start..cited.byte_end)
+                            != Some(cited.quote.as_str())
+                        || sha256_hex(cited.quote.as_bytes()) != cited.span_sha256
+                        || (!cited.source_sha256.is_empty()
+                            && cited.source_sha256 != doc.source_sha256)
+                    {
+                        valid = false;
+                        old_ref_sha = cited.source_sha256.clone();
+                        new_ref_sha = doc.source_sha256.clone();
+                        break;
+                    }
+                }
+            }
+            if valid {
+                kept_notes.push(note);
+            } else {
+                self.revisions.push(RevisionEvent {
+                    clause_id: cid,
+                    old_sha256: old_ref_sha,
+                    new_sha256: new_ref_sha,
+                    invalidated: "saved_note_corpus".to_owned(),
+                });
+            }
+        }
+        self.notes = kept_notes;
+
+        // A corpus change does not start a new clause or renew its allowance.
+        // Only displace the lookup if a previously saved clause reopened first.
+        if let Some(pending) = &self.pending_lookup
+            && self
+                .next_pending_clause()
+                .is_none_or(|c| c.id != pending.clause_id)
+        {
+            self.revisions.push(RevisionEvent {
+                clause_id: pending.clause_id.clone(),
+                old_sha256: self.corpus_sha256.clone().unwrap_or_default(),
+                new_sha256: updated.corpus_sha256.clone(),
+                invalidated: "pending_lookup_corpus".to_owned(),
+            });
+            self.pending_lookup = None;
+        }
+
+        self.corpus_sha256 = Some(updated.corpus_sha256.clone());
+        self.corpus = Some(updated);
+    }
+
+    /// Merges any corpus reference documents previously retrieved via `lookup_reference` during
+    /// this session whose `source_sha256` still matches the active corpus into `registry`, so
+    /// subsequent clauses can cite references already visible in `messages` without redundant lookups.
+    pub fn merge_session_retrieved_references(&self, registry: &mut ClauseRegistry) {
+        self.merge_references_before(registry, None, None);
+    }
+
+    fn merge_references_before(
+        &self,
+        registry: &mut ClauseRegistry,
+        before: Option<u32>,
+        subset: Option<&ClauseRegistry>,
+    ) {
+        let Some(corpus) = self.corpus.as_ref() else {
+            return;
+        };
+        for receipt in &self.lookups {
+            if receipt.origin == "corpus"
+                && (1..=self.turns_completed).contains(&receipt.turn)
+                && before.is_none_or(|turn| receipt.turn < turn)
+                && let Some(ref_id) = receipt.reference_id.as_deref()
+                && let Some(doc) = corpus.get(ref_id)
+                && doc.source_sha256 == receipt.text_sha256
+                && !registry.has_reference(ref_id)
+                && subset.is_none_or(|stored| stored.has_reference(ref_id))
+            {
+                registry.merge_reference_spans(doc.to_retrieved_source(), &doc.spans);
+            }
+        }
+    }
+
+    fn registry_for(
+        &self,
+        clause: &ClauseInput,
+        before: Option<u32>,
+        subset: Option<&ClauseRegistry>,
+    ) -> Result<ClauseRegistry, CliError> {
+        let mut registry = clause_evidence(
+            &clause.id,
+            &clause.title,
+            &clause.text,
+            self.language.japanese_labels(),
+        )
+        .map_err(CliError::Validation)?;
+        self.merge_references_before(&mut registry, before, subset);
+        Ok(registry)
+    }
+
+    /// Rebuild only after validating the saved evidence and reconciling both inputs.
+    pub(super) fn refresh_pending_registry(&mut self) -> Result<(), CliError> {
+        if let Some(pending) = &self.pending_lookup {
+            let clause = self
+                .next_pending_clause()
+                .filter(|c| c.id == pending.clause_id)
+                .ok_or_else(|| {
+                    CliError::Validation("pending lookup has no matching clause".to_owned())
+                })?;
+            let registry = self.registry_for(clause, None, None)?;
+            if let Some(pending) = &mut self.pending_lookup {
+                pending.registry = registry;
+            }
+        }
+        Ok(())
+    }
+
+    // Locate the active lookup by its receipt turn, independently of any call ID.
+    // An interrupted stream has no assistant message. The client injects one
+    // extra assistant message at the start of each ledger lookup, before the
+    // first request (which might not have completed when we checkpointed).
+    fn active_lookup(&self, pending: &PendingLookup) -> Result<(usize, usize), CliError> {
+        let invalid = || CliError::Validation("invalid pending corpus lookup history".to_owned());
+        let (start, receipt) = self
+            .lookups
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, l)| l.origin != "corpus")
+            .ok_or_else(invalid)?;
+        let ledger = self.mode == ReviewMode::EvidenceLedger;
+        let origin = if ledger { "client" } else { "model" };
+        if receipt.origin != origin
+            || pending.origin != receipt.origin
+            || receipt.turn == 0
+            || receipt.clause_id != pending.clause_id
+            || receipt.text_sha256 != pending.registry.clause_sha256
+        {
+            return Err(invalid());
+        }
+        let missing = self
+            .rejections
+            .iter()
+            .filter(|r| r.turn >= receipt.turn && r.error.starts_with("incomplete_stream:"))
+            .count();
+        let turns = self
+            .turns_completed
+            .checked_sub(receipt.turn - 1)
+            .ok_or_else(invalid)?;
+        let responses = (turns as usize).checked_sub(missing).ok_or_else(invalid)?;
+        let offset = (responses + usize::from(ledger))
+            .checked_sub(1)
+            .ok_or_else(invalid)?;
+        let (i, assistant) = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(
+                |(_, m)| matches!(m.find("role"), Ok(Some(r)) if json_str(r) == Some("assistant")),
+            )
+            .nth(offset)
+            .ok_or_else(invalid)?;
+        let [call] = assistant
+            .find("tool_calls")
+            .ok()
+            .flatten()
+            .and_then(|v| v.array().ok())
+            .ok_or_else(invalid)?
+            .as_slice()
+        else {
+            return Err(invalid());
+        };
+        let function = call.find("function").ok().flatten().ok_or_else(invalid)?;
+        let args =
+            parse_json(get_req_str(function, "arguments")?.as_bytes()).map_err(|_| invalid())?;
+        let reply = self.messages.get(i + 1).ok_or_else(invalid)?;
+        if get_req_str(call, "id")? != pending.call_id
+            || get_req_str(function, "name")? != "lookup_clause"
+            || get_req_str(&args, "clause_id")? != pending.clause_id
+            || get_req_str(reply, "role")? != "tool"
+            || get_req_str(reply, "tool_call_id")? != pending.call_id
+        {
+            return Err(invalid());
+        }
+        let content = get_req_str(reply, "content")?;
+        let registry = &pending.registry;
+        if ledger {
+            let n = parse_positive_clause_number(&pending.clause_id).ok_or_else(invalid)?;
+            let end = registry
+                .spans
+                .partition_point(|s| s.clause_id == pending.clause_id);
+            if content
+                != ledger_lookup_result(
+                    &pending.clause_id,
+                    &registry.spans[..end],
+                    self.language.for_clause(n),
+                    self.effective_guards().guard_prose,
+                )
+            {
+                return Err(invalid());
+            }
+        } else if content != registry.clause_text {
+            return Err(invalid());
+        }
+        Ok((start + 1, i + 2))
+    }
+
+    fn recorded_reference_uses(&self, pending: &PendingLookup) -> Result<u32, CliError> {
+        if self.corpus.is_none() {
+            return Ok(0);
+        }
+        let invalid = || CliError::Validation("invalid pending corpus lookup history".to_owned());
+        let (first_receipt, first_message) = self.active_lookup(pending)?;
+        let mut receipts = self.lookups[first_receipt..].iter();
+        let mut uses = 0u32;
+        for (i, msg) in self.messages.iter().enumerate().skip(first_message) {
+            let Some(calls) = msg.find("tool_calls").map_err(|_| invalid())? else {
+                continue;
+            };
+            if get_req_str(msg, "role")? != "assistant" {
+                return Err(invalid());
+            }
+            for (offset, call) in calls.array().map_err(|_| invalid())?.iter().enumerate() {
+                let function = call.find("function").ok().flatten().ok_or_else(invalid)?;
+                let name = get_req_str(function, "name")?;
+                if !matches!(name.as_str(), "search_corpus" | "lookup_reference") {
+                    continue;
+                }
+                let reply = self.messages.get(i + 1 + offset).ok_or_else(invalid)?;
+                if get_req_str(reply, "role")? != "tool"
+                    || get_req_str(reply, "tool_call_id")? != get_req_str(call, "id")?
+                {
+                    return Err(invalid());
+                }
+                let content = get_req_str(reply, "content")?;
+                if name == "lookup_reference" && !content.starts_with('{') {
+                    // A corpus revision can change the document. Bind to its
+                    // original receipt, not the text of the new document.
+                    let args = parse_json(get_req_str(function, "arguments")?.as_bytes())
+                        .map_err(|_| invalid())?;
+                    let id = get_req_str(&args, "reference_id")?;
+                    let receipt = receipts.next().ok_or_else(invalid)?;
+                    if receipt.clause_id != pending.clause_id
+                        || receipt.reference_id.as_deref() != Some(id.trim())
+                        || !content.starts_with(&format!("{} — ", id.trim()))
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    let result = parse_json(content.as_bytes()).map_err(|_| invalid())?;
+                    let success = name == "search_corpus"
+                        && matches!(result.find("results"), Ok(Some(v)) if v.kind() == Kind::Array);
+                    if !success {
+                        if matches!(result.find("error"), Ok(Some(_))) {
+                            continue;
+                        }
+                        return Err(invalid());
+                    }
+                }
+                uses = uses.checked_add(1).ok_or_else(invalid)?;
+            }
+        }
+        if receipts.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(uses)
+    }
+
+    /// Reconstruct evidence from the loaded inputs and the lookup history.
+    /// A reference first retrieved after a save cannot authorise that save.
+    pub(super) fn validate_restored_evidence(
+        &mut self,
+        refreshing_corpus: bool,
+    ) -> Result<(), CliError> {
+        let clauses: BTreeMap<_, _> = self.clauses.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut seen = BTreeSet::new();
+        for saved in &self.notes {
+            let clause = clauses.get(saved.clause_id()).ok_or_else(|| {
+                CliError::Validation("saved note has no matching clause".to_owned())
+            })?;
+            if !seen.insert(saved.clause_id()) || saved.clause_sha256() != clause.text_sha256 {
+                return Err(CliError::Validation(
+                    "duplicate or stale saved note".to_owned(),
+                ));
+            }
+            if let SavedNote::Ledger { note, turn, .. } = saved {
+                let registry = self.registry_for(clause, Some(*turn), None)?;
+                let args = Json::Object(vec![
+                    (b"clause_id".to_vec(), Json::from(note.clause_id.as_str())),
+                    (b"risk".to_vec(), Json::from(note.risk.as_str())),
+                    (b"findings".to_vec(), note.findings_json()),
+                ]);
+                let rendered = render_ledger_json(
+                    &args,
+                    &clause.id,
+                    &registry,
+                    &clause.text,
+                    self.language,
+                    self.rubric.as_ref(),
+                )
+                .map_err(CliError::Validation)?;
+                if rendered != *note {
+                    return Err(CliError::Validation(
+                        "saved ledger note differs from its verified evidence".to_owned(),
+                    ));
+                }
+            }
+        }
+        if let Some(pending) = &self.pending_lookup {
+            let clause = clauses.get(pending.clause_id.as_str()).ok_or_else(|| {
+                CliError::Validation("pending lookup has no matching clause".to_owned())
+            })?;
+            // Older clients could omit references on A -> B -> A after a
+            // corpus invalidation. During explicit recovery every retained
+            // source still needs an exact match to an authorised receipt.
+            let recover = refreshing_corpus
+                && self.revisions.iter().any(|rev| {
+                    rev.clause_id == clause.id && rev.invalidated == "pending_lookup_corpus"
+                });
+            let registry = self.registry_for(clause, None, recover.then_some(&pending.registry))?;
+            if registry != pending.registry {
+                return Err(CliError::Validation(
+                    "pending evidence differs from the clause or retrieved references".to_owned(),
+                ));
+            }
+            let uses = self.recorded_reference_uses(pending)?;
+            if self
+                .next_pending_clause()
+                .is_none_or(|c| c.id != pending.clause_id)
+            {
+                self.pending_lookup = None;
+            } else if let Some(pending) = &mut self.pending_lookup {
+                pending.registry = registry;
+                pending.reference_lookups = pending.reference_lookups.max(uses);
+            }
+        }
+        Ok(())
+    }
+
     /// Injects a client-side `lookup_clause` tool call + tagged evidence reply into `messages`
     /// with a unique tool call ID.
     pub fn ensure_ledger_client_lookup(&mut self, turn: u32) -> Result<(), CliError> {
@@ -776,7 +1258,7 @@ impl SessionState {
                 clause.id
             )));
         };
-        let registry = clause_evidence(
+        let mut registry = clause_evidence(
             &clause.id,
             &clause.title,
             &clause.text,
@@ -824,7 +1306,9 @@ impl SessionState {
             (b"tool_calls".to_vec(), Json::Array(vec![call_json])),
         ]);
         let clause_lang: ClauseLanguage = self.language.for_clause(clause_num);
-        let payload = ledger_lookup_result(&clause.id, &registry.spans, clause_lang, true);
+        let guard_prose = self.effective_guards().guard_prose;
+        let payload = ledger_lookup_result(&clause.id, &registry.spans, clause_lang, guard_prose);
+        self.merge_session_retrieved_references(&mut registry);
         let tool_msg = Json::Object(vec![
             (b"role".to_vec(), Json::from("tool")),
             (b"tool_call_id".to_vec(), Json::from(call_id.as_str())),
@@ -838,11 +1322,13 @@ impl SessionState {
             clause_id: clause.id.clone(),
             origin: "client".to_owned(),
             text_sha256: clause.text_sha256.clone(),
+            reference_id: None,
         });
         self.pending_lookup = Some(PendingLookup {
             clause_id: clause.id,
             call_id,
             origin: "client".to_owned(),
+            reference_lookups: 0,
             registry,
         });
         Ok(())
@@ -906,18 +1392,25 @@ impl SessionState {
         if let Some(seed) = self.controls.seed {
             fields.push((b"seed".to_vec(), Json::integer(seed)));
         }
+        if self.corpus.is_some() {
+            fields.push((b"parallel_tool_calls".to_vec(), Json::from(true)));
+        }
         if self.mode == ReviewMode::EvidenceLedger {
-            fields.push((
-                b"tool_choice".to_vec(),
-                Json::Object(vec![
-                    (b"type".to_vec(), Json::from("function")),
-                    (
-                        b"function".to_vec(),
-                        Json::Object(vec![(b"name".to_vec(), Json::from("save_note"))]),
-                    ),
-                ]),
-            ));
-            fields.push((b"parallel_tool_calls".to_vec(), Json::from(false)));
+            if self.corpus.is_some() {
+                fields.push((b"tool_choice".to_vec(), Json::from("required")));
+            } else {
+                fields.push((
+                    b"tool_choice".to_vec(),
+                    Json::Object(vec![
+                        (b"type".to_vec(), Json::from("function")),
+                        (
+                            b"function".to_vec(),
+                            Json::Object(vec![(b"name".to_vec(), Json::from("save_note"))]),
+                        ),
+                    ]),
+                ));
+                fields.push((b"parallel_tool_calls".to_vec(), Json::from(false)));
+            }
         }
         Json::Object(fields)
     }
@@ -926,14 +1419,7 @@ impl SessionState {
         let clauses_json: Vec<Json> = self
             .clauses
             .iter()
-            .map(|c| {
-                Json::Object(vec![
-                    (b"id".to_vec(), Json::from(c.id.as_str())),
-                    (b"title".to_vec(), Json::from(c.title.as_str())),
-                    (b"text".to_vec(), Json::from(c.text.as_str())),
-                    (b"text_sha256".to_vec(), Json::from(c.text_sha256.as_str())),
-                ])
-            })
+            .map(ClauseInput::to_clause_json)
             .collect();
 
         let mut ctrl_fields = vec![
@@ -983,6 +1469,26 @@ impl SessionState {
                             (b"char_start".to_vec(), Json::integer(s.char_start as u64)),
                             (b"char_end".to_vec(), Json::integer(s.char_end as u64)),
                             (b"span_sha256".to_vec(), Json::from(s.span_sha256.as_str())),
+                            (
+                                b"source_sha256".to_vec(),
+                                Json::from(s.source_sha256.as_str()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                let extra_sources_json: Vec<Json> = p
+                    .registry
+                    .extra_sources
+                    .iter()
+                    .map(|src| {
+                        Json::Object(vec![
+                            (b"source_id".to_vec(), Json::from(src.source_id.as_str())),
+                            (b"title".to_vec(), Json::from(src.title.as_str())),
+                            (b"text".to_vec(), Json::from(src.text.as_str())),
+                            (
+                                b"text_sha256".to_vec(),
+                                Json::from(src.text_sha256.as_str()),
+                            ),
                         ])
                     })
                     .collect();
@@ -990,16 +1496,18 @@ impl SessionState {
                     (b"clause_id".to_vec(), Json::from(p.clause_id.as_str())),
                     (b"call_id".to_vec(), Json::from(p.call_id.as_str())),
                     (b"origin".to_vec(), Json::from(p.origin.as_str())),
-                    (b"title".to_vec(), Json::from(p.registry.title.as_str())),
                     (
-                        b"clause_text".to_vec(),
-                        Json::from(p.registry.clause_text.as_str()),
+                        b"reference_lookups".to_vec(),
+                        Json::integer(u64::from(p.reference_lookups)),
                     ),
+                    (b"title".to_vec(), Json::from(p.registry.title.as_str())),
+                    // The clause array already holds the complete text.
                     (
                         b"clause_sha256".to_vec(),
                         Json::from(p.registry.clause_sha256.as_str()),
                     ),
                     (b"spans".to_vec(), Json::Array(spans_json)),
+                    (b"extra_sources".to_vec(), Json::Array(extra_sources_json)),
                 ])
             }
         };
@@ -1009,12 +1517,16 @@ impl SessionState {
             .lookups
             .iter()
             .map(|l| {
-                Json::Object(vec![
+                let mut fields = vec![
                     (b"turn".to_vec(), Json::integer(u64::from(l.turn))),
                     (b"clause_id".to_vec(), Json::from(l.clause_id.as_str())),
                     (b"origin".to_vec(), Json::from(l.origin.as_str())),
                     (b"text_sha256".to_vec(), Json::from(l.text_sha256.as_str())),
-                ])
+                ];
+                if let Some(ref_id) = &l.reference_id {
+                    fields.push((b"reference_id".to_vec(), Json::from(ref_id.as_str())));
+                }
+                Json::Object(fields)
             })
             .collect();
         let rejections_json: Vec<Json> = self
@@ -1053,6 +1565,22 @@ impl SessionState {
             (b"schema".to_vec(), Json::integer(SESSION_SCHEMA)),
             (b"mode".to_vec(), Json::from(self.mode.as_str())),
             (b"language".to_vec(), Json::from(self.language.as_str())),
+            (
+                b"document_format".to_vec(),
+                Json::from(self.document_format.as_str()),
+            ),
+            (
+                b"corpus_sha256".to_vec(),
+                self.corpus_sha256.as_deref().map_or(Json::Null, Json::from),
+            ),
+            (
+                b"rubric".to_vec(),
+                self.rubric.as_ref().map_or(Json::Null, Rubric::to_json),
+            ),
+            (
+                b"rubric_sha256".to_vec(),
+                self.rubric_sha256.as_deref().map_or(Json::Null, Json::from),
+            ),
             (b"clauses".to_vec(), Json::Array(clauses_json)),
             (b"controls".to_vec(), Json::Object(ctrl_fields)),
             (b"tools".to_vec(), self.tools.clone()),
@@ -1132,6 +1660,54 @@ impl SessionState {
             .ok_or_else(|| CliError::Validation("session.json missing clauses".to_owned()))?;
         let clauses = parse_clauses_array(clauses_arr)?;
 
+        let document_format = match doc.find("document_format").ok().flatten() {
+            None | Some(Json::Null) => clauses
+                .first()
+                .and_then(|c| c.provenance.as_ref())
+                .and_then(|p| DocumentFormat::parse(&p.source_format))
+                .unwrap_or(DocumentFormat::ClausesJson),
+            Some(v) => {
+                let s = json_str(v).ok_or_else(|| {
+                    CliError::Validation("session.json document_format must be a string".to_owned())
+                })?;
+                DocumentFormat::parse(s).ok_or_else(|| {
+                    CliError::Validation(format!("invalid session.json document_format '{s}'"))
+                })?
+            }
+        };
+
+        let corpus_sha256 = match doc.find("corpus_sha256").ok().flatten() {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(
+                json_str(v)
+                    .ok_or_else(|| {
+                        CliError::Validation(
+                            "session.json corpus_sha256 must be a string".to_owned(),
+                        )
+                    })?
+                    .to_owned(),
+            ),
+        };
+
+        let rubric = match doc.find("rubric").ok().flatten() {
+            None | Some(Json::Null) => None,
+            Some(r_json) => Some(Rubric::from_json(r_json)?),
+        };
+        let rubric_sha256 = rubric.as_ref().map(Rubric::canonical_sha256).transpose()?;
+        match doc.find("rubric_sha256").map_err(|source| CliError::Json {
+            context: "invalid stored rubric digest",
+            source,
+        })? {
+            None | Some(Json::Null) if rubric.is_none() => {}
+            Some(digest)
+                if rubric_sha256.is_some() && json_str(digest) == rubric_sha256.as_deref() => {}
+            _ => {
+                return Err(CliError::Validation(
+                    "session.json rubric digest mismatch".to_owned(),
+                ));
+            }
+        }
+
         let ctrl_obj = doc
             .find("controls")
             .ok()
@@ -1188,7 +1764,7 @@ impl SessionState {
             .ok()
             .flatten()
             .cloned()
-            .unwrap_or_else(|| build_tools_schema(mode));
+            .unwrap_or_else(|| build_tools_schema_with_corpus(mode, corpus_sha256.is_some()));
         let messages = doc
             .find("messages")
             .ok()
@@ -1199,7 +1775,7 @@ impl SessionState {
 
         let pending_lookup = match doc.find("pending_lookup").ok().flatten() {
             None | Some(Json::Null) => None,
-            Some(p) => Some(parse_pending_lookup(p)?),
+            Some(p) => Some(parse_pending_lookup(p, &clauses)?),
         };
 
         let mut notes = Vec::new();
@@ -1233,6 +1809,12 @@ impl SessionState {
                         .unwrap_or("model")
                         .to_owned(),
                     text_sha256: get_req_str(l, "text_sha256")?,
+                    reference_id: l
+                        .find("reference_id")
+                        .ok()
+                        .flatten()
+                        .and_then(json_str)
+                        .map(str::to_owned),
                 });
             }
         }
@@ -1308,8 +1890,13 @@ impl SessionState {
         Ok(Self {
             mode,
             language,
+            document_format,
             clauses,
             controls,
+            corpus: None,
+            corpus_sha256,
+            rubric,
+            rubric_sha256,
             tools,
             messages,
             pending_lookup,
@@ -1329,12 +1916,21 @@ impl SessionState {
 
     /// Writes `session.json`, `notes.json`, and `notes.md` atomically (`0600`) inside `session_dir`.
     pub fn persist_checkpoint(&self, session_dir: &Path) -> Result<(), CliError> {
+        self.persist_with_inputs(session_dir, None, false)
+    }
+
+    pub(super) fn persist_with_inputs(
+        &self,
+        session_dir: &Path,
+        extracted: Option<&[u8]>,
+        update_corpus: bool,
+    ) -> Result<(), CliError> {
         let session_bytes = format_pretty_sorted_json(&self.to_session_json())?;
-        write_private_atomic(session_dir, "session.json", &session_bytes)?;
+        // Check against exactly the limits used by read_json_file on resume.
+        parse_state_json(&session_bytes)?;
 
         let notes_arr = Json::Array(self.notes.iter().map(SavedNote::to_notes_json).collect());
         let notes_bytes = format_pretty_sorted_json(&notes_arr)?;
-        write_private_atomic(session_dir, "notes.json", &notes_bytes)?;
 
         let mut md = String::new();
         for (idx, note) in self.notes.iter().enumerate() {
@@ -1346,9 +1942,102 @@ impl SessionState {
         if !md.ends_with('\n') {
             md.push('\n');
         }
-        write_private_atomic(session_dir, "notes.md", md.as_bytes())?;
-        Ok(())
+        let mut files = Vec::new();
+        if update_corpus && let Some(corpus) = &self.corpus {
+            files.push(("corpus.json", corpus.checkpoint_bytes()));
+        }
+        if let Some(bytes) = extracted {
+            files.push(("clauses.extracted.json", bytes));
+        }
+        let input_update = !files.is_empty();
+        files.extend([
+            ("notes.json", notes_bytes.as_slice()),
+            ("notes.md", md.as_bytes()),
+            ("session.json", session_bytes.as_slice()),
+        ]);
+        if input_update {
+            publish_input_update(session_dir, &files)
+        } else {
+            for (name, bytes) in files {
+                write_private_atomic(session_dir, name, bytes)?;
+            }
+            Ok(())
+        }
     }
+}
+
+/// The caller holds review.lock. Prepare every replacement and its rollback
+/// copy before the first rename. Publish the authoritative session last.
+fn publish_input_update(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), CliError> {
+    let mut nonce = [0u8; 8];
+    random_bytes(&mut nonce);
+    let stage = dir.join(format!(".review-{:016x}", u64::from_le_bytes(nonce)));
+    let io = |source| CliError::Io {
+        context: "cannot publish review inputs".to_owned(),
+        source,
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(io)?;
+    let mut keep_backups = false;
+    let result = (|| {
+        let mut prepared = Vec::new();
+        for &(name, bytes) in files {
+            let target = dir.join(name);
+            let backup = stage.join(format!("{name}.previous"));
+            let previous = match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+                    fs::copy(&target, &backup).map_err(io)?;
+                    Some(backup)
+                }
+                Ok(_) => {
+                    return Err(CliError::Validation(format!(
+                        "refusing to overwrite linked or non-file {name}"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(io(e)),
+            };
+            write_private_atomic(&stage, name, bytes)?;
+            prepared.push((stage.join(name), target, previous));
+        }
+        for (idx, (replacement, target, _)) in prepared.iter().enumerate() {
+            if let Err(source) = fs::rename(replacement, target) {
+                let mut rollback_error = None;
+                for (_, original, previous) in prepared[..idx].iter().rev() {
+                    let restored = match previous {
+                        Some(backup) => fs::rename(backup, original),
+                        None => fs::remove_file(original),
+                    };
+                    if let Err(err) = restored {
+                        rollback_error.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = rollback_error {
+                    keep_backups = true;
+                    return Err(CliError::Io {
+                        context: format!(
+                            "could not restore all review inputs, backups retained in {}",
+                            stage.display()
+                        ),
+                        source: err,
+                    });
+                }
+                return Err(io(source));
+            }
+        }
+        Ok(())
+    })();
+    if !keep_backups {
+        let cleanup = fs::remove_dir_all(&stage).map_err(io);
+        result?;
+        cleanup?;
+        let dir_fd = open_nofollow_dir(dir, "session directory")?;
+        fsync(dir_fd.as_fd()).map_err(io)?;
+        return Ok(());
+    }
+    result
 }
 
 pub fn validate_stock_note(
@@ -1356,6 +2045,7 @@ pub fn validate_stock_note(
     expected_clause_id: &str,
     clause_sha256: &str,
     language: ReviewLanguage,
+    rubric: Option<&Rubric>,
     turn: u32,
     elapsed_s: f64,
 ) -> Result<SavedNote, String> {
@@ -1396,6 +2086,9 @@ pub fn validate_stock_note(
             "Write the note for clause {expected_clause_id} in Japanese."
         ));
     }
+    if let Some(r) = rubric {
+        check_forbidden_phrases("note body", body, &r.guards.forbid_phrases)?;
+    }
     Ok(SavedNote::Stock {
         clause_id: expected_clause_id.to_owned(),
         clause_sha256: clause_sha256.to_owned(),
@@ -1417,13 +2110,40 @@ pub fn load_clauses_file(path: &Path) -> Result<Vec<ClauseInput>, CliError> {
             "clauses path must be a regular file".to_owned(),
         ));
     }
-    let doc = read_json_file(path)?;
+    let raw_bytes = read_bounded(path, tokspur_json::JsonLimits::default().bytes)?;
+    let source_sha256 = sha256_hex(&raw_bytes);
+    let doc = parse_json(&raw_bytes).map_err(|source| CliError::Json {
+        context: "cannot parse clauses JSON file",
+        source,
+    })?;
     let arr = doc.array().map_err(|_| {
         CliError::Validation(
             "clauses file must be a JSON array of {id, title, text} objects".to_owned(),
         )
     })?;
-    parse_clauses_array(arr)
+    let mut clauses = parse_clauses_array(arr)?;
+    let mut byte_cursor = 0usize;
+    for (idx, clause) in clauses.iter_mut().enumerate() {
+        if idx > 0 {
+            byte_cursor += 2; // "\n\n" canonical clause separator
+        }
+        let byte_start = byte_cursor;
+        let byte_end = byte_start + clause.text.len();
+        byte_cursor = byte_end;
+        if clause.provenance.is_none() {
+            clause.provenance = Some(ClauseProvenance {
+                source_format: DocumentFormat::ClausesJson.as_str().to_owned(),
+                source_sha256: source_sha256.clone(),
+                byte_start,
+                byte_end,
+                page_start: None,
+                page_end: None,
+                paragraph_start: None,
+                paragraph_end: None,
+            });
+        }
+    }
+    Ok(clauses)
 }
 
 fn parse_clauses_array(arr: &[Json]) -> Result<Vec<ClauseInput>, CliError> {
@@ -1451,12 +2171,26 @@ fn parse_clauses_array(arr: &[Json]) -> Result<Vec<ClauseInput>, CliError> {
                 "clause '{id}' must have non-empty title and text"
             )));
         }
+        let provenance = match item.find("provenance").ok().flatten() {
+            None | Some(Json::Null) => None,
+            Some(p_json) => Some(ClauseProvenance::from_json(p_json)?),
+        };
         let text_sha256 = sha256_hex(text.as_bytes());
+        if let Some(digest) = item.find("text_sha256").map_err(|source| CliError::Json {
+            context: "invalid clause digest",
+            source,
+        })? && json_str(digest) != Some(text_sha256.as_str())
+        {
+            return Err(CliError::Validation(
+                "clause text digest mismatch".to_owned(),
+            ));
+        }
         out.push(ClauseInput {
             id,
             title,
             text,
             text_sha256,
+            provenance,
         });
     }
     Ok(out)
@@ -1585,20 +2319,94 @@ pub fn write_private_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<
     Ok(())
 }
 
-fn build_system_prompt(mode: ReviewMode, language: ReviewLanguage) -> String {
+fn ensure_trailing_space(text: &str) -> String {
+    if text.ends_with(' ') {
+        text.to_owned()
+    } else {
+        format!("{text} ")
+    }
+}
+
+fn build_system_prompt(
+    mode: ReviewMode,
+    language: ReviewLanguage,
+    has_corpus: bool,
+    rubric: Option<&Rubric>,
+) -> String {
     let intro = match language {
-        ReviewLanguage::Japanese => JAPANESE_INTRODUCTION,
-        ReviewLanguage::Bilingual | ReviewLanguage::English => STOCK_INTRODUCTION,
+        ReviewLanguage::Japanese => rubric
+            .and_then(|r| r.japanese_introduction.as_deref())
+            .map_or_else(|| JAPANESE_INTRODUCTION.to_owned(), ensure_trailing_space),
+        ReviewLanguage::Bilingual | ReviewLanguage::English => rubric
+            .and_then(|r| r.introduction.as_deref())
+            .map_or_else(|| STOCK_INTRODUCTION.to_owned(), ensure_trailing_space),
     };
+
+    let role_clause = match rubric.and_then(|r| r.role.as_deref()) {
+        None => String::new(),
+        Some(role) => match language {
+            ReviewLanguage::Japanese => format!("審査立場: {role}。 "),
+            ReviewLanguage::Bilingual | ReviewLanguage::English => {
+                format!("Review perspective: {role}. ")
+            }
+        },
+    };
+
+    let checks_clause = match rubric.filter(|r| !r.required_checks.is_empty()) {
+        None => String::new(),
+        Some(r) => {
+            let numbered: Vec<String> = r
+                .required_checks
+                .iter()
+                .enumerate()
+                .map(|(i, item)| format!("{}) {}", i + 1, item))
+                .collect();
+            match language {
+                ReviewLanguage::Japanese => {
+                    format!("必須確認事項: {} ", numbered.join(" "))
+                }
+                ReviewLanguage::Bilingual | ReviewLanguage::English => {
+                    format!("Required checks: {} ", numbered.join(" "))
+                }
+            }
+        }
+    };
+
     match mode {
         ReviewMode::EvidenceLedger => {
-            let workflow = "The client loads the clause before your response. Call save_note once with clause_id, risk, and a list of at most six findings for that clause. ";
+            let workflow = if has_corpus {
+                "The client loads the current clause before your response. You may call search_corpus and lookup_reference to retrieve supporting reference documents before saving, then call save_note once with clause_id, risk, and a list of at most six findings for that clause. "
+            } else {
+                "The client loads the clause before your response. Call save_note once with clause_id, risk, and a list of at most six findings for that clause. "
+            };
+            let ledger_policy = if has_corpus {
+                "Include every concrete, independently remediable risk in the supplied clause. \
+Check each duty, condition, exception, timing constraint, limit and remedy as applicable. \
+Use a separate finding for each independently remediable risk. Assess a numerical commitment or threshold on its own merits, even when an exception or exclusion appears in the same sentence. \
+State the concrete risk to the customer and propose usable replacement wording. Keep each issue and replacement to one short sentence. \
+Include at least one current clause sentence ID in evidence_ids for every finding. Cite retrieved reference IDs alongside it for separate policy rules. Only clause text can establish contract terms. \
+The client inserts the quotations and citations. Do not repeat them in issue or replacement text. \
+Do not add factual details or statutes absent from the retrieved evidence. If the clause has no material risk, save an empty findings list with risk low. \
+After the saved tool result, move straight on to the next clause. "
+            } else {
+                LEDGER_REVIEW_POLICY
+            };
             let lang_rule = match language {
                 ReviewLanguage::Japanese => "Write every note in Japanese (日本語). ",
                 ReviewLanguage::Bilingual => ALTERNATING_LANGUAGE,
                 ReviewLanguage::English => "Write every note in English. ",
             };
-            format!("{intro}{workflow}{LEDGER_REVIEW_POLICY}{lang_rule}{GROUNDING_POLICY}")
+            let grounding = if has_corpus {
+                "Start each issue from an express term or an omission in this clause, then state the practical risk conditionally. \
+An unstated cap does not establish unlimited liability. Describe who bears the risk under the clause without inferring actual fault or who controls the cause. \
+Do not assert who may choose, select, approve or decide unless the clause expressly grants that authority; referral, notice or a duty to use a third party does not assign choice or decision power. \
+Make external statutory, regulatory or policy claims only when supported by retrieved corpus evidence IDs (such as S01.P1) obtained via search_corpus and lookup_reference; skip unsupported external legal or market assertions. "
+            } else {
+                GROUNDING_POLICY
+            };
+            format!(
+                "{intro}{role_clause}{workflow}{ledger_policy}{lang_rule}{grounding}{checks_clause}"
+            )
         }
         ReviewMode::Stock => {
             let lang_clause = match language {
@@ -1616,11 +2424,21 @@ fn build_system_prompt(mode: ReviewMode, language: ReviewLanguage) -> String {
                     "with dates, amounts such as ¥12,500,000 or £84,300.50, and section references like §14.3(b)(ii)"
                 }
             };
+            let corpus_note = if has_corpus {
+                " You may call search_corpus and lookup_reference to inspect reference documents for the current clause; make external statutory, regulatory or policy claims only when supported by retrieved corpus references."
+            } else {
+                ""
+            };
+            let trailing_checks = if checks_clause.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", checks_clause.trim_end())
+            };
             format!(
-                "{intro}For each clause call save_note exactly once with a thorough note of at least 500 words: \
+                "{intro}{role_clause}For each clause call save_note exactly once with a thorough note of at least 500 words: \
                  summarise the clause, list concrete risks for the customer, quote the wording that causes each risk, \
                  and propose replacement wording. {lang_clause}, keeping quoted contract wording in its original language. \
-                 Include a short table of obligations in plain text, {examples}. After the tool result, move straight on to the next clause."
+                 Include a short table of obligations in plain text, {examples}.{corpus_note}{trailing_checks} After the tool result, move straight on to the next clause."
             )
         }
     }
@@ -1645,6 +2463,10 @@ fn build_user_prompt(clauses: &[ClauseInput], language: ReviewLanguage) -> Strin
 }
 
 pub fn build_tools_schema(mode: ReviewMode) -> Json {
+    build_tools_schema_with_corpus(mode, false)
+}
+
+pub fn build_tools_schema_with_corpus(mode: ReviewMode, has_corpus: bool) -> Json {
     let lookup_tool = Json::Object(vec![
         (b"type".to_vec(), Json::from("function")),
         (
@@ -1850,7 +2672,107 @@ pub fn build_tools_schema(mode: ReviewMode) -> Json {
         }
     };
 
-    Json::Array(vec![lookup_tool, save_tool])
+    if !has_corpus {
+        return Json::Array(vec![lookup_tool, save_tool]);
+    }
+
+    let search_corpus_tool = Json::Object(vec![
+        (b"type".to_vec(), Json::from("function")),
+        (
+            b"function".to_vec(),
+            Json::Object(vec![
+                (b"name".to_vec(), Json::from("search_corpus")),
+                (
+                    b"description".to_vec(),
+                    Json::from(
+                        "Search the local reference corpus for statutes, standards or policy documents relevant to the current clause.",
+                    ),
+                ),
+                (
+                    b"parameters".to_vec(),
+                    Json::Object(vec![
+                        (b"type".to_vec(), Json::from("object")),
+                        (
+                            b"properties".to_vec(),
+                            Json::Object(vec![
+                                (
+                                    b"query".to_vec(),
+                                    Json::Object(vec![
+                                        (b"type".to_vec(), Json::from("string")),
+                                        (
+                                            b"description".to_vec(),
+                                            Json::from("Keywords or phrase to search for"),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    b"limit".to_vec(),
+                                    Json::Object(vec![
+                                        (b"type".to_vec(), Json::from("integer")),
+                                        (
+                                            b"description".to_vec(),
+                                            Json::from(
+                                                "Maximum matching references to return (1..10, default 5)",
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                        (b"required".to_vec(), Json::Array(vec![Json::from("query")])),
+                        (b"additionalProperties".to_vec(), Json::from(false)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+
+    let lookup_reference_tool = Json::Object(vec![
+        (b"type".to_vec(), Json::from("function")),
+        (
+            b"function".to_vec(),
+            Json::Object(vec![
+                (b"name".to_vec(), Json::from("lookup_reference")),
+                (
+                    b"description".to_vec(),
+                    Json::from(
+                        "Retrieve the segmented text and canonical evidence IDs (such as S01.P1) for one reference document.",
+                    ),
+                ),
+                (
+                    b"parameters".to_vec(),
+                    Json::Object(vec![
+                        (b"type".to_vec(), Json::from("object")),
+                        (
+                            b"properties".to_vec(),
+                            Json::Object(vec![(
+                                b"reference_id".to_vec(),
+                                Json::Object(vec![
+                                    (b"type".to_vec(), Json::from("string")),
+                                    (
+                                        b"description".to_vec(),
+                                        Json::from("Reference document ID, for example S01"),
+                                    ),
+                                ]),
+                            )]),
+                        ),
+                        (
+                            b"required".to_vec(),
+                            Json::Array(vec![Json::from("reference_id")]),
+                        ),
+                        (b"additionalProperties".to_vec(), Json::from(false)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+
+    Json::Array(vec![
+        lookup_tool,
+        search_corpus_tool,
+        lookup_reference_tool,
+        save_tool,
+    ])
 }
 
 pub fn json_f64(value: f64) -> Json {
@@ -1883,13 +2805,44 @@ fn get_req_str(obj: &Json, key: &str) -> Result<String, CliError> {
         .ok_or_else(|| CliError::Validation(format!("missing or non-string JSON field '{key}'")))
 }
 
-fn parse_pending_lookup(obj: &Json) -> Result<PendingLookup, CliError> {
+fn parse_pending_lookup(obj: &Json, clauses: &[ClauseInput]) -> Result<PendingLookup, CliError> {
     let clause_id = get_req_str(obj, "clause_id")?;
     let call_id = get_req_str(obj, "call_id")?;
     let origin = get_req_str(obj, "origin")?;
+    let reference_lookups = json_get_u32(obj, "reference_lookups").unwrap_or(0);
     let title = get_req_str(obj, "title")?;
-    let clause_text = get_req_str(obj, "clause_text")?;
+    // Older checkpoints included a second copy. Check it when present.
+    let clause_text = match obj.find("clause_text").map_err(|source| CliError::Json {
+        context: "invalid pending lookup",
+        source,
+    })? {
+        Some(_) => get_req_str(obj, "clause_text")?,
+        None => clauses
+            .iter()
+            .find(|c| c.id == clause_id)
+            .ok_or_else(|| CliError::Validation("pending clause missing".to_owned()))?
+            .text
+            .clone(),
+    };
     let clause_sha256 = get_req_str(obj, "clause_sha256")?;
+
+    let mut extra_sources = Vec::new();
+    if let Some(extra_arr) = obj
+        .find("extra_sources")
+        .ok()
+        .flatten()
+        .and_then(|v| v.array().ok())
+    {
+        for es in extra_arr {
+            extra_sources.push(RetrievedSource {
+                source_id: get_req_str(es, "source_id")?,
+                title: get_req_str(es, "title")?,
+                text: get_req_str(es, "text")?,
+                text_sha256: get_req_str(es, "text_sha256")?,
+            });
+        }
+    }
+
     let spans_arr = obj
         .find("spans")
         .ok()
@@ -1898,9 +2851,18 @@ fn parse_pending_lookup(obj: &Json) -> Result<PendingLookup, CliError> {
         .ok_or_else(|| CliError::Validation("pending_lookup missing spans".to_owned()))?;
     let mut spans = Vec::with_capacity(spans_arr.len());
     for s in spans_arr {
+        let span_clause_id = get_req_str(s, "clause_id")?;
+        let source_sha256 = match s.find("source_sha256").ok().flatten().and_then(json_str) {
+            Some(sha) => sha.to_owned(),
+            None if span_clause_id == clause_id => clause_sha256.clone(),
+            None => extra_sources
+                .iter()
+                .find(|es| es.source_id == span_clause_id)
+                .map_or_else(String::new, |es| es.text_sha256.clone()),
+        };
         spans.push(EvidenceSpan {
             id: get_req_str(s, "id")?,
-            clause_id: get_req_str(s, "clause_id")?,
+            clause_id: span_clause_id,
             label: get_req_str(s, "label")?,
             quote: get_req_str(s, "quote")?,
             byte_start: parse_usize_field(s, "byte_start")?,
@@ -1908,19 +2870,22 @@ fn parse_pending_lookup(obj: &Json) -> Result<PendingLookup, CliError> {
             char_start: parse_usize_field(s, "char_start")?,
             char_end: parse_usize_field(s, "char_end")?,
             span_sha256: get_req_str(s, "span_sha256")?,
+            source_sha256,
         });
     }
     Ok(PendingLookup {
         clause_id: clause_id.clone(),
         call_id,
         origin,
-        registry: ClauseRegistry {
+        reference_lookups,
+        registry: ClauseRegistry::from_parts(
             clause_id,
             title,
             clause_text,
             clause_sha256,
             spans,
-        },
+            extra_sources,
+        ),
     })
 }
 
@@ -1984,8 +2949,32 @@ fn parse_saved_note(obj: &Json, mode: ReviewMode) -> Result<SavedNote, CliError>
                 })?;
             let mut citations = Vec::with_capacity(citations_arr.len());
             for c in citations_arr {
+                let cid = get_req_str(c, "id")?;
+                let source_id = c
+                    .find("source_id")
+                    .ok()
+                    .flatten()
+                    .and_then(json_str)
+                    .map_or_else(|| clause_id.clone(), str::to_owned);
+                let source_sha256 = c
+                    .find("source_sha256")
+                    .ok()
+                    .flatten()
+                    .and_then(json_str)
+                    .map_or_else(
+                        || {
+                            if source_id == clause_id {
+                                clause_sha256.clone()
+                            } else {
+                                String::new()
+                            }
+                        },
+                        str::to_owned,
+                    );
                 citations.push(RenderedCitation {
-                    id: get_req_str(c, "id")?,
+                    id: cid,
+                    source_id,
+                    source_sha256,
                     label: get_req_str(c, "label")?,
                     quote: get_req_str(c, "quote")?,
                     byte_start: parse_usize_field(c, "byte_start")?,

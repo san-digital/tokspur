@@ -1,8 +1,12 @@
 //! Supported contract-review client (`tokspur review`) with explicit `--evidence-ledger` opt-in,
 //! atomic session persistence, `--resume`, document-revision span checks, and legacy history resume.
 
+pub mod corpus;
+pub mod deflate;
 pub mod http;
+pub mod ingest;
 pub mod ledger;
+pub mod rubric;
 pub mod session;
 
 use std::fmt;
@@ -18,10 +22,13 @@ use tokspur_sys::stop_requested;
 
 use crate::error::CliError;
 use crate::layout::{ModelProfile, RuntimeLayout, ensure_no_symlink_components};
+use crate::review::corpus::{Corpus, load_corpus_path};
 use crate::review::http::{ChatTurnOutcome, post_chat_completion};
+use crate::review::ingest::{DocumentFormat, ingest_document_file};
 use crate::review::ledger::{
-    ReviewLanguage, clause_evidence, contains_japanese, json_str, render_note,
+    ReviewLanguage, clause_evidence, contains_japanese, json_str, render_note_with_rubric,
 };
+use crate::review::rubric::load_rubric_file;
 use crate::review::session::{
     ClauseInput, LookupReceipt, PendingLookup, RejectionReceipt, RequestControls, ReviewMode,
     SavedNote, SessionLock, SessionState, ensure_private_session_dir, json_f64, load_clauses_file,
@@ -33,6 +40,9 @@ use crate::state::{format_pretty_sorted_json, read_json_file};
 #[derive(Clone, PartialEq)]
 pub struct ReviewOptions {
     pub clauses_path: Option<PathBuf>,
+    pub document_path: Option<PathBuf>,
+    pub corpus_path: Option<PathBuf>,
+    pub rubric_path: Option<PathBuf>,
     pub session_dir: Option<PathBuf>,
     pub resume_dir: Option<PathBuf>,
     pub legacy_history_path: Option<PathBuf>,
@@ -57,6 +67,9 @@ impl Default for ReviewOptions {
     fn default() -> Self {
         Self {
             clauses_path: None,
+            document_path: None,
+            corpus_path: None,
+            rubric_path: None,
             session_dir: None,
             resume_dir: None,
             legacy_history_path: None,
@@ -86,6 +99,18 @@ impl fmt::Debug for ReviewOptions {
             .field(
                 "clauses_path",
                 &self.clauses_path.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "document_path",
+                &self.document_path.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "corpus_path",
+                &self.corpus_path.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "rubric_path",
+                &self.rubric_path.as_ref().map(|_| "[redacted]"),
             )
             .field(
                 "session_dir",
@@ -133,6 +158,12 @@ pub fn run_review(
         ));
     }
 
+    if opts.clauses_path.is_some() && opts.document_path.is_some() {
+        return Err(CliError::Usage(
+            "pass either --clauses <clauses.json> or --document <file>, not both".to_owned(),
+        ));
+    }
+
     let is_resume = opts.resume_dir.is_some();
     let raw_dir = opts
         .resume_dir
@@ -143,7 +174,7 @@ pub fn run_review(
 
     if is_resume && opts.legacy_history_path.is_some() {
         return Err(CliError::Usage(
-            "use --session <new-dir> --legacy-history <file> --clauses <file> to import a legacy history"
+            "use --session <new-dir> --legacy-history <file> (--clauses <file> | --document <file>) to import a legacy history"
                 .to_owned(),
         ));
     }
@@ -159,9 +190,17 @@ pub fn run_review(
     let _lock = SessionLock::acquire(&session_dir)?;
     let session_file = session_dir.join("session.json");
 
+    // Hold updated inputs in memory until every validation and serialisation
+    // step has succeeded, including the first pending ledger lookup.
+    let mut extracted = None;
     let mut session = if is_resume {
+        ensure_no_symlink_components(&session_file, "review session file")?;
         let doc = read_json_file(&session_file)?;
         let mut loaded = SessionState::from_session_json(&doc)?;
+        if let Some(expected) = &loaded.corpus_sha256 {
+            loaded.corpus = Some(Corpus::load_from_session_dir(&session_dir, expected)?);
+        }
+        loaded.validate_restored_evidence(opts.corpus_path.is_some())?;
         if let Some(req_mode) = opts.explicit_mode
             && req_mode != loaded.mode
         {
@@ -172,13 +211,47 @@ pub fn run_review(
                 req_mode.as_str()
             )));
         }
+        if let Some(rubric_rel) = &opts.rubric_path {
+            let rubric_abs = resolve_clean_path(rubric_rel, "rubric file")?;
+            let (new_rubric, new_sha) = load_rubric_file(&rubric_abs)?;
+            if loaded.rubric_sha256.as_deref() != Some(new_sha.as_str()) {
+                return Err(CliError::Validation(
+                    "cannot change --rubric mid-session; omit --rubric on --resume to use the persisted rubric, or start a new --session directory"
+                        .to_owned(),
+                ));
+            }
+            loaded.rubric = Some(new_rubric);
+        }
+        if let Some(corpus_rel) = &opts.corpus_path {
+            if loaded.corpus_sha256.is_none() {
+                return Err(CliError::Validation(
+                    "cannot attach --corpus to a session created without a corpus; start a new --session directory with --corpus"
+                        .to_owned(),
+                ));
+            }
+            let corpus_abs = resolve_clean_path(corpus_rel, "corpus path")?;
+            let updated_corpus = load_corpus_path(&corpus_abs)?;
+            loaded.reconcile_corpus(updated_corpus);
+        }
         if let Some(clauses_rel) = &opts.clauses_path {
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
             let updated = load_clauses_file(&clauses_abs)?;
+            loaded.document_format = DocumentFormat::ClausesJson;
             loaded.reconcile_clauses(updated)?;
+        } else if let Some(doc_rel) = &opts.document_path {
+            let doc_abs = resolve_clean_path(doc_rel, "document file")?;
+            let ingested = ingest_document_file(&doc_abs)?;
+            extracted = Some(format_pretty_sorted_json(
+                &ingested.to_extracted_clauses_json(),
+            )?);
+            loaded.document_format = ingested.format;
+            loaded.reconcile_clauses(ingested.clauses)?;
+        }
+        if opts.corpus_path.is_some() || opts.document_path.is_some() || opts.clauses_path.is_some()
+        {
+            loaded.refresh_pending_registry()?;
         }
         apply_optional_control_overrides(&mut loaded.controls, opts);
-        loaded.persist_checkpoint(&session_dir)?;
         loaded
     } else {
         if session_file.exists() {
@@ -187,35 +260,88 @@ pub fn run_review(
                     .to_owned(),
             ));
         }
-        let clauses_rel = opts.clauses_path.as_ref().ok_or_else(|| {
-            CliError::Usage("starting a review requires --clauses <clauses.json>".to_owned())
-        })?;
-        let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
-        let clauses = load_clauses_file(&clauses_abs)?;
+        let (document_format, clauses) = if let Some(doc_rel) = &opts.document_path {
+            let doc_abs = resolve_clean_path(doc_rel, "document file")?;
+            let ingested = ingest_document_file(&doc_abs)?;
+            extracted = Some(format_pretty_sorted_json(
+                &ingested.to_extracted_clauses_json(),
+            )?);
+            (ingested.format, ingested.clauses)
+        } else if let Some(clauses_rel) = &opts.clauses_path {
+            let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
+            (
+                DocumentFormat::ClausesJson,
+                load_clauses_file(&clauses_abs)?,
+            )
+        } else {
+            return Err(CliError::Usage(
+                "starting a review requires --clauses <clauses.json> or --document <file>"
+                    .to_owned(),
+            ));
+        };
+
+        let corpus = if let Some(corpus_rel) = &opts.corpus_path {
+            let corpus_abs = resolve_clean_path(corpus_rel, "corpus path")?;
+            Some(load_corpus_path(&corpus_abs)?)
+        } else {
+            None
+        };
+
+        let rubric_pair = if let Some(rubric_rel) = &opts.rubric_path {
+            let rubric_abs = resolve_clean_path(rubric_rel, "rubric file")?;
+            Some(load_rubric_file(&rubric_abs)?)
+        } else {
+            None
+        };
+
         let language = opts
             .language
             .unwrap_or_else(|| infer_review_language(&clauses));
         let mut controls = RequestControls::default();
         apply_optional_control_overrides(&mut controls, opts);
 
-        let created = if let Some(legacy_rel) = &opts.legacy_history_path {
+        if let Some(legacy_rel) = &opts.legacy_history_path {
             let legacy_abs = resolve_clean_path(legacy_rel, "legacy history file")?;
             ensure_no_symlink_components(&legacy_abs, "legacy history file")?;
             let legacy_doc = read_json_file(&legacy_abs)?;
-            SessionState::from_legacy_history(
+            let mut imported = SessionState::from_legacy_history(
                 &legacy_doc,
                 clauses,
                 language,
                 Some(controls),
                 opts.explicit_mode,
-            )?
+            )?;
+            imported.document_format = document_format;
+            if let Some(c) = corpus {
+                imported.corpus_sha256 = Some(c.corpus_sha256.clone());
+                imported.corpus = Some(c);
+            }
+            if let Some((r, sha)) = rubric_pair {
+                imported.rubric = Some(r);
+                imported.rubric_sha256 = Some(sha);
+            }
+            imported
         } else {
             let mode = opts.explicit_mode.unwrap_or(ReviewMode::Stock);
-            SessionState::new(mode, language, clauses, controls)?
-        };
-        created.persist_checkpoint(&session_dir)?;
-        created
+            SessionState::new_with_options(
+                mode,
+                language,
+                document_format,
+                clauses,
+                controls,
+                corpus,
+                rubric_pair,
+            )?
+        }
     };
+    if session.mode == ReviewMode::EvidenceLedger {
+        session.ensure_ledger_client_lookup(session.turns_completed.saturating_add(1))?;
+    }
+    session.persist_with_inputs(
+        &session_dir,
+        extracted.as_deref(),
+        opts.corpus_path.is_some(),
+    )?;
 
     let thermal_before = host_thermal_state().unwrap_or(0);
 
@@ -279,9 +405,16 @@ pub fn run_review(
     let thermal_after_warmup = host_thermal_state().unwrap_or(thermal_before);
     let run_started = Instant::now();
     let base_elapsed = session.cumulative_elapsed_s;
-    let max_turns = session
-        .turns_completed
-        .saturating_add(4 * u32::try_from(session.clauses.len()).unwrap_or(64) + 4);
+    let per_clause_turns = 4u32.saturating_add(if session.corpus.is_some() {
+        session.max_reference_lookups_per_clause()
+    } else {
+        0
+    });
+    let max_turns = session.turns_completed.saturating_add(
+        per_clause_turns
+            .saturating_mul(u32::try_from(session.clauses.len()).unwrap_or(64))
+            .saturating_add(4),
+    );
     let mut consecutive_rejections = 0u32;
     let mut stop_reason = "turn_limit";
 
@@ -375,19 +508,63 @@ pub fn run_review(
                     });
                     consecutive_rejections = consecutive_rejections.saturating_add(1);
                 } else if turn_res.tool_calls.len() > 1 {
-                    let err_msg = "Call one tool at a time.";
-                    let err_payload = error_tool_json(err_msg);
-                    for call in &turn_res.tool_calls {
-                        session
-                            .messages
-                            .push(tool_reply_json(&call.id, &err_payload));
+                    let all_corpus_lookups = session.corpus.is_some()
+                        && turn_res
+                            .tool_calls
+                            .iter()
+                            .all(|c| c.name == "search_corpus" || c.name == "lookup_reference");
+                    if all_corpus_lookups {
+                        let mut any_ok = false;
+                        for call in &turn_res.tool_calls {
+                            match handle_single_tool_call(
+                                &mut session,
+                                &current_clause,
+                                call,
+                                next_turn,
+                            ) {
+                                Ok(reply_text) => {
+                                    session
+                                        .messages
+                                        .push(tool_reply_json(&call.id, &reply_text));
+                                    any_ok = true;
+                                }
+                                Err(err_msg) => {
+                                    let err_payload = error_tool_json(&err_msg);
+                                    session
+                                        .messages
+                                        .push(tool_reply_json(&call.id, &err_payload));
+                                    session.rejections.push(RejectionReceipt {
+                                        turn: next_turn,
+                                        clause_id: current_clause.id.clone(),
+                                        error: err_msg,
+                                    });
+                                }
+                            }
+                        }
+                        if any_ok {
+                            consecutive_rejections = 0;
+                        } else {
+                            consecutive_rejections = consecutive_rejections.saturating_add(1);
+                        }
+                    } else {
+                        let err_msg = if session.corpus.is_some() {
+                            "Call lookup_clause and save_note one at a time; only search_corpus and lookup_reference may be batched."
+                        } else {
+                            "Call one tool at a time."
+                        };
+                        let err_payload = error_tool_json(err_msg);
+                        for call in &turn_res.tool_calls {
+                            session
+                                .messages
+                                .push(tool_reply_json(&call.id, &err_payload));
+                        }
+                        session.rejections.push(RejectionReceipt {
+                            turn: next_turn,
+                            clause_id: current_clause.id.clone(),
+                            error: err_msg.to_owned(),
+                        });
+                        consecutive_rejections = consecutive_rejections.saturating_add(1);
                     }
-                    session.rejections.push(RejectionReceipt {
-                        turn: next_turn,
-                        clause_id: current_clause.id.clone(),
-                        error: err_msg.to_owned(),
-                    });
-                    consecutive_rejections = consecutive_rejections.saturating_add(1);
                 } else {
                     let call = &turn_res.tool_calls[0];
                     match handle_single_tool_call(&mut session, &current_clause, call, next_turn) {
@@ -486,25 +663,111 @@ fn handle_single_tool_call(
         if requested_id != current_clause.id {
             return Err(format!("Look up the current clause {}.", current_clause.id));
         }
-        let registry = clause_evidence(
+        if session
+            .pending_lookup
+            .as_ref()
+            .is_some_and(|p| p.clause_id == current_clause.id)
+        {
+            // Re-reading a clause must not renew its reference allowance.
+            return Ok(current_clause.text.clone());
+        }
+        let mut registry = clause_evidence(
             &current_clause.id,
             &current_clause.title,
             &current_clause.text,
             session.language.japanese_labels(),
         )?;
+        session.merge_session_retrieved_references(&mut registry);
         session.lookups.push(LookupReceipt {
             turn,
             clause_id: current_clause.id.clone(),
             origin: "model".to_owned(),
             text_sha256: current_clause.text_sha256.clone(),
+            reference_id: None,
         });
         session.pending_lookup = Some(PendingLookup {
             clause_id: current_clause.id.clone(),
             call_id: call.id.clone(),
             origin: "model".to_owned(),
+            reference_lookups: 0,
             registry,
         });
         return Ok(current_clause.text.clone());
+    }
+
+    if call.name == "search_corpus" {
+        let Some(corpus) = session.corpus.as_ref() else {
+            return Err("Use lookup_clause or save_note.".to_owned());
+        };
+        let budget = session.max_reference_lookups_per_clause();
+        let Some(pending) = session.pending_lookup.as_ref() else {
+            return Err(format!(
+                "Look up the current clause {} before searching the corpus.",
+                current_clause.id
+            ));
+        };
+        if pending.clause_id != current_clause.id {
+            return Err(format!(
+                "Look up the current clause {} before searching the corpus.",
+                current_clause.id
+            ));
+        }
+        if pending.reference_lookups >= budget {
+            return Err(format!(
+                "Reference lookup limit ({budget}) reached for clause {}. Save its note with save_note.",
+                current_clause.id
+            ));
+        }
+        let reply = corpus.execute_search_tool(&call.arguments)?;
+        if let Some(pending_mut) = session.pending_lookup.as_mut() {
+            pending_mut.reference_lookups = pending_mut.reference_lookups.saturating_add(1);
+        }
+        return Ok(reply);
+    }
+
+    if call.name == "lookup_reference" {
+        let Some(corpus) = session.corpus.as_ref() else {
+            return Err("Use lookup_clause or save_note.".to_owned());
+        };
+        let budget = session.max_reference_lookups_per_clause();
+        let Some(pending) = session.pending_lookup.as_ref() else {
+            return Err(format!(
+                "Look up the current clause {} before retrieving references.",
+                current_clause.id
+            ));
+        };
+        if pending.clause_id != current_clause.id {
+            return Err(format!(
+                "Look up the current clause {} before retrieving references.",
+                current_clause.id
+            ));
+        }
+        if pending.reference_lookups >= budget {
+            return Err(format!(
+                "Reference lookup limit ({budget}) reached for clause {}. Save its note with save_note.",
+                current_clause.id
+            ));
+        }
+        let (doc, payload) = corpus.execute_lookup_tool(&call.arguments)?;
+        let doc_id = doc.id.clone();
+        let doc_sha = doc.source_sha256.clone();
+        let retrieved_source = doc.to_retrieved_source();
+        let doc_spans = doc.spans.clone();
+
+        if let Some(pending_mut) = session.pending_lookup.as_mut() {
+            pending_mut.reference_lookups = pending_mut.reference_lookups.saturating_add(1);
+            pending_mut
+                .registry
+                .merge_reference_spans(retrieved_source, &doc_spans);
+        }
+        session.lookups.push(LookupReceipt {
+            turn,
+            clause_id: current_clause.id.clone(),
+            origin: "corpus".to_owned(),
+            text_sha256: doc_sha,
+            reference_id: Some(doc_id),
+        });
+        return Ok(payload);
     }
 
     if call.name == "save_note" {
@@ -524,13 +787,13 @@ fn handle_single_tool_call(
         let elapsed_now = session.cumulative_elapsed_s;
         let saved = match session.mode {
             ReviewMode::EvidenceLedger => {
-                let rendered = render_note(
+                let rendered = render_note_with_rubric(
                     &call.arguments,
                     &current_clause.id,
                     &pending.registry,
                     &current_clause.text,
                     session.language,
-                    true,
+                    session.rubric.as_ref(),
                 )?;
                 SavedNote::Ledger {
                     note: rendered,
@@ -543,6 +806,7 @@ fn handle_single_tool_call(
                 &current_clause.id,
                 &current_clause.text_sha256,
                 session.language,
+                session.rubric.as_ref(),
                 turn,
                 elapsed_now,
             )?,
@@ -566,7 +830,11 @@ fn handle_single_tool_call(
         return Ok(dumped);
     }
 
-    Err("Use lookup_clause or save_note.".to_owned())
+    if session.corpus.is_some() {
+        Err("Use search_corpus, lookup_reference or save_note.".to_owned())
+    } else {
+        Err("Use lookup_clause or save_note.".to_owned())
+    }
 }
 
 fn tool_reply_json(call_id: &str, content: &str) -> Json {
@@ -596,12 +864,16 @@ fn write_live_receipt(
         .lookups
         .iter()
         .map(|l| {
-            Json::Object(vec![
+            let mut fields = vec![
                 (b"turn".to_vec(), Json::integer(u64::from(l.turn))),
                 (b"clause_id".to_vec(), Json::from(l.clause_id.as_str())),
                 (b"origin".to_vec(), Json::from(l.origin.as_str())),
                 (b"text_sha256".to_vec(), Json::from(l.text_sha256.as_str())),
-            ])
+            ];
+            if let Some(ref_id) = &l.reference_id {
+                fields.push((b"reference_id".to_vec(), Json::from(ref_id.as_str())));
+            }
+            Json::Object(fields)
         })
         .collect();
     let rejections_json: Vec<Json> = session
@@ -630,6 +902,24 @@ fn write_live_receipt(
         (b"mode".to_vec(), Json::from(session.mode.as_str())),
         (b"language".to_vec(), Json::from(session.language.as_str())),
         (
+            b"document_format".to_vec(),
+            Json::from(session.document_format.as_str()),
+        ),
+        (
+            b"corpus_sha256".to_vec(),
+            session
+                .corpus_sha256
+                .as_deref()
+                .map_or(Json::Null, Json::from),
+        ),
+        (
+            b"rubric_sha256".to_vec(),
+            session
+                .rubric_sha256
+                .as_deref()
+                .map_or(Json::Null, Json::from),
+        ),
+        (
             b"elapsed_s".to_vec(),
             json_f64(session.cumulative_elapsed_s),
         ),
@@ -654,7 +944,10 @@ fn write_live_receipt(
         ),
         (
             b"guard_prose".to_vec(),
-            Json::from(session.mode == ReviewMode::EvidenceLedger),
+            Json::from(
+                session.mode == ReviewMode::EvidenceLedger
+                    && session.effective_guards().guard_prose,
+            ),
         ),
         (
             b"prompt_tokens_total".to_vec(),

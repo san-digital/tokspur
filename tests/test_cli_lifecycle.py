@@ -1238,3 +1238,40 @@ def test_python_doctor_reports_selected_model_and_licence_across_ram_tiers(
     assert doc_128["host_memory_gib"] == 128
     assert doc_128["selected_model"] == "flash-next"
     assert doc_128["model_licence"] == "Qwen Community License 1.0"
+
+
+def test_python_cli_forwards_review_subcommand_to_rust_binary(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setenv("TOKSPUR_CLI_IMPL", "python")
+    rust_bin = tmp_path / "build/rust-fast-math/release/tokspur"
+    rust_bin.parent.mkdir(parents=True, exist_ok=True)
+    rust_bin.write_text("#!/bin/sh\n")
+    rust_bin.chmod(0o755)
+
+    forwarded: list[tuple[str, list[str]]] = []
+
+    def fake_execv(path: str, argv: list[str]) -> None:
+        forwarded.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli.os, "execv", fake_execv)
+    review_argv = [
+        "tokspur",
+        "--model",
+        "qwen4",
+        "review",
+        "--document",
+        "agreement.pdf",
+        "--corpus",
+        "refs",
+        "--rubric",
+        "policy.json",
+        "--session",
+        str(tmp_path / "out"),
+        "--evidence-ledger",
+    ]
+    monkeypatch.setattr(sys, "argv", review_argv)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 0
+    assert forwarded == [(str(rust_bin), [str(rust_bin), *review_argv[1:]])]
