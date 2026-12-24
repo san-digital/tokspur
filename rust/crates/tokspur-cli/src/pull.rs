@@ -1012,7 +1012,7 @@ pub fn pull_weights(
     } else if crate::state::target_only(&specs) && include_dflash2 {
         writeln!(
             out,
-            "Ready. Start serving with: tokspur --model qwen4 serve --drafter dflash2"
+            "Ready. Start serving with: tokspur --model qwen4 serve --speed-preset"
         )
     } else if crate::state::target_only(&specs) && include_mtp {
         writeln!(
