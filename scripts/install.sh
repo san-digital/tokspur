@@ -442,10 +442,9 @@ main() {
     case "$mem_bytes" in '' | *[!0-9]*) mem_bytes=0 ;; esac
     mem_gib=$((mem_bytes / 1073741824))
     if [ "$mem_gib" -ge 128 ] || [ "$mem_gib" -eq 0 ]; then
-        say "Next: tokspur pull, then tokspur serve --speed-preset (or --model qwen4 for Qwen4-35B-A3B)."
+        say "Next: tokspur pull --dflash2, then tokspur serve --speed-preset --drafter dflash2 (or --model qwen4 for Qwen4-35B-A3B)."
     elif [ "$mem_gib" -ge 32 ]; then
-        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
-        say "  --speed-preset adds faster settings measured on a 128 GB M5 Max. They are not yet tested on Macs with less memory."
+        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --speed-preset."
     else
         say "Note: detected ${mem_gib} GB unified memory (Qwen4-35B-A3B requires 32 GB; Flash-Next requires 128 GB)."
     fi

@@ -402,17 +402,17 @@ def test_release_notes_install_from_the_publishing_repository(release):
         assert "```sh\ncurl -fsSL https://tokspur.com/install.sh | sh\n" in notes
         assert "TOKSPUR_REPOSITORY" not in notes
         assert "tokspur --model qwen4 pull --dflash2\n" in notes
-        assert (
-            "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
-            in notes
-        )
+        assert "tokspur --model qwen4 serve --speed-preset\n" in notes
         assert "at least 32 GB of unified memory and macOS 26 or later" in notes
         assert "32 GB to under 128 GB, tokspur selects Qwen4" in notes
         assert "With 128 GB or more, tokspur selects Flash-Next" in notes
         assert "tested both models on a 128 GB M5 Max" in notes
         assert "Metal 4 NAX acceleration on M5 needs macOS 27 or later" in notes
-        assert "tokspur --model flash-next pull\n" in notes
-        assert "tokspur --model flash-next serve --speed-preset\n" in notes
+        assert "tokspur --model flash-next pull --dflash2\n" in notes
+        assert (
+            "tokspur --model flash-next serve --speed-preset --drafter dflash2\n"
+            in notes
+        )
 
 
 def test_publish_refuses_an_archive_that_does_not_match_its_checksum(release, tmp_path):

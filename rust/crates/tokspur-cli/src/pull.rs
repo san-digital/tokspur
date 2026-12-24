@@ -1000,19 +1000,15 @@ pub fn pull_weights(
     configure_runtime_locked(layout, &tokspur_base, port, opts.port.is_some(), out)?;
 
     if let Some(variant) = managed_variant {
-        let serve = if crate::state::target_only(&specs) {
-            "tokspur --model qwen4 serve --drafter dflash2"
-        } else {
-            "tokspur serve --speed-preset --drafter dflash2"
-        };
+        let serve = variant_serve_command(crate::state::target_only(&specs), variant);
         writeln!(
             out,
-            "Ready. Start serving with: {serve} --dflash2-variant {variant}\nThe '{variant}' drafter stays selected until another is pulled or served; --dflash2-variant default returns to the default drafter."
+            "Ready. Start serving with: {serve}\nThe '{variant}' drafter stays selected until another is pulled or served; --dflash2-variant default returns to the default drafter."
         )
     } else if crate::state::target_only(&specs) && include_dflash2 {
         writeln!(
             out,
-            "Ready. Start serving with: tokspur --model qwen4 serve --drafter dflash2"
+            "Ready. Start serving with: tokspur --model qwen4 serve --speed-preset"
         )
     } else if crate::state::target_only(&specs) && include_mtp {
         writeln!(
@@ -1042,9 +1038,51 @@ pub fn pull_weights(
     Ok(())
 }
 
+/// The serve command named after a managed DFlash2 variant is pulled. Qwen4 with the Japanese drafter takes the speed preset and the CJK draft vocabulary.
+fn variant_serve_command(target_only: bool, variant: &str) -> String {
+    if !target_only {
+        format!("tokspur serve --speed-preset --drafter dflash2 --dflash2-variant {variant}")
+    } else if variant == "japanese" {
+        format!(
+            "tokspur --model qwen4 serve --speed-preset --dflash2-variant {variant} --dflash2-vocab-gather cjk80k"
+        )
+    } else {
+        format!("tokspur --model qwen4 serve --drafter dflash2 --dflash2-variant {variant}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_serve_command_gives_japanese_qwen4_the_preset_and_cjk_vocabulary() {
+        let japanese = variant_serve_command(true, "japanese");
+        assert_eq!(
+            japanese,
+            "tokspur --model qwen4 serve --speed-preset --dflash2-variant japanese --dflash2-vocab-gather cjk80k"
+        );
+        let other = variant_serve_command(true, "legal");
+        assert_eq!(
+            other,
+            "tokspur --model qwen4 serve --drafter dflash2 --dflash2-variant legal"
+        );
+        let flash_next = variant_serve_command(false, "japanese");
+        assert_eq!(
+            flash_next,
+            "tokspur serve --speed-preset --drafter dflash2 --dflash2-variant japanese"
+        );
+        // The argument parser accepts each printed command, with and without Metal 4.
+        for command in [japanese, other, flash_next] {
+            for host_metal4 in [false, true] {
+                let args = command.split(' ').skip(1);
+                assert!(
+                    crate::parse_args_with_metal4(args, host_metal4).is_ok(),
+                    "{command}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn curl_arguments_skip_the_curlrc_and_cap_the_transfer() {

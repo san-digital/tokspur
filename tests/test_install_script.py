@@ -690,17 +690,15 @@ def test_ram_aware_post_install_guidance(host):
     res_64 = host.install(FAKE_MEM_GIB="64")
     assert res_64.returncode == 0, res_64.stderr
     assert "Next (64 GB Mac): tokspur --model qwen4 pull --dflash2" in res_64.stdout
-    assert (
-        "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
-        in res_64.stdout
-    )
-    assert "tokspur --model qwen4 serve --speed-preset" not in res_64.stdout
-    assert "not yet tested on Macs with less memory" in res_64.stdout
+    assert "then tokspur --model qwen4 serve --speed-preset." in res_64.stdout
+    assert "--drafter dflash2" not in res_64.stdout
+    assert "not yet tested" not in res_64.stdout
     assert "API key:  tokspur key" in res_64.stdout
 
     res_128 = host.install(FAKE_MEM_GIB="128")
     assert res_128.returncode == 0, res_128.stderr
-    assert "Next: tokspur pull, then tokspur serve --speed-preset" in res_128.stdout
+    assert "Next: tokspur pull --dflash2, then tokspur serve" in res_128.stdout
+    assert "tokspur serve --speed-preset --drafter dflash2" in res_128.stdout
 
     res_16 = host.install(FAKE_MEM_GIB="16")
     assert res_16.returncode == 0, res_16.stderr
