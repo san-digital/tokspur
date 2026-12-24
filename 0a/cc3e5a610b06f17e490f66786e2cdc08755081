@@ -1,0 +1,21 @@
+README.md
+  s_8c2e41816a3f9d::t_9837f8238fe8f0 10,27,76,153,155,183
+  s_8c2e41816a3f9d::t_0d662b4cddded5 158
+  s_8c2e41816a3f9d::t_6403b17090e196 157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0acc3e5a610b06f17e490f66786e2cdc08755081",
+  "prompts": {},
+  "sessions": {
+    "s_8c2e41816a3f9d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "48b1ba66-3cdd-4211-8f7e-5969345b2872",
+        "model": "claude-mythos-5-2"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
