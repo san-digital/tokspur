@@ -28,6 +28,8 @@ use crate::state::{
 };
 
 const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
+const QWEN4_DFLASH2_SERVE: &str =
+    "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache";
 const QWEN_LICENCE_URL: &str = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE";
 const QWEN4_LICENCE_URL: &str = "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/LICENSE";
 
@@ -999,23 +1001,21 @@ pub fn pull_weights(
     let port = resolve_pull_port(layout, &tokspur_base, opts.port)?;
     configure_runtime_locked(layout, &tokspur_base, port, opts.port.is_some(), out)?;
 
+    let model = layout.model();
     if let Some(variant) = managed_variant {
-        let serve = variant_serve_command(crate::state::target_only(&specs), variant);
+        let serve = variant_serve_command(model, variant);
         writeln!(
             out,
             "Ready. Start serving with: {serve}\nThe '{variant}' drafter stays selected until another is pulled or served; --dflash2-variant default returns to the default drafter."
         )
-    } else if crate::state::target_only(&specs) && include_dflash2 {
-        writeln!(
-            out,
-            "Ready. Start serving with: tokspur --model qwen4 serve --speed-preset"
-        )
-    } else if crate::state::target_only(&specs) && include_mtp {
+    } else if model == ModelProfile::Qwen4 && include_dflash2 {
+        writeln!(out, "Ready. Start serving with: {QWEN4_DFLASH2_SERVE}")
+    } else if model == ModelProfile::Qwen4 && include_mtp {
         writeln!(
             out,
             "Ready. Start serving with: tokspur --model qwen4 serve --drafter mtp"
         )
-    } else if crate::state::target_only(&specs) {
+    } else if model == ModelProfile::Qwen4 {
         writeln!(
             out,
             "Ready. Start serving with: tokspur --model qwen4 serve"
@@ -1038,14 +1038,12 @@ pub fn pull_weights(
     Ok(())
 }
 
-/// The serve command named after a managed DFlash2 variant is pulled. Qwen4 with the Japanese drafter takes the speed preset and the CJK draft vocabulary.
-fn variant_serve_command(target_only: bool, variant: &str) -> String {
-    if !target_only {
+/// Include the CJK draft vocabulary when the user pulls the Japanese Qwen4 drafter.
+fn variant_serve_command(model: ModelProfile, variant: &str) -> String {
+    if model == ModelProfile::FlashNext {
         format!("tokspur serve --speed-preset --drafter dflash2 --dflash2-variant {variant}")
     } else if variant == "japanese" {
-        format!(
-            "tokspur --model qwen4 serve --speed-preset --dflash2-variant {variant} --dflash2-vocab-gather cjk80k"
-        )
+        format!("{QWEN4_DFLASH2_SERVE} --dflash2-variant {variant} --dflash2-vocab-gather cjk80k")
     } else {
         format!("tokspur --model qwen4 serve --drafter dflash2 --dflash2-variant {variant}")
     }
@@ -1056,24 +1054,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn variant_serve_command_gives_japanese_qwen4_the_preset_and_cjk_vocabulary() {
-        let japanese = variant_serve_command(true, "japanese");
+    fn dflash2_serve_commands_parse_with_and_without_metal4() {
+        let japanese = variant_serve_command(ModelProfile::Qwen4, "japanese");
         assert_eq!(
             japanese,
-            "tokspur --model qwen4 serve --speed-preset --dflash2-variant japanese --dflash2-vocab-gather cjk80k"
+            "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache --dflash2-variant japanese --dflash2-vocab-gather cjk80k"
         );
-        let other = variant_serve_command(true, "legal");
+        let other = variant_serve_command(ModelProfile::Qwen4, "legal");
         assert_eq!(
             other,
             "tokspur --model qwen4 serve --drafter dflash2 --dflash2-variant legal"
         );
-        let flash_next = variant_serve_command(false, "japanese");
+        let flash_next = variant_serve_command(ModelProfile::FlashNext, "japanese");
         assert_eq!(
             flash_next,
             "tokspur serve --speed-preset --drafter dflash2 --dflash2-variant japanese"
         );
         // The argument parser accepts each printed command, with and without Metal 4.
-        for command in [japanese, other, flash_next] {
+        for command in [QWEN4_DFLASH2_SERVE, &japanese, &other, &flash_next] {
             for host_metal4 in [false, true] {
                 let args = command.split(' ').skip(1);
                 assert!(

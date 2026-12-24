@@ -401,8 +401,10 @@ def test_release_notes_install_from_the_publishing_repository(release):
         notes = release.release_body(TAG, upstream, "0" * 64)
         assert "```sh\ncurl -fsSL https://tokspur.com/install.sh | sh\n" in notes
         assert "TOKSPUR_REPOSITORY" not in notes
-        assert "tokspur --model qwen4 pull --dflash2\n" in notes
-        assert "tokspur --model qwen4 serve --speed-preset\n" in notes
+        assert (
+            "tokspur --model qwen4 pull --dflash2\n"
+            "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
+        ) in notes
         assert "at least 32 GB of unified memory and macOS 26 or later" in notes
         assert "32 GB to under 128 GB, tokspur selects Qwen4" in notes
         assert "With 128 GB or more, tokspur selects Flash-Next" in notes

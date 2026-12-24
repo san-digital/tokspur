@@ -5022,6 +5022,10 @@ fn serve_subprocess_forwards_diagnostic_and_repetition_flags_and_pull_prints_lic
         qwen_pull_stdout.contains("Model licence: Apache-2.0"),
         "stdout={qwen_pull_stdout}"
     );
+    assert!(
+        qwen_pull_stdout.lines().any(|line| line == "Ready. Start serving with: tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache"),
+        "stdout={qwen_pull_stdout}"
+    );
 
     let flash_sr = fixture._tmp.path().join("flash-sr");
     fs::create_dir_all(&flash_sr).unwrap();
