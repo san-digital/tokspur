@@ -1,0 +1,35 @@
+rust/crates/tokspur-cli/tests/cli_lifecycle.rs
+  s_821fe6aa08036d::t_e67711bb15c1eb 5025-5028
+scripts/bootstrap.py
+  s_821fe6aa08036d::t_167dfb9fd783ed 29
+rust/crates/tokspur-cli/src/pull.rs
+  s_821fe6aa08036d::t_de876b3250ac12 1004,1006,1011,1013,1018,1042-1043,1058,1063,1068
+  s_821fe6aa08036d::t_167dfb9fd783ed 1012,1041,1046,1061,1074
+  s_821fe6aa08036d::t_e67711bb15c1eb 31-32,1057
+tests/test_release.py
+  s_821fe6aa08036d::t_76304fb782727c 404-407
+tests/test_install_script.py
+  s_821fe6aa08036d::t_76304fb782727c 689-698,700-701,707-711
+scripts/install.sh
+  s_821fe6aa08036d::t_167dfb9fd783ed 447
+scripts/release.py
+  s_821fe6aa08036d::t_167dfb9fd783ed 389,391
+tests/test_bootstrap_preflight.py
+  s_821fe6aa08036d::t_167dfb9fd783ed 151-152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d579954c12f1415256eb7df80a886587e15e7d88",
+  "prompts": {},
+  "sessions": {
+    "s_821fe6aa08036d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29cbc-ea51-7f42-9e46-eb98ed4b30ea",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
