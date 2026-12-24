@@ -148,8 +148,8 @@ def test_closing_message_names_the_commands_the_readme_describes(bootstrap):
     commands = re.findall(r"`(tokspur [^`]+)`", bootstrap.NEXT_STEPS)
     assert commands == [
         "tokspur doctor",
-        "tokspur pull",
-        "tokspur serve --speed-preset",
+        "tokspur pull --dflash2",
+        "tokspur serve --drafter dflash2 --shared-prefix-cache",
     ]
     for command in commands:
         line = rf"^(\.venv/bin/)?{re.escape(command)}$"

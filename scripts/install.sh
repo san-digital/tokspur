@@ -444,7 +444,7 @@ main() {
     if [ "$mem_gib" -ge 128 ] || [ "$mem_gib" -eq 0 ]; then
         say "Next: tokspur pull --dflash2, then tokspur serve --speed-preset --drafter dflash2 (or --model qwen4 for Qwen4-35B-A3B)."
     elif [ "$mem_gib" -ge 32 ]; then
-        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --speed-preset."
+        say "Next (${mem_gib} GB Mac): tokspur --model qwen4 pull --dflash2, then tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
     else
         say "Note: detected ${mem_gib} GB unified memory (Qwen4-35B-A3B requires 32 GB; Flash-Next requires 128 GB)."
     fi

@@ -686,23 +686,29 @@ def test_the_release_count_is_announced_and_can_be_turned_off(host):
     assert not host.base.exists()
 
 
-def test_ram_aware_post_install_guidance(host):
-    res_64 = host.install(FAKE_MEM_GIB="64")
-    assert res_64.returncode == 0, res_64.stderr
-    assert "Next (64 GB Mac): tokspur --model qwen4 pull --dflash2" in res_64.stdout
-    assert "then tokspur --model qwen4 serve --speed-preset." in res_64.stdout
-    assert "--drafter dflash2" not in res_64.stdout
-    assert "not yet tested" not in res_64.stdout
-    assert "API key:  tokspur key" in res_64.stdout
+@pytest.mark.parametrize("memory", [32, 64, 127])
+def test_qwen4_post_install_guidance(host, memory):
+    result = host.install(FAKE_MEM_GIB=str(memory))
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"Next ({memory} GB Mac): tokspur --model qwen4 pull --dflash2, "
+        "then tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache."
+    ) in result.stdout.splitlines()
+    assert "--speed-preset" not in result.stdout
+    assert "API key:  tokspur key" in result.stdout
 
+
+def test_ram_aware_post_install_guidance(host):
     res_128 = host.install(FAKE_MEM_GIB="128")
     assert res_128.returncode == 0, res_128.stderr
     assert "Next: tokspur pull --dflash2, then tokspur serve" in res_128.stdout
     assert "tokspur serve --speed-preset --drafter dflash2" in res_128.stdout
 
-    res_16 = host.install(FAKE_MEM_GIB="16")
-    assert res_16.returncode == 0, res_16.stderr
-    assert "requires 32 GB" in res_16.stdout
+    for memory in (16, 31):
+        result = host.install(FAKE_MEM_GIB=str(memory))
+        assert result.returncode == 0, result.stderr
+        assert "requires 32 GB" in result.stdout
+        assert "tokspur --model qwen4 pull" not in result.stdout
 
 
 def test_uninstall_preserves_data_unless_purged_and_refuses_live_server(host, tmp_path):

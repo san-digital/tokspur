@@ -26,7 +26,7 @@ MTLB_MAGIC = b"MTLB"
 # The closing message names the commands README.md gives after a build. tests/test_bootstrap_preflight.py compares the two.
 NEXT_STEPS = (
     "Next: add .venv/bin to your PATH, then run `tokspur doctor`, "
-    "`tokspur pull` and `tokspur serve --speed-preset` as the README describes."
+    "`tokspur pull --dflash2` and `tokspur serve --drafter dflash2 --shared-prefix-cache` as the README describes."
 )
 
 
