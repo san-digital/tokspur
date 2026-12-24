@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tokspur"
 version = "1.1.0"
-description = "Run Qwen on your Mac for coding and contract review"
+description = "Run Qwen on Apple silicon for parallel replies, coding and contract review"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = ["psutil"]
