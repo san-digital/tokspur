@@ -89,18 +89,18 @@ SSD checkpoints are off by default. Keep them in a private directory because the
 
 ## Run Flash-Next
 
-On a fresh 128 GB Mac, these commands download Flash-Next and start the server with its built-in MTP drafter. There’s no extra `adopt`, `configure` or `pack build` step. If you’ve already set up Qwen4, add `--model flash-next` after `tokspur` in both commands.
+On a Mac with 128 GB or more, these commands download Flash-Next with the DFlash2 drafter and start the server. DFlash2 adds 1.21 GB to the download. There’s no extra `adopt`, `configure` or `pack build` step.
+
+```sh
+tokspur --model flash-next pull --dflash2
+tokspur --model flash-next serve --speed-preset --drafter dflash2
+```
+
+For the built-in MTP drafter, leave DFlash2 out. If you’ve already set up Qwen4, add `--model flash-next` after `tokspur` in both commands.
 
 ```sh
 tokspur pull
 tokspur serve --speed-preset
-```
-
-For follow-up questions about long files, stop the server and switch to DFlash2. The extra download is 1.21 GB.
-
-```sh
-tokspur --model flash-next pull --dflash2
-tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
 <details>
