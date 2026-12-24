@@ -4,24 +4,29 @@ How quickly can your Mac fix a line of Python? Ask Qwen to correct a basket tota
 
 For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 19th December 2026. Anubis measures output speed, including thinking tokens.
 
-## Check that two chats overlap
+<a name="check-that-two-chats-overlap"></a>
 
-Try the [live forks example](https://tokspur.com/guides/live-forks/) with the signed v1.1.0 release. Start a guest email, then branch from the original booking policy to write a checklist. The example sends the second request as soon as the first reply starts.
+## Overlapping replies
 
-We checked that each branch generated tokens before the first reply finished. [See the overlap test](https://tokspur.com/results/methodology/#live-forks). Restart the server without `--live-forks` before running the edit test below.
+Start your model with the [live fork settings](https://tokspur.com/guides/live-forks/#start) for v1.1.0. In the [Python example](https://tokspur.com/guides/live-forks/#example), choose the same model and select **Booking**. When the first words of the guest email arrive, the script asks for a staff checklist based on the original policy.
+
+Look for text from the checklist before the email finishes. To try branching partway through an answer, select **Agreement**. When “written notice” appears in the summary, the script asks “Does email count?”
+
+[See how we checked for overlap](https://tokspur.com/results/methodology/#live-forks). Restart the server without `--live-forks` before running the edit test below.
 
 ## Run the two-edit speed test
 
-[Install tokspur](https://tokspur.com/get-started/), pull Qwen4 with DFlash2 and start a clean server.
+[Install tokspur](https://tokspur.com/get-started/), pull Qwen4 with DFlash2 and start a clean server. The benchmark uses the [speed preset](https://tokspur.com/docs/configuration/#qwen4) we tested on a 128 GB M5 Max. If you use the [standard Qwen4 settings](README.md#run-qwen4), include your exact command with your results.
 
 ```sh
 tokspur --model qwen4 pull --dflash2
 tokspur --model qwen4 serve --speed-preset
 ```
 
-In a second terminal, run the local benchmark script with Python 3.12 or later.
+In another Terminal window, run the local benchmark script. The example uses Python 3.12. If you use a later version, substitute its command for `python3.12`.
 
 ```sh
+export PATH="$HOME/.local/bin:$PATH"
 git clone https://github.com/san-digital/tokspur.git
 cd tokspur
 python3.12 scripts/community_benchmark.py --model qwen4

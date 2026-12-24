@@ -11,31 +11,35 @@ Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract ag
 
 **[Branch a chat while Qwen writes with tokspur v1.1.0](https://github.com/san-digital/tokspur/releases/tag/v1.1.0)**
 
-Give Qwen a booking policy and ask it to draft a guest email. While it writes, [start a second chat](#branch-a-chat) from the same policy for a staff checklist. Qwen reads the policy once and writes two separate replies.
+You’re reading a summary of a supplier agreement when you spot the words “written notice”. Your app can [ask whether email counts](#branch-a-chat). Qwen sends a separate reply while it carries on with the summary. [See both replies](https://tokspur.com/#supplier-agreement)
 
-[Install tokspur](#install-in-seconds) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
+[Install tokspur](#install-tokspur) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
 ## Choose a model
 
 You need macOS 26 or later and at least 32 GB of unified memory. M1 to M4 Macs use Metal 3.2. M5 Macs can use Metal 4 NAX on macOS 27 or later.
 
-| Unified memory | Recommended default | Download | Model licence |
+| Unified memory | Default model | Download with DFlash2 | Model licence |
 | --- | --- | --- | --- |
-| 32 GB to under 128 GB | [Qwen4-35B-A3B](#run-qwen4) | 32.90 GB plus 790 MB for DFlash2 | Apache 2.0 |
-| 128 GB or more | [Qwen3.8 Flash-Next](#run-flash-next) | 118.2 GB including the built-in drafter | Qwen Community License 1.0 |
+| 32 GB to under 128 GB | [Qwen4-35B-A3B](#run-qwen4) | 33.7 GB | Apache 2.0 |
+| 128 GB or more | [Qwen3.8 Flash-Next](#run-flash-next) | 119.4 GB | Qwen Community License 1.0 |
 
-On a new installation, tokspur picks the model that fits your Mac. If you’ve already set up a model, it keeps using it. Run `tokspur doctor` to check. [Memory and disk space](https://tokspur.com/get-started/#requirements)
+On a new installation, tokspur picks the model that fits your Mac. If you’ve set up only one model, it keeps using it. Run `tokspur doctor` to check. [Memory and disk space](https://tokspur.com/get-started/#requirements)
 
-## Install in seconds
+<a name="install-in-seconds"></a>
+
+## Install tokspur
+
+Run these commands in Terminal to install the signed, notarised release, download the model and its DFlash2 drafter, then start the local server. To choose a model yourself, replace the last 2 lines with the commands for [Qwen4](#run-qwen4) or [Flash-Next](#run-flash-next).
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-tokspur --version
-tokspur doctor
+tokspur pull --dflash2
+tokspur serve --drafter dflash2 --shared-prefix-cache
 ```
 
-The installer downloads a signed, notarised build. Check it with `tokspur verify-build`.
+Leave the server running and [send your first request](https://tokspur.com/get-started/#first-request) from another Terminal window. Repeat the `export` line in each new window or add it to `~/.zshrc`. You can check the installed version with `tokspur --version` and verify the files with `tokspur verify-build`.
 
 Already installed? Run `tokspur update` and restart your server to get the latest version now. By default, tokspur checks for updates once a day.
 
@@ -45,12 +49,12 @@ Once you’ve downloaded the model, you can run it offline. Your editor or agent
 
 ```sh
 tokspur --model qwen4 pull --dflash2
-tokspur --model qwen4 serve --speed-preset
+tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
 ```
 
-Leave the server running and [connect your client](#connect-a-client) in another terminal. The speed preset turns on DFlash2. It suggests up to 7 tokens at once and Qwen4 checks them together.
+The download includes 32.90 GB for Qwen4 and 790 MB for DFlash2. This setup uses the full 248,320-token draft vocabulary and can [reuse the start of a prompt](https://tokspur.com/docs/configuration/#cache).
 
-For full 248,320-token draft coverage across every script, start with `tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache`.
+We tested the optional [Qwen4 speed preset](https://tokspur.com/docs/configuration/#qwen4) on a 128 GB M5 Max. To try it, stop the server and run `tokspur --model qwen4 serve --speed-preset`. For Macs with less memory, start with the commands above.
 
 <details>
 <summary>Japanese drafter and multilingual workloads</summary>
@@ -59,7 +63,8 @@ For Japanese legal, financial and technical documents, pull the dedicated Japane
 
 ```sh
 tokspur --model qwen4 pull --dflash2-variant japanese
-tokspur --model qwen4 serve --speed-preset --dflash2-variant japanese --dflash2-vocab-gather cjk80k
+tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache \
+  --dflash2-variant japanese --dflash2-vocab-gather cjk80k
 ```
 
 tokspur remembers the active drafter variant automatically. Pass `--dflash2-variant default` to switch back, or add `--dflash2-vocab-gather cjk80k` to the default drafter for Chinese, Japanese and Korean workloads.
@@ -73,12 +78,12 @@ With DFlash2, Qwen4 supports 65,536 tokens on 32 GB and 36 GB Macs, 131,072 on 4
 
 On M5 with Metal 4, Qwen4 and DFlash2 share a 50 MiB workspace. In our [long-prompt test](https://tokspur.com/results/#qwen4-context), a 65,447-token prompt and a 3-token answer fitted within a 25 GiB worker budget on a 128 GB M5 Max.
 
-When several agents use the same files, add `--agents 4` or `--agents 8` to the speed preset. The server stores the shared start of their prompts once. [Memory limits](https://tokspur.com/get-started/#requirements) | [Batching](https://tokspur.com/docs/configuration/#agents)
+When several agents use the same files, add `--agents 4` or `--agents 8` to the Qwen4 serve command above. The server stores the shared start of their prompts once. [Memory limits](https://tokspur.com/get-started/#requirements) | [Batching](https://tokspur.com/docs/configuration/#agents)
 
 To pick up a long conversation after a restart, give tokspur space on your SSD. On a 128 GB M5 Max, we restored 72,035 tokens in **1.81 seconds**.
 
 ```sh
-tokspur --model qwen4 serve --speed-preset --checkpoint-cap-gib 6
+tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache --checkpoint-cap-gib 6
 ```
 
 SSD checkpoints are off by default. Keep them in a private directory because they contain prompt data. Use a single agent with SSD checkpoints.
@@ -89,7 +94,7 @@ SSD checkpoints are off by default. Keep them in a private directory because the
 
 ## Run Flash-Next
 
-On a Mac with 128 GB or more, these commands download Flash-Next with the DFlash2 drafter and start the server. DFlash2 adds 1.21 GB to the download. There’s no extra `adopt`, `configure` or `pack build` step.
+On a Mac with 128 GB or more, these commands start Flash-Next with the [speed preset](https://tokspur.com/docs/configuration/#speed-mode). The model and its built-in MTP drafter take 118.2 GB. DFlash2 adds 1.21 GB. There’s no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur --model flash-next pull --dflash2
@@ -129,24 +134,38 @@ In our [v1.0.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups)
 
 ## Branch a chat
 
-With live KV forking you can start up to three more chats from the original prompt or a saved point in the reply. The first chat keeps going. You choose what each branch reads.
+With live KV forking, your app can start up to 3 more replies from the same point in the original chat. Start from the prompt or include the answer so far. Each reply stays separate.
 
-Live forks are off by default. With DFlash2 installed, stop your usual server and run one of these commands.
+Live forks are off by default. This mode needs DFlash2, the speed preset, 4 agents and a 32,768-token context. With DFlash2 installed, stop your usual server and run the command for your model.
+
+**Qwen4**
 
 ```sh
 tokspur --model qwen4 serve --speed-preset --drafter dflash2 --agents 4 --context-length 32768 --live-forks
+```
+
+**Flash-Next**
+
+```sh
 tokspur --model flash-next serve --speed-preset --drafter dflash2 --agents 4 --context-length 32768 --live-forks
 ```
 
-[Try the guest email and checklist in Python](https://tokspur.com/guides/live-forks/) or [use the API](https://tokspur.com/docs/api/#live-forks). The example opens a chat, uses its handle to start a second one, then releases the handle.
+In the [Python guide](https://tokspur.com/guides/live-forks/#example), choose the model you started and run an example.
+
+- **Agreement** asks “Does email count?” when “written notice” appears in the summary. The branch includes the answer so far (`latest`).
+- **Booking** asks for a staff checklist while Qwen drafts an email to guests. The branch uses the original policy (`prompt`).
+
+The script uses the [local API](https://tokspur.com/docs/api/#live-forks) to start a second reply with the first chat’s handle. It releases the handle when it finishes.
 
 This mode accepts text through Chat Completions at temperature zero with thinking off. Leave out tools and custom stops. For editors, MCP, document review or SSD checkpoints, restart with your usual command.
 
-On a 128 GB M5 Max, [all 18 branches](https://tokspur.com/results/#live-forks) started returning text before the original reply finished. We tested nine branches per model with the signed v1.1.0 release.
+On a 128 GB M5 Max, the signed v1.1.0 release kept **up to 4 replies in progress**. Across Qwen4 and Flash-Next, [all 18 branches](https://tokspur.com/results/#live-forks) started returning text before the original reply finished, 9 per model. The replies share GPU time, so starting them together won’t always shorten the whole job.
 
 ## Connect a client
 
-Run `tokspur key` for the local API key and set the model name to `tokspur`. The server supports OpenAI Chat Completions and Responses, plus Anthropic Messages. For MCP tools, configure your client to launch `tokspur mcp` over standard input and output.
+Run `tokspur key` for the local API key and set the model name to `tokspur`. If you’ve set up both models, use `tokspur --model qwen4 key` or `tokspur --model flash-next key` to match the running server.
+
+The server supports OpenAI Chat Completions and Responses, plus Anthropic Messages. For MCP tools, configure your client to launch `tokspur mcp` over standard input and output.
 
 | Client | Base URL or command | Native protocol |
 | --- | --- | --- |
