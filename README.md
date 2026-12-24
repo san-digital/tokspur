@@ -7,7 +7,7 @@
 
 **Run Qwen4 on a 32 GB Mac or the full 177B Flash-Next model on 128 GB.** Both run locally on Apple silicon with no charge per token.
 
-Use Qwen in Claude Code, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
+Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
 **[Branch a chat while Qwen writes with tokspur v1.1.0](https://github.com/san-digital/tokspur/releases/tag/v1.1.0)**
 
@@ -24,7 +24,7 @@ You need macOS 26 or later and at least 32 GB of unified memory. M1 to M4 Macs u
 | 32 GB to under 128 GB | [Qwen4-35B-A3B](#run-qwen4) | 32.90 GB plus 790 MB for DFlash2 | Apache 2.0 |
 | 128 GB or more | [Qwen3.8 Flash-Next](#run-flash-next) | 118.2 GB including the built-in drafter | Qwen Community License 1.0 |
 
-On a new installation, tokspur picks the model that fits your Mac. If you’ve already set up a model, it keeps using it. Run `tokspur doctor` to check. [Memory and disk space](https://tokspur.com/docs/requirements/)
+On a new installation, tokspur picks the model that fits your Mac. If you’ve already set up a model, it keeps using it. Run `tokspur doctor` to check. [Memory and disk space](https://tokspur.com/get-started/#requirements)
 
 ## Install in seconds
 
@@ -73,7 +73,7 @@ With DFlash2, Qwen4 supports 65,536 tokens on 32 GB and 36 GB Macs, 131,072 on 4
 
 On M5 with Metal 4, Qwen4 and DFlash2 share a 50 MiB workspace. In our [long-prompt test](https://tokspur.com/results/#qwen4-context), a 65,447-token prompt and a 3-token answer fitted within a 25 GiB worker budget on a 128 GB M5 Max.
 
-When several agents use the same files, add `--agents 4` or `--agents 8` to the speed preset. The server stores the shared start of their prompts once. [Memory limits and batching](https://tokspur.com/docs/configuration/#qwen4)
+When several agents use the same files, add `--agents 4` or `--agents 8` to the speed preset. The server stores the shared start of their prompts once. [Memory limits](https://tokspur.com/get-started/#requirements) | [Batching](https://tokspur.com/docs/configuration/#agents)
 
 To pick up a long conversation after a restart, give tokspur space on your SSD. On a 128 GB M5 Max, we restored 72,035 tokens in **1.81 seconds**.
 
@@ -150,10 +150,12 @@ Run `tokspur key` for the local API key and set the model name to `tokspur`. The
 
 | Client | Base URL or command | Native protocol |
 | --- | --- | --- |
-| Cline, OpenCode, Aider and Chat Completions clients | `http://127.0.0.1:18081/v1` | `/v1/chat/completions` |
+| OpenCode, Cline, Aider and Chat Completions clients | `http://127.0.0.1:18081/v1` | `/v1/chat/completions` |
 | Codex CLI | `http://127.0.0.1:18081/v1` | `/v1/responses` |
+| Claude Desktop and other MCP hosts | `tokspur mcp` | Local `stdio` MCP tools |
 | Claude Code | `http://127.0.0.1:18081` | `/v1/messages` |
-| Claude Desktop, Claude Code and MCP hosts | `tokspur mcp` | Local `stdio` MCP tools |
+
+With Claude Code 2.1.346 on tokspur 0.10.1, a text request with tools off worked and a full session returned an unsupported message role.
 
 [Client setup guides](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
 
@@ -178,7 +180,7 @@ tokspur review --resume "$PWD/policy-review" --document revised.docx --corpus ./
   --export-docx "$PWD/revised-reviewed.docx" --docx-track-changes
 ```
 
-[Try the payment example](https://tokspur.com/guides/review-a-contract/) | [DOCX, PDF and text input](https://tokspur.com/docs/review/) | [Custom review rules](https://tokspur.com/docs/review/#references)
+[Try the payment example](https://tokspur.com/docs/review/#example) | [DOCX, PDF and text input](https://tokspur.com/docs/review/) | [Custom review rules](https://tokspur.com/docs/review/#references)
 
 ## How fast is it?
 
