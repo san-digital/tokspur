@@ -94,6 +94,10 @@ jobs:
           release.check_tag(os.environ["TAG"])
           PYTHON
 
+      - name: Check the chat comparison lockfile
+        working-directory: rust
+        run: cargo metadata --manifest-path tools/diff/chat-response/Cargo.toml --format-version 1 --frozen > /dev/null
+
       - name: Check publication sources
         run: '"$PYTHON" scripts/check_sources.py --publication'
 
