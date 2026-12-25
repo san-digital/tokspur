@@ -62,6 +62,14 @@ def test_tag_must_match_the_project_version(release):
         release.check_tag("v0.0.0-not-this")
 
 
+def test_chat_comparison_lock_is_checked_in_ci_and_before_signing():
+    workflows = ROOT / ".github/workflows"
+    command = "cargo metadata --manifest-path tools/diff/chat-response/Cargo.toml --format-version 1 --frozen"
+    assert command in (workflows / "rust.yml").read_text()
+    release = (workflows / "release.yml").read_text()
+    assert release.index(command) < release.index("Load the signing certificate")
+
+
 def test_release_checks_publication_sources_before_loading_the_signing_key():
     workflow = (ROOT / ".github/workflows/release.yml").read_text()
     command = '"$PYTHON" scripts/check_sources.py --publication'

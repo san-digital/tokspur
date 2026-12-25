@@ -91,6 +91,10 @@ jobs:
           CARGO_NET_OFFLINE: "false"
         run: cargo fetch --locked
 
+      - name: Check the chat comparison lockfile
+        working-directory: rust
+        run: cargo metadata --manifest-path tools/diff/chat-response/Cargo.toml --format-version 1 --frozen > /dev/null
+
       - name: Cache supply-chain tools
         id: cache-tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
