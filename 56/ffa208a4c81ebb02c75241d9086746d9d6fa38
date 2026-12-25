@@ -1,0 +1,25 @@
+tests/test_release.py
+  s_821fe6aa08036d::t_46fb19da3fb294 65-72
+.github/workflows/release.yml
+  s_821fe6aa08036d::t_c890315a9826fd 97-100
+.github/workflows/rust.yml
+  s_821fe6aa08036d::t_2d26b8ad0f85cb 94-97
+rust/tools/diff/chat-response/Cargo.lock
+  s_821fe6aa08036d::t_7df53b4778a968 7,11,15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "56ffa208a4c81ebb02c75241d9086746d9d6fa38",
+  "prompts": {},
+  "sessions": {
+    "s_821fe6aa08036d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29cbc-ea51-7f42-9e46-eb98ed4b30ea",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
