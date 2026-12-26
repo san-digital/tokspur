@@ -398,8 +398,9 @@ void test_qwen4_q8_verify(const char* metallib) {
 
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     // Check gate/up and down bit for bit against raw_moe_q4k_direct_m8.
-    // Uneven expert counts exercise both partial tiles and the last route task.
-    for (const uint32_t tokens : {17u, 131u, 512u}) {
+    // One route per active expert tests all the unrolled padding slots.
+    // Uneven counts also cover partial tiles and the last route task.
+    for (const uint32_t tokens : {1u, 17u, 131u, 512u}) {
         constexpr uint32_t channels = 2048u, hidden = 512u, experts = 32u, selected = 8u;
         MetalGraph g(metallib, 1ull << 30);
         g.configure_prefill_dense_f32(true);
@@ -604,6 +605,126 @@ void test_flash_suffix_tiles(const char* metallib) {
         }
     }
     std::cout << "PASS Flash-Next suffix Q8 exact rows and tails\n";
+}
+
+// Compare the unpack-once path with the original tiled projection. An
+// extra token selects the partial-batch path for exactly the same inputs.
+void test_expanded_q8_prefill(const char* metallib, uint32_t k, uint32_t r) {
+    if (!q8_tile64_cache_enabled) return;
+    constexpr uint32_t n = 1024u;
+    const uint32_t stride = r + 12u;
+    MetalGraph g(metallib, 512ull << 20);
+    g.configure_prefill_dense_f32(true);
+    g.configure_prefill_dense_nax(true);
+    need(g.configure_profiling(4) != ProfileMode::disabled, "expanded Q8 requires profiling support");
+    Arena a{g, {}};
+    const auto layout = PrefillWeightLayout::gguf;
+    const auto raw = grouped_fixture::weights({8, k, r, 1, 1, 1, true, layout});
+    const auto w = a.upload(raw);
+    g.register_q8_matrix(w, k, r);
+    g.prepare_dense_mm_q8(layout);
+    std::vector<float> x((n + 1u) * k);
+    uint32_t seed = 1793;
+    for (float& v : x) {
+        seed = seed * 1664525u + 1013904223u;
+        v = float(int(seed % 1993) - 996) / 997.0f;
+    }
+    const auto input = a.floats(x);
+    const std::vector<float> guard((n + 1u) * stride, -1234.0f);
+    const auto expanded = a.floats(guard, false), tiled = a.floats(guard, false);
+    const auto run = [&](uint32_t rows, GpuView output) {
+        g.begin();
+        g.dense_mm_q8(layout, w, {input, rows, k, k * 4ull}, {output, rows, r, stride * 4ull}, false, true);
+        return g.submit().dispatches;
+    };
+    need(g.prefill_q8_unpack_dispatches(w, n + 1u) == 0u &&
+         g.prefill_q8_unpack_dispatches(w, n) == 1u &&
+         g.prefill_q8_unpack_dispatches(w, 512u) == 0u, "Q8 unpack dispatch plan");
+    need(run(n + 1u, tiled) == 2u, "partial Q8 batch must use tiled projection");
+    need_kernel(g, 1, r <= 512u ? "nax_prefill_dense_q8_t64_m32_n32" : "nax_prefill_dense_q8_t64_m32", 2);
+    need(run(n, expanded) == 3u, "large Q8 batch must unpack only once");
+    need_kernel(g, 1, "nax_prefill_unpack_q8_t64", 3);
+    need_kernel(g, 2, "nax_prefill_dense_expanded_m32", 3);
+    const auto expected = g.read(tiled);
+    const auto actual = g.read(expanded);
+    const size_t bytes = n * stride * sizeof(float);
+    need(!std::memcmp(actual.data(), expected.data(), bytes), "Q8 expanded projection changed output bits");
+    need(!std::memcmp(actual.data() + bytes, guard.data() + n * stride, stride * sizeof(float)),
+         "Q8 expanded projection overwrote the guard row");
+}
+
+// Compare the same NAX arithmetic on either side of the 4K policy switch.
+// The uneven route counts and sparse boundary exercise both kinds of tail.
+void test_qwen4_prefill_tiles(const char* metallib) {
+    constexpr uint32_t n = 1031, k = 2048, r = 512, e = 4, s = 2;
+    constexpr auto layout = PrefillWeightLayout::gguf;
+    const auto gate = grouped_fixture::weights({12, k, r, e, s, n, true, layout});
+    auto up = gate;
+    std::rotate(up.begin(), up.begin() + 144, up.end());
+    const auto down = grouped_fixture::weights({12, r, k, e, s, n, false, layout});
+    std::mt19937 rng(1217);
+    auto sample = [&] { return float(int(rng() % 2001) - 1000) * 0.0008f; };
+    std::vector<float> x(n * k), q(n * 16 * 256);
+    for (auto& v : x) v = sample();
+    for (auto& v : q) v = sample();
+    std::vector<uint32_t> ids(n * s);
+    for (uint32_t i = 0; i < n; ++i) {
+        ids[2 * i] = i % e;
+        ids[2 * i + 1] = (i + 1) % e;
+    }
+    const auto plan = grouped_mm_plan(12, layout, k, r, e, s, n, k * 4, r * 4, true, true);
+    const QsaShape shape{k, 16, 2, 256, 4, 128, 64, 4, 2048, 4096};
+    constexpr uint32_t base = 1525, budget = 512;
+    std::vector<uint16_t> keys((base + n) * 512), values((base + n) * 512);
+    for (auto& v : keys) v = finite_bf16(sample());
+    for (auto& v : values) v = finite_bf16(sample());
+    std::vector<uint32_t> blocks(n * budget);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto available = (base + i + 1) / 4;
+        for (uint32_t b = 0; b < std::min(budget, available); ++b)
+            blocks[i * budget + b] = b + (available > budget && b >= budget / 2 ? available - budget : 0);
+    }
+
+    auto run = [&](bool wide) {
+        MetalGraph g(metallib, 2ull << 30);
+        g.configure_prefill_nax_4k(wide);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_nax(true);
+        g.configure_prefill_grouped_nax(true);
+        g.configure_verify_nax(true, true);
+        g.configure_verify_nax_m8(true);
+        g.prepare_grouped_mm(12, layout);
+        g.prepare_gdn_chunk();
+        g.prepare_qsa_prefill();
+        Arena a{g, {}};
+        const auto weight = [&](std::span<const std::byte> raw) {
+            if (!wide) return a.upload(raw);
+            std::vector<std::byte> padded(raw.size() + 4);
+            std::memcpy(padded.data() + 4, raw.data(), raw.size());
+            return g.slice(a.upload(padded), 4, raw.size());
+        };
+        const auto gate_w = weight(gate), up_w = weight(up), down_w = weight(down);
+        const auto xv = a.floats(x), ix = a.upload(std::as_bytes(std::span(ids)));
+        const auto map = a.zeros(plan.token_map_bytes), counts = a.zeros(plan.counts_bytes), tasks = a.zeros(plan.tasks_bytes);
+        const GpuRowsF32 hidden{a.zeros(n * s * r * 4), n * s, r, r * 4};
+        const auto result = a.zeros(n * s * k * 4);
+        const auto qv = a.floats(q), kv = a.upload(std::as_bytes(std::span(keys)));
+        const auto vv = a.upload(std::as_bytes(std::span(values))), selected = a.upload(std::as_bytes(std::span(blocks)));
+        const auto attention = a.zeros(qv.bytes);
+        g.begin();
+        auto routes = g.grouped_mm_routes(ix, map, counts, tasks, e, s, n);
+        g.grouped_mm_gate_up_swiglu(12, layout, gate_w, up_w, routes, {xv, n, k, k * 4}, hidden, true, true);
+        g.grouped_mm_project(12, layout, down_w, routes, hidden, {result, n * s, k, k * 4}, false);
+        g.end_grouped_mm_routes(routes);
+        g.nax_qsa_attention(qv, kv, vv, selected, attention, base, n, shape, budget);
+        static_cast<void>(g.submit());
+        return std::pair{g.read(result), g.read(attention)};
+    };
+    const auto ref = run(false), got = run(true);
+    need(got.first == ref.first, "Qwen4 grouped Q4_K tiles changed the NAX expert result");
+    need(got.second == ref.second, "Qwen4 wide QSA changed dense or sparse attention");
+    std::cout << "PASS Qwen4 prefill tiles (expert pair, down, dense and sparse QSA)\n";
 }
 
 void test_grouped_nax(const char* metallib) {
@@ -4272,12 +4393,18 @@ int main(int argc, char** argv) {
         if (argc != 2) throw FormatError("usage: test-nax_prefill_metal OWNED_METALLIB [--target-shared-gu-splits 8|4 | --target-shared-down-splits 4|2 | --q8-cache-policy-only | --q8-t64-m32-only | --q8-t64-m32-control CONTROL_METALLIB | --q8-t64-m8-single-only | --q8-t64-m8-single-control CONTROL_METALLIB | --q8-t64-m8-concurrent-control CONTROL_METALLIB | --qsa-attention-only]");
         test_dense_nax(argv[1]);
         test_flash_suffix_tiles(argv[1]);
+        test_expanded_q8_prefill(argv[1], 2048u, 1024u);
+        test_expanded_q8_prefill(argv[1], 2560u, 512u);
+        test_expanded_q8_prefill(argv[1], 10240u, 320u);
+        test_expanded_q8_prefill(argv[1], 8192u, 256u);
+        test_expanded_q8_prefill(argv[1], 640u, 2560u);
         test_q8_cache_preparation_entries(argv[1]);
         test_registered_q8_m8_cache_policy(argv[1]);
         static_cast<void>(test_registered_q8_t64_m8_single(argv[1]));
         static_cast<void>(test_registered_q8_t64_m32(argv[1]));
         static_cast<void>(test_registered_q8_t64_m32_large(argv[1]));
         test_registered_q8_t64_m32_scale_edges(argv[1]);
+        test_qwen4_prefill_tiles(argv[1]);
         test_grouped_nax(argv[1]);
         test_nax_qsa_attention_and_bf16_reuse(argv[1]);
         for (const uint32_t capacity : {1024u, 2048u}) test_stack_2048_and_ple_nax(argv[1], capacity);

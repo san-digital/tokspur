@@ -138,7 +138,7 @@ void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, 
     else
 #endif
     if (batch_hc_down_exact(g, w, shape, n)) g.prefill_hc_down_batch(w.down.view, normalized, bottleneck);
-    else if (batch_q8_down(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.down.view), w.down.view, normalized, bottleneck, g.can_reuse_nax_dense_bf16(normalized));
+    else if (batch_q8_down(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.down.view), w.down.view, normalized, bottleneck, g.can_reuse_nax_dense_bf16(normalized), true);
     else if (batch_bf16_down(g, w, shape, n)) g.dense_mm_bf16(w.down.view, normalized, bottleneck);
     else
     for (uint32_t t = 0; t < n; ++t) g.gemv(w.down.encoding, w.down.view, row(g, normalized, t), row(g, bottleneck, t), width, shape.rank);
@@ -247,7 +247,7 @@ uint64_t prefill_residual_dispatches(const MetalGraph& g, const ResidualWeights&
     const auto width = s.branches * s.channels;
     const bool hc_win_nax_reuse = batch_hc_down_window(g, w, s, n) && g.prefill_dense_nax() && g.can_emit_hc_norm_bf16(width, n);
     const uint64_t down_bf16_reused = (hc_win_nax_reuse || (batch_nax_2k_q8_down(g, w, s, n) && g.can_emit_hc_norm_bf16(width, n))) ? 1ull : 0ull;
-    const auto down = (batch_hc_down_window(g, w, s, n) || batch_q8_down(g, w, s, n)) ? (g.dense_mm_q8_dispatches(width) - down_bf16_reused)
+    const auto down = (batch_hc_down_window(g, w, s, n) || batch_q8_down(g, w, s, n)) ? (g.dense_mm_q8_dispatches(width) + g.prefill_q8_unpack_dispatches(w.down.view, n) - down_bf16_reused)
         : (batch_bf16_down(g, w, s, n) ? g.dense_mm_bf16_dispatches(width)
             : ((batch_hc_down(g, w, s, n) || batch_hc_down_exact(g, w, s, n)) ? 1
                 : uint64_t(n) * g.gemv_dispatches(w.down.encoding, width, s.rank)));

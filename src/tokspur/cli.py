@@ -628,8 +628,9 @@ def serve(
         raise ValueError(
             "--native-prefill-router-fast requires the removed router-window implementation"
         )
+    output_packet_explicit = output_packet is not None
     if output_packet is None:
-        output_packet = 64 if speed_preset else 8
+        output_packet = 8
     if prefill_dense is None:
         prefill_dense = "nax" if speed_preset else "f32-staged"
     if prefill_grouped is None:
@@ -694,10 +695,12 @@ def serve(
             if dflash2_max_drafts is None:
                 dflash2_max_drafts = 7
             if dflash2_vocab_slice is None and dflash2_vocab_gather is None:
-                dflash2_vocab_slice = 32768
+                dflash2_vocab_slice = 98304
             if native_dflash2_verify_rows is None:
                 native_dflash2_verify_rows = "auto"
-        if output_packet == 64 and first_output_packet is None:
+        if not output_packet_explicit and first_output_packet is None:
+            first_output_packet = 1
+        elif output_packet == 64 and first_output_packet is None:
             first_output_packet = 8
     if drafter == "dflash2" and native_dflash2_defer_context is None:
         native_dflash2_defer_context = "on"

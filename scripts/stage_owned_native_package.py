@@ -40,9 +40,7 @@ NOTICE_FILES = (
     "native/data/UNICODE-LICENSE.txt",
     "native/third_party/llama-cpp/LICENSE",
     "native/third_party/mlx-vlm/LICENSE",
-    "native/third_party/omlx/LICENSE",
     "native/third_party/m5-max-kernels/LICENSE",
-    "native/third_party/splash/LICENSE",
     "native/third_party/splash/THIRD_PARTY_NOTICES",
     "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
     "third_party/rust/COPYRIGHT-library.html",
@@ -451,7 +449,7 @@ def admit(root, build, receipt_path, receipt_sha256, policy, policy_sha256):
         require(
             isinstance(parked, ast.Constant)
             and type(parked.value) is int
-            and parked.value in (17, 24, 27, 30, 33, 42),
+            and parked.value in (17, 24, 27, 30, 33, 42, 45),
             "Unknown parked protocol check count",
         )
         counts = (

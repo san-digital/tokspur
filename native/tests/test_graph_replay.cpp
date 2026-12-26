@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <bit>
 #include <cerrno>
 #include <cmath>
@@ -683,6 +685,48 @@ void mapped_lifetime(MetalGraph& g) {
         "mapped replay resource ledger did not drain");
 }
 
+void mapped_residency_trial(const char* library) {
+    using namespace std::chrono_literals;
+    static std::atomic<bool> admitted{true};
+    static std::atomic_uint samples{};
+    admitted = true;
+    GeneratedMappedFile file;
+    MetalGraph g(library, 1024 * 1024);
+    const std::array<TensorSlice, 1> slices{{{"weight", 0, 0}}};
+    auto source = std::make_shared<ModelFiles>(std::vector<std::filesystem::path>{file.path});
+    const auto imported = g.import_weights(source, slices, uint64_t(1) << 30);
+    require(g.prepare_mapped_weight_residency([] { ++samples; return tokspur::residency_trial::Sample{admitted.load()}; }), "trial requires a Metal residency set");
+    const auto advance_epoch = [&](uint64_t previous) {
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (g.weight_lease_status().epoch == previous && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(10ms);
+        const auto current = g.weight_lease_status().epoch;
+        require(current != previous, "residency trial did not observe a change of epoch");
+        return current;
+    };
+    const auto first = advance_epoch(0);
+    const auto samples_before = samples.load();
+    g.note_weight_activity(first);
+    const auto renew_by = std::chrono::steady_clock::now() + 5s;
+    while (samples.load() < samples_before + 2 && std::chrono::steady_clock::now() < renew_by)
+        std::this_thread::sleep_for(10ms);
+    require(samples.load() >= samples_before + 2, "residency trial did not complete a renewal cycle");
+    require(g.weight_lease_status().requests > 0, "lease made no driver request");
+    admitted = false;
+    const auto inhibited = advance_epoch(first);
+    admitted = true;
+    const auto rearmed = advance_epoch(inhibited);
+    require(g.weight_lease_status().releases > 0, "release missing after synthetic inhibition");
+    g.note_weight_activity(first);
+    require(!g.suspend_mapped_weight_residency(), "stale activity renewed residency after pressure");
+    const auto fresh = advance_epoch(rearmed + 1);
+    require(fresh != rearmed, "fresh work must use a new residency epoch");
+    g.note_weight_activity(fresh);
+    require(g.suspend_mapped_weight_residency(), "fresh activity did not request residency");
+    for (const auto region : imported.regions) g.release(region);
+    require(!g.suspend_mapped_weight_residency(), "mapping release kept the trial worker");
+}
+
 void mapped_residency_lifetime(const char* library) {
     GeneratedMappedFile file;
     const std::array<TensorSlice, 1> slices{{{"weight", 0, 0}}};
@@ -1069,7 +1113,7 @@ int main(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
             if (g.supports_metal4() && q8_tile64_cache_enabled) compact_projection(argv[1]);
 #endif
-            mapped_lifetime(g); mapped_residency_lifetime(argv[1]); mapped_q8_isolation(g, false); mapped_q8_isolation(g, true);
+            mapped_lifetime(g); mapped_residency_lifetime(argv[1]); mapped_residency_trial(argv[1]); mapped_q8_isolation(g, false); mapped_q8_isolation(g, true);
         }
         require(g.memory().live_bytes == initial && !g.memory().live_captures && !g.memory().capture_resource_bytes &&
             !g.memory().capture_binding_aliases && !g.memory().capture_binding_alias_span_bytes && !g.memory().capture_binding_alias_resource_bytes,

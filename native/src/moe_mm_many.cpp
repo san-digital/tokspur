@@ -8,6 +8,13 @@
 
 namespace tokspur {
 namespace {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+// Protect the first two four-layer attention cycles from expert input rounding.
+// Small batches (including the prompt tail) stay entirely on the FP32 path.
+bool preserve_qwen4_experts(const MoeWeights& w, uint32_t n) {
+    return w.qwen4_prefill_layer != UINT32_MAX && (n < 1024u || w.qwen4_prefill_layer < 8u);
+}
+#endif
 void need(bool ok,const char* why){if(!ok)throw FormatError(why);}
 void matrix(GpuMatrix w,uint32_t c,uint32_t r,uint32_t e=1){
     const auto& f=encoding(w.encoding);need(c%f.elements_per_block==0,"tiled MoE matrix block width");
@@ -114,7 +121,7 @@ uint64_t moe_mm_many_dispatches(const MetalGraph& g,const MoeWeights& w,MoeShape
 #endif
     const bool raw_q4k_fma =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        !planar && !grouped_nax &&
+        !planar && (!grouped_nax || preserve_qwen4_experts(w, n)) &&
         g.can_grouped_raw_q4_k_fma(w.gate.encoding, g.prefill_weight_layout(w.gate.view),
             w.up.encoding, g.prefill_weight_layout(w.up.view),
             w.down.encoding, g.prefill_weight_layout(w.down.view), s.channels, s.hidden);
@@ -132,7 +139,8 @@ uint64_t moe_mm_many_dispatches(const MetalGraph& g,const MoeWeights& w,MoeShape
     const uint32_t shared_swiglu_bf16_saved = (!shared_nax_swiglu && !g.swiglu_fused_enabled() &&
         g.can_emit_nax_swiglu_bf16(s.hidden, n) && g.dense_mm_q8_dispatches(s.hidden) == 2u) ? 2u : 0u;
     const uint32_t shared_extra = shared_nax_swiglu ? 0u : (3u - (g.swiglu_fused_enabled() ? 1u : 0u) - (shared_multiseg ? 1u : 0u));
-    const uint32_t shared_dispatches = shared_extra + g.dense_mm_q8_dispatches(s.channels) + g.dense_mm_q8_dispatches(s.hidden) - shared_swiglu_bf16_saved;
+    const uint32_t shared_dispatches = shared_extra + g.dense_mm_q8_dispatches(s.channels) + g.dense_mm_q8_dispatches(s.hidden) +
+        g.prefill_q8_unpack_dispatches(w.shared_down.view, n) - shared_swiglu_bf16_saved;
     const uint32_t fixed = expert_dispatches - expert_swiglu_saved + shared_dispatches;
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
     const uint32_t max_router_window = grouped_nax ? nax_cap : 512u;
@@ -356,7 +364,7 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
             const auto gate=rows(s.rows.gate,n*shape.selected,shape.hidden),up=rows(s.rows.up,n*shape.selected,shape.hidden);
             const auto down_out=rows(s.rows.down,n*shape.selected,shape.channels);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            if(use_grouped_project && !grouped_nax &&
+            if(use_grouped_project && (!grouped_nax || preserve_qwen4_experts(w, n)) &&
                g.can_grouped_raw_q4_k_fma(w.gate.encoding,l.gate,w.up.encoding,l.up,w.down.encoding,l.down,shape.channels,shape.hidden)){
                 g.grouped_raw_q4_k_gate_up_fma(w.gate.view,w.up.view,routes,input,gate);
                 g.grouped_raw_q4_k_down_fma(w.down.view,routes,gate,down_out);
@@ -400,7 +408,7 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
             }
             TOKSPUR_OPERATOR_CHECKPOINT(g,"moe","shared_activation_multiply",{n,shape.hidden,0,0});
         }
-        g.dense_mm_q8(l.shared_down,w.shared_down.view,sg,rows(s.rows.shared_down,n,shape.channels),g.can_reuse_nax_dense_bf16(sg));
+        g.dense_mm_q8(l.shared_down,w.shared_down.view,sg,rows(s.rows.shared_down,n,shape.channels),g.can_reuse_nax_dense_bf16(sg),true);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","shared_down",{n,shape.hidden,shape.channels,8});
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
         if(router_window){

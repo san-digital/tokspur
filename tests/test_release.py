@@ -308,7 +308,7 @@ def test_package_writes_the_archive_licences_and_checksum(release, tmp_path):
         f"{top}/NOTICE",
         f"{top}/licences/llama.cpp-LICENSE",
         f"{top}/licences/UNICODE-LICENSE.txt",
-        f"{top}/licences/omlx-LICENSE",
+        f"{top}/licences/splash-THIRD_PARTY_NOTICES",
         f"{top}/licences/Qwen3.8-Flash-Next-LICENSE",
         f"{top}/MODEL_LICENCES.md",
         f"{top}/PROVENANCE.md",
@@ -316,6 +316,8 @@ def test_package_writes_the_archive_licences_and_checksum(release, tmp_path):
         f"{top}/VERSION",
         f"{top}/install.sh",
     } <= set(members)
+    assert not any("omlx" in name.lower() for name in members)
+    assert f"{top}/licences/splash-LICENSE" not in members
     assert stat.S_IMODE(members[f"{top}/install.sh"].mode) == 0o755
     installer = Path(result["installer"]).read_text()
     assert 'pinned_team_id="ABCDE12345"' in installer
@@ -483,23 +485,11 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
         path.chmod(mode)
         return path
 
+    for rel in release.LICENCES.values():
+        write(rel, (ROOT / rel).read_bytes())
     for rel in (
-        "LICENSE",
-        "NOTICE",
-        "MODEL_LICENCES.md",
         "native/Makefile",
         "native/src/owned.cpp",
-        "native/PROVENANCE.md",
-        "native/data/UNICODE-LICENSE.txt",
-        "native/third_party/llama-cpp/LICENSE",
-        "native/third_party/mlx-vlm/LICENSE",
-        "native/third_party/omlx/LICENSE",
-        "native/third_party/sources.json",
-        "native/third_party/m5-max-kernels/LICENSE",
-        "native/third_party/splash/LICENSE",
-        "native/third_party/splash/THIRD_PARTY_NOTICES",
-        "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
-        "third_party/rust/COPYRIGHT-library.html",
         "rust/Cargo.lock",
         "rust/rust-toolchain.toml",
         "rust/.cargo/config.toml",
@@ -610,6 +600,9 @@ def test_package_stages_a_recorded_build_with_the_real_staging_script(
     provenance = json.loads((package / "provenance.json").read_text())
     assert provenance["schema"] == 2 and provenance["control_plane"] == "rust"
     assert set(release.LICENCES.values()) == set(provenance["proof"]["notices"])
+    notices = json.dumps(provenance["proof"]["notices"]).lower()
+    assert "omlx" not in notices
+    assert "z-lab/dflash" not in notices
     for destination, source in release.LICENCES.items():
         expected = (root / source).read_bytes()
         assert (Path(result["release"]) / destination).read_bytes() == expected

@@ -5,6 +5,8 @@ third_party/model-licences/Qwen3.8-Flash-Next/LICENSE -text whitespace=-blank-at
 third_party/rust/COPYRIGHT-library.html -text whitespace=-blank-at-eol linguist-generated
 
 private/ export-ignore
+/AGENTS.md export-ignore
+/.agents/ export-ignore
 .github/workflows/private-lab.yml export-ignore
 rust/crates/tokspur-server/examples/replay_failed_stream.rs export-ignore
 private/experiment-lab/vendor/** -text linguist-vendored

@@ -80,6 +80,34 @@ void done(tokspur::MetalGraph& gpu, uint64_t dispatches, uint64_t allocations, s
     ++batches;
 }
 
+void configuration_cases(tokspur::MetalGraph& gpu) {
+    gpu.configure_qsa_anchor_blocks(2, 3, 16);
+    require(gpu.qsa_anchor_blocks_packed() == (2u << 16u | 3u), "QSA anchor configuration lost");
+    rejected([&] { gpu.configure_qsa_anchor_blocks(1, 256); });
+    gpu.configure_qsa_anchor_blocks(0, 0);
+    gpu.configure_flash_reference({});
+#ifndef TOKSPUR_PRIVATE_QSA_PREFILL
+    gpu.configure_qsa_prefill_fused(false);
+    rejected([&] { gpu.configure_qsa_prefill_fused(true); });
+    require(!gpu.qsa_prefill_fused_enabled(), "unsupported fused QSA prefill enabled");
+#endif
+#ifndef TOKSPUR_PRIVATE_GROUPED_MM
+    rejected([&] { gpu.prepare_planar_moe_v3(8, 8, true); });
+#endif
+}
+
+void draft_row_cases(tokspur::MetalGraph& gpu) {
+    Arena arena{gpu, {}};
+    std::array<std::byte, 68> weights{};
+    weights[34] = std::byte{1};
+    const auto parent = arena.bytes(weights);
+    const auto delta = arena.zero(17);
+    gpu.refresh_draft_rows(parent, delta, std::array{1u, 0u}, 32);
+    const auto rows = gpu.read(delta);
+    require(rows[0] == weights[34] && rows[34] == weights[0], "draft rows copied in the wrong order");
+    rejected([&] { gpu.refresh_draft_rows(parent, delta, std::array{2u}, 32); });
+}
+
 void format_cases(tokspur::MetalGraph& gpu) {
     for (uint32_t type : {0, 1, 7, 8, 12, 13, 14, 20, 30}) {
         Arena arena{gpu, {}};
@@ -744,6 +772,8 @@ void packed_storage_cases(const std::filesystem::path& library) {
     const auto storage = arena.bytes(std::vector<std::byte>(1024));
     for (const uint64_t at : {640u, 64u, 320u}) gpu.register_lane_matrix(gpu.slice(storage, at, lane), {8, 32, 4, 1});
     require(gpu.lane_matrix_count() == 3, "lane fixture registration");
+    const auto delta = arena.zero(17);
+    rejected([&] { gpu.refresh_draft_rows(gpu.slice(storage, 64, lane), delta, std::array{0u}, 32); });
     const auto bound = [&](uint64_t offset, uint64_t bytes) {
         const auto view = gpu.slice(storage, offset, bytes), gate = arena.zero(bytes / 4), output = arena.zero(bytes / 4);
         gpu.begin(); gpu.multiply(view, gate, output); static_cast<void>(gpu.submit()); ++batches; ++checks;
@@ -775,6 +805,8 @@ int main(int argc, char** argv) {
         tokspur::MetalGraph gpu(argv[1], 256 * 1024 * 1024);
         const auto base = gpu.memory().live_bytes;
         std::mt19937 rng(0x67726170);
+        configuration_cases(gpu);
+        draft_row_cases(gpu);
         format_cases(gpu);
         residual_cases(gpu, rng);
         residual_rounding(gpu);

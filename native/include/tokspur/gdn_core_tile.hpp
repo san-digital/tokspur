@@ -21,6 +21,16 @@ inline constexpr bool verify_gdn_row_batch =
 #else
     false;
 #endif
+[[nodiscard]] constexpr bool live_group_gdn_supported(bool ported) {
+    return verify_gdn_row_batch && gdn_core_batch_elementwise && !ported;
+}
+[[nodiscard]] inline bool live_group_gdn_supported([[maybe_unused]] const MetalGraph& graph) {
+#ifdef TOKSPUR_PRIVATE_GDN_PORTED
+    return live_group_gdn_supported(graph.gdn_use_ported());
+#else
+    return live_group_gdn_supported(false);
+#endif
+}
 // Ordered attention-core tile; residual/FFN composition lives in recurrent_tile.
 // Thirteen capacity-sized, token-major scratch views; key128/kernel4, Q8
 // QKV/gate/output and F32 alpha/beta. Projection input widths are multiples32.

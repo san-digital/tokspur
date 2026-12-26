@@ -192,8 +192,8 @@ bool lane_kernel(const char* name) {
         std::strcmp(name, "nax_m8_qmv_q8") == 0 ||
         std::strcmp(name, "nax_m8_qmv_q8_bf16in") == 0 ||
         std::strcmp(name, "nax_m8_dense_q8_swiglu") == 0 ||
-        std::strcmp(name, "nax_grouped_moe") == 0 ||
-        std::strcmp(name, "nax_grouped_moe_gate_up_swiglu") == 0 ||
+        std::strcmp(name, "nax_qwen4_q4_down") == 0 || std::strcmp(name, "nax_grouped_moe") == 0 ||
+        std::strcmp(name, "nax_qwen4_q4_gate_up") == 0 || std::strcmp(name, "nax_grouped_moe_gate_up_swiglu") == 0 ||
         std::strcmp(name, "nax_verify_moe_routed") == 0 ||
         std::strcmp(name, "nax_verify_moe_gate_up_swiglu") == 0 ||
         std::strcmp(name, "nax_verify_moe_down") == 0 ||
@@ -217,7 +217,7 @@ NSUInteger lane_weight_binding_limit(const char* name) {
         std::strcmp(name, "nax_prefill_dense_q8_swiglu_m32") == 0 || std::strcmp(name, "nax_prefill_dense_q8_swiglu_m8") == 0 ||
         std::strcmp(name, "nax_verify_dense_q8_swiglu_m4") == 0 || std::strcmp(name, "nax_verify_dense_q8_swiglu_m8") == 0 ||
         std::strcmp(name, "nax_m8_dense_q8_swiglu") == 0 ||
-        std::strcmp(name, "nax_grouped_moe_gate_up_swiglu") == 0 || std::strcmp(name, "nax_verify_moe_gate_up_swiglu") == 0 ||
+        std::strcmp(name, "nax_qwen4_q4_gate_up") == 0 || std::strcmp(name, "nax_grouped_moe_gate_up_swiglu") == 0 || std::strcmp(name, "nax_verify_moe_gate_up_swiglu") == 0 ||
         std::strcmp(name, "nax_m8_moe_gate_up_swiglu") == 0 || std::strcmp(name, "dflash2_gate_up_swiglu_q8_m8") == 0) return 2;
     return lane_kernel(name) ? 1 : 0;
 }
@@ -453,6 +453,7 @@ struct MetalGraph::Impl {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     std::unique_ptr<MappedWeightResidency> mapped_weight_residency;
+    std::unique_ptr<residency_trial::Worker> weight_lease;
     id<MTLLibrary> library;
     id<MTLLibrary> nax_library = nil;
     bool device_supports_metal4 = false;
@@ -523,9 +524,11 @@ struct MetalGraph::Impl {
     GpuView verify_nax_split_partials{};
     GpuView verify_nax_split_counters{};
     uint32_t verify_nax_split_cursor = 0;
+#endif
     FlashReferenceRows reference_rows;
     uint32_t qsa_anchors = 0;
     uint32_t qsa_anchor_max_rows = 511;
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
     bool nax_gathered_broadcast_valid = false;
     size_t nax_gathered_input_slot = 0;
     uint64_t nax_gathered_input_offset = 0;
@@ -1465,6 +1468,27 @@ struct MetalGraph::Impl {
         if (overlaps_registered(planar_matrices, view)) throw FormatError("unregistered subview of planar v3 weight storage");
         return nullptr;
     }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+    void encode_expanded_q8(MetalGraph& g, const Q8Tile64Entry& tile, const GroupedMmArgs& a,
+                            GpuView input_bf16, GpuView output) {
+        require(!nax_gathered_handoff_valid && !nax_gathered_broadcast_valid,
+            "NAX attention scratch has a live expert handoff");
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        require(!grouped_routes_active, "NAX attention scratch has live expert routes");
+#endif
+        // A later projection can still need the BF16 input at the front.
+        const auto bytes = checked_mul(checked_mul(a.rows, a.columns), 2ull);
+        require(bytes <= nax_bf16_scratch.bytes, "NAX expanded projection scratch too small");
+        const auto scratch = g.slice(nax_bf16_scratch, nax_bf16_scratch.bytes - bytes, bytes);
+        separate(scratch, {input_bf16, output});
+        select("nax_prefill_unpack_q8_t64", uint32_t(-1), {a.columns, a.rows, 0u, 0u}, 256);
+        bind(tile.plane0, 0); bind(tile.meta, 1); bind(scratch, 2, true); parameter(a, 3);
+        dispatch(true, MTLSizeMake(a.rows / 64u, a.columns / 64u, 1), MTLSizeMake(256, 1, 1));
+        select("nax_prefill_dense_expanded_m32", uint32_t(-1), {a.columns, a.rows, a.tokens, 0u}, 128);
+        bind(scratch, 0); bind(input_bf16, 1); bind(output, 2, true); parameter(a, 3);
+        dispatch(true, MTLSizeMake(a.rows / 64u, a.tokens / 128u, 1), MTLSizeMake(128, 1, 1));
+    }
+#endif
     void prepare_short_q8() {
         const auto narrow = pipeline("nax_prefill_dense_q8_t64_short16", uint32_t(-1), 32);
         const auto wide = pipeline("nax_prefill_dense_q8_t64_short32", uint32_t(-1), 128);
@@ -1473,6 +1497,7 @@ struct MetalGraph::Impl {
                 "short Q8 threadgroup memory exceeds device capability");
     }
 
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
     bool short_q8(const Q8Tile64Entry& w, const GroupedMmArgs& a, GpuView x, GpuView y, uint32_t layout) {
         if (a.tokens < 64u || a.tokens > 256u || a.rows % 32u || a.columns % 64u ||
             !(a.columns == 2560u || a.rows == 2560u || (a.columns == 10240u && a.rows == 320u))) return false;
@@ -1489,6 +1514,7 @@ struct MetalGraph::Impl {
                  MTLSizeMake(threads, 1, 1));
         return true;
     }
+#endif
 
     const Q8Tile64Entry* q8_tile64_entry(GpuView view, uint32_t columns, uint32_t rows) const {
         if (!q8_tile64_cache || !supports_metal4()) return nullptr;
@@ -1806,11 +1832,12 @@ struct MetalGraph::Impl {
                 std::strcmp(name, "nax_qsa_attention_g12_reduce") == 0 ||
                 std::strncmp(name, "nax_qsa_", 8) == 0 ||
                 std::strcmp(name, "nax_prefill_dense_q8_t64_m32") == 0 ||
+                std::strcmp(name, "nax_prefill_unpack_q8_t64") == 0 ||
                 std::strcmp(name, "graph_hc_rows_rms_inject_bf16_nax") == 0 ||
                 std::strcmp(name, "graph_hc_rows_write_rms_inject_bf16_nax") == 0 ||
                 std::strcmp(name, "graph_mixture_hc_rows_write_rms_inject_bf16_nax") == 0))
             || (minimum_threads == 32 && std::strcmp(name, "nax_prefill_dense_q8_t64_short16") == 0)
-            || (minimum_threads == 64 && (std::strcmp(name, "nax_verify_moe_routed") == 0 ||
+            || (minimum_threads == 64 && (std::strcmp(name, "nax_qwen4_q4_gate_up") == 0 || std::strcmp(name, "nax_verify_moe_routed") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_t64_f32stage") == 0 ||
                 std::strcmp(name, "nax_m8_hc_down_inject_split_t64_f32") == 0 ||
@@ -2687,18 +2714,20 @@ MetalGraph::~MetalGraph() {
     impl_->command = nil;
     // Imported buffers have nil mmap deallocators: drop every indirect command
     // and binding reference before allocation/source owners can be destroyed.
-    impl_->mapped_weight_residency.reset();
+    impl_->weight_lease.reset(); impl_->mapped_weight_residency.reset();
     impl_->draft.commands = nil; impl_->draft.parameters = nil;
     impl_->captures.clear();
     impl_->draft.aliases.clear();
     for (auto& allocation : impl_->allocations) allocation.capture_aliases.clear();
 }
 
-bool MetalGraph::prepare_mapped_weight_residency() {
+bool MetalGraph::prepare_mapped_weight_residency(std::function<residency_trial::Sample()> trial_memory_ok) {
     auto& p = *impl_;
     p.idle();
     if (@available(macOS 15.0, *)) {
-        if (p.mapped_weight_residency) return true;
+        if (trial_memory_ok && ![p.device hasUnifiedMemory]) return false;
+        if (p.weight_lease) return bool(trial_memory_ok);
+        if (p.mapped_weight_residency) return !trial_memory_ok;
         if (!p.ledger.imported_backing_bytes) return false;
         MTLResidencySetDescriptor* descriptor = [MTLResidencySetDescriptor new];
         descriptor.label = @"parked chat model weights";
@@ -2709,7 +2738,16 @@ bool MetalGraph::prepare_mapped_weight_residency() {
         }
         [set commit];
         try {
-            p.mapped_weight_residency = std::make_unique<MappedWeightResidency>(set);
+            if (trial_memory_ok) {
+                p.weight_lease = std::make_unique<residency_trial::Worker>(std::move(trial_memory_ok), [set](bool hold) {
+                    @autoreleasepool {
+                        if (hold) [set requestResidency];
+                        else [set endResidency];
+                    }
+                });
+            } else {
+                p.mapped_weight_residency = std::make_unique<MappedWeightResidency>(set);
+            }
         } catch (const std::system_error&) {
             // Thread creation can fail on a loaded host. Ordinary submission still works.
             return false;
@@ -2718,12 +2756,18 @@ bool MetalGraph::prepare_mapped_weight_residency() {
     }
     return false;
 }
-void MetalGraph::note_weight_activity() {
+residency_trial::Status MetalGraph::weight_lease_status(bool begin_packet) const {
     impl_->thread_check();
-    if (impl_->mapped_weight_residency) impl_->mapped_weight_residency->note_activity();
+    return impl_->weight_lease ? impl_->weight_lease->status(begin_packet) : residency_trial::Status{};
+}
+void MetalGraph::note_weight_activity(uint64_t packet_epoch) {
+    impl_->thread_check();
+    if (impl_->weight_lease) impl_->weight_lease->complete(packet_epoch);
+    else if (impl_->mapped_weight_residency) impl_->mapped_weight_residency->note_activity();
 }
 bool MetalGraph::suspend_mapped_weight_residency() {
     impl_->thread_check();
+    if (impl_->weight_lease) return impl_->weight_lease->suspend();
     return impl_->mapped_weight_residency && impl_->mapped_weight_residency->suspend();
 }
 
@@ -2908,7 +2952,10 @@ void MetalGraph::refresh_draft_rows(GpuView parent, GpuView delta, std::span<con
     const auto src = p.allocation(parent).buffer;
     const auto dst = p.allocation(delta, true).buffer;
     require(src != dst && src.storageMode == MTLStorageModeShared && dst.storageMode == MTLStorageModeShared &&
-        src.contents && dst.contents && !p.ledger.live_captures && prefill_weight_layout(parent) == PrefillWeightLayout::gguf &&
+        src.contents && dst.contents && !p.ledger.live_captures &&
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+        prefill_weight_layout(parent) == PrefillWeightLayout::gguf &&
+#endif
         channels >= 32 && channels <= 65536 && channels % 32 == 0, "prompt delta requires shared GGUF Q8 rows");
     const uint64_t bytes = uint64_t(channels / 32) * 34;
     require(ids.size() <= 4096 && ids.size() <= delta.bytes / bytes && parent.bytes % bytes == 0, "invalid prompt delta shape");
@@ -3349,7 +3396,7 @@ void MetalGraph::release(GpuView full_buffer) {
     impl_->allocations[full_buffer.slot].capture_aliases.clear();
     impl_->ledger.live_bytes -= item.charged;
     if (item.source && !item.tile_only) {
-        impl_->mapped_weight_residency.reset();
+        impl_->weight_lease.reset(); impl_->mapped_weight_residency.reset();
         impl_->ledger.imported_backing_bytes -= item.requested;
     }
     impl_->allocations[full_buffer.slot].tile_only = false;
@@ -3371,7 +3418,7 @@ void MetalGraph::configure_q8_tile64_cache(bool enabled, bool compact) {
 }
 void MetalGraph::finish_compact_q8() {
     auto& p = *impl_; p.idle();
-    require(p.compact_q8 && !p.mapped_weight_residency && !p.ledger.live_captures,
+    require(p.compact_q8 && !p.weight_lease && !p.mapped_weight_residency && !p.ledger.live_captures,
         "compact Q8 preparation must precede captures and residency");
     p.ensure_q8_tile64_all();
     static_cast<void>(p.pipeline("dense_tile64_q8"));
@@ -5896,6 +5943,16 @@ void MetalGraph::prepare_grouped_mm(uint32_t type, PrefillWeightLayout layout) {
         static_cast<void>(p.pipeline("nax_grouped_tasks_indirect"));
         static_cast<void>(p.pipeline("nax_moe_gather_bf16"));
         const auto pipeline = p.pipeline("nax_grouped_moe", type, 128, false, uint32_t(layout));
+#ifdef TOKSPUR_PRIVATE_RAW_DECODE
+        if (type == 12u && p.prefill_nax_4k && p.qwen4_dflash2_verify) {
+            static_cast<void>(p.pipeline("grouped_raw_q4_k_gate_up_fma", uint32_t(-1), 64));
+            static_cast<void>(p.pipeline("grouped_raw_q4_k_down_fma", uint32_t(-1), 64));
+        }
+#endif
+        if (type == 12u && layout == PrefillWeightLayout::gguf && p.prefill_nax_4k && p.qwen4_dflash2_verify) {
+            static_cast<void>(p.pipeline("nax_qwen4_q4_gate_up", type, 64, false, uint32_t(layout)));
+            static_cast<void>(p.pipeline("nax_qwen4_q4_down", type, 128, false, uint32_t(layout)));
+        }
         const auto gu_pipe = p.pipeline("nax_grouped_moe_gate_up_swiglu", type, 128, false, uint32_t(layout));
         require(pipeline.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
             gu_pipe.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
@@ -6084,8 +6141,10 @@ void MetalGraph::grouped_mm_project(uint32_t type, PrefillWeightLayout layout, G
     require(input.rows == (broadcast ? tokens : output.rows), "grouped prefill input-row count mismatch");
     const auto plan =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        (p.prefill_grouped_f32 || p.prefill_grouped_auto || p.prefill_grouped_nax) ? grouped_mm_f32_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
-            input.stride_bytes, output.stride_bytes, broadcast, p.prefill_grouped_nax) :
+        p.prefill_grouped_nax ? grouped_mm_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
+            input.stride_bytes, output.stride_bytes, broadcast, true, p.prefill_nax_4k) :
+        (p.prefill_grouped_f32 || p.prefill_grouped_auto) ? grouped_mm_f32_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
+            input.stride_bytes, output.stride_bytes, broadcast, false) :
 #endif
         grouped_mm_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
             input.stride_bytes, output.stride_bytes, broadcast, false);
@@ -6140,7 +6199,9 @@ void MetalGraph::grouped_mm_project(uint32_t type, PrefillWeightLayout layout, G
                 }
             }
         }
-        p.select("nax_grouped_moe", type, {input.columns, output.columns, experts, tokens}, 128, uint32_t(layout));
+        const bool wide_q4 = p.prefill_nax_4k && p.qwen4_dflash2_verify && type == 12u &&
+            layout == PrefillWeightLayout::gguf && input.columns == 512u && output.columns == 2048u && tokens >= 1024u;
+        p.select(wide_q4 ? "nax_qwen4_q4_down" : "nax_grouped_moe", type, {input.columns, output.columns, experts, tokens}, 128, uint32_t(layout));
         p.bind(matrices, 0); p.bind(gathered, 1); p.bind(output.view, 2, true); p.parameter(plan.args, 3);
         p.bind(indices, 4); p.bind(token_map, 6); p.bind(tasks, 8); p.bind(counts, 9);
         if (plan.grid_x == 8) {
@@ -6219,8 +6280,8 @@ void MetalGraph::grouped_mm_gate_up_swiglu(uint32_t type, PrefillWeightLayout la
     require(tokens == p.grouped_routes_tokens, "grouped route scope token extent mismatch");
     require(input.rows == (broadcast ? tokens : output.rows), "grouped prefill input-row count mismatch");
     require(input.columns % 32 == 0, "NAX grouped prefill requires columns divisible by 32");
-    const auto plan = grouped_mm_f32_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
-        input.stride_bytes, output.stride_bytes, broadcast, true);
+    const auto plan = grouped_mm_plan(type, layout, input.columns, output.columns, experts, selected, tokens,
+        input.stride_bytes, output.stride_bytes, broadcast, true, p.prefill_nax_4k);
     const std::array bindings{gate_matrices, up_matrices, input.view, output.view, indices, token_map, counts, tasks};
     const std::array required{plan.matrix_bytes, plan.matrix_bytes, plan.input_bytes, plan.output_bytes,
         plan.indices_bytes, plan.token_map_bytes, plan.counts_bytes, plan.tasks_bytes};
@@ -6269,7 +6330,10 @@ void MetalGraph::grouped_mm_gate_up_swiglu(uint32_t type, PrefillWeightLayout la
         handoff_view = slice(p.nax_bf16_scratch, handoff_offset, handoff_bytes);
         args.broadcast |= 2u;
     }
-    p.select("nax_grouped_moe_gate_up_swiglu", type, {input.columns, output.columns, experts, tokens}, 128, uint32_t(layout));
+    const bool wide_q4 = p.prefill_nax_4k && p.qwen4_dflash2_verify && type == 12u &&
+            layout == PrefillWeightLayout::gguf && input.columns == 2048u && output.columns == 512u && tokens >= 1024u;
+    const uint32_t threads = wide_q4 ? 64u : 128u;
+    p.select(wide_q4 ? "nax_qwen4_q4_gate_up" : "nax_grouped_moe_gate_up_swiglu", type, {input.columns, output.columns, experts, tokens}, threads, uint32_t(layout));
     p.bind(gate_matrices, 0); p.bind(up_matrices, 1); p.bind(gathered, 2); p.bind(output.view, 3, true);
     p.parameter(args, 4); p.bind(indices, 5); p.bind(token_map, 6); p.bind(tasks, 8); p.bind(counts, 9);
     p.bind(handoff_view, 10, true);
@@ -6287,11 +6351,11 @@ void MetalGraph::grouped_mm_gate_up_swiglu(uint32_t type, PrefillWeightLayout la
     }
     const uint32_t out_tiles = (output.columns + 31u) / 32u;
     if (out_tiles == 16u) {
-        p.dispatch_indirect(p.nax_indirect_args, 48, MTLSizeMake(128, 1, 1));
+        p.dispatch_indirect(p.nax_indirect_args, 48, MTLSizeMake(threads, 1, 1));
     } else if (out_tiles == 20u) {
-        p.dispatch_indirect(p.nax_indirect_args, 80, MTLSizeMake(128, 1, 1));
+        p.dispatch_indirect(p.nax_indirect_args, 80, MTLSizeMake(threads, 1, 1));
     } else if (out_tiles == 32u) {
-        p.dispatch_indirect(p.nax_indirect_args, 96, MTLSizeMake(128, 1, 1));
+        p.dispatch_indirect(p.nax_indirect_args, 96, MTLSizeMake(threads, 1, 1));
     } else {
         p.groups(MTLSizeMake(out_tiles, plan.grid_y, 1));
     }
@@ -6304,7 +6368,8 @@ bool MetalGraph::can_grouped_raw_q4_k_fma(uint32_t gate_type, PrefillWeightLayou
     uint32_t channels, uint32_t hidden) const {
     const auto& p = *impl_; p.thread_check();
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
-    if (!p.prefill_grouped_f32 || p.prefill_grouped_nax || p.prefill_grouped_auto ||
+    const bool wide_qwen4 = p.prefill_nax_4k && p.prefill_grouped_nax && p.qwen4_dflash2_verify;
+    if ((!wide_qwen4 && (!p.prefill_grouped_f32 || p.prefill_grouped_nax)) || p.prefill_grouped_auto ||
         p.recording || p.compatible_pipelines) {
         return false;
     }
@@ -6339,7 +6404,8 @@ void MetalGraph::grouped_raw_q4_k_gate_up_fma(GpuView gate_matrices, GpuView up_
     static_cast<void>(input); static_cast<void>(output);
     throw FormatError("grouped raw Q4_K FMA requires the raw decode build");
 #else
-    require(p.prefill_grouped_f32 && !p.prefill_grouped_nax && !p.prefill_grouped_auto &&
+    require(((p.prefill_grouped_f32 && !p.prefill_grouped_nax) ||
+        (p.prefill_nax_4k && p.prefill_grouped_nax && p.qwen4_dflash2_verify)) && !p.prefill_grouped_auto &&
         p.grouped_routes_active && routes.owner_ == p.owner && routes.generation_ == p.grouped_routes_generation,
         "grouped raw Q4_K FMA gate/up requires active FP32 grouped route scope");
     const auto experts = p.grouped_routes_experts, selected = p.grouped_routes_selected;
@@ -6350,8 +6416,8 @@ void MetalGraph::grouped_raw_q4_k_gate_up_fma(GpuView gate_matrices, GpuView up_
     const auto tokens = output.rows / selected;
     require(tokens == p.grouped_routes_tokens && input.rows == tokens,
         "grouped raw Q4_K FMA token/broadcast extent mismatch");
-    const auto plan = grouped_mm_f32_plan(12u, PrefillWeightLayout::gguf, input.columns, output.columns,
-        experts, selected, tokens, input.stride_bytes, output.stride_bytes, true, false);
+    const auto plan = grouped_mm_plan(12u, PrefillWeightLayout::gguf, input.columns, output.columns,
+        experts, selected, tokens, input.stride_bytes, output.stride_bytes, true, p.prefill_grouped_nax, p.prefill_nax_4k);
     const std::array bindings{gate_matrices, up_matrices, input.view, output.view, indices, token_map, counts, tasks};
     const std::array required{plan.matrix_bytes, plan.matrix_bytes, plan.input_bytes, plan.output_bytes,
         plan.indices_bytes, plan.token_map_bytes, plan.counts_bytes, plan.tasks_bytes};
@@ -6378,7 +6444,8 @@ void MetalGraph::grouped_raw_q4_k_down_fma(GpuView down_matrices, const GroupedM
     static_cast<void>(input); static_cast<void>(output);
     throw FormatError("grouped raw Q4_K FMA requires the raw decode build");
 #else
-    require(p.prefill_grouped_f32 && !p.prefill_grouped_nax && !p.prefill_grouped_auto &&
+    require(((p.prefill_grouped_f32 && !p.prefill_grouped_nax) ||
+        (p.prefill_nax_4k && p.prefill_grouped_nax && p.qwen4_dflash2_verify)) && !p.prefill_grouped_auto &&
         p.grouped_routes_active && routes.owner_ == p.owner && routes.generation_ == p.grouped_routes_generation,
         "grouped raw Q4_K FMA down requires active FP32 grouped route scope");
     const auto experts = p.grouped_routes_experts, selected = p.grouped_routes_selected;
@@ -6389,8 +6456,8 @@ void MetalGraph::grouped_raw_q4_k_down_fma(GpuView down_matrices, const GroupedM
     const auto tokens = output.rows / selected;
     require(tokens == p.grouped_routes_tokens && input.rows == output.rows,
         "grouped raw Q4_K FMA down token extent mismatch");
-    const auto plan = grouped_mm_f32_plan(12u, PrefillWeightLayout::gguf, input.columns, output.columns,
-        experts, selected, tokens, input.stride_bytes, output.stride_bytes, false, false);
+    const auto plan = grouped_mm_plan(12u, PrefillWeightLayout::gguf, input.columns, output.columns,
+        experts, selected, tokens, input.stride_bytes, output.stride_bytes, false, p.prefill_grouped_nax, p.prefill_nax_4k);
     const std::array bindings{down_matrices, input.view, output.view, indices, token_map, counts, tasks};
     const std::array required{plan.matrix_bytes, plan.input_bytes, plan.output_bytes,
         plan.indices_bytes, plan.token_map_bytes, plan.counts_bytes, plan.tasks_bytes};
@@ -6402,7 +6469,9 @@ void MetalGraph::grouped_raw_q4_k_down_fma(GpuView down_matrices, const GroupedM
     p.prefill_weight(down_matrices, PrefillWeightLayout::gguf, 12u, input.columns, output.columns, experts);
     validate_disjoint(std::array{down_matrices, input.view, indices, token_map, counts, tasks}, std::array{output.view});
     p.nax_dense_bf16_valid = false;
-    const uint32_t gx = (input.columns == 512u) ? ((output.columns + 7u) / 8u) : ((output.columns + 3u) / 4u);
+    // The 512-wide kernel uses two 16-lane dots per SIMD group, four
+    // outputs per dot and two SIMD groups per threadgroup.
+    const uint32_t gx = (input.columns == 512u) ? ((output.columns + 15u) / 16u) : ((output.columns + 3u) / 4u);
     p.select("grouped_raw_q4_k_down_fma", uint32_t(-1), {input.columns, output.columns, experts, tokens}, 64);
     p.bind(down_matrices, 0); p.bind(input.view, 1); p.bind(output.view, 2, true);
     p.parameter(plan.args, 3); p.bind(indices, 4); p.bind(token_map, 6); p.bind(tasks, 8); p.bind(counts, 9);
@@ -8692,6 +8761,8 @@ void MetalGraph::prepare_hc_down_window() {
             }
             if (p.q8_tile64_cache) {
                 p.prepare_short_q8();
+                static_cast<void>(p.pipeline("nax_prefill_unpack_q8_t64", uint32_t(-1), 256));
+                static_cast<void>(p.pipeline("nax_prefill_dense_expanded_m32", uint32_t(-1), 128));
                 const auto t64_m32 = p.pipeline("nax_prefill_dense_q8_t64_m32", uint32_t(-1), 256);
                 const auto t64_m32_n32 = p.pipeline("nax_prefill_dense_q8_t64_m32_n32", uint32_t(-1), 128);
                 const auto t64_m8 = p.pipeline("nax_prefill_dense_q8_t64_m8", uint32_t(-1), 128);
@@ -8768,6 +8839,11 @@ void MetalGraph::hc_down_q8_window(GpuView weights, GpuRowsF32 input, GpuRowsF32
         const bool use_n32 = input.rows >= 512u;
         const uint32_t gy = use_m32 ? (input.rows + 127u) / 128u : (input.rows + 31u) / 32u;
         if (const auto* entry = p.q8_tile64_entry(weights, 10240u, 320u)) {
+            if (prefill_q8_unpack_dispatches(weights, input.rows)) {
+                p.encode_expanded_q8(*this, *entry, nax_args, bf16, output.view);
+                if (!p.mtp_priming_scope && !p.verify_nax_scope) ++p.hc_down_window_encoded;
+                return;
+            }
             if (p.short_q8(*entry, nax_args, bf16, output.view, uint32_t(layout))) {
                 if (!p.mtp_priming_scope && !p.verify_nax_scope) ++p.hc_down_window_encoded;
                 return;
@@ -8839,6 +8915,8 @@ void MetalGraph::prepare_dense_mm_q8(PrefillWeightLayout layout) {
         }
         if (p.q8_tile64_cache) {
             p.prepare_short_q8();
+            static_cast<void>(p.pipeline("nax_prefill_unpack_q8_t64", uint32_t(-1), 256));
+            static_cast<void>(p.pipeline("nax_prefill_dense_expanded_m32", uint32_t(-1), 128));
             const auto t64_m32 = p.pipeline("nax_prefill_dense_q8_t64_m32", uint32_t(-1), 256);
             const auto t64_m32_n32 = p.pipeline("nax_prefill_dense_q8_t64_m32_n32", uint32_t(-1), 128);
             const auto t64_m8 = p.pipeline("nax_prefill_dense_q8_t64_m8", uint32_t(-1), 128);
@@ -8877,7 +8955,19 @@ void MetalGraph::prepare_dense_mm_q8(PrefillWeightLayout layout) {
     require(pipeline.staticThreadgroupMemoryLength + 8192 <= p.device.maxThreadgroupMemoryLength, "dense prefill threadgroup memory exceeds device capability");
     p.dense_mm_prepared.insert(uint32_t(layout));
 }
-void MetalGraph::dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16) {
+uint32_t MetalGraph::prefill_q8_unpack_dispatches(GpuView matrix, uint32_t tokens) const {
+    const auto& p = *impl_; p.thread_check();
+    if (tokens < 1024u || tokens % 128u || !p.prefill_dense_nax || !p.q8_tile64_cache || !p.supports_metal4()) return 0u;
+    const auto it = p.q8_tile64_entries.find({matrix.slot, matrix.offset, matrix.bytes});
+    if (it == p.q8_tile64_entries.end()) return 0u;
+    const auto& w = it->second;
+    // Only full tiles can read the unpacked weights without padding.
+    return w.rows >= 256u && w.rows % 64u == 0 && w.columns % 64u == 0 &&
+        checked_mul(checked_mul(checked_add(w.rows, tokens), w.columns), 2ull) <= p.nax_bf16_scratch.bytes ? 1u : 0u;
+}
+
+void MetalGraph::dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output,
+                             bool reuse_bf16, bool allow_unpack) {
     struct NaxConvertBf16Args {
         uint32_t columns, rows, padded_rows, reserved;
         uint64_t input_stride_bytes;
@@ -8923,6 +9013,10 @@ void MetalGraph::dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRows
             const uint32_t gx = (output.columns + 63) / 64;
             const uint32_t gy = use_m32 ? (input.rows + 127) / 128 : (input.rows + 31) / 32;
             if (const auto* entry = p.q8_tile64_entry(matrix, input.columns, output.columns)) {
+                if (allow_unpack && prefill_q8_unpack_dispatches(matrix, input.rows)) {
+                    p.encode_expanded_q8(*this, *entry, plan.args, bf16, output.view);
+                    return;
+                }
                 if (p.short_q8(*entry, plan.args, bf16, output.view, uint32_t(layout))) return;
                 const uint32_t t64_gx = use_n32 ? (output.columns + 31u) / 32u : gx;
                 const uint32_t t64_gy = gy;
@@ -9891,6 +9985,11 @@ void MetalGraph::prepare_qsa_prefill() {
         const auto bf32 = p.pipeline("nax_prefill_dense_bf16_m32", uint32_t(-1), 128);
         const auto bf8 = p.pipeline("nax_prefill_dense_bf16_m8", uint32_t(-1), 128);
         const auto nax_attn = p.pipeline("nax_qsa_attention", uint32_t(-1), 128);
+        if (p.prefill_nax_4k && p.qwen4_dflash2_verify) {
+            const auto wide = p.pipeline("nax_qsa_attention_qwen4", uint32_t(-1), 256);
+            require(wide.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
+                "Qwen4 wide attention exceeds device threadgroup memory");
+        }
         require(bf32.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
             bf8.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
             nax_attn.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
@@ -10317,7 +10416,11 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
         p.nax_gathered_broadcast_valid = false;
     }
     const NaxQsaAttentionArgs args{rows, base, shape.query_heads, shape.kv_heads, shape.head_width, block_budget, q_width, block_budget, shape.compact_kv};
-    p.select("nax_qsa_attention", uint32_t(-1), {base, rows, shape.query_heads, shape.kv_heads}, 128);
+    const bool wide = p.prefill_nax_4k && p.qwen4_dflash2_verify && rows >= 1024u &&
+        shape.query_heads == 16 && shape.kv_heads == 2 && !shape.compact_kv && !branches.count && splits == 1;
+    const uint32_t threads = wide ? 256u : 128u;
+    p.select(wide ? "nax_qsa_attention_qwen4" : "nax_qsa_attention", uint32_t(-1),
+        {base, rows, shape.query_heads, shape.kv_heads}, threads);
     p.bind(query, 0); p.bind(bf16_keys, 1); p.bind(bf16_values, 2); p.bind(selected_ids, 3); p.bind(attention_output, 4, true);
     p.parameter(args, 5);
     if (tiles.size() > 1) {
@@ -10330,7 +10433,7 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
     const bool head_major = splits == 1 && shape.query_heads == 16 && shape.kv_heads == 2 &&
         rows > 8 && base >= 32768 && qsa_range_mode() == 2;
     const auto grid = head_major ? MTLSizeMake(rows, shape.kv_heads, 1) : MTLSizeMake(shape.kv_heads, rows, splits);
-    p.dispatch(true, grid, MTLSizeMake(128, 1, 1));
+    p.dispatch(true, grid, MTLSizeMake(threads, 1, 1));
     if (splits > 1u) {
         const bool has_gate = gate.owner != 0;
         if (has_gate) {
@@ -10937,9 +11040,13 @@ void MetalGraph::configure_qsa_prefill_fused(bool enabled) {
     auto& p = *impl_; p.idle();
     require(!p.qsa_prefill_fused_locked && !p.ledger.live_captures, "fused QSA prefill prep is fixed before the first batch");
     if (enabled) {
+#ifdef TOKSPUR_PRIVATE_QSA_PREFILL
         for (auto op : {QsaPrefillOp::prep_query, QsaPrefillOp::prep_kv,
                         QsaPrefillOp::prep_index_query, QsaPrefillOp::prep_index_pool})
             static_cast<void>(p.pipeline(qsa_prefill_kernel_name(op), qsa_reference_pipeline(op) ? 0u : uint32_t(-1), 128));
+#else
+        throw FormatError("fused QSA prefill requires the QSA prefill build");
+#endif
     }
     p.qsa_prefill_fused = enabled;
 }
@@ -13061,6 +13168,11 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
     uint32_t max_nax_tokens, uint32_t max_experts, uint32_t max_selected, uint32_t max_channels, uint32_t max_hidden) {
     auto& p = *impl_; p.idle();
     require(!p.recording && !p.ledger.live_captures, "planar v3 preparation refuses captured execution");
+#ifndef TOKSPUR_PRIVATE_GROUPED_MM
+    static_cast<void>(max_nax_tokens); static_cast<void>(max_experts); static_cast<void>(max_selected);
+    static_cast<void>(max_channels); static_cast<void>(max_hidden);
+    require(!prepare_nax, "planar v3 NAX grouped MoE requires the carrier grouped-mm build");
+#endif
     require((gate_up_encoding == 8 || gate_up_encoding == 12 || gate_up_encoding == 13) &&
             (down_encoding == 7 || down_encoding == 8 || down_encoding == 12 || down_encoding == 13),
             "unsupported planar v3 encoding pair");
@@ -13092,6 +13204,7 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
     p.planar_down_prepared.insert(down_encoding);
     p.prepare_planar_union_profile();
 
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
     if (prepare_nax) {
         require(max_nax_tokens >= 1 && max_nax_tokens <= p.nax_prefill_cap() && max_experts >= 2 && max_experts <= 512 &&
             max_selected >= 1 && max_selected <= 16 && max_channels >= 32 && max_channels % 32 == 0 &&
@@ -13106,7 +13219,6 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
             require(gu_pipe.staticThreadgroupMemoryLength <= 4096u &&
                 dn_pipe.staticThreadgroupMemoryLength <= 4096u,
                 "planar v3 NAX grouped MoE threadgroup memory exceeds 4 KiB occupancy budget");
-#ifdef TOKSPUR_PRIVATE_GROUPED_MM
             constexpr uint64_t kNaxGroupedScratchBase = 10'485'760ull;
             constexpr uint64_t kPlanarNaxIndirectBytes = 32768ull;
             const uint64_t max_tasks = (uint64_t(max_nax_tokens) * max_selected) / 32ull + max_experts;
@@ -13125,14 +13237,12 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
                 if (p.nax_indirect_args.bytes) release(p.nax_indirect_args);
                 p.nax_indirect_args = zeros(kPlanarNaxIndirectBytes, "nax_indirect_args");
             }
-#endif
         } else {
             const auto gu_pipe = p.pipeline("planar_grouped_moe_gate_up_swiglu_v3_m32", gate_up_encoding, 128);
             const auto dn_pipe = p.pipeline("planar_grouped_moe_down_v3_m32", down_encoding, 128);
             require(gu_pipe.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength &&
                 dn_pipe.staticThreadgroupMemoryLength <= p.device.maxThreadgroupMemoryLength,
                 "planar v3 Metal 3.2 grouped MoE threadgroup memory exceeds device capability");
-#ifdef TOKSPUR_PRIVATE_GROUPED_MM
             constexpr uint64_t kPlanarNaxIndirectBytes = 32768ull;
             const uint64_t max_tasks = (uint64_t(max_nax_tokens) * max_selected) / 32ull + max_experts;
             const uint64_t total_m32_h = ((checked_mul(max_tasks * 32ull, uint64_t(max_hidden) * 4ull) + 255ull) / 256ull) * 256ull;
@@ -13144,11 +13254,11 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
                 if (p.nax_indirect_args.bytes) release(p.nax_indirect_args);
                 p.nax_indirect_args = zeros(kPlanarNaxIndirectBytes, "nax_indirect_args");
             }
-#endif
         }
         p.planar_nax_gate_up_prepared.insert(gate_up_encoding);
         p.planar_nax_down_prepared.insert(down_encoding);
     }
+#endif
 }
 
 void MetalGraph::planar_moe_gate_up_swiglu_m8(GpuView pair_lo, GpuView pair_hi, GpuView indices,
@@ -13411,7 +13521,7 @@ void MetalGraph::planar_nax_grouped_moe(GpuView pair_lo, GpuView pair_hi, GpuVie
     static_cast<void>(pair_lo); static_cast<void>(pair_hi); static_cast<void>(down_weights);
     static_cast<void>(indices); static_cast<void>(input); static_cast<void>(expert_down);
     static_cast<void>(token_map); static_cast<void>(counts); static_cast<void>(tasks);
-    static_cast<void>(experts); static_cast<void>(selected);
+    static_cast<void>(experts); static_cast<void>(selected); static_cast<void>(write_bf16_output);
     throw FormatError("planar v3 NAX grouped MoE requires the carrier grouped-mm build");
 #else
     const auto* lo_s = p.planar_shape(pair_lo);
@@ -13664,7 +13774,8 @@ void MetalGraph::prepare_verify_hc_gdn_fused() {
                              "verify_fused_hc_write_rms_rows_qwen4",
                              "verify_fused_mixture_hc_write_rms_rows_qwen4",
                              "verify_fused_shared_logit_f32",
-                             "verify_fused_router_topk_shared_qwen4_f32"}) {
+                             "verify_fused_router_topk_shared_qwen4_f32",
+                             "verify_fused_router_topk_shared_flash_f32"}) {
         static_cast<void>(p.pipeline(name, uint32_t(-1), 256));
     }
     for (const auto* name : {"verify_fused_hc_split", "verify_fused_hc_read_rows",
@@ -14158,7 +14269,9 @@ void MetalGraph::verify_fused_router_topk_shared_qwen4_f32(GpuView router_weight
     require(input.rows >= 1 && input.rows <= 8 &&
         input.rows == router_output.rows && input.rows == shared_output.rows &&
         input.columns >= 128 && input.columns <= 65536 && (input.columns % 128) == 0 &&
-        router_output.columns == 256u && shared_output.columns == 1u && selected == 8u &&
+        shared_output.columns == 1u &&
+        ((router_output.columns == 256u && selected == 8u) ||
+         (router_output.columns == 512u && selected == 10u)) &&
         uint32_t(mode) <= 1u &&
         input.stride_bytes >= uint64_t(input.columns) * 4ull && input.stride_bytes % 4 == 0 &&
         router_output.stride_bytes >= uint64_t(router_output.columns) * 4ull && router_output.stride_bytes % 4 == 0 &&
@@ -14197,13 +14310,16 @@ void MetalGraph::verify_fused_router_topk_shared_qwen4_f32(GpuView router_weight
 
     const uint32_t effective_splits = (input.columns >= 1024u && p.small_gemv_splits > 1u) ? p.small_gemv_splits : 0u;
     require(effective_splits <= 32u, "fused verify FP32 router+topk+shared gate invalid split count");
-    constexpr uint32_t exp_groups = 32u;
+    const uint32_t exp_groups = router_output.columns / 8u;
     const VerifyFusedRouterTopkSharedArgs args{
         input.rows, input.columns, router_output.columns, effective_splits,
         selected, uint32_t(mode), normalise ? 1u : 0u, exp_groups,
         input.stride_bytes, router_output.stride_bytes, shared_output.stride_bytes
     };
-    p.select("verify_fused_router_topk_shared_qwen4_f32", uint32_t(-1),
+    const char* kname = router_output.columns == 256u
+        ? "verify_fused_router_topk_shared_qwen4_f32"
+        : "verify_fused_router_topk_shared_flash_f32";
+    p.select(kname, uint32_t(-1),
         {input.rows, input.columns, router_output.columns, selected}, 256);
     p.bind(router_weights, 0); p.bind(shared_weights, 1); p.bind(input.view, 2);
     p.bind(router_output.view, 3, true); p.bind(shared_output.view, 4, true);

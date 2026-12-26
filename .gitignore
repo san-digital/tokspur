@@ -35,7 +35,8 @@ artifacts/
 logs/
 *.log
 
-# Agent configuration stays local
+# Keep local settings private. The two Ponytail skills are tracked explicitly.
+/AGENTS.override.md
 .claude/
 .agents/
 .codex/

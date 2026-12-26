@@ -63,6 +63,15 @@
             return Json(Json::Object{{"event", Json("live_prompt_digest")}, {"position", Json::integer(cut)},
                 {"target", hash(target)}, {"draft", hash(draft)}});
         }
+        if (frontier) {
+            require(saved.rows == std::min(active, dflash2->sliding_window()) &&
+                    saved.first == active - saved.rows, "incomplete draft frontier");
+            return Json(Json::Object{{"event", Json("live_frontier_digest")}, {"position", Json::integer(active)},
+                {"slot", Json::integer(*live_index)}, {"complete", Json(true)}, {"pending", Json::integer(0)},
+                {"prefix", hash(std::as_bytes(std::span(lane_tokens)))}, {"target", hash(saved.target)},
+                {"draft", hash(saved.draft)}, {"first", Json::integer(saved.first)}, {"rows", Json::integer(saved.rows)},
+                {"target_bytes", Json::integer(target_bytes)}, {"draft_bytes", Json::integer(draft_bytes)}});
+        }
         std::vector<uint32_t> ancestry;
         if (mtp_lookup) {
             for (auto i = mtp_lookup->retained_begin(); i < active; ++i)

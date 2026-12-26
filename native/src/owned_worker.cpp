@@ -766,6 +766,8 @@ struct OwnedWorker::Impl {
                  "TOKSPUR_PERF_KV",
                  "TOKSPUR_PERF_BATCH",
                  "TOKSPUR_PERF_QSA_RANGE",
+                 "TOKSPUR_WEIGHT_LEASE",
+                 "TOKSPUR_PERF_WEIGHT_LEASE",
                  "TOKSPUR_FORCE_METAL32",
                  "TOKSPUR_ALLOW_KNOWN_PROFILE",
                  "TOKSPUR_DUMP_VERIFY_PROFILE",

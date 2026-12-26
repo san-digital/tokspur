@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -14,12 +16,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def publisher():
+def publisher(tmp_path, source):
     spec = importlib.util.spec_from_file_location(
         "publication", ROOT / "scripts/prepare_publication.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    public = tmp_path / "public"
+    public.mkdir()
+    git(public, "init", "--quiet", "--initial-branch=main")
+    git(public, "commit", "--quiet", "--allow-empty", "-m", "public baseline")
+    module.PUBLIC_REPOSITORY = str(public)
+    module.BASELINE = tmp_path / "publication-base.json"
+    module.BASELINE.write_text(
+        json.dumps(
+            {
+                "public": git(public, "rev-parse", "HEAD").decode().strip(),
+                "private": git(source, "rev-parse", "HEAD").decode().strip(),
+            }
+        )
+    )
     return module
 
 
@@ -82,6 +98,13 @@ def test_snapshot_excludes_old_objects_and_retains_exact_source(
     )
     assert result["excluded_contact_identities"] == 1
     assert (
+        result["comparison"]["public_commit"]
+        == json.loads(publisher.BASELINE.read_text())["public"]
+    )
+    assert "comparison" not in json.loads(
+        (snapshot / "PUBLICATION_SOURCE.json").read_text()
+    )
+    assert (
         json.loads((snapshot / "PUBLICATION_SOURCE.json").read_text())["model_assets"]
         is False
     )
@@ -121,6 +144,7 @@ def test_snapshot_refuses_private_contact_in_current_content(
         ".env",
         ".env.production",
         "private.p8",
+        ".agents/local.toml",
         "build/evidence.txt",
     ],
 )
@@ -182,7 +206,13 @@ def test_private_tools_and_workflow_are_absent_from_snapshot_and_bundle(
     publisher, source, tmp_path, archive_attributes
 ):
     names = [
+        "AGENTS.md",
+        ".agents/skills/ponytail/SKILL.md",
+        ".agents/skills/ponytail/LICENSE",
+        ".agents/skills/ponytail-review/SKILL.md",
+        ".agents/skills/ponytail-review/LICENSE",
         "private/experiment-lab/receipt.json",
+        "private/publication-base.json",
         ".github/workflows/private-lab.yml",
         "rust/crates/tokspur-server/examples/replay_failed_stream.rs",
     ]
@@ -197,6 +227,10 @@ def test_private_tools_and_workflow_are_absent_from_snapshot_and_bundle(
         (source / ".gitattributes").write_bytes((ROOT / ".gitattributes").read_bytes())
     git(source, "add", ".")
     git(source, "commit", "--quiet", "-m", "private tools fixture")
+    if archive_attributes:
+        archive = git(source, "archive", "--format=tar", "HEAD")
+        with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+            assert set(names).isdisjoint(stream.getnames())
     private_blobs = [
         git(source, "rev-parse", "HEAD:" + name).decode().strip() for name in names
     ]
@@ -227,3 +261,29 @@ def test_private_tools_and_workflow_are_absent_from_snapshot_and_bundle(
                 ).returncode
                 != 0
             )
+
+
+def test_public_change_blocks_snapshot_and_bundle(publisher, source, tmp_path):
+    public = Path(publisher.PUBLIC_REPOSITORY)
+    (public / "tool.sh").write_text("new public command")
+    git(public, "add", "tool.sh")
+    git(public, "commit", "-qm", "update command")
+    output = tmp_path / "publication"
+    with pytest.raises(ValueError, match=r"tool\.sh"):
+        publisher.prepare(source, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("problem", ["older", "missing", "invalid"])
+def test_export_requires_reviewed_private_sync(publisher, source, tmp_path, problem):
+    revision = "HEAD"
+    if problem == "older":
+        revision = "HEAD^"
+    elif problem == "missing":
+        publisher.BASELINE.unlink()
+    else:
+        publisher.BASELINE.write_text('{"private": "HEAD", "public": "main"}')
+    output = tmp_path / "publication"
+    with pytest.raises(publisher.PublicationConflict, match="reviewed private sync"):
+        publisher.prepare(source, output, revision=revision)
+    assert not output.exists()

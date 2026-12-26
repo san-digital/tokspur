@@ -253,4 +253,4 @@ tokspur doctor
 
 ## Licences
 
-The runtime is licensed under [Apache 2.0](LICENSE). Model weights carry their own [model licences](MODEL_LICENCES.md) (Apache 2.0 for Qwen4-35B-A3B and Qwen Community License 1.0 for Qwen3.8 Flash-Next). See [NOTICE](NOTICE) for third-party attributions and [Security](https://github.com/san-digital/tokspur/security) for vulnerability reporting.
+The runtime is licensed under [Apache 2.0](LICENSE). Model weights carry their own [model licences](MODEL_LICENCES.md) (Apache 2.0 for Qwen4-35B-A3B and Qwen Community License 1.0 for Qwen3.8 Flash-Next). See the [runtime credits](NOTICE) and [drafter training credits](drafter/NOTICE) for third-party attributions. See [Security](https://github.com/san-digital/tokspur/security) for vulnerability reporting.

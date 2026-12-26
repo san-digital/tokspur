@@ -1263,6 +1263,8 @@ where
                             | "--no-prefill-swizzle"
                             | "--qsa-prefill-fused"
                             | "--no-qsa-prefill-fused"
+                            | "--prefill-grouped"
+                            | "--known-token-capacity"
                             | "--drain-timeouts-ms"
                             | "--drafter"
                             | "--mtp-depth"
@@ -1420,6 +1422,7 @@ where
                             )));
                         }
                         opts.known_token_capacity = cap;
+                        opts.known_token_capacity_explicit = true;
                     }
                     "--context-length" | "--native-context-length" => {
                         let val = take_val(
@@ -2175,6 +2178,22 @@ where
                     {
                         opts.verify_nax_m8 = true;
                     }
+                    // Reserve the wider prefill scratch by default on Metal 4 Macs
+                    // with at least 64 GiB RAM (the Qwen4 48 GiB native budget tier).
+                    // The native worker validates the budget again at startup.
+                    if model == layout::ModelProfile::Qwen4
+                        && host_metal4
+                        && host_ctx.is_some_and(|h| h.host_memsize_bytes >= 64 << 30)
+                        && opts.native_memory_gib.is_none_or(|gib| gib >= 48)
+                        && opts.verify_nax
+                        && opts.verify_nax_m8
+                        && opts.verify_cost_profile.is_none()
+                        && opts.prefill_dense == "nax"
+                        && !prefill_grouped_explicit
+                        && opts.known_token_capacity == 2048
+                    {
+                        opts.prefill_grouped = "nax".to_owned();
+                    }
                     if opts.dflash2_precision.is_none() {
                         opts.dflash2_precision = Some("q8_0".to_owned());
                     }
@@ -2200,19 +2219,30 @@ where
                         if model == layout::ModelProfile::Qwen4 {
                             opts.dflash2_vocab_gather = Some("qwen4-98k".to_owned());
                         } else {
-                            opts.dflash2_vocab_slice = Some(32_768);
+                            opts.dflash2_vocab_slice = Some(98_304);
                         }
                     }
                     if model != layout::ModelProfile::Qwen4 && opts.dflash2_verify_rows.is_none() {
                         opts.dflash2_verify_rows = Some("auto".to_owned());
                     }
                 }
-                if !output_packet_explicit {
-                    opts.output_packet = 64;
-                }
-                if opts.output_packet == 64 && opts.first_output_packet.is_none() {
-                    // Start streaming Qwen4 immediately. Keep the larger packet
-                    // for subsequent rounds and honour an explicit first packet.
+                if opts.live_forks {
+                    if !output_packet_explicit {
+                        opts.output_packet = 64;
+                    }
+                    if opts.output_packet == 64 && opts.first_output_packet.is_none() {
+                        // Start streaming Qwen4 immediately. Keep the larger packet
+                        // for subsequent rounds and honour an explicit first packet.
+                        let stream_first =
+                            model == layout::ModelProfile::Qwen4 && opts.drafter == "dflash2";
+                        opts.first_output_packet = Some(if stream_first { 1 } else { 8 });
+                    }
+                } else if !output_packet_explicit {
+                    opts.output_packet = 8;
+                    if opts.first_output_packet.is_none() {
+                        opts.first_output_packet = Some(1);
+                    }
+                } else if opts.output_packet == 64 && opts.first_output_packet.is_none() {
                     let stream_first =
                         model == layout::ModelProfile::Qwen4 && opts.drafter == "dflash2";
                     opts.first_output_packet = Some(if stream_first { 1 } else { 8 });
@@ -2241,13 +2271,23 @@ where
             {
                 opts.raw_gguf = false;
             }
-            if model == layout::ModelProfile::Qwen4
+            if !opts.speed_preset
+                && model == layout::ModelProfile::Qwen4
                 && matches!(opts.drafter.as_str(), "mtp" | "dflash2")
             {
-                if !output_packet_explicit {
-                    opts.output_packet = 64;
-                }
-                if opts.output_packet == 64 && opts.first_output_packet.is_none() {
+                if opts.live_forks {
+                    if !output_packet_explicit {
+                        opts.output_packet = 64;
+                    }
+                    if opts.output_packet == 64 && opts.first_output_packet.is_none() {
+                        opts.first_output_packet = Some(8);
+                    }
+                } else if !output_packet_explicit {
+                    opts.output_packet = 8;
+                    if opts.first_output_packet.is_none() {
+                        opts.first_output_packet = Some(1);
+                    }
+                } else if opts.output_packet == 64 && opts.first_output_packet.is_none() {
                     opts.first_output_packet = Some(8);
                 }
             }
@@ -3248,6 +3288,175 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn qwen4_wide_prefill_requires_speed_preset_and_preserves_overrides() {
+        let path = std::path::Path::new("/verified");
+        for (gib, metal, options, expected, capacity) in [
+            (128, true, &["--speed-preset"][..], "nax", "2048"),
+            (
+                128,
+                true,
+                &[
+                    "--speed-preset",
+                    "--live-forks",
+                    "--context-length",
+                    "32768",
+                    "--agents",
+                    "4",
+                ][..],
+                "nax",
+                "2048",
+            ),
+            (64, true, &["--speed-preset"][..], "nax", "2048"),
+            (48, true, &["--speed-preset"][..], "f32", "512"),
+            (128, false, &["--speed-preset"][..], "f32", "512"),
+            (
+                128,
+                true,
+                &["--speed-preset", "--native-memory-gib", "36"][..],
+                "f32",
+                "512",
+            ),
+            (128, true, &["--drafter", "dflash2"][..], "f32", "512"),
+            (
+                128,
+                true,
+                &["--speed-preset", "--prefill-grouped", "f32"][..],
+                "f32",
+                "512",
+            ),
+            (
+                128,
+                true,
+                &["--speed-preset", "--known-token-capacity", "512"][..],
+                "f32",
+                "512",
+            ),
+            (
+                128,
+                true,
+                &["--speed-preset", "--known-token-capacity", "1024"][..],
+                "f32",
+                "1024",
+            ),
+            (
+                128,
+                true,
+                &["--speed-preset", "--known-token-capacity=2048"][..],
+                "nax",
+                "2048",
+            ),
+        ] {
+            let ctx = HostModelContext {
+                host_memsize_bytes: gib << 30,
+                ram_override_explicit: false,
+                host_metal4: metal,
+                env_state_root: None,
+                layout_state_root: None,
+                has_flash_next_manifest: false,
+                has_qwen4_manifest: true,
+            };
+            let args = ["--model", "qwen4", "serve", "--dflash2-dir", "/verified"]
+                .into_iter()
+                .chain(options.iter().copied());
+            let Command::Serve(mut opts) = parse_args_for_host(args, &ctx)
+                .unwrap_or_else(|e| panic!("{options:?} {gib} {metal} {e}"))
+                .command
+            else {
+                panic!("expected serve")
+            };
+            let flags = serve::build_carrier_flags_with_metal4(
+                &opts,
+                serve::SpeculativeAsset::Qwen4DFlash2(path),
+                path,
+                metal,
+            )
+            .unwrap();
+            for (name, value) in [
+                ("--native-prefill-grouped", expected),
+                ("--native-known-token-capacity", capacity),
+            ] {
+                assert!(
+                    flags.windows(2).any(|pair| pair == [name, value]),
+                    "{gib} {metal} {options:?} {name}"
+                );
+            }
+            if expected == "nax" {
+                opts.native_memory_gib = Some(36);
+                let lowered = serve::build_carrier_flags_with_metal4(
+                    &opts,
+                    serve::SpeculativeAsset::Qwen4DFlash2(path),
+                    path,
+                    metal,
+                )
+                .unwrap();
+                assert!(
+                    lowered
+                        .windows(2)
+                        .any(|pair| pair == ["--native-prefill-grouped", "f32"])
+                );
+                let fallback = if options
+                    .iter()
+                    .any(|arg| arg.starts_with("--known-token-capacity"))
+                {
+                    capacity
+                } else {
+                    "512"
+                };
+                assert!(
+                    lowered
+                        .windows(2)
+                        .any(|pair| pair == ["--native-known-token-capacity", fallback])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_packet_overrides_require_a_drafter_and_survive_narrow_prefill() {
+        let path = Path::new("/verified");
+        for cap in ["512", "1024", "2048"] {
+            for (name, asset) in [
+                ("mtp", SpeculativeAsset::Qwen4Mtp(path)),
+                ("dflash2", SpeculativeAsset::Qwen4DFlash2(path)),
+                ("off", SpeculativeAsset::Qwen4Off),
+            ] {
+                let mut args = vec![
+                    "--model",
+                    "qwen4",
+                    "serve",
+                    "--drafter",
+                    name,
+                    "--known-token-capacity",
+                    cap,
+                ];
+                if name == "dflash2" {
+                    args.extend(["--dflash2-dir", "/verified"]);
+                }
+                let Command::Serve(opts) = parse_args_with_metal4(args, false).unwrap().command
+                else {
+                    panic!("expected serve")
+                };
+                let flags = serve::build_carrier_flags_with_metal4(&opts, asset, path, false);
+                if name == "off" {
+                    assert!(
+                        flags
+                            .unwrap_err()
+                            .to_string()
+                            .contains("--known-token-capacity")
+                    );
+                } else {
+                    assert!(
+                        flags
+                            .unwrap()
+                            .windows(2)
+                            .any(|pair| pair == ["--native-known-token-capacity", cap])
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4478,8 +4687,8 @@ mod tests {
         assert_eq!(preset.mtp_depth, Some(3));
         assert!(preset.mtp_draft_slice);
         assert_eq!(preset.mtp_fast_round, Some(true));
-        assert_eq!(preset.output_packet, 64);
-        assert_eq!(preset.first_output_packet, Some(8));
+        assert_eq!(preset.output_packet, 8);
+        assert_eq!(preset.first_output_packet, Some(1));
         assert_eq!(preset.parked_lanes_mib, SPEED_PRESET_PARKED_LANES_MIB);
 
         let Command::Serve(preset_m32) = parse_args_with_metal4(["serve", "--speed-preset"], false)
@@ -4495,8 +4704,8 @@ mod tests {
         assert_eq!(preset_m32.verify_hc_gdn_fused, None);
         assert_eq!(preset_m32.mtp_depth, Some(3));
         assert!(preset_m32.mtp_draft_slice);
-        assert_eq!(preset_m32.output_packet, 64);
-        assert_eq!(preset_m32.first_output_packet, Some(8));
+        assert_eq!(preset_m32.output_packet, 8);
+        assert_eq!(preset_m32.first_output_packet, Some(1));
 
         let Command::Serve(preset_fast_off) = parse_args_with_metal4(
             [
@@ -4571,11 +4780,30 @@ mod tests {
         );
         assert_eq!(preset_df.dflash2_defer_context, Some(true));
         assert_eq!(preset_df.dflash2_max_drafts, Some(7));
-        assert_eq!(preset_df.dflash2_vocab_slice, Some(32_768));
+        assert_eq!(preset_df.dflash2_vocab_slice, Some(98_304));
         assert_eq!(preset_df.dflash2_vocab_gather, None);
         assert_eq!(preset_df.dflash2_verify_rows.as_deref(), Some("auto"));
-        assert_eq!(preset_df.output_packet, 64);
-        assert_eq!(preset_df.first_output_packet, Some(8));
+        assert_eq!(preset_df.output_packet, 8);
+        assert_eq!(preset_df.first_output_packet, Some(1));
+        let Command::Serve(preset_df_live) = parse_args_with_metal4(
+            [
+                "serve",
+                "--speed-preset",
+                "--live-forks",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
+            true,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        assert_eq!(preset_df_live.output_packet, 64);
+        assert_eq!(preset_df_live.first_output_packet, Some(8));
 
         for gather in [
             "control32k",
@@ -5661,21 +5889,30 @@ mod tests {
             Some("qwen4-98k")
         );
         assert_eq!(qwen4_speed_opts.first_output_packet, Some(1));
-        assert_eq!(qwen4_speed_opts.output_packet, 64);
-        for (extra, expected) in [
+        assert_eq!(qwen4_speed_opts.output_packet, 8);
+        for (extra, expected_pkt, expected_first) in [
             (
                 vec!["--speed-preset", "--first-output-packet", "7"],
+                8,
                 Some(7),
             ),
-            (vec!["--speed-preset", "--output-packet", "8"], None),
-            (vec!["--drafter", "dflash2"], Some(8)),
-            (vec!["--drafter", "mtp"], Some(8)),
+            (vec!["--speed-preset", "--output-packet", "8"], 8, None),
+            (vec!["--speed-preset", "--output-packet", "64"], 64, Some(1)),
+            (vec!["--speed-preset", "--live-forks"], 64, Some(1)),
+            (vec!["--drafter", "dflash2"], 8, Some(1)),
+            (vec!["--drafter", "mtp"], 8, Some(1)),
+            (
+                vec!["--drafter", "dflash2", "--output-packet", "64"],
+                64,
+                Some(8),
+            ),
         ] {
             let args = ["--model", "qwen4", "serve"].into_iter().chain(extra);
             let Command::Serve(opts) = parse_args(args).unwrap().command else {
                 panic!("expected Serve");
             };
-            assert_eq!(opts.first_output_packet, expected);
+            assert_eq!(opts.output_packet, expected_pkt);
+            assert_eq!(opts.first_output_packet, expected_first);
         }
         assert_eq!(qwen4_speed_opts.shared_prefix_cache, Some(true));
         let qwen4_speed_flags = serve::build_carrier_flags_with_metal4(
@@ -6249,6 +6486,16 @@ mod tests {
         );
         assert!(!server_env.contains_key("TOKSPUR_PERF_BATCH"));
         assert!(!server_env.contains_key("TOKSPUR_PERF_KV"));
+        assert!(!server_env.contains_key("TOKSPUR_WEIGHT_LEASE"));
+        let lease = serve::resolve_perf_env_with(
+            &qwen_agents,
+            layout::ModelProfile::Qwen4,
+            env_from(&[("TOKSPUR_PERF_WEIGHT_LEASE", "1")]),
+        )
+        .unwrap();
+        serve::apply_perf_env(&lease, &mut server_env);
+        assert_eq!(server_env["TOKSPUR_WEIGHT_LEASE"], "1");
+        assert!(!server_env.contains_key("TOKSPUR_PERF_WEIGHT_LEASE"));
 
         // 3. `--agent-batch on` maps to `TOKSPUR_AGENT_BATCH=1` and accepts `TOKSPUR_AGENTS=4` from ambient env.
         let Command::Serve(mut batch_via_env) = parse_args([
@@ -6298,6 +6545,11 @@ mod tests {
             &[("TOKSPUR_KV_MODE", "off")][..],
             &[("TOKSPUR_AGENT_BATCH", "off")][..],
             &[("TOKSPUR_QSA_RANGE", "9")][..],
+            &[("TOKSPUR_WEIGHT_LEASE", "2")][..],
+            &[
+                ("TOKSPUR_WEIGHT_LEASE", "1"),
+                ("TOKSPUR_PERF_WEIGHT_LEASE", "0"),
+            ][..],
             &[("TOKSPUR_QSA_RANGE", "1"), ("TOKSPUR_PERF_QSA_RANGE", "2")][..],
         ] {
             assert!(

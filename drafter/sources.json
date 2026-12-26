@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "reviewed_date": "2026-11-16",
+  "scope": "Source credits, licence notices and hashes for drafter training.",
+  "projects": [
+    {
+      "id": "DFlash",
+      "repository": "https://github.com/z-lab/dflash",
+      "revision": "95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c",
+      "pin_kind": "recorded-source",
+      "distribution": "source-only",
+      "licence": "MIT",
+      "licence_file": "third_party/dflash/LICENSE",
+      "licence_sha256": "6fd2aebd899c0b48ea9abb845aef043c6dadff00a6726a10a1bc32db528a5422",
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "6fd2aebd899c0b48ea9abb845aef043c6dadff00a6726a10a1bc32db528a5422",
+          "bytes": 1062,
+          "lines": 21
+        },
+        {
+          "path": "dflash/model.py",
+          "sha256": "f55b7fe0a4c0b3073e0f9cdce547cce29f4b8e2168c4d2818760007c43b7651e",
+          "bytes": 25722,
+          "lines": 659
+        },
+        {
+          "path": "dflash/model_mlx.py",
+          "sha256": "2f8598eaca4cb814e63ea69e791c1bdf55ba82280bfd299f9141906356b7cb87",
+          "bytes": 35272,
+          "lines": 907
+        }
+      ]
+    }
+  ],
+  "drafter_files": [
+    {
+      "path": "drafter/model.py",
+      "sha256": "9a4dc04b8fdd8e9f4d2a0f93b0c311e811e71f8990f1446de6482f9ed30b86e1",
+      "sources": [
+        "DFlash"
+      ],
+      "routines": [
+        "layer structure, grouped dynamic convolution and candidate selector after dflash/model.py and dflash/model_mlx.py"
+      ],
+      "status": "recorded-adaptation",
+      "lines": 414
+    }
+  ]
+}

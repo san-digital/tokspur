@@ -2,7 +2,9 @@
 #include "test_stack.cpp"
 #undef main
 #include "tokspur/gdn_chunk.hpp"
+#include "tokspur/gdn_core_tile.hpp"
 #include "tokspur/moe_mm_many.hpp"
+#include "tokspur/planar_pack_v3.hpp"
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
 #include "tokspur/raw_decode.hpp"
 #endif
@@ -227,6 +229,9 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, b
             require(!candidate.live_repeat_point_position(), "non-live stack exposed a repeat point");
             reject([&] { candidate.capture_live_repeat_point(); });
             reject([&] { candidate.restore_live_repeat_point(); });
+            reject([&] { candidate.capture_live_edit_point(); });
+            reject([&] { candidate.restore_live_edit_point(); });
+            reject([&] { candidate.refresh_live_page_from_edit(); });
             candidate.capture_current_prefill_point();
             const auto after = run(8, 3);
             run(11, 5);
@@ -608,7 +613,8 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, b
             const auto replay_document = [&] {
                 require(candidate.live_page_position() == 19 && candidate.restore_live_page() == 19 &&
                         candidate.accepted_snapshot() == document && !candidate.live_repeat_point_position() &&
-                        !candidate.prefill_point_position() && !candidate.last_final_hc_count(),
+                        !candidate.live_edit_point_position() && !candidate.prefill_point_position() &&
+                        !candidate.last_final_hc_count(),
                         "page restore kept stale state or lost document rows");
                 require(capture(134, 12, 6).logits == tail_logits && candidate.accepted_snapshot() == complete,
                         "page restore changed suffix logits or KV");
@@ -617,6 +623,7 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, b
             candidate.reset();
             run(211, 20);
             reject([&] { candidate.capture_live_page(); });
+            candidate.capture_live_edit_point();
             candidate.capture_live_repeat_point();
             replay_document();
             // Restoring into either end of an active explicit borrow is unsafe.
@@ -660,6 +667,53 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, b
             candidate.reset();
             require(g.memory().allocations == prepared.allocations && g.memory().live_bytes == prepared.live_bytes,
                     "page replacement changed live GPU charges");
+            // Keep an edit and a full repeat at different frontiers. A
+            // refreshed page must use the saved recurrent state and partial
+            // QSA pool at 19 even after 31 rows have been committed.
+            reject([&] { candidate.capture_live_edit_point(); });
+            run(115, 19);
+            candidate.capture_live_edit_point();
+            reject([&] { candidate.capture_live_edit_point(); });
+            require(candidate.live_edit_point_position() == 19 && !candidate.live_latest_point_position() &&
+                    candidate.accepted_snapshot() == document, "edit capture exposed or changed the target");
+            require(capture(134, 12, 6).logits == tail_logits, "edit changed suffix logits");
+            reject([&] { candidate.capture_live_latest_point(); });
+            candidate.discard_prefill_point(true);
+            candidate.capture_live_repeat_point();
+            ordinary(146);
+            require(candidate.restore_live_repeat_point() == 31 && candidate.accepted_snapshot() == complete,
+                    "edit checkpoint displaced full repeat");
+            candidate.refresh_live_page_from_edit();
+            reject([&] { candidate.refresh_live_page_from_edit(); });
+            require(candidate.accepted_snapshot() == complete && candidate.live_repeat_point_position() == 31,
+                    "refresh mutated the active suffix or repeat");
+            select(0);
+            candidate.reset();
+            reject([&] { candidate.restore_live_edit_point(); });
+            replay_document();
+            candidate.capture_live_latest_point();
+            candidate.discard_live_edit_point();
+            require(!candidate.live_edit_point_position() && candidate.live_latest_point_position() == 31,
+                    "edit discard invalidated an explicit latest point");
+            candidate.discard_live_page();
+            select(1);
+            const auto old_kv = candidate.chunked_cache_snapshot();
+            require(candidate.restore_live_edit_point() == 19 && candidate.accepted_snapshot() == document &&
+                    !candidate.live_repeat_point_position() && !candidate.last_final_hc_count() &&
+                    candidate.chunked_cache_snapshot() == old_kv, "edit restore changed KV or retained a stale output");
+            reject([&] { candidate.restore_live_repeat_point(); });
+            run(211, 20);
+            require(candidate.restore_live_edit_point() == 19 && candidate.accepted_snapshot() == document &&
+                    capture(134, 12, 6).logits == tail_logits && candidate.accepted_snapshot() == complete,
+                    "an unrelated suffix leaked through the restored prefix");
+            candidate.discard_prefill_point(true);
+            candidate.discard_live_edit_point();
+            reject([&] { candidate.restore_live_edit_point(); });
+            candidate.capture_live_edit_point();
+            candidate.reset();
+            require(!candidate.live_edit_point_position() && g.memory().live_bytes == prepared.live_bytes &&
+                    g.memory().allocations == prepared.allocations, "edit retained stale state or allocated Metal storage");
+
             // The cut and the parent's first decode both straddle a partial
             // QSA pool. Three groups pause after GDN and after only one of
             // the two QSA layers has written its private suffix rows.
@@ -1722,6 +1776,573 @@ void qwen4_chunked_prefill_case(const char* library) {
         }
     }
 }
+
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_NATIVE_MTP)
+// At offset five, a three-row lane needs four rows of scratch. This rules out 5+3, 2+3+3 and 3+2+3 on an eight-row stack.
+static_assert([] {
+    constexpr std::array<uint32_t, 9> limit8{8, 4, 4, 4, 4, 2, 2, 0, 0};
+    constexpr std::array<uint32_t, 9> limit16{8, 7, 6, 5, 4, 3, 2, 0, 0};
+    for (uint32_t offset = 0; offset <= 8; ++offset) {
+        for (uint32_t steps = 0; steps <= 9; ++steps) {
+            if (live_group_tile_fits(offset, steps, 8) != (steps >= 2 && steps <= limit8[offset])) return false;
+            if (live_group_tile_fits(offset, steps, 16) != (steps >= 2 && steps <= limit16[offset])) return false;
+        }
+    }
+    return !live_group_tile_fits(UINT32_MAX, 2, 8) && !live_group_tile_fits(0, UINT32_MAX, 16);
+}());
+
+void grouped_live_verify_model_case(const char* library, bool flash_next) {
+    const StackShape shape = flash_next
+        ? StackShape{
+            {4, 2560, 320},
+            {2560, 16, 48, 128, 128, 4},
+            {2560, 24, 2, 256, 4, 128, 64, 4, 256, 1024},
+            {2560, 512, 512, 10},
+            {4, 2560, 2560, 4, 3},
+            64,
+            1
+        }
+        : StackShape{
+            {4, 2048, 256},
+            {2048, 16, 32, 128, 128, 4},
+            {2048, 16, 2, 256, 4, 128, 64, 4, 2048, 1024},
+            {2048, 512, 256, 8},
+            {4, 2048, 2048, 4, 3},
+            64,
+            1
+        };
+    const StackPolicy policy{
+        {0.08838835f, 1e-6f, L2Mode::add_squared_epsilon, 1e-6f},
+        {QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f},
+        RouterMode::softmax,
+        true,
+        {HashOrder::newest_first, NgramBoundary(0), true}
+    };
+    const NgramSpec spec = flash_next
+        ? NgramSpec{3, 2, 640, 64, 52, 56, {3, 5, 7}, {0, 7, 18, 31}, {7, 11, 13, 17}}
+        : NgramSpec{3, 2, 512, 64, 52, 56, {3, 5, 7}, {0, 7, 18, 31}, {7, 11, 13, 17}};
+
+    const auto make_q8_bytes = [](uint32_t c, uint32_t r, uint32_t seed) {
+        std::vector<std::byte> data(uint64_t(c / 32u) * r * 34ull);
+        constexpr uint64_t period_blocks = 257ull;
+        std::vector<std::byte> tile(period_blocks * 34ull);
+        for (uint64_t b = 0; b < period_blocks; ++b) {
+            const uint16_t d = 0x1400;
+            std::memcpy(tile.data() + b * 34ull, &d, 2);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const int8_t q = int8_t(int(((b + seed) * 17ull + j * 11ull) % 15ull) - 7);
+                std::memcpy(tile.data() + b * 34ull + 2ull + j, &q, 1);
+            }
+        }
+        for (size_t off = 0; off < data.size(); off += tile.size()) {
+            const size_t n = std::min(tile.size(), data.size() - off);
+            std::memcpy(data.data() + off, tile.data(), n);
+        }
+        return data;
+    };
+    const auto make_bf16_bytes = [](uint32_t c, uint32_t r, uint32_t seed) {
+        std::vector<uint16_t> values(uint64_t(c) * r);
+        uint32_t rng = 0x9e3779b9u + seed * 1013u;
+        for (auto& v : values) {
+            rng = rng * 1664525u + 1013904223u;
+            const float x = float(int(rng % 2001u) - 1000) / 50000.0f;
+            v = finite_bf16(x);
+        }
+        const auto bytes = std::as_bytes(std::span(values));
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    };
+    const auto make_f32_vec = [](size_t count, float bias, uint32_t seed) {
+        std::vector<float> out(count);
+        uint32_t rng = 0x73746131u + seed * 997u;
+        for (auto& x : out) {
+            rng = rng * 1664525u + 1013904223u;
+            x = float(int(rng % 2001u) - 1000) / 50000.0f + bias;
+        }
+        return out;
+    };
+    const auto make_q51_bytes = [](uint32_t c, uint32_t r, uint32_t experts, uint32_t seed) {
+        namespace raw = tokspur::raw_decode;
+        constexpr auto format = raw::Format::q5_1;
+        const uint64_t total_blocks = uint64_t(c / 32u) * r * experts;
+        constexpr uint64_t period_blocks = 257ull;
+        std::vector<uint8_t> tile(period_blocks * 24ull);
+        for (uint64_t b = 0; b < period_blocks; ++b) {
+            uint8_t* dst = tile.data() + b * 24ull;
+            raw::write16(dst, 0x1400);
+            raw::write16(dst + 2, 0x9400);
+            for (unsigned col = 0; col < 32u; ++col)
+                raw::set_quant(format, dst, col, unsigned(((b + seed) * 17ull + col * 11ull) % 32ull));
+        }
+        std::vector<std::byte> out(total_blocks * 24ull);
+        for (size_t off = 0; off < out.size(); off += tile.size()) {
+            const size_t n = std::min(tile.size(), out.size() - off);
+            std::memcpy(out.data() + off, tile.data(), n);
+        }
+        return out;
+    };
+    const auto make_q4k_bytes = [](uint32_t c, uint32_t r, uint32_t experts, uint32_t seed) {
+        namespace raw = tokspur::raw_decode;
+        constexpr auto format = raw::Format::q4_k;
+        const uint64_t total_blocks = uint64_t(c / 256u) * r * experts;
+        constexpr uint64_t period_blocks = 257ull;
+        std::vector<uint8_t> tile(period_blocks * 144ull);
+        for (uint64_t b = 0; b < period_blocks; ++b) {
+            uint8_t* dst = tile.data() + b * 144ull;
+            raw::write16(dst, 0x0400);
+            raw::write16(dst + 2, 0x0400);
+            for (unsigned group = 0; group < 8u; ++group)
+                raw::set_q4_group(dst, group, 1u + (group + seed) % 4u, 1u + (group + b) % 3u);
+            for (unsigned col = 0; col < 256u; ++col)
+                raw::set_quant(format, dst, col, unsigned(((b + seed) * 17ull + col * 11ull) % 16ull));
+        }
+        std::vector<std::byte> out(total_blocks * 144ull);
+        for (size_t off = 0; off < out.size(); off += tile.size()) {
+            const size_t n = std::min(tile.size(), out.size() - off);
+            std::memcpy(out.data() + off, tile.data(), n);
+        }
+        return out;
+    };
+
+    const uint32_t c = shape.residual.channels, b = shape.residual.branches, rk = shape.residual.rank, width = b * c;
+    const uint32_t gdn_raw = uint32_t(gdn_qkv_count(shape.recurrent));
+    const uint32_t gdn_val = shape.recurrent.value_heads * shape.recurrent.value_width;
+    const uint32_t qsa_q = shape.attention.query_heads * shape.attention.head_width;
+    const uint32_t qsa_kv = shape.attention.kv_heads * shape.attention.head_width;
+    const uint32_t qsa_iq = shape.attention.index_heads * shape.attention.index_width;
+
+    const auto l0_ar_gains = make_f32_vec(width, 1.0f, 1), l0_fr_gains = make_f32_vec(width, 1.0f, 2);
+    const auto l0_ar_down = flash_next ? make_q8_bytes(width, rk, 3) : make_bf16_bytes(width, rk, 3);
+    const auto l0_ar_up = flash_next ? make_q8_bytes(rk, width, 4) : make_bf16_bytes(rk, width, 4);
+    const auto l0_ar_inj = flash_next ? make_q8_bytes(width, b, 5) : make_bf16_bytes(width, b, 5);
+    const auto l0_fr_down = make_q8_bytes(width, rk, 6), l0_fr_up = make_q8_bytes(rk, width, 7), l0_fr_inj = make_q8_bytes(width, b, 8);
+    const auto l0_qkv = make_q8_bytes(c, gdn_raw, 9), l0_gate = make_q8_bytes(c, gdn_val, 10), l0_out = make_q8_bytes(gdn_val, c, 11);
+    const auto l0_alpha_f32 = make_f32_vec(uint64_t(c) * shape.recurrent.value_heads, 0.0f, 12);
+    const auto l0_beta_f32 = make_f32_vec(uint64_t(c) * shape.recurrent.value_heads, 0.0f, 13);
+    const auto l0_alpha_bf16 = make_bf16_bytes(c, shape.recurrent.value_heads, 12);
+    const auto l0_beta_bf16 = make_bf16_bytes(c, shape.recurrent.value_heads, 13);
+    const auto l0_conv = make_f32_vec(uint64_t(gdn_raw) * shape.recurrent.kernel, 0.0f, 14);
+    const auto l0_rates = make_f32_vec(shape.recurrent.value_heads, -1.0f, 15), l0_dt = make_f32_vec(shape.recurrent.value_heads, 0.0f, 16);
+    const auto l0_gains = make_f32_vec(shape.recurrent.value_width, 1.0f, 17);
+
+    const auto l1_ar_gains = make_f32_vec(width, 1.0f, 18), l1_fr_gains = make_f32_vec(width, 1.0f, 19);
+    const auto l1_ar_down = make_q8_bytes(width, rk, 20), l1_ar_up = make_q8_bytes(rk, width, 21), l1_ar_inj = make_q8_bytes(width, b, 22);
+    const auto l1_fr_down = flash_next ? make_q8_bytes(width, rk, 23) : make_bf16_bytes(width, rk, 23);
+    const auto l1_fr_up = flash_next ? make_q8_bytes(rk, width, 24) : make_bf16_bytes(rk, width, 24);
+    const auto l1_fr_inj = flash_next ? make_q8_bytes(width, b, 25) : make_bf16_bytes(width, b, 25);
+    const auto l1_qg = make_q8_bytes(c, qsa_q * 2u, 26), l1_k = make_q8_bytes(c, qsa_kv, 27), l1_v = make_q8_bytes(c, qsa_kv, 28), l1_o = make_q8_bytes(qsa_q, c, 29);
+    const auto l1_iq = make_bf16_bytes(c, qsa_iq, 30), l1_ik = make_bf16_bytes(c, shape.attention.index_width, 31);
+    const auto l1_qn = make_f32_vec(shape.attention.head_width, 1.0f, 32), l1_kn = make_f32_vec(shape.attention.head_width, 1.0f, 33);
+    const auto l1_iqn = make_f32_vec(shape.attention.index_width, 1.0f, 34), l1_ikn = make_f32_vec(shape.attention.index_width, 1.0f, 35);
+    const auto l1_freq = rotary_frequencies(shape.attention.rotary_width, 10000000.0f);
+
+    const auto moe_router0 = make_f32_vec(uint64_t(c) * shape.experts.experts, 0.0f, 36);
+    const auto moe_router1 = make_f32_vec(uint64_t(c) * shape.experts.experts, 0.0f, 37);
+    const auto moe_srouter0 = make_f32_vec(c, 0.0f, 38), moe_srouter1 = make_f32_vec(c, 0.0f, 39);
+    const auto moe_gate = make_q4k_bytes(c, shape.experts.hidden, shape.experts.experts, 40);
+    const auto moe_up = make_q4k_bytes(c, shape.experts.hidden, shape.experts.experts, 41);
+    const auto moe_down_q4k = make_q4k_bytes(shape.experts.hidden, c, shape.experts.experts, 42);
+    std::vector<std::byte> planar_pair_lo, planar_pair_hi, planar_down_q51, planar_down_q4k;
+    if (flash_next) {
+        const auto raw_q51 = make_q51_bytes(shape.experts.hidden, c, shape.experts.experts, 56);
+        const auto gu_spec = planar_v3::make_expert_spec(12u, c, shape.experts.hidden);
+        const auto dn_q51_spec = planar_v3::make_expert_spec(7u, shape.experts.hidden, c);
+        const auto dn_q4k_spec = planar_v3::make_expert_spec(12u, shape.experts.hidden, c);
+        const uint32_t half_e = shape.experts.experts / 2u;
+        planar_pair_lo.resize(uint64_t(half_e) * 2u * gu_spec.planar_expert_bytes);
+        planar_pair_hi.resize(uint64_t(half_e) * 2u * gu_spec.planar_expert_bytes);
+        planar_down_q51.resize(uint64_t(shape.experts.experts) * dn_q51_spec.planar_expert_bytes);
+        planar_down_q4k.resize(uint64_t(shape.experts.experts) * dn_q4k_spec.planar_expert_bytes);
+        for (uint32_t e = 0; e < shape.experts.experts; ++e) {
+            auto& dst_pair = (e < half_e) ? planar_pair_lo : planar_pair_hi;
+            const uint32_t local_e = (e < half_e) ? e : (e - half_e);
+            const uint64_t pair_off = uint64_t(local_e) * 2u * gu_spec.planar_expert_bytes;
+            planar_v3::pack_expert_planar_v3(
+                gu_spec,
+                std::span<const std::byte>(moe_gate).subspan(uint64_t(e) * gu_spec.source_expert_bytes, gu_spec.source_expert_bytes),
+                std::span<std::byte>(dst_pair).subspan(pair_off, gu_spec.planar_expert_bytes));
+            planar_v3::pack_expert_planar_v3(
+                gu_spec,
+                std::span<const std::byte>(moe_up).subspan(uint64_t(e) * gu_spec.source_expert_bytes, gu_spec.source_expert_bytes),
+                std::span<std::byte>(dst_pair).subspan(pair_off + gu_spec.planar_expert_bytes, gu_spec.planar_expert_bytes));
+            planar_v3::pack_expert_planar_v3(
+                dn_q51_spec,
+                std::span<const std::byte>(raw_q51).subspan(uint64_t(e) * dn_q51_spec.source_expert_bytes, dn_q51_spec.source_expert_bytes),
+                std::span<std::byte>(planar_down_q51).subspan(uint64_t(e) * dn_q51_spec.planar_expert_bytes, dn_q51_spec.planar_expert_bytes));
+            planar_v3::pack_expert_planar_v3(
+                dn_q4k_spec,
+                std::span<const std::byte>(moe_down_q4k).subspan(uint64_t(e) * dn_q4k_spec.source_expert_bytes, dn_q4k_spec.source_expert_bytes),
+                std::span<std::byte>(planar_down_q4k).subspan(uint64_t(e) * dn_q4k_spec.planar_expert_bytes, dn_q4k_spec.planar_expert_bytes));
+        }
+    }
+    const auto moe_sg = make_q8_bytes(c, shape.experts.hidden, 43), moe_su = make_q8_bytes(c, shape.experts.hidden, 44), moe_sd = make_q8_bytes(shape.experts.hidden, c, 45);
+
+    const auto ple_k = make_q8_bytes(shape.memory.embedding, width, 46), ple_v = make_q8_bytes(shape.memory.embedding, c, 47);
+    const auto ple_kn = make_f32_vec(width, 1.0f, 48), ple_qn = make_f32_vec(width, 1.0f, 49), ple_cn = make_f32_vec(width, 1.0f, 50);
+    const auto ple_conv = make_f32_vec(uint64_t(width) * shape.memory.kernel, 0.0f, 51);
+    const auto mix_gains = make_f32_vec(width, 1.0f, 52);
+    const auto mix_down = flash_next ? make_q8_bytes(width, rk, 53) : make_bf16_bytes(width, rk, 53);
+    const auto mix_up = flash_next ? make_q8_bytes(rk, width, 54) : make_bf16_bytes(rk, width, 54);
+    const auto head_q8 = make_q8_bytes(c, shape.vocabulary, 55);
+
+    constexpr uint32_t total_tokens = 900u;
+    std::vector<uint32_t> tokens(total_tokens);
+    std::vector<float> rows(uint64_t(total_tokens) * c);
+    for (uint32_t t = 0; t < total_tokens; ++t) {
+        tokens[t] = (t * 11u + 5u) % shape.vocabulary;
+        for (uint32_t j = 0; j < c; ++j)
+            rows[uint64_t(t) * c + j] = float(int((t * 13u + j * 7u) % 131u) - 65) / 997.0f;
+    }
+    const auto fill_memory = [&](NgramHistory hist, std::span<const uint32_t> ids) {
+        std::vector<float> mem(uint64_t(ids.size()) * shape.memory.embedding);
+        for (size_t t = 0; t < ids.size(); ++t) {
+            const auto st = ngram_step(spec, policy.ngram, hist, ids[t]);
+            hist = st.next;
+            for (uint32_t j = 0; j < shape.memory.embedding; ++j)
+                mem[uint64_t(t) * shape.memory.embedding + j] =
+                    float(int((st.rows[j % 4u] + j * 5u + uint32_t(t) * 3u) % 17u) - 8) / 128.0f;
+        }
+        return mem;
+    };
+
+    struct Uploaded {
+        std::vector<GpuView> views;
+        StackWeights weights;
+        MetalGraph& g;
+        ~Uploaded() { for (auto v : views) g.release(v); }
+        GpuView add_bytes(std::span<const std::byte> data) {
+            const auto v = g.upload(data, "grouped live verify fixture", true);
+            views.push_back(v);
+            return v;
+        }
+        GpuView add_f32(std::span<const float> data) {
+            return add_bytes(std::as_bytes(data));
+        }
+    };
+
+    const auto build_env = [&](MetalGraph& g, Uploaded& u) {
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_qsa_stage_v8(true);
+        g.configure_qsa_channel_chronological(true);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_nax(true);
+        g.configure_prefill_hc_rows(true);
+        g.configure_hc_consumer_fused(true);
+        g.configure_qsa_prefill_fused(true);
+        g.configure_verify_nax(true, !flash_next);
+        g.configure_verify_nax_m8(true);
+        g.configure_verify_hc_gdn_fused(true);
+        g.configure_q8_tile64_cache(true);
+        const std::array<std::pair<uint32_t, PrefillWeightLayout>, 1> moe_layouts{{{12u, PrefillWeightLayout::gguf}}};
+        g.prepare_verify_nax(moe_layouts);
+
+        const uint32_t hc_enc = flash_next ? 8u : 30u;
+        GpuMatrix m0_gate, m0_up, m0_down, m1_gate, m1_up, m1_down;
+        if (flash_next) {
+            const auto v_lo = u.add_bytes(planar_pair_lo);
+            const auto v_hi = u.add_bytes(planar_pair_hi);
+            const auto v_dn_q51 = u.add_bytes(planar_down_q51);
+            const auto v_dn_q4k = u.add_bytes(planar_down_q4k);
+            g.register_planar_matrix(v_lo, {12u, uint32_t(planar_v3::PlanarKind::q4k_coloc_gate_v3), c, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(v_hi, {12u, uint32_t(planar_v3::PlanarKind::q4k_coloc_up_v3), c, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(v_dn_q51, {7u, uint32_t(planar_v3::PlanarKind::q51_planar_v3), shape.experts.hidden, c, shape.experts.experts});
+            g.register_planar_matrix(v_dn_q4k, {12u, uint32_t(planar_v3::PlanarKind::q4k_planar_v3), shape.experts.hidden, c, shape.experts.experts});
+            g.prepare_planar_moe_v3(12u, 7u, true, 512u, shape.experts.experts, shape.experts.selected, c, shape.experts.hidden);
+            g.prepare_planar_moe_v3(12u, 12u, true, 512u, shape.experts.experts, shape.experts.selected, c, shape.experts.hidden);
+            m0_gate = {v_lo, 12u}; m0_up = {v_hi, 12u}; m0_down = {v_dn_q51, 7u};
+            m1_gate = {v_lo, 12u}; m1_up = {v_hi, 12u}; m1_down = {v_dn_q4k, 12u};
+        } else {
+            m0_gate = {u.add_bytes(moe_gate), 12u};
+            m0_up = {u.add_bytes(moe_up), 12u};
+            m0_down = {u.add_bytes(moe_down_q4k), 12u};
+            m1_gate = m0_gate; m1_up = m0_up; m1_down = m0_down;
+        }
+        const GpuMatrix sg{u.add_bytes(moe_sg), 8}, su{u.add_bytes(moe_su), 8}, sd{u.add_bytes(moe_sd), 8};
+        const GpuMatrix alpha_m = flash_next ? GpuMatrix{u.add_f32(l0_alpha_f32), 0} : GpuMatrix{u.add_bytes(l0_alpha_bf16), 30};
+        const GpuMatrix beta_m = flash_next ? GpuMatrix{u.add_f32(l0_beta_f32), 0} : GpuMatrix{u.add_bytes(l0_beta_bf16), 30};
+        RecurrentWeights rw{
+            {u.add_f32(l0_ar_gains), {u.add_bytes(l0_ar_down), hc_enc}, {u.add_bytes(l0_ar_up), hc_enc}, {u.add_bytes(l0_ar_inj), hc_enc}},
+            {u.add_f32(l0_fr_gains), {u.add_bytes(l0_fr_down), 8}, {u.add_bytes(l0_fr_up), 8}, {u.add_bytes(l0_fr_inj), 8}},
+            {{u.add_bytes(l0_qkv), 8}, {u.add_bytes(l0_gate), 8}, alpha_m, beta_m,
+             {u.add_bytes(l0_out), 8}, u.add_f32(l0_conv), u.add_f32(l0_rates), u.add_f32(l0_dt), u.add_f32(l0_gains)},
+            {{u.add_f32(moe_router0), 0}, m0_gate, m0_up, m0_down, sg, su, sd, {u.add_f32(moe_srouter0), 0}}
+        };
+        AttentionLayerWeights aw{
+            {u.add_f32(l1_ar_gains), {u.add_bytes(l1_ar_down), 8}, {u.add_bytes(l1_ar_up), 8}, {u.add_bytes(l1_ar_inj), 8}},
+            {u.add_f32(l1_fr_gains), {u.add_bytes(l1_fr_down), hc_enc}, {u.add_bytes(l1_fr_up), hc_enc}, {u.add_bytes(l1_fr_inj), hc_enc}},
+            {{u.add_bytes(l1_qg), 8}, {u.add_bytes(l1_k), 8}, {u.add_bytes(l1_v), 8}, {u.add_bytes(l1_o), 8},
+             {u.add_bytes(l1_iq), 30}, {u.add_bytes(l1_ik), 30},
+             u.add_f32(l1_qn), u.add_f32(l1_kn), u.add_f32(l1_iqn), u.add_f32(l1_ikn), u.add_f32(l1_freq)},
+            {{u.add_f32(moe_router1), 0}, m1_gate, m1_up, m1_down, sg, su, sd, {u.add_f32(moe_srouter1), 0}}
+        };
+        u.weights.layers.emplace_back(rw);
+        u.weights.layers.emplace_back(aw);
+        u.weights.memory = {{u.add_bytes(ple_k), 8}, {u.add_bytes(ple_v), 8},
+            u.add_f32(ple_kn), u.add_f32(ple_qn), u.add_f32(ple_cn), u.add_f32(ple_conv)};
+        u.weights.mixer = {u.add_f32(mix_gains), {u.add_bytes(mix_down), hc_enc}, {u.add_bytes(mix_up), hc_enc}};
+        u.weights.output = {u.add_bytes(head_q8), 8};
+    };
+
+    const auto prepare_stack = [&](TextStack& st) {
+        st.configure_sampled_logit_views(true);
+        st.configure_sampled_logit_topk(true);
+        st.prepare_chunked_prefill(GdnChunkMode::fused, 1792ull << 20);
+        st.prepare_final_hc_tap(64ull << 20, flash_next ? 16u : 8u);
+        st.configure_gpu_final_hc_tap(true);
+        const std::array<uint32_t, 1> qwen4_taps{0u};
+        const std::array<uint32_t, 2> flash_taps{0u, 1u};
+        st.prepare_dflash_tap(flash_next ? std::span<const uint32_t>(flash_taps) : std::span<const uint32_t>(qwen4_taps),
+            128ull << 20, flash_next ? 16u : 8u,
+            flash_next ? DFlash2TapDtype::bf16 : DFlash2TapDtype::fp32);
+        if (flash_next) {
+            st.prepare_sampled_verification16(maximum_stack_verification16_budget, {true, QsaVerifyRowsMode::core_and_q8});
+        } else {
+            st.prepare_sampled_verification2(maximum_stack_verification_budget, {true, QsaVerifyRowsMode::core_and_q8});
+        }
+        st.prepare_prefill_point(st.prefill_point_bytes() + (1ull << 20));
+        const auto lane_bytes = st.live_lane_bytes(4);
+        (void)st.prepare_live_lanes(4, lane_bytes + (4ull << 20));
+    };
+
+    MetalGraph g_ref(library, 4ull << 30), g_grp(library, 4ull << 30);
+    Uploaded u_ref{{}, {}, g_ref}, u_grp{{}, {}, g_grp};
+    build_env(g_ref, u_ref);
+    build_env(g_grp, u_grp);
+    TextStack ref(g_ref, u_ref.weights, shape, policy, spec, StackExecution::direct, 512, true);
+    TextStack grp(g_grp, u_grp.weights, shape, policy, spec, StackExecution::direct, 512, true);
+    prepare_stack(ref);
+    prepare_stack(grp);
+
+    // Populate 4 independent live slots with different prompt lengths (slot 0 > 128 so sparse block selection fires on Flash-Next too).
+    struct SlotSeed { uint32_t start, len, cut; };
+    const std::array<SlotSeed, 4> seeds{{{0u, 276u, 260u}, {280u, 45u, 0u}, {340u, 63u, 0u}, {420u, 52u, 0u}}};
+    for (uint32_t sl = 0; sl < 4u; ++sl) {
+        for (TextStack* st : {&ref, &grp}) {
+            (void)st->select_live_lane(sl, st->position() != 0);
+            const auto ids = std::span<const uint32_t>(tokens).subspan(seeds[sl].start, seeds[sl].len);
+            const auto r = std::span<const float>(rows).subspan(uint64_t(seeds[sl].start) * c, uint64_t(seeds[sl].len) * c);
+            const auto m = fill_memory(st->committed_history(), ids);
+            if (seeds[sl].cut) {
+                (void)st->step_known_capture(ids, r, m, true, nullptr, seeds[sl].cut);
+            } else {
+                (void)st->step_known(ids, r, m, true);
+            }
+        }
+        (void)ref.select_live_lane(sl, true);
+        (void)grp.select_live_lane(sl, true);
+        require(grp.accepted_snapshot() == ref.accepted_snapshot(), "initial prefill live lane state differed");
+    }
+
+    struct FixedCommitCtx {
+        uint32_t commit = 1;
+        bool use_fallback_row = false;
+        std::vector<std::vector<float>> seen_logits;
+        std::vector<GpuLogitTopKRow> seen_topk;
+        static uint32_t choose(void* raw, const StackSampledVerificationRows& evaluated) {
+            auto& self = *static_cast<FixedCommitCtx*>(raw);
+            self.seen_logits.resize(evaluated.count);
+            self.seen_topk.clear();
+            if (evaluated.has_topk) {
+                for (uint32_t t = 0; t < evaluated.count; ++t) {
+                    self.seen_topk.push_back(evaluated.topk[t]);
+                    if (self.use_fallback_row) {
+                        const auto sp = evaluated.read_logit_row(evaluated.read_logit_row_context, t);
+                        self.seen_logits[t].assign(sp.begin(), sp.end());
+                    }
+                }
+            } else {
+                for (uint32_t t = 0; t < evaluated.count; ++t) {
+                    self.seen_logits[t].assign(evaluated.logits[t].begin(), evaluated.logits[t].end());
+                }
+            }
+            return self.commit;
+        }
+    };
+
+    struct RoundLaneSpec { uint32_t slot, tok_offset, steps, commit; bool allow_topk, fallback_read; };
+#if defined(TOKSPUR_PRIVATE_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH)
+    std::array<std::byte, 65536> fingerprint_scratch{};
+#endif
+    const auto run_and_compare = [&](std::span<const RoundLaneSpec> specs, const char* label) {
+        const auto alloc_before = g_grp.memory().allocations;
+        const auto bytes_before = g_grp.memory().live_bytes;
+        (void)grp.select_live_lane(specs.front().slot, grp.position() != 0);
+
+        std::array<StackLiveGroupedVerifyInput, 4> gin{};
+        std::array<FixedCommitCtx, 4> gctx{};
+        std::array<std::vector<float>, 4> gmems{};
+        for (size_t l = 0; l < specs.size(); ++l) {
+            const auto& sp = specs[l];
+            const auto ids = std::span<const uint32_t>(tokens).subspan(sp.tok_offset, sp.steps);
+            const auto r = std::span<const float>(rows).subspan(uint64_t(sp.tok_offset) * c, uint64_t(sp.steps) * c);
+            gmems[l] = fill_memory(grp.live_lane_committed_history(sp.slot), ids);
+            gctx[l] = {sp.commit, sp.fallback_read, {}, {}};
+            gin[l] = {
+                sp.slot,
+                ids,
+                r,
+                gmems[l],
+                grp.live_lane_position(sp.slot),
+                {FixedCommitCtx::choose, &gctx[l], sp.allow_topk}
+            };
+        }
+        const auto gres = grp.verify_sampled8_live_group(std::span(gin).first(specs.size()));
+        require(g_grp.memory().allocations == alloc_before && g_grp.memory().live_bytes == bytes_before,
+            "grouped live verification changed GPU allocations or live_bytes");
+        std::array<std::vector<std::byte>, 4> g_taps{};
+        std::array<std::vector<float>, 4> g_read_row{};
+        for (size_t l = 0; l < specs.size(); ++l) {
+            g_taps[l] = g_grp.read(gres.lanes[l].dflash_capture.rows);
+            g_read_row[l].resize(shape.vocabulary);
+            grp.read_verified_row_logits(gres.lanes[l].row_offset + gres.lanes[l].committed - 1u, g_read_row[l]);
+        }
+
+        // Run isolated reference rounds on ref stack and compare 0-ULP bit-for-bit!
+        for (size_t l = 0; l < specs.size(); ++l) {
+            const auto& sp = specs[l];
+            (void)ref.select_live_lane(sp.slot, ref.position() != 0);
+            const auto ids = std::span<const uint32_t>(tokens).subspan(sp.tok_offset, sp.steps);
+            const auto r = std::span<const float>(rows).subspan(uint64_t(sp.tok_offset) * c, uint64_t(sp.steps) * c);
+            const auto m = fill_memory(ref.committed_history(), ids);
+            FixedCommitCtx rctx{sp.commit, sp.fallback_read, {}, {}};
+            const auto rres = ref.verify_sampled8(ids, r, m, ref.position(),
+                {FixedCommitCtx::choose, &rctx, sp.allow_topk});
+            require(rres.committed == gres.lanes[l].committed, label);
+            if (sp.allow_topk) {
+                require(rctx.seen_topk.size() == gctx[l].seen_topk.size(), label);
+                for (size_t t = 0; t < rctx.seen_topk.size(); ++t) {
+                    require(std::memcmp(&rctx.seen_topk[t], &gctx[l].seen_topk[t], sizeof(GpuLogitTopKRow)) == 0,
+                        "grouped live verify top-k row differed from isolated verify_sampled8 (expected 0-ULP)");
+                }
+            }
+            if (!sp.allow_topk || sp.fallback_read) {
+                require(rctx.seen_logits == gctx[l].seen_logits,
+                    "grouped live verify full logits differed from isolated verify_sampled8 (expected 0-ULP)");
+            }
+            std::vector<float> r_read_row(shape.vocabulary);
+            ref.read_verified_committed_logits(rres.committed, r_read_row);
+            require(r_read_row == g_read_row[l],
+                "grouped live verify committed logit readback differed from isolated verify_sampled8 (expected 0-ULP)");
+            const auto r_cap = ref.last_dflash_capture();
+            const auto r_tap = g_ref.read(g_ref.slice(r_cap.rows, 0, uint64_t(rres.committed) * r_cap.stride_bytes));
+            require(r_tap == g_taps[l],
+                "grouped live verify DFlash2 tap capture differed from isolated verify_sampled8 (expected 0-ULP)");
+            (void)grp.select_live_lane(sp.slot, true);
+            require(grp.accepted_snapshot() == ref.accepted_snapshot(),
+                "grouped live verify accepted state differed from isolated verify_sampled8 (expected 0-ULP)");
+#if defined(TOKSPUR_PRIVATE_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH)
+            const auto proof = grp.accepted_fingerprint(fingerprint_scratch);
+            require(proof == ref.accepted_fingerprint(fingerprint_scratch),
+                "grouped live verification fingerprint differed from the isolated lane");
+#endif
+            ++checks;
+        }
+    };
+
+    // 1. Two unrelated lanes of 4 + 4 rows: full accept (4, 4), then dual partial rollback (2, 3).
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{0u, 500u, 4u, 4u, true, true}, {1u, 510u, 4u, 4u, true, true}}},
+        "2-lane 4+4 full accept");
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{1u, 520u, 4u, 2u, false, false}, {0u, 530u, 4u, 3u, true, true}}},
+        "2-lane 4+4 dual rollback");
+
+    // 2. Unequal row counts: (3, 4) with single-lane rollback (1, 4), and (4, 2) with (4, 1).
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{2u, 540u, 3u, 1u, true, false}, {3u, 550u, 4u, 4u, false, false}}},
+        "2-lane 3+4 single rollback");
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{0u, 560u, 4u, 4u, true, false}, {2u, 570u, 2u, 1u, true, true}}},
+        "2-lane 4+2 single rollback");
+
+    // 3. Three lanes and four lanes with mixed partial rollback.
+    if (flash_next) {
+        run_and_compare(std::array<RoundLaneSpec, 3>{{{0u, 580u, 3u, 2u, true, false}, {1u, 590u, 3u, 1u, true, false}, {2u, 600u, 2u, 2u, true, false}}},
+            "3-lane 3+3+2 mixed rollback");
+    } else {
+        run_and_compare(std::array<RoundLaneSpec, 3>{{{0u, 580u, 4u, 2u, true, false}, {1u, 590u, 2u, 1u, true, false}, {2u, 600u, 2u, 2u, true, false}}},
+            "3-lane 4+2+2 mixed rollback");
+    }
+    run_and_compare(std::array<RoundLaneSpec, 4>{{{3u, 610u, 2u, 1u, true, false}, {0u, 620u, 2u, 2u, true, false}, {1u, 630u, 2u, 1u, false, false}, {2u, 640u, 2u, 2u, true, true}}},
+        "4-lane 2+2+2+2 mixed rollback");
+
+    // 4. Cancellation before publication leaves every lane's state untouched.
+    {
+        (void)grp.select_live_lane(0u, true);
+        const auto s0_before = grp.accepted_snapshot();
+        (void)grp.select_live_lane(1u, true);
+        const auto s1_before = grp.accepted_snapshot();
+        (void)grp.select_live_lane(0u, true);
+        const auto ids0 = std::span<const uint32_t>(tokens).subspan(650u, 4u);
+        const auto ids1 = std::span<const uint32_t>(tokens).subspan(660u, 4u);
+        const auto m0 = fill_memory(grp.live_lane_committed_history(0u), ids0);
+        const auto m1 = fill_memory(grp.live_lane_committed_history(1u), ids1);
+        FixedCommitCtx c0{2u, false, {}, {}}, c1{2u, false, {}, {}};
+        const std::array<StackLiveGroupedVerifyInput, 2> cin{{
+            {0u, ids0, std::span<const float>(rows).subspan(650ull * c, 4ull * c), m0, grp.live_lane_position(0u), {FixedCommitCtx::choose, &c0, true}},
+            {1u, ids1, std::span<const float>(rows).subspan(660ull * c, 4ull * c), m1, grp.live_lane_position(1u), {FixedCommitCtx::choose, &c1, true}},
+        }};
+        bool cancel_now = true;
+        reject([&] {
+            (void)grp.verify_sampled8_live_group(cin, {[](void* p) noexcept { return *static_cast<bool*>(p); }, &cancel_now});
+        });
+        require(grp.accepted_snapshot() == s0_before, "cancelled grouped verify mutated lane 0");
+        (void)grp.select_live_lane(1u, true);
+        require(grp.accepted_snapshot() == s1_before, "cancelled grouped verify mutated lane 1");
+    }
+
+    // 5. Shared-root parent + child and sibling + sibling (slots 1 and 2 borrowing slot 0's prompt cut at 260).
+    for (uint32_t child_sl : {1u, 2u}) {
+        for (TextStack* st : {&ref, &grp}) {
+            (void)st->select_live_lane(child_sl, true);
+            st->reset();
+            require(st->inherit_live_prompt(0u, seeds[0].cut) > 0, "child failed to inherit parent prompt cut");
+            const auto sfx_ids = std::span<const uint32_t>(tokens).subspan(700u + child_sl * 20u, 7u);
+            const auto sfx_r = std::span<const float>(rows).subspan(uint64_t(700u + child_sl * 20u) * c, 7ull * c);
+            const auto sfx_m = fill_memory(st->committed_history(), sfx_ids);
+            (void)st->step_known(sfx_ids, sfx_r, sfx_m, true);
+        }
+    }
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{0u, 760u, 4u, 3u, true, true}, {1u, 770u, 4u, 2u, true, true}}},
+        "parent+child 4+4 dual rollback");
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{1u, 780u, 4u, 2u, true, false}, {2u, 790u, 4u, 3u, false, false}}},
+        "sibling+sibling 4+4 dual rollback");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{0u, 800u, 4u, 2u, true, false}, {1u, 810u, 2u, 1u, true, false}, {2u, 820u, 2u, 2u, true, false}}},
+        "parent+2-siblings 4+2+2 rollback");
+
+    for (uint32_t child_sl : {1u, 2u}) {
+        for (TextStack* st : {&ref, &grp}) {
+            (void)st->select_live_lane(child_sl, true);
+            (void)st->release_live_lane();
+        }
+    }
+    require(grp.live_prompt_children(0u) == 0u && ref.live_prompt_children(0u) == 0u,
+        "released grouped children leaked parent reference count");
+    (void)ref.select_live_lane(0u, false);
+    (void)grp.select_live_lane(0u, false);
+    require(grp.accepted_snapshot() == ref.accepted_snapshot(),
+        "parent state differed after grouped children released");
+
+    std::cout << "PASS grouped_live_verify 0-ULP model=" << (flash_next ? "flash-next" : "qwen4") << '\n';
+}
+
+void grouped_live_verify_case(const char* library) {
+    static_assert(!live_group_gdn_supported(true));
+    static_assert(live_group_gdn_supported(false) == (verify_gdn_row_batch && gdn_core_batch_elementwise));
+    if (!live_group_gdn_supported(false)) {
+        std::cout << "SKIP grouped_live_verify requires row-batched GDN\n";
+        return;
+    }
+    {
+        MetalGraph probe(library, 64ull << 20);
+        require(live_group_gdn_supported(probe), "default GDN route refused grouped verification");
+        if (!probe.supports_metal4()) {
+            std::cout << "SKIP grouped_live_verify requires Metal 4 support\n";
+            return;
+        }
+    }
+    grouped_live_verify_model_case(library, false);
+    grouped_live_verify_model_case(library, true);
+}
+#endif
 #endif
 #endif
 }
@@ -1793,6 +2414,12 @@ int main(int argc,char**argv){try{
         qwen4_chunked_prefill_case(argv[1]);
         return 0;
     }
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_NATIVE_MTP)
+    if (argc == 3 && std::string(argv[2]) == "grouped-live-verify") {
+        grouped_live_verify_case(argv[1]);
+        return 0;
+    }
+#endif
 #endif
 #endif
 if(argc<2||argc>6)throw std::runtime_error("usage: test-chunked_stack OWNED_METALLIB [f32|matmul-f32|old-order] [n3] [concurrent] [raw-decode]");MetalGraph g(argv[1],512ull<<20);bool legacy_order=false;
@@ -1814,5 +2441,9 @@ if(argc<2||argc>6)throw std::runtime_error("usage: test-chunked_stack OWNED_META
         else if(std::string(argv[i])=="concurrent")g.configure_concurrent_dispatch(true);
 #endif
         else throw FormatError("unsupported test mode");}g.configure_small_gemv(16);g.configure_block_gemv(3);
-    chunked_case(g,GdnChunkMode::fused,legacy_order);if(!legacy_order)chunked_case(g,GdnChunkMode::cs64);std::cout<<"Generated chunked stack checks "<<checks<<", worst logit NMSE "<<worst<<" pass; full physical cache rollback, no model admission\n";
+    chunked_case(g,GdnChunkMode::fused,legacy_order);if(!legacy_order)chunked_case(g,GdnChunkMode::cs64);
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_DENSE_Q8_STAGED) && defined(TOKSPUR_PRIVATE_HC_ROWS) && defined(TOKSPUR_PRIVATE_RAW_DECODE) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_NATIVE_MTP)
+    if (argc == 2) grouped_live_verify_case(argv[1]);
+#endif
+    std::cout<<"Generated chunked stack checks "<<checks<<", worst logit NMSE "<<worst<<" pass; full physical cache rollback, no model admission\n";
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

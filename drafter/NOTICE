@@ -1,0 +1,5 @@
+tokspur drafter training
+
+DFlash (z-lab/dflash), commit 95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c, Copyright (c) 2026 Z Lab, MIT licence. The layer structure, grouped dynamic convolution and candidate selector of the drafter training model in drafter/model.py follow dflash/model.py and dflash/model_mlx.py. The licence is in third_party/dflash/LICENSE.
+
+See drafter/sources.json for the upstream revisions and file hashes. Paths start at the repository root.

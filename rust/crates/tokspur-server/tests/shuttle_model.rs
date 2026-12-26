@@ -9,6 +9,8 @@
     clippy::print_stderr
 )]
 
+#[path = "shuttle_model/handoff.rs"]
+mod handoff;
 #[path = "shuttle_model/log.rs"]
 mod log;
 #[path = "shuttle_model/native.rs"]

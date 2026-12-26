@@ -13,6 +13,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path, PurePosixPath
 
 EMAIL = "807783+leecrossley@users.noreply.github.com"
@@ -47,6 +48,11 @@ PRIVATE_SUFFIXES = {
 
 def excluded_from_publication(path: PurePosixPath) -> bool:
     return path.parts[:1] == ("private",) or path.as_posix() in {
+        "AGENTS.md",
+        ".agents/skills/ponytail/SKILL.md",
+        ".agents/skills/ponytail/LICENSE",
+        ".agents/skills/ponytail-review/SKILL.md",
+        ".agents/skills/ponytail-review/LICENSE",
         ".github/workflows/private-lab.yml",
         "rust/crates/tokspur-server/examples/replay_failed_stream.rs",
     }
@@ -69,6 +75,188 @@ def service_identity(address: str) -> bool:
     )
 
 
+BASELINE = Path(__file__).resolve().parents[1] / "private/publication-base.json"
+PUBLIC_REPOSITORY = "https://github.com/san-digital/tokspur.git"
+# Each entry pins a public blob and, for duplicates, the copy that stays in the export.
+LICENCE_REVIEW = "1c9f983c1265d58f3abfc0e021c3284f1feea146"
+LICENCE_REMOVALS = {
+    "native/third_party/omlx/LICENSE": (
+        "f9ad266467e436d44150cc53ec6d5ce0a24dc242",
+        None,
+    ),
+    "native/third_party/splash/LICENSE": (
+        "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "LICENSE",
+    ),
+    "third_party/UNICODE-LICENSE.txt": (
+        "56da58912807030b451a4700687d5bd02c72d6ed",
+        "native/data/UNICODE-LICENSE.txt",
+    ),
+}
+VERSION_FILES = {
+    "pyproject.toml",
+    "src/tokspur/__init__.py",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/tools/diff/chat-response/Cargo.lock",
+}
+
+
+class PublicationConflict(ValueError):
+    """A comparison failure that can be reported without exposing credentials."""
+
+
+def reviewed_public(source: Path, commit: str) -> str:
+    """Reject older private branches even when public main has not moved."""
+    try:
+        pair = json.loads(BASELINE.read_text())
+        private, public = pair["private"], pair["public"]
+        if not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (private, public)):
+            raise ValueError("Expected two full commit IDs")
+        git(source, "merge-base", "--is-ancestor", private, commit)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.CalledProcessError,
+    ) as error:
+        raise PublicationConflict(
+            "Cannot confirm the selected revision includes the reviewed private sync. Check the comparison commits and fetch the full history."
+        ) from error
+    return public
+
+
+def tracked_files(root: Path, revision: str, env: dict) -> dict[str, tuple[str, str]]:
+    files = {}
+    for record in git(root, "ls-tree", "-rz", revision, env=env).split(b"\0"):
+        if record:
+            header, name = record.split(b"\t", 1)
+            mode, _, oid = header.decode().split()
+            files[name.decode()] = (mode, oid)
+    return files
+
+
+def version_neutral(path: str, data: bytes, version: str) -> bytes:
+    """Mask only release declarations and local workspace versions. Preserve all other bytes."""
+    if path.endswith("Cargo.lock"):
+        blocks = data.split(b"[[package]]\n")
+        for i, block in enumerate(blocks):
+            if (
+                block.startswith(b'name = "tokspur-')
+                and not block.startswith(b'name = "tokspur-text-diff"')
+                and b"\nsource = " not in block
+            ):
+                blocks[i] = block.replace(
+                    f'\nversion = "{version}"\n'.encode(), b"\nVERSION\n", 1
+                )
+        return b"[[package]]\n".join(blocks)
+    python = path == "src/tokspur/__init__.py"
+    section = b"[project]" if path == "pyproject.toml" else b"[workspace.package]"
+    key = "__version__" if python else "version"
+    declaration = f'{key} = "{version}"'.encode()
+    active = python
+    lines = data.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if not python and line.startswith(b"["):
+            active = line.rstrip() == section
+        if active and line.rstrip(b"\n") == declaration:
+            lines[i] = line.replace(declaration, b"VERSION")
+            break
+    return b"".join(lines)
+
+
+def check_public(snapshot: Path, *, reviewed: str, env: dict) -> dict:
+    """Compare Git objects across independent histories without checking out public code."""
+    env = {**env, "GIT_TERMINAL_PROMPT": "0"}
+    with tempfile.TemporaryDirectory(prefix="public-", dir=snapshot.parent) as folder:
+        public = Path(folder)
+        try:
+            git(public, "init", "--bare", "--quiet", env=env)
+            git(
+                public,
+                "fetch",
+                "--no-tags",
+                "--quiet",
+                PUBLIC_REPOSITORY,
+                "refs/heads/main",
+                env=env,
+            )
+            tip = git(public, "rev-parse", "FETCH_HEAD", env=env).decode().strip()
+            git(public, "merge-base", "--is-ancestor", reviewed, tip, env=env)
+        except subprocess.CalledProcessError as error:
+            raise PublicationConflict(
+                "Cannot verify public main against the reviewed commit"
+            ) from error
+
+        previous = tracked_files(public, reviewed, env)
+        current = tracked_files(public, tip, env)
+        candidate = tracked_files(snapshot, "HEAD", env)
+        candidate.pop("PUBLICATION_SOURCE.json", None)
+        conflicts = []
+        private_changes = []
+        versions = []
+
+        def normalised(root, files, path):
+            def read(name):
+                return git(root, "cat-file", "blob", files[name][1], env=env)
+
+            try:
+                manifest = tomllib.loads(read("pyproject.toml").decode())
+                version = manifest["project"]["version"]
+            except (KeyError, TypeError, ValueError) as error:
+                raise PublicationConflict(
+                    "Cannot read the project version from pyproject.toml"
+                ) from error
+            return version_neutral(path, read(path), version)
+
+        for name in sorted(current.keys() | candidate.keys()):
+            live, new = current.get(name), candidate.get(name)
+            if live == new:
+                continue
+            if new is None and reviewed == LICENCE_REVIEW and name in LICENCE_REMOVALS:
+                blob, retained = LICENCE_REMOVALS[name]
+                if live == previous.get(name) == ("100644", blob) and (
+                    retained is None or candidate.get(retained) == live
+                ):
+                    private_changes.append(name)
+                    continue
+            if live and new and live[0] == new[0] and name in VERSION_FILES:
+                if normalised(public, current, name) == normalised(
+                    snapshot, candidate, name
+                ):
+                    versions.append(name)
+                    continue
+            # A private edit is safe only when the public file is still at its reviewed revision.
+            if not new or live != previous.get(name) or (live and live[0] != new[0]):
+                conflicts.append(name)
+            else:
+                private_changes.append(name)
+        if conflicts:
+            raise PublicationConflict(
+                f"Export would overwrite changes on public main {tip}. Review: "
+                + ", ".join(repr(path) for path in conflicts)
+            )
+        latest = git(
+            public,
+            "ls-remote",
+            "--exit-code",
+            PUBLIC_REPOSITORY,
+            "refs/heads/main",
+            env=env,
+        )
+        if latest.split()[0] != tip.encode():
+            raise PublicationConflict(
+                "Public main moved during comparison. Run the export again."
+            )
+        return {
+            "public_commit": tip,
+            "reviewed_public": reviewed,
+            "private_changes": private_changes,
+            "version_only": versions,
+        }
+
+
 def prepare(source: Path, output: Path, *, revision: str = "HEAD") -> dict:
     source, output = source.resolve(), output.resolve()
     if output.exists() or output.is_relative_to(source):
@@ -88,6 +276,7 @@ def prepare(source: Path, output: Path, *, revision: str = "HEAD") -> dict:
     )
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("publication requires a complete Git commit")
+    reviewed = reviewed_public(source, commit)
     tree = git(source, "rev-parse", f"{commit}^{{tree}}").decode().strip()
     entries = []
     for record in git(source, "ls-tree", "-rz", "--full-tree", commit).split(b"\0"):
@@ -217,8 +406,10 @@ def prepare(source: Path, output: Path, *, revision: str = "HEAD") -> dict:
         )
         git(snapshot, "bundle", "verify", str(bundle), env=environment)
         git(snapshot, "fsck", "--strict", "--no-reflogs", env=environment)
+        comparison = check_public(snapshot, reviewed=reviewed, env=environment)
         receipt = {
             **metadata,
+            "comparison": comparison,
             "snapshot_commit": published,
             "tracked_source_files": len(entries),
             "excluded_contact_identities": len(identities),
@@ -242,6 +433,8 @@ def main() -> int:
         receipt = prepare(
             arguments.source, arguments.output, revision=arguments.revision
         )
+    except PublicationConflict as error:
+        parser.exit(1, f"publication snapshot failed: {error}\n")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"publication snapshot failed: {type(error).__name__}\n")
     print(json.dumps(receipt, sort_keys=True))

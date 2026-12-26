@@ -582,6 +582,8 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
         std::vector<float> hc_in, hc_sc, final_mix, final_log;
         std::vector<float> seg2_0, seg2_1, seg3_0, seg3_1, seg3_2;
         std::vector<float> swiglu, bf16_0, bf16_1, router_exp, router_sh;
+        std::vector<float> top10_exp, top10_sh, top10_weights;
+        std::vector<uint32_t> top10_ids;
         uint64_t hc_read_disp = 0, final_disp = 0;
     };
 
@@ -600,6 +602,7 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
         const std::array<std::pair<uint32_t, PrefillWeightLayout>, 0> no_moe{};
         g.prepare_verify_nax(no_moe);
         g.prepare_verify_hc_gdn_fused();
+        g.prepare_prefill_top10_mixture();
 
         auto upload_lane_q8 = [&](const std::vector<std::byte>& bytes, uint32_t cols, uint32_t rows, const char* tag) {
             const auto v = g.upload(bytes, tag, true);
@@ -724,6 +727,40 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
         res.router_exp = read_vec(y_rexp, size_t(steps) * 512u);
         res.router_sh = read_vec(y_rsh, steps);
 
+        const auto y_t10_exp = g.zeros(uint64_t(steps) * 512u * 4u, "m8.t10exp");
+        const auto y_t10_sh = g.zeros(uint64_t(steps) * 4u, "m8.t10sh");
+        const auto y_t10_ids = g.zeros(uint64_t(steps) * 10u * 4u, "m8.t10ids");
+        const auto y_t10_w = g.zeros(uint64_t(steps) * 10u * 4u, "m8.t10w");
+        const GpuRowsF32 out_t10_exp{y_t10_exp, steps, 512u, 512u * 4ull};
+        const GpuRowsF32 out_t10_sh{y_t10_sh, steps, 1u, 4ull};
+        for (const auto rmode : {RouterMode::softmax, RouterMode::sigmoid}) {
+            for (const bool rnorm : {false, true}) {
+                g.begin();
+                {
+                    VerifyNaxScopeGuard scope(g, true);
+                    if (fused_m8) {
+                        g.verify_fused_router_topk_shared_qwen4_f32(w_exp, w_sh, in2560,
+                            out_t10_exp, out_t10_sh, y_t10_ids, y_t10_w, 10u, rmode, rnorm);
+                    } else {
+                        g.verify_fused_expert_and_shared_gate_f32(w_exp, w_sh, in2560, out_t10_exp, out_t10_sh);
+                        g.prefill_route_batch(y_t10_exp, y_t10_ids, y_t10_w, 512u, 10u, steps, rmode, rnorm);
+                    }
+                }
+                const auto t10_batch = g.submit();
+                check(t10_batch.dispatches == (fused_m8 ? 1ull : 2ull),
+                    "unexpected Flash-Next fused router+top10+shared dispatch count");
+                const auto cur_exp = read_vec(y_t10_exp, size_t(steps) * 512u);
+                const auto cur_sh = read_vec(y_t10_sh, steps);
+                const auto cur_w = read_vec(y_t10_w, size_t(steps) * 10u);
+                std::vector<uint32_t> cur_ids(size_t(steps) * 10u);
+                g.read(y_t10_ids, std::as_writable_bytes(std::span(cur_ids)));
+                res.top10_exp.insert(res.top10_exp.end(), cur_exp.begin(), cur_exp.end());
+                res.top10_sh.insert(res.top10_sh.end(), cur_sh.begin(), cur_sh.end());
+                res.top10_weights.insert(res.top10_weights.end(), cur_w.begin(), cur_w.end());
+                res.top10_ids.insert(res.top10_ids.end(), cur_ids.begin(), cur_ids.end());
+            }
+        }
+
         if (fused_m8 && steps == 4u) {
             for (size_t which = 0; which < 4; ++which) {
                 std::array views{in2560, out_s30, out_s31, out_s32};
@@ -789,6 +826,10 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
         exact("final_log", &M8Outputs::final_log);
         exact("router_exp", &M8Outputs::router_exp);
         exact("router_sh", &M8Outputs::router_sh);
+        exact("top10_exp", &M8Outputs::top10_exp);
+        exact("top10_sh", &M8Outputs::top10_sh);
+        exact("top10_weights", &M8Outputs::top10_weights);
+        check(ref.top10_ids == fus.top10_ids, "Flash-Next fused top10 expert IDs differed from reference");
 
         // Combining tiles can change split-K reduction order. Check both
         // per-element absolute/relative tolerance and normalised squared error.

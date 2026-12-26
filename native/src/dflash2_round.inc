@@ -196,6 +196,40 @@ if (dflash2 && mtp_depth == 7) {
     }
     mtp_proposed += k;
 
+    // The HTTP worker does not forward this flag. Both replay paths need the proposals even when the controller keeps only the anchor.
+    const auto append_draft_trace = [&](Json::Object& round_obj) {
+        Json::Array confs;
+        for (uint32_t t = 0; t < draft.evaluated_proposals; ++t)
+            confs.push_back(number(draft.confidences[t]));
+        round_obj.emplace_back("lookup_round", Json(lookup_round));
+        round_obj.emplace_back("evaluated_proposals", Json::integer(draft.evaluated_proposals));
+        round_obj.emplace_back("explores", Json(draft.explores));
+        round_obj.emplace_back("qwen4_adaptive", Json(draft.qwen4_adaptive));
+        round_obj.emplace_back("optimistic_burst", Json(draft.optimistic_burst));
+        round_obj.emplace_back("consecutive_full_accepts", Json::integer(draft.consecutive_full_accepts));
+        round_obj.emplace_back("deferred_context_rows", Json::integer(draft.deferred_context_rows));
+        round_obj.emplace_back("confidences", Json(std::move(confs)));
+        if (lookup_round || !draft.trace_depth) return;
+        Json::Array primary, sibling, unary_top1, shortlist16;
+        for (uint32_t t = 0; t < draft.evaluated_proposals; ++t) {
+            primary.push_back(Json::integer(draft.proposals[t].selected));
+            unary_top1.push_back(Json::integer(draft.trace_unary_top1[t]));
+            Json::Array row16;
+            for (uint32_t j = 0; j < 16u; ++j)
+                row16.push_back(Json::integer(draft.trace_shortlist[t][j]));
+            shortlist16.push_back(Json(std::move(row16)));
+        }
+        for (uint32_t t = 0; t < draft.trace_depth; ++t)
+            sibling.push_back(Json::integer(draft.trace_sibling[t]));
+        round_obj.emplace_back("tree_anchor", Json::integer(anchor));
+        round_obj.emplace_back("tree_primary", Json(std::move(primary)));
+        round_obj.emplace_back("tree_sibling", Json(std::move(sibling)));
+        round_obj.emplace_back("unary_top1", Json(std::move(unary_top1)));
+        round_obj.emplace_back("shortlist16", Json(std::move(shortlist16)));
+        round_obj.emplace_back("prompt_delta_rows", Json::integer(dflash2->prompt_vocab_rows()));
+        round_obj.emplace_back("prompt_full_head", Json(dflash2->prompt_full_head()));
+    };
+
     if (k == 0u) {
         if (mtp_lookup && mtp_lookup_valid) {
             static_cast<void>(mtp_lookup->truncate(mtp_lookup->epoch(), base));
@@ -217,13 +251,22 @@ if (dflash2 && mtp_depth == 7) {
         batch_wall += round_wall;
         batch_gpu += committed.batch.gpu_ms + draft_gpu + mtp_prime_gpu_ms - prime_before;
         { TOKSPUR_CARRIER_PHASE(publication);
-        std::cout << decorate(Json(Json::Object{{"event", Json("token")}, {"id", Json::integer(anchor)},
+        Json::Object token{{"event", Json("token")}, {"id", Json::integer(anchor)},
             {"source_logit", number(anchor_score)}, {"committed_prefix", Json::integer(stack.position())},
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             // This draft updates the controller but has no mtp_round record.
             {"round_wall_ms", number(round_wall)},
 #endif
-            {"entropy_words", Json::integer(sampler.random().words_consumed())}, {"gpu_profile", Json()}})).dump() << std::endl; }
+            {"entropy_words", Json::integer(sampler.random().words_consumed())}, {"gpu_profile", Json()}};
+        if (std::getenv("TOKSPUR_DFLASH2_TREE_TRACE") && draft.evaluated_proposals) {
+            Json::Object trace{{"base", Json::integer(base)}, {"count", Json::integer(1)},
+                {"accepted", Json::integer(0)}, {"proposed", Json::integer(0)},
+                {"draft_wall_ms", number(draft_wall)}, {"draft_gpu_ms", number(draft_gpu)},
+                {"round_wall_ms", number(round_wall)}, {"timings_qualified", Json(false)}};
+            append_draft_trace(trace);
+            token.emplace_back("dflash2_trace", Json(std::move(trace)));
+        }
+        std::cout << decorate(Json(std::move(token))).dump() << std::endl; }
         if (is_v2) {
             mtp_generation.commit_round(1, std::span(&anchor, 1), std::span(&anchor_score, 1),
                                        base, stack.position(), 1, false, max_overflow_cap);
@@ -235,6 +278,7 @@ if (dflash2 && mtp_depth == 7) {
     candidates[0] = anchor;
     for (uint32_t t = 0; t < k; ++t) candidates[1 + t] = draft.proposals[t].selected;
     const auto cand_span = std::span<const uint32_t>(candidates).first(1 + k);
+    const auto ple_gather_started = Clock::now();
     if (ple_async) {
         if (lookup_round) {
             ple_guard.start(*ple_async, stack.committed_history(), cand_span,
@@ -272,6 +316,8 @@ if (dflash2 && mtp_depth == 7) {
         cache.gather(std::span<const uint64_t>(batch_ple_rows).first(size_t(1 + k) * 16),
                      std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels));
     }
+
+    const double ple_gather_wall = milliseconds(ple_gather_started);
 
     TargetDFlash2Selection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor};
     const auto verified = dflash2_verify16
@@ -311,8 +357,10 @@ if (dflash2 && mtp_depth == 7) {
     const auto prime_started = Clock::now();
     if (dflash2->deferred_context()) dflash2->stage_context_commit(cap.rows, verified.committed, base);
     else mtp_prime_gpu_ms += dflash2->commit_context(cap.rows, verified.committed, base).gpu_ms;
+    const double prime_round_wall = milliseconds(prime_started);
+    const double prime_round_gpu = mtp_prime_gpu_ms - prime_before;
     mtp_prime_calls += verified.committed;
-    mtp_prime_wall_ms += milliseconds(prime_started);
+    mtp_prime_wall_ms += prime_round_wall;
 
     sampler.publish(std::move(decision.random_after));
     if (pending) ++mtp_carried_anchors;
@@ -362,19 +410,11 @@ if (dflash2 && mtp_depth == 7) {
         round_obj.emplace_back("head_calls", Json::integer(lookup_round ? 0u : k));
         round_obj.emplace_back("prime_extra", Json::integer(0));
     }
-    // The opt-in trace covers both direct and multi-packet audit replay.
-    // The HTTP worker environment does not forward the tracing flag.
-    if (!lookup_round && draft.trace_depth) {
-        Json::Array primary, sibling;
-        for (uint32_t t = 0; t < draft.evaluated_proposals; ++t)
-            primary.push_back(Json::integer(draft.proposals[t].selected));
-        for (uint32_t t = 0; t < draft.trace_depth; ++t)
-            sibling.push_back(Json::integer(draft.trace_sibling[t]));
-        round_obj.emplace_back("tree_anchor", Json::integer(anchor));
-        round_obj.emplace_back("tree_primary", Json(std::move(primary)));
-        round_obj.emplace_back("tree_sibling", Json(std::move(sibling)));
-        round_obj.emplace_back("prompt_delta_rows", Json::integer(dflash2->prompt_vocab_rows()));
-        round_obj.emplace_back("prompt_full_head", Json(dflash2->prompt_full_head()));
+    if (std::getenv("TOKSPUR_DFLASH2_TREE_TRACE")) {
+        append_draft_trace(round_obj);
+        round_obj.emplace_back("ple_gather_wall_ms", number(ple_gather_wall));
+        round_obj.emplace_back("prime_wall_ms", number(prime_round_wall));
+        round_obj.emplace_back("prime_gpu_ms", number(prime_round_gpu));
     }
     round_obj.emplace_back("draft_wall_ms", number(draft_wall));
     round_obj.emplace_back("draft_gpu_ms", number(draft_gpu));

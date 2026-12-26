@@ -1207,7 +1207,7 @@ fn best_effort_kill(pid: i32) {
 }
 
 mod live_lanes;
-pub use live_lanes::LivePrefillPlan;
+pub use live_lanes::{LiveGroupMember, LiveGroupReply, LivePrefillPlan};
 
 /// All reply-dependent admission state belongs to the selected native lane.
 /// The worker lifetime, memory pressure and pacing debt span every lane.
@@ -1263,6 +1263,7 @@ impl Drop for OwnedWorker {
 
 /// What a command admits before any byte is written.
 struct Admitted {
+    live_reset: Option<crate::mtp_wire::LiveReset>,
     output_count: u64,
     input_count: u64,
     reset: bool,
@@ -2751,11 +2752,12 @@ impl OwnedWorker {
         };
         let mut mtp_reply = match &mtp_snapshots {
             Some((ready, previous)) => Some(
-                crate::mtp_wire::MtpWireReply::new(
+                crate::mtp_wire::MtpWireReply::with_live_reset(
                     ready,
                     previous,
                     body,
                     self.resync_after_pressure,
+                    admitted.live_reset,
                 )
                 .map_err(WorkerError::MtpBeforeSubmit)?,
             ),
@@ -2858,6 +2860,7 @@ impl OwnedWorker {
     fn admit(&self, body: &Json) -> Result<Admitted> {
         let tokens = body.find("tokens")?;
         let mut admitted = Admitted {
+            live_reset: None,
             output_count: 0,
             input_count: 0,
             reset: false,
@@ -2972,8 +2975,18 @@ impl OwnedWorker {
             if has_speculative(&self.options) {
                 let input_limit = crate::mtp_wire::mtp_input_packet(&self.ready_value)? as u64;
                 let output_limit = crate::mtp_wire::mtp_output_packet(&self.ready_value)? as u64;
+                if inputs > input_limit && admitted.reset && outputs == 0 {
+                    // Only the selected plan's reset. admit_packet will still
+                    // validate every ID and the full suffix before submission.
+                    admitted.live_reset = self
+                        .live_lanes
+                        .as_ref()
+                        .and_then(|lanes| lanes.live_reset())
+                        .filter(|hit| hit.rows() as u64 == inputs);
+                }
                 require(
                     (inputs >= 1 && inputs <= input_limit && outputs == 0)
+                        || admitted.live_reset.is_some()
                         || (inputs == 0 && outputs >= 1 && outputs <= output_limit)
                         || (mtp_abort && inputs == 0 && outputs == 0 && !admitted.reset)
                         || (inputs == 0
@@ -3615,13 +3628,15 @@ fn flash_reference_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool> {
     }
 }
 
-const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 11] = [
+const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 13] = [
     "TOKSPUR_KV_MODE",
     "TOKSPUR_AGENT_BATCH",
     "TOKSPUR_QSA_RANGE",
     "TOKSPUR_PERF_KV",
     "TOKSPUR_PERF_BATCH",
     "TOKSPUR_PERF_QSA_RANGE",
+    "TOKSPUR_WEIGHT_LEASE",
+    "TOKSPUR_PERF_WEIGHT_LEASE",
     "TOKSPUR_PERF_FLASH_REFERENCE",
     "TOKSPUR_FORCE_METAL32",
     "TOKSPUR_ALLOW_KNOWN_PROFILE",
@@ -4004,6 +4019,8 @@ mod tests {
             "TOKSPUR_PERF_KV",
             "TOKSPUR_PERF_BATCH",
             "TOKSPUR_PERF_QSA_RANGE",
+            "TOKSPUR_WEIGHT_LEASE",
+            "TOKSPUR_PERF_WEIGHT_LEASE",
             "TOKSPUR_PERF_FLASH_REFERENCE",
             "TOKSPUR_ALLOW_KNOWN_PROFILE",
             "TOKSPUR_DUMP_VERIFY_PROFILE",
@@ -4032,6 +4049,8 @@ mod tests {
                 b"TOKSPUR_PERF_KV=1".to_vec(),
                 b"TOKSPUR_PERF_BATCH=1".to_vec(),
                 b"TOKSPUR_PERF_QSA_RANGE=1".to_vec(),
+                b"TOKSPUR_WEIGHT_LEASE=1".to_vec(),
+                b"TOKSPUR_PERF_WEIGHT_LEASE=1".to_vec(),
                 b"TOKSPUR_PERF_FLASH_REFERENCE=1".to_vec(),
                 b"TOKSPUR_ALLOW_KNOWN_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_VERIFY_PROFILE=1".to_vec(),

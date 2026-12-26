@@ -57,6 +57,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Compile and link the base Metal worker
+        run: make -C native -j4 NATIVE_CONFIG=base ENABLE_METAL=1 BUILD=../build/ci-metal-base tokspur-native ../build/ci-metal-base/test-graph
       - name: Consolidated native reference, tests, and component contracts (CPU only)
         run: make -C native -j4 all test sanitize ci-components BUILD=../build/ci-cpu SANITIZE_BUILD=../build/ci-owned-sanitize CI_SANITIZE_BUILD=../build/ci-sanitize ENABLE_METAL=0
       - run: python scripts/check_owned_target_protocol.py

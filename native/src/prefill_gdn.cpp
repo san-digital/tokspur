@@ -18,7 +18,7 @@ bool prefill_nax_2k(const MetalGraph& g) {
 }
 void project(MetalGraph& g, const GpuMatrix& w, GpuRowsF32 input, GpuRowsF32 output) {
     need(w.encoding == 8, "GDN prefill callback requires Q8");
-    g.dense_mm_q8(g.prefill_weight_layout(w.view), w.view, input, output, g.can_reuse_nax_dense_bf16(input));
+    g.dense_mm_q8(g.prefill_weight_layout(w.view), w.view, input, output, g.can_reuse_nax_dense_bf16(input), true);
 }
 GpuRowsF32 rows(GpuView view, uint32_t n, uint32_t columns) { return {view, n, columns, uint64_t(columns) * 4}; }
 std::array<GpuView, 25> weights(const RecurrentWeights& w) {
@@ -90,7 +90,10 @@ uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeight
         const uint64_t gdn_out_bf16_saved = (g.can_emit_gdn_gated_bf16(v_width, chunk) &&
             g.dense_mm_q8_dispatches(v_width) == 2u) ? 1ull : 0ull;
         const uint64_t slice_core = (mode == GdnChunkMode::fused ? 7ull : (6ull + 4ull * ((chunk + 63) / 64))) + extra_q8 - qkv_gate_saved - gdn_out_bf16_saved;
-        core = checked_add(core, slice_core);
+        const uint64_t unpack = g.prefill_q8_unpack_dispatches(w.attention.output.view, chunk) +
+            (qkv_gate_saved ? 0u : g.prefill_q8_unpack_dispatches(w.attention.qkv.view, chunk) +
+                                   g.prefill_q8_unpack_dispatches(w.attention.gate.view, chunk));
+        core = checked_add(core, slice_core + unpack);
     }
     const uint64_t hc_saved = can_fuse_prefill_hc_consumer(g, shape.residual, n) ? 1ull : 0ull;
     const uint64_t attn_in_bf16_saved = (n <= slice_cap &&

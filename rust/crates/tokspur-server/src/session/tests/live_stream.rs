@@ -86,6 +86,7 @@ struct PrefillFixture<'a> {
     drained: Option<&'a Json>,
     // Some runs a long, ordinary prompt either cold or with a page hit.
     page: Option<bool>,
+    long_edit: bool,
     latest: Option<LatestCase>,
 }
 
@@ -109,6 +110,7 @@ fn run_fixture(
         binding,
         drained,
         page,
+        long_edit,
         latest,
     } = input;
     let terminal = match latest {
@@ -120,12 +122,16 @@ fn run_fixture(
     let requested = latest.is_some() && !matches!(latest, Some(LatestCase::Idle));
     let drain_latest = requested && stream;
     let mut ready = live_ready();
+    let packet = if long_edit && qwen4 { 512 } else { 8192 };
     if page.is_some()
         && let Json::Object(fields) = &mut ready
     {
         for (key, value) in [
-            ("native_mtp_input_packet_max", Json::integer(8192)),
-            ("native_mtp_priming_batch_capacity", Json::integer(2048)),
+            ("native_mtp_input_packet_max", Json::integer(packet)),
+            (
+                "native_mtp_priming_batch_capacity",
+                Json::integer(packet.min(2048)),
+            ),
             ("live_gpu_lanes_v1", Json::Bool(true)),
             ("live_prompt_forks_v1", Json::Bool(true)),
             ("live_page_restore_v1", Json::Bool(true)),
@@ -133,6 +139,15 @@ fn run_fixture(
         ] {
             fields.retain(|(k, _)| k != key.as_bytes());
             fields.push((key.as_bytes().to_vec(), value));
+        }
+        if long_edit {
+            for name in [
+                "live_page_reservations_v1",
+                "live_repeat_restore_v1",
+                "live_edit_restore_v1",
+            ] {
+                fields.push((name.as_bytes().to_vec(), Json::Bool(true)));
+            }
         }
     }
     let child = binding.is_some() && slot == 2;
@@ -158,14 +173,38 @@ fn run_fixture(
     let mut prompt = match binding {
         Some(prefix) if child => [prefix, &ids(&[tag; 40])].concat(),
         Some(prefix) => prefix.to_vec(),
+        None if long_edit => ids(&[tag; 8878]),
         None if page.is_some() => ids(&[tag; 2624]),
         None => ids(&vec![tag; if slot == 3 { 1022 } else { 40 }]),
     };
     let cut = prompt.len();
     prompt.push(text.admission.im_start);
     let header = generation_prompt_segments(qwen4, false).concat();
-    prompt.extend(ids(header.strip_prefix(b"<|im_start|>").unwrap()));
+    if long_edit {
+        // Model the short, trusted header with a single token after the opener.
+        prompt.push(283);
+        let decode = text.decode;
+        let opener = text.admission.im_start;
+        text.decode = Box::new(move |input| {
+            if input == [opener, 283] {
+                Ok(header.clone())
+            } else {
+                decode(input)
+            }
+        });
+    } else {
+        prompt.extend(ids(header.strip_prefix(b"<|im_start|>").unwrap()));
+    }
     let chunks = match (preempt, slot) {
+        (true, _) if long_edit && page == Some(true) => vec![8704, 176],
+        (true, _) if long_edit => {
+            let mut cold: Vec<_> = prompt[..8704]
+                .chunks(packet as usize)
+                .map(<[u32]>::len)
+                .collect();
+            cold.push(176);
+            cold
+        }
         (true, _) if page.is_some() => vec![2048, 512, prompt.len() - 2560],
         (true, 2) => vec![19, prompt.len() - inherited - 19],
         (true, 3) => vec![310, 202, 512, prompt.len() - 1024],
@@ -191,9 +230,13 @@ fn run_fixture(
     session.set_live_forks(true);
     // Simulate a previous generation in the same slot. Invalidation (e.g.
     // after a disconnect) must not rewind the worker's generation identity.
-    let mut prior = if preempt && binding.is_none() { 7 } else { 0 };
+    let mut prior = if preempt && binding.is_none() && !long_edit {
+        7
+    } else {
+        0
+    };
     let mut prior_primes = 0;
-    if preempt {
+    if preempt && !long_edit {
         session.mtp_generation_id = 7;
         session.invalidate();
     }
@@ -277,7 +320,7 @@ fn run_fixture(
     // Exercise a full-prompt replay beside unrelated cold and retained
     // siblings. The known reset IDs and all generation frontiers must match.
     let restored = if let Some(hit) = page {
-        u64::from(hit) * 2048
+        u64::from(hit) * if long_edit { 8704 } else { 2048 }
     } else if preempt && slot == 0 {
         prompt.len() as u64
     } else {
@@ -317,7 +360,14 @@ fn run_fixture(
         permit();
         commands.push(job.clone());
         if preempt && commands.len() == 1 {
-            assert_eq!(job.object()?.len(), 2 + usize::from(binding.is_some()));
+            assert_eq!(
+                job.object()?.len(),
+                2 + usize::from(binding.is_some()) + 2 * usize::from(long_edit)
+            );
+            if long_edit {
+                assert!(field(job, "live_repeat_restore")?.boolean()?);
+                assert!(field(job, "live_edit_restore")?.boolean()?);
+            }
             assert_eq!(field(job, "retain_live_prompt")?.boolean()?, slot % 2 == 1);
             let requested = field(job, "live_prefill_plan")?.array()?;
             assert_eq!(requested.len(), prompt.len());
@@ -954,6 +1004,34 @@ fn ordinary_page_restore_credits_only_the_first_packet_and_keeps_stream_identity
 }
 
 #[test]
+fn long_edit_stream_replays_only_the_suffix_and_preserves_generation() {
+    for qwen4 in [true, false] {
+        let run = |hit, cancelled| {
+            let fixture = PrefillFixture {
+                page: Some(hit),
+                long_edit: true,
+                ..Default::default()
+            };
+            run_fixture(0, qwen4, cancelled, true, fixture, || {})
+        };
+        let cold = run(false, false);
+        let warm = run(true, false);
+        assert_eq!(warm.choices, cold.choices);
+        assert_eq!(warm.committed, cold.committed);
+        assert_eq!(
+            field(&warm.generation, "native_mtp_generation").unwrap(),
+            field(&cold.generation, "native_mtp_generation").unwrap()
+        );
+        // The last suffix and all generation commands must be identical.
+        let suffix = &warm.commands[2..];
+        assert!(cold.commands.ends_with(suffix));
+        let stopped = run(true, true);
+        assert!(stopped.committed.is_empty());
+        assert_eq!(stopped.commands.len(), 2);
+    }
+}
+
+#[test]
 fn live_stream_packet_isolation() {
     for qwen4 in [true, false] {
         let solo: Vec<_> = (0..8)
@@ -1099,7 +1177,7 @@ fn live_prefill_plan_validates_the_whole_reply_before_any_input() {
             8192,
             false,
             None,
-            None,
+            LiveRestores::default(),
         )
     };
     for (length, chunks) in [
@@ -1145,17 +1223,189 @@ fn live_prefill_plan_validates_the_whole_reply_before_any_input() {
         assert!(event(&Json::new_object([("event", Json::from("token"))])).is_err());
         Ok(plan_reply(0, 1, &[1]))
     };
-    assert!(live_prefill_plan(&mut unsolicited, &mut sink, &[7], 8192, false, None, None).is_err());
+    assert!(
+        live_prefill_plan(
+            &mut unsolicited,
+            &mut sink,
+            &[7],
+            8192,
+            false,
+            None,
+            LiveRestores::default()
+        )
+        .is_err()
+    );
     let mut exact =
         |_: &Json, _: TokenCallback<'_>| -> Result<Json> { Ok(plan_with_restore(0, 1, &[1], 1)) };
-    assert!(live_prefill_plan(&mut exact, &mut sink, &[7], 8192, true, None, None).is_err());
+    assert!(
+        live_prefill_plan(
+            &mut exact,
+            &mut sink,
+            &[7],
+            8192,
+            true,
+            None,
+            LiveRestores::default()
+        )
+        .is_err()
+    );
     // Even a valid plan must not be consumed after the client disconnects.
     let mut target = |_: &Json, _: TokenCallback<'_>| -> Result<Json> {
         cancelled.set(true);
         Ok(plan_reply(0, 1, &[1]))
     };
-    let err = live_prefill_plan(&mut target, &mut sink, &[7], 8192, false, None, None).unwrap_err();
+    let err = live_prefill_plan(
+        &mut target,
+        &mut sink,
+        &[7],
+        8192,
+        false,
+        None,
+        LiveRestores::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.to_string(), "request cancelled or deadline expired");
+}
+
+#[test]
+fn live_repeat_plan_requires_explicit_negotiation_and_a_whole_prompt() {
+    let mut sink = ServeSink {
+        chunk: None,
+        cancelled: &mut || false,
+        new_seed: &mut || panic!("planning cannot consume a seed"),
+        prefix_trace: None,
+    };
+    let mut ask = |packet, length, repeat: bool, retain: bool, restored, chunks: &[usize]| {
+        let mut target = |query: &Json, _: TokenCallback<'_>| -> Result<Json> {
+            let flag = query.find("live_repeat_restore")?;
+            if repeat && !retain && length > packet {
+                assert_eq!(flag, Some(&Json::Bool(true)));
+            } else {
+                assert!(flag.is_none());
+            }
+            Ok(plan_with_restore(0, length, chunks, restored as u64))
+        };
+        live_prefill_plan(
+            &mut target,
+            &mut sink,
+            &vec![7; length],
+            packet,
+            retain,
+            None,
+            LiveRestores {
+                page_cut: Some(length - 2),
+                repeat,
+                edit: false,
+            },
+        )
+    };
+    for (packet, length) in [(512, 513), (8192, 8193), (512, 32766), (8192, 25681)] {
+        let plan = ask(packet, length, true, false, length, &[length]).unwrap();
+        assert_eq!(plan.restored, length as u64);
+        assert_eq!(plan.chunks.as_slice(), [length]);
+        assert!(ask(packet, length, false, false, length, &[length]).is_err());
+        assert!(ask(packet, length, true, true, length, &[length]).is_err());
+        assert!(ask(packet, length, true, false, 0, &[length]).is_err());
+        assert!(
+            ask(
+                packet,
+                length,
+                true,
+                false,
+                length,
+                &[packet, length - packet]
+            )
+            .is_err()
+        );
+    }
+    assert!(ask(8192, 32767, true, false, 32767, &[32767]).is_err());
+    ask(512, 512, true, false, 512, &[512]).unwrap();
+    ask(8192, 8193, true, false, 2048, &[2048, 6144, 1]).unwrap();
+    ask(512, 513, true, false, 0, &[512, 1]).unwrap();
+}
+
+#[test]
+fn long_edit_plan_preserves_the_new_suffix_grid_on_both_models() {
+    let mut sink = ServeSink {
+        chunk: None,
+        cancelled: &mut || false,
+        new_seed: &mut || panic!("planning cannot consume a seed"),
+        prefix_trace: None,
+    };
+    let mut ask = |packet, length, marker, enabled: bool, restored, chunks: &[usize]| {
+        let mut target = |query: &Json, _: TokenCallback<'_>| -> Result<Json> {
+            let long = length > packet;
+            assert_eq!(
+                query.find("live_repeat_restore")?,
+                long.then_some(&Json::Bool(true))
+            );
+            let edit = enabled && long && marker == Some(length - 3) && length >= 2112;
+            assert_eq!(
+                query.find("live_edit_restore")?,
+                edit.then_some(&Json::Bool(true))
+            );
+            Ok(plan_with_restore(0, length, chunks, restored as u64))
+        };
+        live_prefill_plan(
+            &mut target,
+            &mut sink,
+            &vec![7; length],
+            packet,
+            false,
+            None,
+            LiveRestores {
+                page_cut: marker,
+                repeat: true,
+                edit: enabled,
+            },
+        )
+    };
+    for (packet, length, cut) in [
+        (512, 2291, 2048),
+        (512, 8890, 8704),
+        (8192, 8880, 8704),
+        (512, 25691, 25600),
+        (8192, 25680, 25600),
+        (8192, 32766, 32256),
+    ] {
+        let marker = Some(length - 3);
+        let chunks = [cut, length - cut];
+        let plan = ask(packet, length, marker, true, cut, &chunks).unwrap();
+        assert_eq!(plan.chunks.as_slice(), chunks);
+        assert_eq!(plan.restored, cut as u64);
+        assert!(ask(packet, length, marker, false, cut, &chunks).is_err());
+        assert!(ask(packet, length, None, true, cut, &chunks).is_err());
+        assert!(ask(packet, length, Some(cut), true, cut, &chunks).is_err());
+        assert!(ask(packet, length, marker, true, 0, &chunks).is_err());
+        assert!(
+            ask(
+                packet,
+                length,
+                marker,
+                true,
+                cut - 512,
+                &[cut - 512, 512, length - cut]
+            )
+            .is_err()
+        );
+        // A full exact repeat is still allowed under the same negotiation.
+        ask(packet, length, marker, true, length, &[length]).unwrap();
+    }
+    // Neither a clean miss nor a page-sized reset may widen a later packet.
+    ask(512, 2620, Some(2617), true, 2048, &[2048, 512, 60]).unwrap();
+    assert!(ask(512, 2620, Some(2617), true, 2048, &[2048, 572]).is_err());
+    assert!(ask(512, 2620, Some(2617), true, 2048, &[2048, 500, 72]).is_err());
+    ask(
+        512,
+        2620,
+        Some(2617),
+        true,
+        0,
+        &[512, 512, 512, 512, 512, 60],
+    )
+    .unwrap();
+    ask(8192, 8400, Some(8397), true, 8192, &[8192, 208]).unwrap();
+    ask(8192, 2280, Some(2277), true, 2048, &[2048, 232]).unwrap();
 }
 
 #[test]
@@ -1170,7 +1420,19 @@ fn partial_plan_requires_a_complete_aligned_reset_before_the_header() {
         let mut target = |_: &Json, _: TokenCallback<'_>| -> Result<Json> {
             Ok(plan_with_restore(0, 8194, chunks, restored))
         };
-        live_prefill_plan(&mut target, &mut sink, &[7; 8194], 8192, retain, None, cut)
+        live_prefill_plan(
+            &mut target,
+            &mut sink,
+            &[7; 8194],
+            8192,
+            retain,
+            None,
+            LiveRestores {
+                page_cut: cut,
+                repeat: false,
+                edit: false,
+            },
+        )
     };
     let valid = &[4096_usize, 4096, 2];
     assert_eq!(ask(Some(8190), false, 4096, valid).unwrap().restored, 4096);

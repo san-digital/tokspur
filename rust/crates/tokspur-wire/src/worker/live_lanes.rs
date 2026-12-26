@@ -27,6 +27,9 @@ pub(super) struct LiveLanes {
     // Like the native plan, this follows the physical slot across switches.
     // A new validated plan replaces an abandoned ordinary prefill.
     pages: Vec<Option<PageRestore>>,
+    // A confirmed long repeat consumes one reset by identity, with no new
+    // model input. It never owns a shared page or binds a live parent.
+    repeats: Vec<Option<Vec<u32>>>,
     retired: [(u64, u64); 4],
 }
 
@@ -238,6 +241,24 @@ impl LiveLanes {
         }
     }
 
+    pub(super) fn repeat_length(&self) -> Option<usize> {
+        self.repeats[self.active].as_ref().map(Vec::len)
+    }
+
+    // Only the selected slot's initial reset can exceed one logical packet.
+    // admit_packet checks every ID against the plan before submission.
+    pub(super) fn live_reset(&self) -> Option<crate::mtp_wire::LiveReset> {
+        use crate::mtp_wire::LiveReset;
+        if let Some(length) = self.repeat_length() {
+            return Some(LiveReset::Repeat(length));
+        }
+        let page = self.pages[self.active].as_ref()?;
+        if page.position != 0 {
+            return None;
+        }
+        page.chunks.as_slice().first().copied().map(LiveReset::Edit)
+    }
+
     pub(super) fn admit_packet(&self, body: &Json, command: &Admitted) -> Result<()> {
         let inherited = body.find("live_inherited")?;
         // There is one shared prefill scratch area. A paused child permits
@@ -247,6 +268,19 @@ impl LiveLanes {
                 self.staging_slot().is_none_or(|slot| slot == self.active),
                 "live child owns prefill scratch",
             )?;
+        }
+        if let Some(ids) = &self.repeats[self.active] {
+            require(
+                command.reset
+                    && command.input_count == ids.len() as u64
+                    && command.output_count == 0
+                    && worker_field(body, "prefill_final")?.boolean()?
+                    && body.find("seed")?.is_some()
+                    && body.find("sampling")?.is_some()
+                    && body.object()?.len() == 6,
+                "invalid live repeat reset",
+            )?;
+            return check_ids(worker_field(body, "tokens")?, ids);
         }
         if let Some(page) = &self.pages[self.active] {
             return page.admit(body, command);
@@ -305,6 +339,24 @@ impl LiveLanes {
     // Publish on validated DONE, including a drained cancellation. This
     // records the physical frontier, not delivery of an HTTP response.
     pub(super) fn commit_input(&mut self, done: &Json) -> Result<()> {
+        if let Some(length) = self.repeat_length() {
+            require(
+                worker_integer(done, "committed_prefix")? == length as u64
+                    && worker_integer(done, "checkpoint_restored_tokens")? == length as u64
+                    && worker_integer(done, "replayed_input_tokens")? == 0
+                    && worker_field(done, "logits_available")?.boolean()?
+                    && worker_field(done, "checkpoint_reuse")?.string()? == b"restored"
+                    && matches!(
+                        done.find("checkpoint_ssd_restored")?,
+                        None | Some(Json::Bool(false))
+                    )
+                    && done.find("lane_restored_prefix")?.is_none()
+                    && done.find("exact_prompt_logits")?.is_none(),
+                "worker diverged from live repeat restore",
+            )?;
+            self.repeats[self.active] = None;
+            return Ok(());
+        }
         if let Some(page) = &mut self.pages[self.active] {
             if page.commit(done)? {
                 self.pages[self.active] = None;
@@ -354,8 +406,15 @@ fn check_ids(tokens: &Json, ids: &[u32]) -> Result<()> {
     Ok(())
 }
 
-/// A complete, validated partition of the submitted prompt. An exact hit
-/// still consumes one ordinary reset packet containing all of its IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongPlan {
+    Disabled,
+    Repeat,
+    RepeatOrEdit,
+}
+
+/// A complete, validated partition of the submitted prompt. Only the
+/// negotiated reset can exceed the physical input packet size.
 #[derive(Debug)]
 pub struct LivePrefillPlan {
     pub slot: usize,
@@ -373,7 +432,7 @@ impl LivePrefillPlan {
     /// Check the whole reply before any MTP input is submitted. Both the
     /// owned worker and the session's in-process target use this contract.
     pub fn parse(ack: &Json, length: usize, packet: usize, retain: bool) -> Result<Self> {
-        Self::parse_plan(ack, length, packet, retain, None, None)
+        Self::parse_plan(ack, length, packet, retain, None, None, LongPlan::Disabled)
     }
 
     /// Ordinary, unretained input only. Supply the trusted pre-header cut
@@ -384,7 +443,15 @@ impl LivePrefillPlan {
         packet: usize,
         cut: usize,
     ) -> Result<Self> {
-        Self::parse_plan(ack, length, packet, false, None, Some(cut))
+        Self::parse_plan(
+            ack,
+            length,
+            packet,
+            false,
+            None,
+            Some(cut),
+            LongPlan::Disabled,
+        )
     }
 
     /// Fork plans carry a checked worker-local identity. Child
@@ -396,7 +463,54 @@ impl LivePrefillPlan {
         retain: bool,
         root: &Json,
     ) -> Result<Self> {
-        Self::parse_plan(ack, length, packet, retain, Some(Root::parse(root)?), None)
+        Self::parse_plan(
+            ack,
+            length,
+            packet,
+            retain,
+            Some(Root::parse(root)?),
+            None,
+            LongPlan::Disabled,
+        )
+    }
+
+    /// For an ordinary prompt where both sides negotiated long exact repeats.
+    /// Misses still use the original packet grid and page eligibility.
+    pub fn parse_with_repeat_restore(
+        ack: &Json,
+        length: usize,
+        packet: usize,
+        page_cut: Option<usize>,
+    ) -> Result<Self> {
+        Self::parse_plan(ack, length, packet, false, None, page_cut, LongPlan::Repeat)
+    }
+
+    /// Check the assistant marker independently of the worker's proposed cut.
+    /// The prompt may span many packets even when the cut fits the first one.
+    pub fn edit_eligible(length: usize, packet: usize, marker: Option<usize>) -> bool {
+        length > packet
+            && marker.is_some_and(|at| {
+                at < length
+                    && length - at <= 7
+                    && crate::mtp_wire::live_edit_cut(length).is_some_and(|cut| cut < at)
+            })
+    }
+
+    pub fn parse_with_edit_restore(
+        ack: &Json,
+        length: usize,
+        packet: usize,
+        marker: usize,
+    ) -> Result<Self> {
+        Self::parse_plan(
+            ack,
+            length,
+            packet,
+            false,
+            None,
+            Some(marker),
+            LongPlan::RepeatOrEdit,
+        )
     }
 
     fn parse_plan(
@@ -406,6 +520,7 @@ impl LivePrefillPlan {
         retain: bool,
         root: Option<Root>,
         page_cut: Option<usize>,
+        long: LongPlan,
     ) -> Result<Self> {
         let slot = worker_integer(ack, "slot")?;
         require(
@@ -438,15 +553,22 @@ impl LivePrefillPlan {
             !counts.is_empty() && counts.len() <= length,
             "invalid live prefill chunk count",
         )?;
-        let exact = restored == length as u64 && length <= packet && counts.len() == 1;
-        // The first logical packet restores R IDs. Keep the original
-        // packet origin for every suffix chunk, including a short tail.
-        let page = page_cut.is_some_and(|cut| cut < length && restored <= cut as u64)
-            && restored >= 2048
-            && restored.is_multiple_of(512)
-            && restored <= packet as u64
-            && counts.len() >= 2
-            && counts[0].unsigned_integer()? == restored;
+        let exact = restored == length as u64
+            && (length <= packet || long != LongPlan::Disabled)
+            && counts.len() == 1;
+        let valid_boundary = if long == LongPlan::RepeatOrEdit {
+            require(
+                Self::edit_eligible(length, packet, page_cut),
+                "invalid live edit marker",
+            )?;
+            crate::mtp_wire::live_edit_cut(length).is_some_and(|cut| restored == cut as u64)
+        } else {
+            page_cut.is_some_and(|cut| cut < length && restored <= cut as u64)
+                && restored >= 2048
+                && restored.is_multiple_of(512)
+                && restored <= packet as u64
+        };
+        let page = valid_boundary && counts.len() >= 2 && counts[0].unsigned_integer()? == restored;
         require(
             restored == 0 || (!retain && root.is_none() && (exact || page)),
             "invalid live prefill restore",
@@ -459,7 +581,7 @@ impl LivePrefillPlan {
             // MTP packet boundary and change the model's arithmetic.
             let room = (length - offset).min(packet - offset % packet);
             require(
-                count > 0 && count <= room as u64,
+                count > 0 && (count <= room as u64 || (offset == 0 && count == restored)),
                 "invalid live prefill chunk",
             )?;
             offset += count as usize;
@@ -475,10 +597,28 @@ impl LivePrefillPlan {
     }
 }
 
+/// One lane's decode packet for a synchronised `live_group_round` step.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveGroupMember<'a> {
+    pub slot: usize,
+    pub request: &'a Json,
+    pub max_verify_rows: Option<u32>,
+    pub preserve_solo_width: Option<bool>,
+}
+
+/// Admitted events and `done` record for one slot of a grouped decode step.
+#[derive(Clone, Debug)]
+pub struct LiveGroupReply {
+    pub slot: usize,
+    pub events: Vec<Json>,
+    pub done: Json,
+}
+
 impl OwnedWorker {
     /// Reserve all independent GPU banks before the first input. Slot zero is
     /// selected by this command. An older worker must never see a switch.
     pub fn prepare_live_lanes(&mut self, count: usize, deadline: Instant) -> Result<()> {
+        crate::mtp_wire::live_edits_enabled(&self.ready_value)?;
         if let Some(latest) = self.ready_value.find("live_latest_forks_v1")? {
             require(
                 latest.boolean()?
@@ -491,6 +631,13 @@ impl OwnedWorker {
                 reservations.boolean()?
                     && self.ready_value.find("live_page_restore_v1")? == Some(&Json::Bool(true)),
                 "invalid live page reservation capability",
+            )?;
+        }
+        if let Some(grouped) = self.ready_value.find("live_grouped_decode_v1")? {
+            require(
+                grouped.boolean()?
+                    && self.ready_value.find("live_prompt_forks_v1")? == Some(&Json::Bool(true)),
+                "invalid live grouped decode capability",
             )?;
         }
         require(
@@ -555,9 +702,34 @@ impl OwnedWorker {
         let retain = worker_field(command, "retain_live_prompt")?.boolean()?;
         let root = command.find("live_root")?.map(Root::parse).transpose()?;
         let length = tokens.len();
+        let packet = crate::mtp_wire::mtp_input_packet(&self.ready_value)? as usize;
+        let repeat = command.find("live_repeat_restore")?;
+        if let Some(flag) = repeat {
+            require(
+                flag.boolean()?
+                    && !retain
+                    && root.is_none()
+                    && length > packet
+                    && self.ready_value.find("live_repeat_restore_v1")? == Some(&Json::Bool(true)),
+                "invalid live repeat negotiation",
+            )?;
+        }
+        let repeat = repeat.is_some();
+        let edit = command.find("live_edit_restore")?;
+        if let Some(flag) = edit {
+            require(
+                repeat
+                    && flag.boolean()?
+                    && crate::mtp_wire::live_edits_enabled(&self.ready_value)?,
+                "invalid live edit negotiation",
+            )?;
+        }
         // Leave space for a generated token and the singleton verification pad.
         require(
-            command.object()?.len() == 2 + usize::from(root.is_some())
+            command.object()?.len()
+                == 2 + usize::from(root.is_some())
+                    + usize::from(repeat)
+                    + usize::from(edit.is_some())
                 && lanes.bindings[slot].is_none()
                 && lanes.staging_slot().is_none()
                 && length > 0
@@ -576,13 +748,13 @@ impl OwnedWorker {
                 "live root requires an idle, fork-capable worker",
             )?;
         }
-        if pages || root.is_some() {
+        if repeat || pages || root.is_some() {
             ids.reserve(length);
         }
         for id in tokens {
             let id = id.unsigned_integer()?;
             require(id < 248_320, "live plan token outside vocabulary")?;
-            if pages || root.is_some() {
+            if repeat || pages || root.is_some() {
                 ids.push(id as u32);
             }
         }
@@ -596,9 +768,20 @@ impl OwnedWorker {
         } else {
             None
         };
-        let packet = crate::mtp_wire::mtp_input_packet(&self.ready_value)? as usize;
+        let long = if edit.is_some() {
+            require(
+                LivePrefillPlan::edit_eligible(length, packet, page_cut),
+                "invalid live edit request",
+            )?;
+            LongPlan::RepeatOrEdit
+        } else if repeat {
+            LongPlan::Repeat
+        } else {
+            LongPlan::Disabled
+        };
         let (ack, plan) = self.live_control(command, deadline, |ack| {
-            let plan = LivePrefillPlan::parse_plan(&ack, length, packet, retain, root, page_cut)?;
+            let plan =
+                LivePrefillPlan::parse_plan(&ack, length, packet, retain, root, page_cut, long)?;
             require(plan.slot == slot, "unexpected live prefill plan slot")?;
             Ok((ack, plan))
         })?;
@@ -607,7 +790,10 @@ impl OwnedWorker {
             .as_mut()
             .ok_or(WorkerError::Refused("missing GPU lanes"))?;
         lanes.pages[slot] = None;
-        if let Some(root) = root {
+        lanes.repeats[slot] = None;
+        if repeat && plan.restored == length as u64 {
+            lanes.repeats[slot] = Some(ids);
+        } else if let Some(root) = root {
             lanes.bindings[slot] = Some(Binding {
                 root,
                 ids,
@@ -630,11 +816,17 @@ impl OwnedWorker {
     /// slot or changing the previous MTP reply. A drained reset DONE already
     /// consumed the reservation, even if HTTP delivery was cancelled.
     pub fn cancel_live_page(&mut self, slot: usize, deadline: Instant) -> Result<()> {
-        let page = self
+        let lanes = self
             .live_lanes
-            .as_ref()
-            .and_then(|lanes| lanes.pages.get(slot))
+            .as_mut()
+            .ok_or(WorkerError::Refused("GPU lanes are not prepared"))?;
+        let page = lanes
+            .pages
+            .get(slot)
             .ok_or(WorkerError::Refused("unavailable GPU slot"))?;
+        // An abandoned exact plan has no native page reservation. The next
+        // validated query will supersede it on this slot.
+        lanes.repeats[slot] = None;
         if page.as_ref().is_none_or(|page| page.position != 0)
             || self.ready_value.find("live_page_reservations_v1")? != Some(&Json::Bool(true))
         {
@@ -852,6 +1044,194 @@ impl OwnedWorker {
         })
     }
 
+    /// Execute one synchronised `live_group_round` command across two to four
+    /// independent live GPU slots, validating each slot's request and reply
+    /// through `MtpWireReply` and updating active/suspended lane snapshots.
+    pub fn request_live_group(
+        &mut self,
+        members: &[LiveGroupMember<'_>],
+        deadline: Instant,
+    ) -> Result<Vec<LiveGroupReply>> {
+        require(
+            !self.io.failed && !self.io.closed,
+            "owned worker context is unavailable; no automatic restart",
+        )?;
+        require(
+            self.ready_value.find("live_grouped_decode_v1")? == Some(&Json::Bool(true)),
+            "worker did not negotiate grouped live decode",
+        )?;
+        require(
+            !self.resync_after_pressure
+                && self.broker_epoch == 0
+                && has_speculative(&self.options)
+                && self.options.mtp_request_carry,
+            "grouped live decode requires a healthy direct DFlash2 worker",
+        )?;
+        let (count, prev_snapshots, items) = {
+            let lanes = self
+                .live_lanes
+                .as_ref()
+                .ok_or(WorkerError::Refused("GPU lanes are not prepared"))?;
+            let count = lanes.suspended.len();
+            require(
+                lanes.staging_slot().is_none(),
+                "grouped live decode requires idle suffix scratch",
+            )?;
+            require(
+                (2..=4).contains(&members.len()) && members.len() <= count,
+                "grouped live decode requires two to four prepared GPU slots",
+            )?;
+            let output_limit = u64::from(crate::mtp_wire::mtp_output_packet(&self.ready_value)?);
+            let mut seen_slots = 0u8;
+            let mut prev_snapshots = Vec::with_capacity(members.len());
+            let mut items = Vec::with_capacity(members.len());
+            for member in members {
+                require(
+                    member.slot < count && (seen_slots & (1u8 << member.slot)) == 0,
+                    "grouped live decode requires distinct valid GPU slots",
+                )?;
+                seen_slots |= 1u8 << member.slot;
+                let slot_state = if member.slot == lanes.active {
+                    &self.lane
+                } else {
+                    &lanes.suspended[member.slot]
+                };
+                require(
+                    !slot_state.needs_reset
+                        && lanes.repeats[member.slot].is_none()
+                        && lanes.pages[member.slot].is_none()
+                        && lanes.bindings[member.slot]
+                            .as_ref()
+                            .is_none_or(|b| b.chunks.as_slice().is_empty() && b.stage == 0),
+                    "grouped live decode requires prefilled continuable GPU slots",
+                )?;
+                require(
+                    member.request.kind() == Kind::Object,
+                    "grouped live decode request must be an object",
+                )?;
+                worker_keys(
+                    member.request,
+                    &[
+                        "tokens",
+                        "generate",
+                        "reset",
+                        "stop_ids",
+                        "mtp_generation",
+                        "plain_start_frames",
+                    ],
+                )?;
+                let tokens = worker_field(member.request, "tokens")?.array()?;
+                let outputs = worker_integer(member.request, "generate")?;
+                let reset = worker_field(member.request, "reset")?.boolean()?;
+                let generation = worker_field(member.request, "mtp_generation")?;
+                let abort = generation
+                    .find("abort")?
+                    .map(Json::boolean)
+                    .transpose()?
+                    .unwrap_or(false);
+                require(
+                    tokens.is_empty() && !reset && !abort && (1..=output_limit).contains(&outputs),
+                    "grouped live decode requires active V2 output packets",
+                )?;
+                if let Some(rows) = member.max_verify_rows {
+                    require(
+                        (2..=8).contains(&rows),
+                        "grouped live decode max_verify_rows must be 2..=8",
+                    )?;
+                }
+                let mut item = vec![
+                    ("slot", Json::integer(member.slot as u64)),
+                    ("generate", Json::integer(outputs)),
+                    ("mtp_generation", generation.clone()),
+                ];
+                if let Some(stops) = member.request.find("stop_ids")? {
+                    item.push(("stop_ids", stops.clone()));
+                }
+                if let Some(frames) = member.request.find("plain_start_frames")? {
+                    item.push(("plain_start_frames", frames.clone()));
+                }
+                if let Some(rows) = member.max_verify_rows {
+                    item.push(("max_verify_rows", Json::integer(u64::from(rows))));
+                }
+                if let Some(preserve) = member.preserve_solo_width {
+                    item.push(("preserve_solo_width", Json::Bool(preserve)));
+                }
+                items.push(Json::new_object(item));
+                prev_snapshots.push(Arc::clone(&slot_state.last_response));
+            }
+            (count, prev_snapshots, items)
+        };
+        let ready = Arc::clone(&self.ready_value);
+        let mut validators = Vec::with_capacity(members.len());
+        for (member, previous) in members.iter().zip(&prev_snapshots) {
+            validators.push(
+                crate::mtp_wire::MtpWireReply::new(&ready, previous, member.request, false)
+                    .map_err(WorkerError::MtpBeforeSubmit)?,
+            );
+        }
+        let _ = cancelled_before_submit(self.pacing.as_ref(), deadline, &mut None)?;
+        let pace_started = self.pacing.is_some().then(Instant::now);
+        let command = Json::new_object([("live_group_round", Json::Array(items))]);
+        let (active_slot, replies) = self.live_control(&command, deadline, |ack| {
+            require(
+                ack.object()?.len() == 4 && event_is(&ack, "live_group_round")?,
+                "invalid grouped live decode envelope",
+            )?;
+            let active_slot = worker_integer(&ack, "active_slot")?;
+            let wall_ms = worker_number(worker_field(&ack, "wall_ms")?)?;
+            let ack_lanes = worker_field(&ack, "lanes")?.array()?;
+            require(
+                active_slot < count as u64 && wall_ms >= 0.0 && ack_lanes.len() == members.len(),
+                "invalid grouped live decode summary",
+            )?;
+            let mut replies = Vec::with_capacity(members.len());
+            for ((member, lane_ack), validator) in
+                members.iter().zip(ack_lanes).zip(&mut validators)
+            {
+                require(
+                    lane_ack.object()?.len() == 3
+                        && worker_integer(lane_ack, "slot")? == member.slot as u64,
+                    "grouped live decode lane slot mismatch",
+                )?;
+                let raw_events = worker_field(lane_ack, "events")?.array()?;
+                let done = worker_field(lane_ack, "done")?;
+                for ev in raw_events {
+                    validator.event(ev)?;
+                }
+                validator.finish(done)?;
+                replies.push(LiveGroupReply {
+                    slot: member.slot,
+                    events: raw_events.clone(),
+                    done: done.clone(),
+                });
+            }
+            Ok((active_slot as usize, replies))
+        })?;
+        if let (Some(pacing), Some(started)) = (&mut self.pacing, pace_started) {
+            pacing.charge(started, Instant::now());
+        }
+        let lanes = self
+            .live_lanes
+            .as_mut()
+            .ok_or(WorkerError::Refused("missing GPU lanes"))?;
+        if lanes.active != active_slot {
+            std::mem::swap(&mut self.lane, &mut lanes.suspended[lanes.active]);
+            std::mem::swap(&mut self.lane, &mut lanes.suspended[active_slot]);
+            lanes.active = active_slot;
+        }
+        lanes.last_switch.times = (0, 0);
+        lanes.last_switch.copied = 0;
+        for reply in &replies {
+            let snapshot = Arc::new(reply.done.clone());
+            if reply.slot == lanes.active {
+                self.lane.last_response = snapshot;
+            } else {
+                lanes.suspended[reply.slot].last_response = snapshot;
+            }
+        }
+        Ok(replies)
+    }
+
     /// Read a slot without binding it. A never-used slot has the ready reply.
     /// Invalid, unprepared and retired slots have no reply.
     pub fn live_lane_response(&self, slot: usize) -> &Json {
@@ -959,6 +1339,7 @@ impl OwnedWorker {
                 last_switch,
                 bindings: (0..count).map(|_| None).collect(),
                 pages: (0..count).map(|_| None).collect(),
+                repeats: vec![None; count],
                 retired: [(0, 0); 4],
             });
         }
@@ -2127,6 +2508,170 @@ mod tests {
     }
 
     #[test]
+    fn live_repeat_is_slot_local_single_use_and_revoked_on_cancel_or_replan() {
+        let prompt = |id| {
+            let mut ids = vec![Json::integer(7); 8193];
+            ids[8191] = Json::integer(42);
+            ids[8192] = Json::integer(id);
+            Json::Array(ids)
+        };
+        let request = Json::new_object([
+            ("live_prefill_plan", prompt(7)),
+            ("retain_live_prompt", Json::Bool(false)),
+            ("live_repeat_restore", Json::Bool(true)),
+        ]);
+        let reset = |id| {
+            Json::new_object([
+                ("tokens", prompt(id)),
+                ("generate", Json::integer(0)),
+                ("reset", Json::Bool(true)),
+                ("seed", Json::integer(123)),
+                ("sampling", json(r#"{"temperature":0}"#)),
+                ("prefill_final", Json::Bool(true)),
+            ])
+        };
+        let text = String::from_utf8(request.dump().unwrap()).unwrap();
+        let hit = r#"{"event":"live_prefill_plan","slot":0,"length":8193,"chunks":[8193],"restored":8193}"#;
+        let miss = r#"{"event":"live_prefill_plan","slot":0,"length":8193,"chunks":[8192,1],"restored":0}"#;
+        let script = [
+            (PREPARE, ack(0, 0)),
+            (text.as_str(), hit.to_owned()),
+            (LAST, ack(3, 0)),
+            (FIRST, ack(0, 0)),
+            (text.as_str(), hit.to_owned()),
+            (text.as_str(), miss.to_owned()),
+            (text.as_str(), hit.to_owned()),
+        ];
+        conversation(&script, |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            configure_pages(worker, true, None);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            assert!(worker.plan_live_prefill(&request, deadline).is_err());
+            let mut fields = worker.ready().object().unwrap().to_vec();
+            fields.push((b"live_repeat_restore_v1".to_vec(), Json::Bool(true)));
+            worker.ready_value = Arc::new(Json::Object(fields));
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            assert!(worker.admit(&reset(7)).is_err());
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            worker.admit(&reset(7)).unwrap();
+            assert!(worker.admit(&reset(8)).is_err());
+            worker.select_live_lane(3, deadline).unwrap();
+            assert!(worker.admit(&reset(7)).is_err());
+            worker.select_live_lane(0, deadline).unwrap();
+            worker.admit(&reset(7)).unwrap();
+            worker.cancel_live_page(0, deadline).unwrap();
+            assert!(worker.admit(&reset(7)).is_err());
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            assert!(worker.admit(&reset(7)).is_err());
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            worker.admit(&reset(7)).unwrap();
+            let done = r#"{"event":"done","committed_prefix":8193,"checkpoint_restored_tokens":8193,"replayed_input_tokens":0,"logits_available":true,"checkpoint_reuse":"restored"}"#;
+            let lanes = worker.live_lanes.as_mut().unwrap();
+            assert!(
+                lanes
+                    .commit_input(&json(&done.replace("true", "false")))
+                    .is_err()
+            );
+            lanes.commit_input(&json(done)).unwrap();
+            assert!(worker.admit(&reset(7)).is_err());
+        });
+    }
+
+    #[test]
+    fn oversized_edit_reset_belongs_to_the_negotiating_slot_and_the_whole_plan() {
+        let ids = |n| vec![Json::integer(7); n];
+        let prompt = |n, marker| {
+            let mut tokens = ids(n);
+            tokens[marker] = Json::integer(42);
+            Json::Array(tokens)
+        };
+        let plan = |marker| {
+            Json::new_object([
+                ("live_prefill_plan", prompt(8880, marker)),
+                ("retain_live_prompt", Json::Bool(false)),
+                ("live_repeat_restore", Json::Bool(true)),
+                ("live_edit_restore", Json::Bool(true)),
+            ])
+        };
+        let reset = |marker| {
+            Json::new_object([
+                ("tokens", Json::Array(ids(8704))),
+                ("generate", Json::integer(0)),
+                ("reset", Json::Bool(true)),
+                ("seed", Json::integer(123)),
+                ("sampling", json(r#"{"temperature":0}"#)),
+                ("prefill_final", Json::Bool(false)),
+                ("lane_prompt", prompt(8880, marker)),
+            ])
+        };
+        let request = plan(8877);
+        let text = String::from_utf8(request.dump().unwrap()).unwrap();
+        let hit = r#"{"event":"live_prefill_plan","slot":0,"length":8880,"chunks":[8704,176],"restored":8704}"#;
+        let script = [
+            (PREPARE, ack(0, 0)),
+            (text.as_str(), hit.to_owned()),
+            (LAST, ack(3, 0)),
+            (FIRST, ack(0, 0)),
+            (CANCEL_PAGE, CANCELLED_PAGE.to_owned()),
+            (text.as_str(), hit.to_owned()),
+        ];
+        conversation(&script, |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            configure_pages(worker, true, Some(Json::Bool(true)));
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            let mut fields = worker.ready().object().unwrap().to_vec();
+            fields.push((b"live_repeat_restore_v1".to_vec(), Json::Bool(true)));
+            worker.ready_value = Arc::new(Json::Object(fields.clone()));
+            assert!(worker.plan_live_prefill(&request, deadline).is_err());
+            fields.push((b"live_edit_restore_v1".to_vec(), Json::Bool(true)));
+            worker.ready_value = Arc::new(Json::Object(fields));
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            assert!(worker.plan_live_prefill(&plan(8704), deadline).is_err());
+            let input = reset(8877);
+            assert!(worker.admit(&input).is_err());
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            assert!(worker.admit(&reset(8878)).is_err());
+            assert!(worker.admit(&reset(8600)).is_err());
+            worker.select_live_lane(3, deadline).unwrap();
+            assert!(worker.admit(&input).is_err());
+            worker.select_live_lane(0, deadline).unwrap();
+            worker.cancel_live_page(0, deadline).unwrap();
+            assert!(worker.admit(&input).is_err());
+            worker.plan_live_prefill(&request, deadline).unwrap();
+            let admitted = worker.admit(&input).unwrap();
+            assert!(matches!(
+                admitted.live_reset,
+                Some(crate::mtp_wire::LiveReset::Edit(8704))
+            ));
+            let done = json(
+                r#"{"event":"done","committed_prefix":8704,"checkpoint_restored_tokens":8704,"replayed_input_tokens":0,"logits_available":false,"checkpoint_reuse":"restored"}"#,
+            );
+            worker
+                .live_lanes
+                .as_mut()
+                .unwrap()
+                .commit_input(&done)
+                .unwrap();
+            worker.lane.last_response = Arc::new(done);
+            assert!(worker.admit(&input).is_err());
+            let tail = |marker| {
+                Json::new_object([
+                    ("tokens", prompt(176, marker)),
+                    ("generate", Json::integer(0)),
+                    ("reset", Json::Bool(false)),
+                    ("prefill_final", Json::Bool(true)),
+                ])
+            };
+            assert!(worker.admit(&tail(174)).is_err());
+            assert!(worker.admit(&tail(173)).unwrap().live_reset.is_none());
+            let lanes = worker.live_lanes.as_mut().unwrap();
+            lanes.commit_input(&json(r#"{"committed_prefix":8880,"checkpoint_restored_tokens":0,"replayed_input_tokens":176}"#)).unwrap();
+            assert!(lanes.pages[0].is_none());
+        });
+    }
+
+    #[test]
     fn page_restore_preserves_original_ids_and_switches_only_at_committed_positions() {
         let request = page_prompt(2050);
         let text = String::from_utf8(request.dump().unwrap()).unwrap();
@@ -2538,6 +3083,341 @@ mod tests {
                     assert!(worker.live_lane_response(slot).is_null());
                     assert!(worker.select_live_lane(slot, deadline).is_err());
                 }
+            });
+        }
+    }
+
+    fn grouped_ready() -> Json {
+        let mut ready = page_config(true, Some(Json::Bool(true)));
+        if let Json::Object(fields) = &mut ready {
+            fields.push((b"live_grouped_decode_v1".to_vec(), Json::Bool(true)));
+            fields.push((b"agent_plain_start_v1".to_vec(), Json::Bool(true)));
+        }
+        ready
+    }
+
+    fn prefilled_slot_done(prefix: u64) -> Json {
+        let ready = grouped_ready();
+        let mut fields = ready.object().unwrap().clone();
+        fields.retain(|(key, _)| key != b"event" && key != b"native_mtp_generation");
+        let packet = Json::new_object([
+            ("event", Json::from("done")),
+            ("status", Json::from("prefilled")),
+            ("committed_prefix", Json::integer(prefix)),
+            ("generated_ids", json("[]")),
+            ("continuation_allowed", Json::Bool(true)),
+            (
+                "sampling",
+                json(&format!(
+                    r#"{{"valid":true,"temperature":0.0,"entropy_prefix":{prefix},"entropy_words":0}}"#
+                )),
+            ),
+            (
+                "native_mtp_generation",
+                json(
+                    r#"{"id":0,"active":false,"remaining":0,"pending":false,"committed":0,"emitted":0,"overflow":0,"remaining_compute":0,"total_budget":0,"continuation_allowed":false,"stop_queued":false,"stop_drained":false,"stage_a_controller":null}"#,
+                ),
+            ),
+            ("native_mtp_head_calls", Json::integer(0)),
+            ("native_mtp_prime_calls", Json::integer(prefix)),
+            ("native_mtp_rounds", Json::integer(0)),
+            ("native_mtp_proposed", Json::integer(0)),
+            ("native_mtp_accepted", Json::integer(0)),
+            ("native_mtp_recovery_rounds", Json::integer(0)),
+            ("native_mtp_carried_anchors", Json::integer(0)),
+            ("native_mtp_discarded_anchors", Json::integer(0)),
+        ]);
+        fields.extend_from_slice(packet.object().unwrap());
+        Json::Object(fields)
+    }
+
+    fn grouped_lane_reply(slot: usize, base: u64, gen_id: u64, tok0: u64, tok1: u64) -> Json {
+        let ready = grouped_ready();
+        let mut done_fields = ready.object().unwrap().clone();
+        done_fields.retain(|(key, _)| key != b"event" && key != b"native_mtp_generation");
+        let new_pos = base + 2;
+        let round_ev = Json::new_object([
+            ("event", Json::from("mtp_round")),
+            ("base", Json::integer(base)),
+            ("committed_prefix", Json::integer(new_pos)),
+            ("count", Json::integer(2)),
+            ("accepted", Json::integer(1)),
+            ("proposed", Json::integer(3)),
+            ("grouped_lanes", Json::integer(2)),
+            ("grouped_total_rows", Json::integer(8)),
+            ("lookahead_anchor", Json::Bool(true)),
+            ("used_carried_anchor", Json::Bool(false)),
+            ("pending_anchor", Json::Bool(true)),
+        ]);
+        let tok_ev = Json::new_object([
+            ("event", Json::from("token")),
+            ("id", Json::integer(tok0)),
+            ("committed_prefix", Json::integer(new_pos)),
+            ("token_prefix", Json::integer(base + 1)),
+            ("round_committed_prefix", Json::integer(new_pos)),
+            ("entropy_words", Json::integer(0)),
+        ]);
+        let _ = tok1;
+        let packet = Json::new_object([
+            ("event", Json::from("done")),
+            ("live_round", Json::Bool(true)),
+            ("status", Json::from("length")),
+            ("finish_reason", Json::from("length")),
+            ("stop_id", Json::Null),
+            ("committed_prefix", Json::integer(new_pos)),
+            ("generated_ids", Json::Array(vec![Json::integer(tok0)])),
+            ("continuation_allowed", Json::Bool(true)),
+            (
+                "sampling",
+                json(&format!(
+                    r#"{{"valid":true,"temperature":0.0,"entropy_prefix":{new_pos},"entropy_words":0}}"#
+                )),
+            ),
+            (
+                "native_mtp_generation",
+                json(&format!(
+                    r#"{{"id":{gen_id},"active":true,"remaining":7,"pending":true,"committed":2,"emitted":1,"overflow":1,"remaining_compute":6,"total_budget":8,"continuation_allowed":true,"stop_queued":false,"stop_drained":false,"stage_a_controller":null}}"#
+                )),
+            ),
+            ("native_mtp_head_calls", Json::integer(3)),
+            ("native_mtp_prime_calls", Json::integer(new_pos)),
+            ("native_mtp_rounds", Json::integer(1)),
+            ("native_mtp_proposed", Json::integer(3)),
+            ("native_mtp_accepted", Json::integer(1)),
+            ("native_mtp_recovery_rounds", Json::integer(1)),
+            ("native_mtp_carried_anchors", Json::integer(0)),
+            ("native_mtp_discarded_anchors", Json::integer(0)),
+        ]);
+        done_fields.extend_from_slice(packet.object().unwrap());
+        Json::new_object([
+            ("slot", Json::integer(slot as u64)),
+            ("events", Json::Array(vec![round_ev, tok_ev])),
+            ("done", Json::Object(done_fields)),
+        ])
+    }
+
+    #[test]
+    fn grouped_decode_validates_every_slot_and_updates_active_and_suspended_frontiers() {
+        let req0 = json(
+            r#"{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046,248044],"mtp_generation":{"id":10,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"plain_start_frames":[1,2,3,4]}"#,
+        );
+        let req2 = json(
+            r#"{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046,248044],"mtp_generation":{"id":11,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8}}"#,
+        );
+        let members = [
+            LiveGroupMember {
+                slot: 0,
+                request: &req0,
+                max_verify_rows: Some(4),
+                preserve_solo_width: None,
+            },
+            LiveGroupMember {
+                slot: 2,
+                request: &req2,
+                max_verify_rows: None,
+                preserve_solo_width: Some(true),
+            },
+        ];
+        let expected_wire = r#"{"live_group_round":[{"slot":0,"generate":1,"mtp_generation":{"id":10,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046,248044],"plain_start_frames":[1,2,3,4],"max_verify_rows":4},{"slot":2,"generate":1,"mtp_generation":{"id":11,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046,248044],"preserve_solo_width":true}]}"#;
+        let reply_obj = Json::new_object([
+            ("event", Json::from("live_group_round")),
+            ("active_slot", Json::integer(2)),
+            ("wall_ms", json("19.25")),
+            (
+                "lanes",
+                Json::Array(vec![
+                    grouped_lane_reply(0, 16, 10, 50, 51),
+                    grouped_lane_reply(2, 24, 11, 60, 61),
+                ]),
+            ),
+        ]);
+        let reply_str = String::from_utf8(reply_obj.dump().unwrap()).unwrap();
+        let script = [
+            (PREPARE, ack(0, 0)),
+            (expected_wire, reply_str),
+            (SECOND, ack(1, 0)),
+        ];
+        conversation(&script[..1], |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            // Refused before submission when capability is absent, without invalidating worker.
+            worker.ready_value = Arc::new(page_config(true, Some(Json::Bool(true))));
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            assert!(worker.request_live_group(&members, deadline).is_err());
+            assert!(worker.alive());
+        });
+        conversation(&script[..1], |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            worker.ready_value = Arc::new(grouped_ready());
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            worker.lane.last_response = Arc::new(prefilled_slot_done(16));
+            worker.live_lanes.as_mut().unwrap().suspended[2].last_response =
+                Arc::new(prefilled_slot_done(24));
+            // Pre-submit refusals: duplicate slot, out-of-range slot, bad max_verify_rows, needs_reset.
+            for bad in [
+                vec![
+                    LiveGroupMember {
+                        slot: 0,
+                        request: &req0,
+                        max_verify_rows: None,
+                        preserve_solo_width: None,
+                    },
+                    LiveGroupMember {
+                        slot: 0,
+                        request: &req2,
+                        max_verify_rows: None,
+                        preserve_solo_width: None,
+                    },
+                ],
+                vec![
+                    LiveGroupMember {
+                        slot: 0,
+                        request: &req0,
+                        max_verify_rows: Some(9),
+                        preserve_solo_width: None,
+                    },
+                    LiveGroupMember {
+                        slot: 2,
+                        request: &req2,
+                        max_verify_rows: None,
+                        preserve_solo_width: None,
+                    },
+                ],
+                vec![
+                    LiveGroupMember {
+                        slot: 0,
+                        request: &req0,
+                        max_verify_rows: None,
+                        preserve_solo_width: None,
+                    },
+                    LiveGroupMember {
+                        slot: 4,
+                        request: &req2,
+                        max_verify_rows: None,
+                        preserve_solo_width: None,
+                    },
+                ],
+            ] {
+                assert!(worker.request_live_group(&bad, deadline).is_err());
+                assert!(worker.alive());
+            }
+            worker.live_lanes.as_mut().unwrap().suspended[2].needs_reset = true;
+            assert!(worker.request_live_group(&members, deadline).is_err());
+            assert!(worker.alive());
+        });
+        let first = stage(3, 1);
+        let second = stage(3, 2);
+        let mut staging = short_child_script();
+        staging.extend([
+            (first.as_str(), staged(3, 1)),
+            (second.as_str(), staged(3, 2)),
+        ]);
+        conversation(&staging, |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            worker.ready_value = Arc::new(grouped_ready());
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            bind_short_child(worker, deadline);
+            worker.stage_live_suffix(&json(&first), deadline).unwrap();
+            let lanes = worker.live_lanes.as_mut().unwrap();
+            lanes.suspended[0].last_response = Arc::new(prefilled_slot_done(3));
+            lanes.suspended[2].last_response = Arc::new(prefilled_slot_done(24));
+            assert!(matches!(
+                worker.request_live_group(&members, deadline),
+                Err(WorkerError::Refused(
+                    "grouped live decode requires idle suffix scratch"
+                ))
+            ));
+            worker.stage_live_suffix(&json(&second), deadline).unwrap();
+        });
+        conversation(&script, |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            worker.ready_value = Arc::new(grouped_ready());
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            worker.lane.last_response = Arc::new(prefilled_slot_done(16));
+            worker.live_lanes.as_mut().unwrap().suspended[2].last_response =
+                Arc::new(prefilled_slot_done(24));
+            let replies = worker.request_live_group(&members, deadline).unwrap();
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0].slot, 0);
+            assert_eq!(replies[1].slot, 2);
+            assert_eq!(replies[0].events.len(), 2);
+            assert_eq!(worker.live_lanes.as_ref().unwrap().active, 2);
+            assert_eq!(worker.last_response(), &replies[1].done);
+            assert_eq!(worker.live_lane_response(0), &replies[0].done);
+            assert_eq!(worker.live_lane_response(2), &replies[1].done);
+            worker.select_live_lane(2, deadline).unwrap();
+            assert_eq!(worker.live_switch_times(), (0, 0));
+            worker.select_live_lane(1, deadline).unwrap();
+            assert_eq!(worker.live_lane_response(2), &replies[1].done);
+        });
+    }
+
+    #[test]
+    fn malformed_grouped_decode_reply_invalidates_every_slot() {
+        let req0 = json(
+            r#"{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046],"mtp_generation":{"id":10,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8}}"#,
+        );
+        let req1 = json(
+            r#"{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046],"mtp_generation":{"id":11,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8}}"#,
+        );
+        let wire = r#"{"live_group_round":[{"slot":0,"generate":1,"mtp_generation":{"id":10,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046]},{"slot":1,"generate":1,"mtp_generation":{"id":11,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046]}]}"#;
+        let valid = Json::new_object([
+            ("event", Json::from("live_group_round")),
+            ("active_slot", Json::integer(1)),
+            ("wall_ms", json("12.0")),
+            (
+                "lanes",
+                Json::Array(vec![
+                    grouped_lane_reply(0, 16, 10, 50, 51),
+                    grouped_lane_reply(1, 16, 11, 60, 61),
+                ]),
+            ),
+        ]);
+        let valid_text = String::from_utf8(valid.dump().unwrap()).unwrap();
+        let full = valid_text.replace(r#""live_round":true,"#, "");
+        for bad_reply in [
+            valid_text.replace(r#""id":11,"active":true"#, r#""id":10,"active":true"#),
+            full.replace(r#""id":11,"active":true"#, r#""id":10,"active":true"#),
+            full.replace(r#""overflow":1"#, r#""overflow":0"#),
+            valid_text.replace("\"active_slot\":1", "\"active_slot\":4"),
+            valid_text.replacen("\"slot\":1", "\"slot\":2", 1),
+            valid_text.replacen("\"native_mtp_proposed\":3", "\"native_mtp_proposed\":2", 1),
+            PRESSURE.to_owned(),
+        ] {
+            let is_pressure = bad_reply == PRESSURE;
+            conversation(&[(PREPARE, ack(0, 0)), (wire, bad_reply)], |worker| {
+                let deadline = Instant::now() + TIMEOUT;
+                worker.ready_value = Arc::new(grouped_ready());
+                worker.lane.last_response = Arc::clone(&worker.ready_value);
+                worker.prepare_live_lanes(4, deadline).unwrap();
+                worker.lane.last_response = Arc::new(prefilled_slot_done(16));
+                worker.live_lanes.as_mut().unwrap().suspended[1].last_response =
+                    Arc::new(prefilled_slot_done(16));
+                let err = worker
+                    .request_live_group(
+                        &[
+                            LiveGroupMember {
+                                slot: 0,
+                                request: &req0,
+                                max_verify_rows: None,
+                                preserve_solo_width: None,
+                            },
+                            LiveGroupMember {
+                                slot: 1,
+                                request: &req1,
+                                max_verify_rows: None,
+                                preserve_solo_width: None,
+                            },
+                        ],
+                        deadline,
+                    )
+                    .unwrap_err();
+                assert_eq!(matches!(err, WorkerError::HostMemoryPressure), is_pressure);
+                assert!(worker.io.failed && worker.live_lanes.is_none());
+                assert_eq!(worker.last_response(), &Json::Null);
             });
         }
     }
