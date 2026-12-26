@@ -99,6 +99,7 @@ pub struct ServeOptions {
     pub prefill_grouped: String,
     pub prefill_grouped_explicit: bool,
     pub known_token_capacity: u32,
+    pub known_token_capacity_explicit: bool,
     pub context_length: u32,
     pub native_memory_gib: Option<u32>,
     pub q8_tile64_cache: Option<bool>,
@@ -190,6 +191,7 @@ impl Default for ServeOptions {
             prefill_grouped: "f32".to_owned(),
             prefill_grouped_explicit: false,
             known_token_capacity: 2048,
+            known_token_capacity_explicit: false,
             context_length: 65_536,
             native_memory_gib: None,
             q8_tile64_cache: None,
@@ -284,6 +286,10 @@ impl fmt::Debug for ServeOptions {
             .field("prefill_grouped", &self.prefill_grouped)
             .field("prefill_grouped_explicit", &self.prefill_grouped_explicit)
             .field("known_token_capacity", &self.known_token_capacity)
+            .field(
+                "known_token_capacity_explicit",
+                &self.known_token_capacity_explicit,
+            )
             .field("context_length", &self.context_length)
             .field("native_memory_gib", &self.native_memory_gib)
             .field("q8_tile64_cache", &self.q8_tile64_cache)
@@ -471,6 +477,7 @@ pub(crate) struct ResolvedPerfEnv {
     pub agent_batch: &'static str,
     pub agent_batch_to_set: Option<&'static str>,
     pub qsa_range: Option<&'static str>,
+    pub weight_lease: Option<&'static str>,
 }
 
 fn read_aliased_cli_env<F>(
@@ -598,6 +605,25 @@ where
         Some(_) => {
             return Err(CliError::Validation(
                 "TOKSPUR_AGENT_BATCH requires off, on, 0, 1 or lookup".to_owned(),
+            ));
+        }
+    };
+
+    let weight_lease = match read_aliased_cli_env(
+        "TOKSPUR_WEIGHT_LEASE",
+        "TOKSPUR_PERF_WEIGHT_LEASE",
+        "conflicting TOKSPUR_WEIGHT_LEASE and TOKSPUR_PERF_WEIGHT_LEASE",
+        "TOKSPUR_WEIGHT_LEASE requires 0 or 1",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("0") => Some("0"),
+        Some("1") => Some("1"),
+        Some(_) => {
+            return Err(CliError::Validation(
+                "TOKSPUR_WEIGHT_LEASE requires 0 or 1".to_owned(),
             ));
         }
     };
@@ -730,6 +756,7 @@ where
         agent_batch,
         agent_batch_to_set,
         qsa_range,
+        weight_lease,
     })
 }
 
@@ -745,6 +772,10 @@ pub(crate) fn apply_perf_env(perf: &ResolvedPerfEnv, env: &mut BTreeMap<String, 
     if let Some(v) = perf.agent_batch_to_set {
         env.remove("TOKSPUR_PERF_BATCH");
         env.insert("TOKSPUR_AGENT_BATCH".to_owned(), v.to_owned());
+    }
+    if let Some(v) = perf.weight_lease {
+        env.remove("TOKSPUR_PERF_WEIGHT_LEASE");
+        env.insert("TOKSPUR_WEIGHT_LEASE".to_owned(), v.to_owned());
     }
     if let Some(v) = perf.qsa_range {
         env.remove("TOKSPUR_PERF_QSA_RANGE");
@@ -865,6 +896,14 @@ where
             "Unsupported known_token_capacity: {} (expected 512, 1024 or 2048)",
             opts.known_token_capacity
         )));
+    }
+    if model == crate::layout::ModelProfile::Qwen4
+        && opts.known_token_capacity_explicit
+        && opts.drafter == "off"
+    {
+        return Err(CliError::Validation(
+            "Qwen4 --known-token-capacity requires --drafter mtp or dflash2".to_owned(),
+        ));
     }
     if extended_memory(opts.context_length).is_some() {
         if opts.drafter == "mtp" {
@@ -1546,8 +1585,33 @@ pub fn build_carrier_flags_with_metal4(
         } else {
             opts.prefill_dense.as_str()
         };
+        // Recheck the worker budget after profile selection. Only automatic packet sizes follow the prefill policy.
+        let wide_capable = opts.drafter == "dflash2"
+            && host_metal4
+            && verify_nax == "on"
+            && opts.verify_nax_m8
+            && opts.known_token_capacity == 2048
+            && opts.native_memory_gib.is_none_or(|gib| gib >= 48);
+        let implicit_wide = opts.speed_preset
+            && opts.drafter == "dflash2"
+            && opts.prefill_grouped == "nax"
+            && !opts.prefill_grouped_explicit;
+        let explicit_wide = opts.prefill_grouped == "nax"
+            && opts.prefill_grouped_explicit
+            && opts.known_token_capacity == 2048;
+        let wide = (implicit_wide || explicit_wide) && wide_capable;
+        let capacity = if opts.known_token_capacity_explicit || wide {
+            opts.known_token_capacity
+        } else {
+            512
+        };
+        let grouped = if implicit_wide && !wide {
+            "f32"
+        } else {
+            opts.prefill_grouped.as_str()
+        };
         let qwen4_hc_rows = if matches!(qwen4_prefill_dense, "nax" | "f32-staged")
-            && matches!(opts.prefill_grouped.as_str(), "f32" | "auto" | "nax")
+            && matches!(grouped, "f32" | "auto" | "nax")
         {
             "on"
         } else {
@@ -1555,9 +1619,9 @@ pub fn build_carrier_flags_with_metal4(
         };
         for (name, value) in [
             ("--native-prefill-input512", "on"),
-            ("--native-known-token-capacity", "512"),
+            ("--native-known-token-capacity", &capacity.to_string()),
             ("--native-prefill-dense", qwen4_prefill_dense),
-            ("--native-prefill-grouped", opts.prefill_grouped.as_str()),
+            ("--native-prefill-grouped", grouped),
             ("--native-prefill-final-logits", "on"),
             ("--native-prefill-hc-rows", qwen4_hc_rows),
             (

@@ -28,6 +28,7 @@ use crate::protocols::{
     build_messages_response, build_responses_response,
 };
 use crate::request_timing::PhaseStamps;
+use tokspur_wire::mtp_wire::LiveReset;
 use tokspur_wire::worker::{LivePrefillPlan, WorkerError};
 
 #[cfg(feature = "verify8")]
@@ -1182,6 +1183,7 @@ impl ServeSession {
             sink,
             &mut None,
             None,
+            None,
         )?
         .ok_or_else(|| AdmissionError::Refused("unexpected generation yield").into())
     }
@@ -1194,7 +1196,31 @@ impl ServeSession {
         response_id: &[u8],
         target: ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
+        named_chunk: Option<EventChunkSink<'_>>,
+    ) -> Result<Json> {
+        self.complete_with_prompt(
+            request,
+            protocol,
+            response_id,
+            target,
+            sink,
+            named_chunk,
+            None,
+        )
+    }
+
+    // Only the live HTTP queue supplies IDs, from this server's validated renderer.
+    // The worker still compares the full prompt and its execution policy on restore.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_with_prompt(
+        &mut self,
+        request: &AdmittedChat,
+        protocol: ApiProtocol,
+        response_id: &[u8],
+        target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
         mut named_chunk: Option<EventChunkSink<'_>>,
+        routed: Option<&[u32]>,
     ) -> Result<Json> {
         let request_start = std::time::Instant::now();
         self.last_req_telemetry = None;
@@ -1213,6 +1239,7 @@ impl ServeSession {
             sink,
             &mut named_chunk,
             None,
+            routed,
         )?
         .ok_or_else(|| AdmissionError::Refused("unexpected generation yield").into())
     }
@@ -1392,6 +1419,7 @@ impl ServeSession {
             sink,
             &mut None,
             Some(turn),
+            None,
         )
     }
 
@@ -1406,6 +1434,7 @@ impl ServeSession {
         sink: &mut ServeSink<'_>,
         named_chunk: &mut Option<EventChunkSink<'_>>,
         mut turn: Option<&mut AgentTurn>,
+        routed: Option<&[u32]>,
     ) -> Result<Option<Json>> {
         self.live_latest_complete = false;
         let live_latest_interest = self.live_latest_interest.take();
@@ -1462,14 +1491,27 @@ impl ServeSession {
             }
             _ => None,
         };
-        let base_prompt = if resume || in_batch || child.is_some() {
-            Vec::new()
+        let encoded;
+        let base_prompt: &[u32] = if let Some(ids) = routed {
+            require(
+                self.live_forks
+                    && live_binding.is_none()
+                    && turn.is_none()
+                    && !retain_live_prompt
+                    && !ids.is_empty()
+                    && ids.len() < context_cap,
+                "routed prompt requires an ordinary live request",
+            )?;
+            ids
+        } else if resume || in_batch || child.is_some() {
+            &[]
         } else {
-            (self.codec.encode)(&(self.codec.render)(&request.render)?)?
+            encoded = (self.codec.encode)(&(self.codec.render)(&request.render)?)?;
+            &encoded
         };
         let mut prompt = match turn.as_deref_mut() {
             Some(t) if resume || in_batch => std::mem::take(&mut t.tokens),
-            _ => child.unwrap_or_else(|| base_prompt.clone()),
+            _ => child.unwrap_or_else(|| base_prompt.to_vec()),
         };
         let mut restored_reasoning: Option<Vec<(usize, Vec<u8>)>> = None;
         let mut restored_lane_idx: Option<usize> = None;
@@ -1520,22 +1562,22 @@ impl ServeSession {
                     continue;
                 }
                 let candidate: &[u32] = if lane.turns.is_empty() {
-                    &base_prompt
+                    base_prompt
                 } else if let Some(pos) = cached_by_turns
                     .iter()
                     .position(|(turns, _)| *turns == lane.turns.as_slice())
                 {
-                    cached_by_turns[pos].1.as_deref().unwrap_or(&base_prompt)
+                    cached_by_turns[pos].1.as_deref().unwrap_or(base_prompt)
                 } else if let Some(filled) =
                     Self::fill_saved_reasoning(&request.render, &lane.turns)?
                 {
                     let encoded = (self.codec.encode)(&(self.codec.render)(&filled)?)?;
                     let slot = cached_by_turns.len();
                     cached_by_turns.push((&lane.turns, Some(encoded)));
-                    cached_by_turns[slot].1.as_deref().unwrap_or(&base_prompt)
+                    cached_by_turns[slot].1.as_deref().unwrap_or(base_prompt)
                 } else {
                     cached_by_turns.push((&lane.turns, None));
-                    &base_prompt
+                    base_prompt
                 };
                 let matched = if candidate.len() > lane.committed.len()
                     && candidate.len() < context_cap
@@ -1964,6 +2006,13 @@ fn live_publish_latest(
     Ok(())
 }
 
+#[derive(Default)]
+struct LiveRestores {
+    page_cut: Option<usize>,
+    repeat: bool,
+    edit: bool,
+}
+
 /// Ask the native planner for the original GPU launches. Planning consumes
 /// no tokens and must leave the MTP previous response and counters intact.
 /// Validate the entire partition before submitting the first token.
@@ -1974,8 +2023,10 @@ fn live_prefill_plan(
     input_packet: usize,
     retain: bool,
     root: Option<&Json>,
-    page_cut: Option<usize>,
+    restores: LiveRestores,
 ) -> Result<LivePrefillPlan> {
+    let page_cut = restores.page_cut;
+    let repeat = restores.repeat && root.is_none() && !retain && prompt.len() > input_packet;
     require(
         (1..=32_766).contains(&prompt.len()) && input_packet > 0,
         "invalid live prefill length or input packet",
@@ -1989,6 +2040,15 @@ fn live_prefill_plan(
         ("live_prefill_plan", Json::Array(ids)),
         ("retain_live_prompt", Json::Bool(retain)),
     ];
+    let edit = repeat
+        && restores.edit
+        && LivePrefillPlan::edit_eligible(prompt.len(), input_packet, page_cut);
+    if repeat {
+        fields.push(("live_repeat_restore", Json::Bool(true)));
+    }
+    if edit {
+        fields.push(("live_edit_restore", Json::Bool(true)));
+    }
     if let Some(root) = root {
         fields.push(("live_root", root.clone()));
     }
@@ -2004,6 +2064,12 @@ fn live_prefill_plan(
     Ok(match (root, page_cut) {
         (Some(root), _) => {
             LivePrefillPlan::parse_root(&plan, prompt.len(), input_packet, retain, root)?
+        }
+        (None, Some(cut)) if edit => {
+            LivePrefillPlan::parse_with_edit_restore(&plan, prompt.len(), input_packet, cut)?
+        }
+        (None, cut) if repeat => {
+            LivePrefillPlan::parse_with_repeat_restore(&plan, prompt.len(), input_packet, cut)?
         }
         (None, Some(cut)) if !retain => {
             LivePrefillPlan::parse_with_page_restore(&plan, prompt.len(), input_packet, cut)?
@@ -2504,11 +2570,26 @@ impl Completion<'_> {
         planned_restore: u64,
     ) -> Result<()> {
         cancelled(sink)?;
-        let mut reply = tokspur_wire::mtp_wire::MtpWireReply::new(
+        let live_reset = if session.live_preemption
+            && planned_restore > 0
+            && planned_restore
+                > u64::from(tokspur_wire::mtp_wire::mtp_input_packet(
+                    &session.mtp_ready,
+                )?) {
+            Some(if field(&job, "prefill_final")?.boolean()? {
+                LiveReset::Repeat(planned_restore as usize)
+            } else {
+                LiveReset::Edit(planned_restore as usize)
+            })
+        } else {
+            None
+        };
+        let mut reply = tokspur_wire::mtp_wire::MtpWireReply::with_live_reset(
             &session.mtp_ready,
             &session.mtp_previous,
             &job,
             session.mtp_resync,
+            live_reset,
         )?;
         let done = target(&job, &mut |event: &Json| {
             reply.event(event)?;
@@ -3468,7 +3549,12 @@ impl Completion<'_> {
                     input_packet,
                     self.retain_live_prompt,
                     root.as_ref(),
-                    page_cut,
+                    LiveRestores {
+                        page_cut,
+                        repeat: session.mtp_ready.find("live_repeat_restore_v1")?
+                            == Some(&Json::Bool(true)),
+                        edit: tokspur_wire::mtp_wire::live_edits_enabled(&session.mtp_ready)?,
+                    },
                 )?)
             } else {
                 None

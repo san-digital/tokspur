@@ -1839,6 +1839,43 @@ static inline void expert_gate_accum_qwen4_f32(
     }
 }
 
+template <uint T>
+static inline void expert_gate_accum_flash_f32(
+    device const float* w_row,
+    device const uchar* input_bytes,
+    device coherent(device) uchar* exp_out_bytes,
+    uint columns,
+    uint out,
+    ulong input_stride_bytes,
+    ulong output_stride_bytes,
+    ushort lane,
+    device atomic_uint* error) {
+    float s[T];
+    #pragma unroll
+    for (uint m = 0u; m < T; ++m) s[m] = 0.0f;
+
+    device const uchar* x_col = input_bytes + ulong(lane) * sizeof(float);
+    #pragma unroll 4
+    for (uint k = uint(lane); k < columns; k += 32u, x_col += 128ul) {
+        const float w = w_row[k];
+        #pragma unroll
+        for (uint m = 0u; m < T; ++m) {
+            const float xv = *reinterpret_cast<device const float*>(x_col + ulong(m) * input_stride_bytes);
+            s[m] += w * xv;
+        }
+    }
+
+    #pragma unroll
+    for (uint m = 0u; m < T; ++m) {
+        const float total = simd_sum(s[m]);
+        if (!lane) {
+            device coherent(device) float* y_row = reinterpret_cast<device coherent(device) float*>(
+                exp_out_bytes + ulong(m) * output_stride_bytes);
+            checked_write_f32_coherent(y_row, out, total, error);
+        }
+    }
+}
+
 } // namespace qwen4_router_detail
 
 // Single-dispatch 0-ULP barrier-free 256-thread (8 SGs/TG, 128 B SRAM) fusion of FP32 router projection
@@ -1983,6 +2020,167 @@ kernel void verify_fused_router_topk_shared_qwen4_f32(
         #pragma unroll 4
         for (uint k = begin + uint(lane); k < end; k += 32u) {
             sum = fma(shared_weights[k], x_row[k], sum);
+        }
+        const float part = simd_sum(sum);
+        if (!lane) {
+            if (!isfinite(part)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            s_part[sp] = part;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint sp = 0u; sp < a.splits; ++sp) {
+            total += s_part[sp];
+        }
+        qwen4_router_detail::checked_write_f32(y_row, 0u, total, error);
+    }
+}
+
+// Single-dispatch 0-ULP barrier-free 256-thread (8 SGs/TG, 128 B SRAM) fusion of Flash-Next FP32 router
+// projection (64 TGs x 8 experts = 512 experts) + shared-expert scalar gate + single-pass 1-SG/token Top-10
+// routing, preserving the exact scalar multiply-add order of verify_fused_expert_and_shared_gate_f32 + graph_route_batch.
+kernel void verify_fused_router_topk_shared_flash_f32(
+    device const float* exp_weights [[buffer(0)]],
+    device const float* shared_weights [[buffer(1)]],
+    device const uchar* input_bytes [[buffer(2)]],
+    device coherent(device) uchar* exp_out_bytes [[buffer(3)]],
+    device uchar* shared_out_bytes [[buffer(4)]],
+    device uint* out_indices [[buffer(5)]],
+    device float* out_weights [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    device atomic_uint* route_counter [[buffer(8)]],
+    constant qwen4_router_detail::VerifyFusedRouterTopkSharedArgs& a [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_part[32];
+
+    if (!a.tokens || a.tokens > 8u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
+        a.outputs != 512u || a.selected != 10u || a.exp_groups != 64u || a.splits > 32u ||
+        a.mode > 1u || a.normalise > 1u ||
+        (a.input_stride_bytes % 4u) != 0u || (a.router_stride_bytes % 4u) != 0u || (a.shared_stride_bytes % 4u) != 0u ||
+        a.input_stride_bytes < ulong(a.columns) * 4ul || a.router_stride_bytes < ulong(a.outputs) * 4ul) {
+        if (!group && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    if (group < a.exp_groups) {
+        const uint out = group * 8u + uint(sg);
+        device const float* w_row = exp_weights + ulong(out) * a.columns;
+        switch (a.tokens) {
+            case 1u: qwen4_router_detail::expert_gate_accum_flash_f32<1>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 2u: qwen4_router_detail::expert_gate_accum_flash_f32<2>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 3u: qwen4_router_detail::expert_gate_accum_flash_f32<3>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 4u: qwen4_router_detail::expert_gate_accum_flash_f32<4>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 5u: qwen4_router_detail::expert_gate_accum_flash_f32<5>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 6u: qwen4_router_detail::expert_gate_accum_flash_f32<6>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            case 7u: qwen4_router_detail::expert_gate_accum_flash_f32<7>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+            default: qwen4_router_detail::expert_gate_accum_flash_f32<8>(w_row, input_bytes, exp_out_bytes, a.columns, out, a.input_stride_bytes, a.router_stride_bytes, lane, error); break;
+        }
+
+        threadgroup uint* arrival_ptr = reinterpret_cast<threadgroup uint*>(s_part);
+        if (qwen4_router_detail::split_arrive_last(route_counter, a.exp_groups, tid, arrival_ptr)) {
+            const uint row = uint(sg);
+            if (row < a.tokens) {
+                device coherent(device) const float* row_logits = reinterpret_cast<device coherent(device) const float*>(
+                    exp_out_bytes + ulong(row) * a.router_stride_bytes);
+                device uint* row_indices = out_indices + ulong(row) * 10ul;
+                device float* row_weights = out_weights + ulong(row) * 10ul;
+                float r_cand[16];
+                uint bad_in = 0u;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < 16u; ++k) {
+                    const uint i = uint(lane) + k * 32u;
+                    const float value = row_logits[i];
+                    if (!isfinite(value)) bad_in = 1u;
+                    r_cand[k] = isfinite(value) ? value : -INFINITY;
+                }
+                if (bad_in) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                float chosen_logit_0 = 0.0f;
+                float chosen_lo = 0.0f;
+                for (uint sel = 0u; sel < 10u; ++sel) {
+                    float best = -INFINITY;
+                    uint expert = 0xffffffffu;
+                    #pragma clang loop unroll(full)
+                    for (uint k = 0u; k < 16u; ++k) {
+                        const uint i = uint(lane) + k * 32u;
+                        if (r_cand[k] > best || (r_cand[k] == best && i < expert)) {
+                            best = r_cand[k];
+                            expert = i;
+                        }
+                    }
+                    const float score = simd_max(best);
+                    uint chosen = simd_min(best == score ? expert : 0xffffffffu);
+                    if (chosen >= 512u) {
+                        if (lane == 0u) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+                        chosen = 0u;
+                    }
+                    if (lane == 0u) row_indices[sel] = chosen;
+                    const float chosen_val = isfinite(score) ? score : row_logits[chosen];
+                    if (sel == 0u) chosen_logit_0 = chosen_val;
+                    if (sel == uint(lane)) chosen_lo = chosen_val;
+                    #pragma clang loop unroll(full)
+                    for (uint k = 0u; k < 16u; ++k) {
+                        if (chosen == uint(lane) + k * 32u) r_cand[k] = -INFINITY;
+                    }
+                }
+                const float act_lo = (uint(lane) < 10u)
+                    ? qwen4_router_detail::route_activation_exact(chosen_lo, chosen_logit_0, a.mode, a.normalise)
+                    : 0.0f;
+                float sum = a.mode ? 1.0f : 0.0f;
+                if (a.normalise) {
+                    sum = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 10u; ++i) sum += simd_broadcast(act_lo, ushort(i));
+                } else if (!a.mode) {
+                    for (uint base_i = 0u; base_i < 512u; base_i += 32u) {
+                        const float term = exp(row_logits[base_i + uint(lane)] - chosen_logit_0);
+                        #pragma clang loop unroll(full)
+                        for (uint l = 0u; l < 32u; ++l) sum += simd_broadcast(term, ushort(l));
+                    }
+                }
+                if (!isfinite(sum) || sum <= 0.0f) {
+                    if (lane == 0u) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+                    sum = 1.0f;
+                }
+                if (uint(lane) < 10u) {
+                    qwen4_router_detail::checked_write_f32(row_weights, uint(lane), act_lo / sum, error);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            qwen4_router_detail::split_release(route_counter, tid);
+        }
+        return;
+    }
+
+    const uint tok = group - a.exp_groups;
+    if (tok >= a.tokens) return;
+    device const float* x_row = reinterpret_cast<device const float*>(input_bytes + ulong(tok) * a.input_stride_bytes);
+    device float* y_row = reinterpret_cast<device float*>(shared_out_bytes + ulong(tok) * a.shared_stride_bytes);
+
+    if (a.splits <= 1u) {
+        if (sg != 0u) return;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (uint k = uint(lane); k < a.columns; k += 32u) {
+            sum += shared_weights[k] * x_row[k];
+        }
+        const float total = simd_sum(sum);
+        if (!lane) qwen4_router_detail::checked_write_f32(y_row, 0u, total, error);
+        return;
+    }
+
+    const uint width = ((a.columns + a.splits * 32u - 1u) / (a.splits * 32u)) * 32u;
+    for (uint sp = uint(sg); sp < a.splits; sp += 8u) {
+        const uint begin = sp * width;
+        const uint end = begin < a.columns ? min(begin + width, a.columns) : a.columns;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (uint k = begin + uint(lane); k < end; k += 32u) {
+            sum += shared_weights[k] * x_row[k];
         }
         const float part = simd_sum(sum);
         if (!lane) {

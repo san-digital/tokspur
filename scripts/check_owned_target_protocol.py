@@ -206,6 +206,18 @@ void check_parked_lanes() {
     check(plan.pre_copy_evictions == std::vector<size_t>{0}, "older retries still yield space");
     plan = plan_parked_lane_admission(competing, 20, 20, unrelated, true, same, 20);
     check(plan.pre_copy_evictions == std::vector<size_t>({0,1}), "retry retention may not exceed the cache budget");
+    FakeParkedLane old_unrelated{{9,9}, true, same};
+    old_unrelated.last_access_tick = 1;
+    FakeParkedLane pb_prefix{{2,4,6,8}, true, same};
+    pb_prefix.prompt_boundary = true;
+    pb_prefix.last_access_tick = 5;
+    const std::vector<FakeParkedLane> with_pb{old_unrelated, pb_prefix};
+    plan = plan_parked_lane_admission(with_pb, 20, 20, next, false, same, 10, nullptr, false);
+    check(plan.pre_copy_evictions == std::vector<size_t>{0}, "turn tail preserves prompt-boundary checkpoint by evicting older unrelated lane");
+    plan = plan_parked_lane_admission(with_pb, 20, 20, next, true, same, 10, nullptr, true);
+    check(plan.pre_copy_evictions == std::vector<size_t>{1}, "later prompt boundary supersedes earlier non-root prompt boundary");
+    plan = plan_parked_lane_admission(std::vector<FakeParkedLane>{pb_prefix}, 10, 10, next, false, same, 10, nullptr, false);
+    check(plan.pre_copy_evictions == std::vector<size_t>{0}, "prompt-boundary checkpoint still yields when no older lane exists");
     parked.bytes = 237;
     check(parked.reclaim() == 237 && parked.bytes == 0 && parked.lanes.empty() && parked.evictions == 4, "parked reclaim must release every accounted entry");
     check(parked.reclaim() == 0 && parked.evictions == 4, "repeated parked reclaim must be idempotent");

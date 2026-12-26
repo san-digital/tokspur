@@ -176,7 +176,7 @@ static_assert(sizeof(GroupedQ4KArgs) == 56, "grouped Q4_K argument ABI");
 inline bool grouped_q4_k_valid(constant GroupedQ4KArgs& a) {
     return a.columns && a.columns <= 65536u && !(a.columns % 256u) && a.rows && a.rows <= 1000000u &&
         a.experts && a.experts <= 512u && a.selected && a.selected <= 16u && a.selected <= a.experts &&
-        a.tokens && a.tokens <= 2048u && a.broadcast <= 1u &&
+        a.tokens && a.tokens <= 4096u && a.broadcast <= 1u &&
         a.row_bytes == (a.columns / 256u) * 144u &&
         a.expert_stride_bytes == ulong(a.row_bytes) * a.rows &&
         a.expert_stride_bytes * a.experts <= (2ul << 30) &&
@@ -207,7 +207,9 @@ static inline void grouped_raw_q4_k_tile(device const uchar* weights, device con
         return;
     }
     const uint tile_n = min(32u, counts[expert] - start);
-    constexpr ushort Outputs = 2u;
+    // A 512-wide down projection has one superblock per lane. Share the
+    // input fragment across four output rows in each half SIMD group.
+    constexpr ushort Outputs = Lanes == 16u ? 4u : 2u;
     const uint sg_base_row = (group.x * 2u + subgroup) * (32u / Lanes) * Outputs;
     if (sg_base_row >= a.rows) return;
 
@@ -217,9 +219,7 @@ static inline void grouped_raw_q4_k_tile(device const uchar* weights, device con
     const ushort ix = dot_lane / 8u, iq = (dot_lane % 8u) / 4u, ir = dot_lane % 4u;
     const uint nb = a.columns / 256u;
     constexpr ushort Rows = Outputs * (GateUp ? 2u : 1u);
-    // Gate/up keeps two matrices live. Bound both paths to eight partial
-    // sums per lane without changing the reduction order within a token.
-    constexpr uint MaxBatch = GateUp ? 2u : 4u;
+    constexpr uint MaxBatch = GateUp ? 2u : (Lanes == 16u ? 8u : 4u);
 
     for (uint sub = 0u; sub < tile_n; sub += MaxBatch) {
         const uint nt = min(MaxBatch, tile_n - sub);
@@ -272,7 +272,10 @@ static inline void grouped_raw_q4_k_tile(device const uchar* weights, device con
                 }
             }
 
-            for (uint m = 0u; m < nt; ++m) {
+            // Keep each dot in registers. Inactive and invalid slots are
+            // already marked above and never read a routed activation.
+            #pragma unroll
+            for (uint m = 0u; m < MaxBatch; ++m) {
                 if (rids[m] == UINT_MAX) continue;
                 device const float* y4 = ys[m] + ib * 256u + 64u * iq + 8u * ir;
                 float yl[16], yh[16];

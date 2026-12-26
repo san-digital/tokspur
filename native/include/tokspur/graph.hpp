@@ -35,6 +35,7 @@
 #endif
 #include "tokspur/routing.hpp"
 #include "tokspur/memory.hpp"
+#include "tokspur/weight_lease.hpp"
 #include "tokspur/gdn_math.hpp"
 #include "tokspur/gdn_tile.hpp"
 #include "tokspur/attention_math.hpp"
@@ -481,8 +482,9 @@ public:
     explicit MetalGraph(const std::filesystem::path& owned_library, uint64_t byte_budget);
     ~MetalGraph();
     // Keep existing immutable weight mappings available between nearby requests.
-    bool prepare_mapped_weight_residency();
-    void note_weight_activity();
+    bool prepare_mapped_weight_residency(std::function<residency_trial::Sample()> trial_memory_ok = {});
+    [[nodiscard]] residency_trial::Status weight_lease_status(bool begin_packet = false) const;
+    void note_weight_activity(uint64_t packet_epoch = 0);
     bool suspend_mapped_weight_residency();
     MetalGraph(const MetalGraph&) = delete;
     MetalGraph& operator=(const MetalGraph&) = delete;
@@ -1002,7 +1004,9 @@ public:
     void record_verify_nax_moe_ops(uint32_t rows, bool top10, bool batched);
     [[nodiscard]] VerifyNaxTop10MixtureTelemetry verify_nax_top10_mixture_telemetry() const;
     void prepare_dense_mm_q8(PrefillWeightLayout layout);
-    void dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
+    [[nodiscard]] uint32_t prefill_q8_unpack_dispatches(GpuView matrix, uint32_t tokens) const;
+    void dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input, GpuRowsF32 output,
+                     bool reuse_bf16 = false, bool allow_unpack = false);
     void dense_mm_q8_bf16in(PrefillWeightLayout layout, GpuView matrix, GpuRowsF32 input_bf16, GpuRowsF32 output);
     void prepare_dense_mm_bf16();
     void dense_mm_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);

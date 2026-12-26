@@ -923,8 +923,8 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
         "tokspur-pack-v2.asa.gguf"
     )
     assert command[command.index("--native-mtp-depth") + 1] == "3"
-    assert command[command.index("--native-mtp-output-packet") + 1] == "64"
-    assert command[command.index("--native-mtp-first-output-packet") + 1] == "8"
+    assert command[command.index("--native-mtp-output-packet") + 1] == "8"
+    assert command[command.index("--native-mtp-first-output-packet") + 1] == "1"
     assert command[command.index("--native-prefill-dense") + 1] == "nax"
     assert command[command.index("--native-prefill-grouped") + 1] == "nax"
     assert "--native-prefill-router-fast" not in command
@@ -1043,7 +1043,7 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
     )
     assert (
         df_default_cmd[df_default_cmd.index("--native-dflash2-vocab-slice") + 1]
-        == "32768"
+        == "98304"
     )
     assert (
         df_default_cmd[df_default_cmd.index("--native-dflash2-defer-context") + 1]
@@ -1077,7 +1077,7 @@ def test_mtp_depth_speed_preset_and_dflash2_precision_forwarding(
         == "horizon"
     )
     assert df_command[df_command.index("--native-dflash2-max-drafts") + 1] == "4"
-    assert df_command[df_command.index("--native-dflash2-vocab-slice") + 1] == "32768"
+    assert df_command[df_command.index("--native-dflash2-vocab-slice") + 1] == "98304"
     assert df_command[df_command.index("--native-dflash2-defer-context") + 1] == "on"
     assert df_command[df_command.index("--native-dflash2-verify-rows") + 1] == "all"
     assert "--native-verify-nax" not in df_command

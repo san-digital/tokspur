@@ -105,6 +105,7 @@ struct ChunkedPrefillStore {
             GpuView state{};
             NgramHistory history{};
             uint32_t cut = 0;
+            bool edit = false;
         };
         struct Slot {
             AgentState state;
@@ -139,12 +140,13 @@ struct ChunkedPrefillStore {
                                     : suffix.steps);
         }
         LiveLanes(MetalGraph& graph, uint32_t n) : g(graph), count(n) {}
-        void use_suspended_banks() const {
+        void use_suspended_banks(uint32_t exclude_slot_mask = 0) const {
             // Slot zero uses the original stack allocations. Each additional
             // slot has one charged bank. Keep paused generations in the Metal
             // working set while another slot performs a long prefill or decode.
             for (uint32_t i = 1; i < count; ++i)
-                if (slots[i].suspended) g.use_suspended_live_bank(banks[i - 1]);
+                if (slots[i].suspended && (exclude_slot_mask & (1u << i)) == 0u)
+                    g.use_suspended_live_bank(banks[i - 1]);
         }
         ~LiveLanes() {
             if (latest_bank.owner) try { g.release(latest_bank); } catch (...) {}
@@ -580,7 +582,7 @@ struct TextStack::Impl {
         require(uint32_t(mode) <= uint32_t(StackExecution::recurrent_replay), "unsupported stack execution mode");
         require(!hc_q8_splits || (mode == StackExecution::direct && !reuse),
             "HC Q8 split policy requires direct execution without known residual reuse");
-        const bool allow_known_4k =
+        [[maybe_unused]] const bool allow_known_4k =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
             g.prefill_nax_4k();
 #else
@@ -786,7 +788,7 @@ struct TextStack::Impl {
             || verification8_branch_reuse
 #endif
             ;
-        const bool allow_known_4k =
+        [[maybe_unused]] const bool allow_known_4k =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
             g.prefill_nax_4k();
 #else
@@ -951,13 +953,30 @@ struct TextStack::Impl {
     }
     // Prompt checkpoints use the existing physical rows. A document page
     // appends its own immutable KV and complete pools after the packed state.
-    void copy_live_state(GpuView storage, bool restore, uint32_t page_rows = 0) {
+    void copy_live_state(GpuView storage, bool restore, uint32_t page_rows = 0, GpuView saved_prefix = {}) {
         std::array<GraphCopy, 257> copies{};
         const auto layout = page_rows ? live_page_layout(shape.attention, page_rows) : LivePageLayout{};
         const auto total = page_rows ? live_page_bytes(layout) : storage.bytes;
         require(total <= storage.bytes, "live page exceeds reserved storage");
         uint64_t offset = page_rows ? checkpoint_payload_bytes() : storage.bytes;
-        const auto count = checkpoint_copies(page_rows ? g.slice(storage, 0, offset) : storage, restore, copies);
+        const auto payload = page_rows ? g.slice(storage, 0, offset) : storage;
+        // On a full repeat, the current GDN and open QSA pool already contain
+        // the private suffix. Take those bytes from the earlier sealed point.
+        size_t count = 0;
+        if (saved_prefix.owner) {
+            require(page_rows && !restore && saved_prefix.bytes == payload.bytes,
+                    "invalid live edit page source");
+            // A packed Flash-Next image exceeds copy_words' 2^24-word
+            // limit, even though every individual layer fits.
+            for (uint64_t at = 0; at < payload.bytes;) {
+                const auto bytes = std::min<uint64_t>(64ull << 20, payload.bytes - at);
+                require(count < copies.size(), "too many live edit page segments");
+                copies[count++] = {g.slice(saved_prefix, at, bytes), g.slice(payload, at, bytes)};
+                at += bytes;
+            }
+        } else {
+            count = checkpoint_copies(payload, restore, copies);
+        }
         g.begin();
         // A failed restore can partially overwrite the selected slot's KV.
         if (page_rows && restore) chunked->live->poisoned = true;
@@ -999,7 +1018,7 @@ struct TextStack::Impl {
         auto& live = *chunked->live;
         auto& parent = live.slots[owner];
         const auto& q = shape.attention;
-        require(owner != live.active && cut && (parent.point.position == cut || parent.latest.cut == cut) &&
+        require(owner != live.active && cut && (parent.point.position == cut || (!parent.latest.edit && parent.latest.cut == cut)) &&
                 parent.prefix >= cut && child_end >= cut && parent.state.layers.size() == states.size(),
                 "invalid live prompt geometry");
         const auto committed = QsaBranches::tail(cut, child_end, q.compression);
@@ -1280,11 +1299,17 @@ struct TextStack::Impl {
 #endif
         return false;
     }
-    void invalidate_prefill_point() noexcept {
+    void invalidate_prefill_point([[maybe_unused]] bool keep_live_edit = false) noexcept {
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
         if (chunked) chunked->point.position = chunked->point.repeat_position = 0;
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-        if (chunked && chunked->live) chunked->live->slots[chunked->live->active].latest.cut = 0;
+        if (chunked && chunked->live) {
+            auto& latest = chunked->live->slots[chunked->live->active].latest;
+            if (!keep_live_edit || !latest.edit) {
+                latest.cut = 0;
+                latest.edit = false;
+            }
+        }
 #endif
 #endif
     }
@@ -2121,6 +2146,459 @@ struct TextStack::Impl {
     }
 #endif
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    struct GroupedVerifyLaneContext {
+        uint32_t slot = 0, root_slot = 0, base = 0, steps = 0, lane_cap = 0;
+        uint32_t row_offset = 0, prefix_offset = 0, cut = 0;
+        bool borrows_root = false;
+        std::vector<LayerState>* layers = nullptr;
+        GpuView* current_memory = nullptr;
+        GpuView* next_memory = nullptr;
+        NgramHistory* history = nullptr;
+        uint32_t* prefix = nullptr;
+    };
+    uint64_t encode_grouped_qsa_tail_exchange(size_t layer_idx, const QsaCache& owner_cache,
+                                              const QsaCache& borrower_cache, uint32_t cut,
+                                              uint32_t owner_end, uint32_t borrower_end) {
+        const auto& q = shape.attention;
+        const auto a = QsaBranches::tail(cut, borrower_end, q.compression);
+        const auto b = QsaBranches::tail(cut, owner_end, q.compression);
+        if (!a.rows && !b.rows) return 0;
+        const auto x = borrower_cache.views();
+        const auto y = owner_cache.views();
+        uint64_t dispatches = 0;
+        for (size_t k = 0; k < x.size(); ++k) {
+            const auto stride = k == 2 ? uint64_t(q.index_width) * 2ull : q.kv_row_bytes();
+            const uint64_t left = stride * (k == 2 ? a.pools : a.rows);
+            const uint64_t right = stride * (k == 2 ? b.pools : b.rows);
+            if (!left && !right) continue;
+            auto scratch = chunked->cache_backup[layer_idx][k];
+            const auto reserved = chunked->live->reserved(k, stride, q.compression);
+            require(reserved < scratch.bytes, "live grouped QSA exchange backup exhausted");
+            if (reserved) scratch = g.slice(scratch, 0, scratch.bytes - reserved);
+            const uint64_t offset = stride * (k == 2 ? a.first_pool : a.first);
+            const uint64_t common = std::min(left, right);
+            for (uint64_t at = 0; at < common;) {
+                const uint64_t n = std::min(scratch.bytes, common - at);
+                require(n != 0, "missing live grouped QSA exchange scratch");
+                const auto one = g.slice(x[k], offset + at, n);
+                const auto two = g.slice(y[k], offset + at, n);
+                const auto tmp = g.slice(scratch, 0, n);
+                g.copy_words(one, tmp);
+                g.copy_words(two, one);
+                g.copy_words(tmp, two);
+                dispatches += 3;
+                at += n;
+            }
+            if (left != right) {
+                const uint64_t n = std::max(left, right) - common;
+                g.copy_words(g.slice(left > right ? x[k] : y[k], offset + common, n),
+                             g.slice(left > right ? y[k] : x[k], offset + common, n));
+                ++dispatches;
+            }
+        }
+        return dispatches;
+    }
+    uint64_t encode_grouped_verification8_layer(size_t i, std::span<const GroupedVerifyLaneContext> lanes,
+                                                uint32_t total_steps) {
+        TOKSPUR_OPERATOR_CONTEXT(g, "verification_layer", int32_t(i), lanes.front().base, total_steps);
+        auto& v = *verification8;
+        auto input = i % 2 ? v.second : v.streams;
+        const auto output = i % 2 ? v.streams : v.second;
+        const auto width = uint64_t(shape.residual.branches) * shape.residual.channels;
+        uint64_t dispatches = 0;
+        const auto slice_rows = [&](GpuView view, uint64_t cols, uint32_t row_off, uint32_t row_cnt) {
+            return g.slice(view, checked_mul(checked_mul(row_off, cols), 4), checked_mul(checked_mul(row_cnt, cols), 4));
+        };
+        if (i == shape.memory_layer) {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            if (g.verify_nax_active() && verify_nax_ple_supported(g, weights.memory, v.recurrent, shape.memory)) {
+                const uint32_t ple_w = shape.memory.branches * shape.memory.channels;
+                const uint32_t ple_c = shape.memory.channels, ple_emb = shape.memory.embedding;
+                const float eps = policy.attention.rms_epsilon;
+                const GpuRowsF32 emb_rows{slice_rows(v.embeddings, ple_emb, 0, total_steps), total_steps, ple_emb, uint64_t(ple_emb) * 4};
+                const GpuRowsF32 in_rows{slice_rows(input, ple_w, 0, total_steps), total_steps, ple_w, uint64_t(ple_w) * 4};
+                const GpuRowsF32 buf0{slice_rows(v.recurrent.residual.normalized, ple_w, 0, total_steps), total_steps, ple_w, uint64_t(ple_w) * 4};
+                const GpuRowsF32 buf1{slice_rows(v.recurrent.residual.scores, ple_w, 0, total_steps), total_steps, ple_w, uint64_t(ple_w) * 4};
+                const GpuRowsF32 buf2{slice_rows(v.recurrent.intermediate_streams, ple_w, 0, total_steps), total_steps, ple_w, uint64_t(ple_w) * 4};
+                const GpuRowsF32 val_rows{slice_rows(v.recurrent.residual.input, ple_c, 0, total_steps), total_steps, ple_c, uint64_t(ple_c) * 4};
+                g.verify_nax_dense_q8(weights.memory.key.view, emb_rows, buf0, false);
+                g.verify_nax_dense_q8(weights.memory.value.view, emb_rows, val_rows, false);
+                g.rms_rows(buf0, weights.memory.key_gains, buf1, ple_c, eps, weights.memory.key_gains.bytes == uint64_t(ple_c) * 4);
+                g.rms_rows(in_rows, weights.memory.query_gains, buf0, ple_c, eps, weights.memory.query_gains.bytes == uint64_t(ple_c) * 4);
+                g.ple_gate_rows(buf0.view, buf1.view, val_rows.view, buf2.view, shape.memory.branches, ple_c, total_steps, shape.memory.gate_transform);
+                g.rms_rows(buf2, weights.memory.conv_gains, buf0, ple_c, eps, weights.memory.conv_gains.bytes == uint64_t(ple_c) * 4);
+                dispatches += 6ull + 2ull * total_steps;
+                for (const auto& lane : lanes) {
+                    auto previous = *lane.current_memory;
+                    for (uint32_t t = 0; t < lane.steps; ++t) {
+                        const uint32_t row_idx = lane.row_offset + t;
+                        const auto next = (t + 1 == lane.steps)
+                            ? *lane.next_memory
+                            : known_row(v.prefix_memory, current_memory.bytes / 4, lane.prefix_offset + t);
+                        g.convolution(previous, known_row(buf0.view, ple_w, row_idx), weights.memory.convolution,
+                            next, p.convolved, shape.memory.kernel, shape.memory.dilation);
+                        g.ple_write(known_row(input, ple_w, row_idx), known_row(buf2.view, ple_w, row_idx),
+                            p.convolved, known_row(v.memory_streams, ple_w, row_idx));
+                        previous = next;
+                    }
+                }
+            } else
+#endif
+            {
+                dispatches += uint64_t(total_steps) * ple_dispatches();
+                for (const auto& lane : lanes) {
+                    auto previous = *lane.current_memory;
+                    for (uint32_t t = 0; t < lane.steps; ++t) {
+                        const uint32_t row_idx = lane.row_offset + t;
+                        const auto next = (t + 1 == lane.steps)
+                            ? *lane.next_memory
+                            : known_row(v.prefix_memory, current_memory.bytes / 4, lane.prefix_offset + t);
+                        encode_ple(g, weights.memory, p, known_row(v.embeddings, shape.memory.embedding, row_idx),
+                            known_row(input, width, row_idx), previous, next, known_row(v.memory_streams, width, row_idx),
+                            shape.memory, policy.attention.rms_epsilon);
+                        previous = next;
+                    }
+                }
+            }
+            input = v.memory_streams;
+        }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        require(g.verify_nax_active(), "grouped live verification requires active verify NAX scope");
+        const bool in_prenorm = i > 0 && verify8_boundary_fusion(i - 1, total_steps).enabled;
+        const auto out_fuse = verify8_boundary_fusion(i, total_steps);
+        if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
+            const auto& s = v.recurrent;
+            if (in_prenorm) {
+                encode_verify_nax_residual_read_prenorm(g, w->attention_read, s.residual, shape.residual, total_steps);
+                dispatches += verify_nax_residual_read_dispatches(g, w->attention_read, shape.residual, total_steps) - 1ull;
+            } else {
+                encode_verify_nax_residual_read(g, w->attention_read, s.residual, input, shape.residual, total_steps, policy.recurrent.rms_epsilon);
+                dispatches += verify_nax_residual_read_dispatches(g, w->attention_read, shape.residual, total_steps);
+            }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            const auto tap = mixed_attention_tap(i, total_steps, false);
+            if (tap.view.owner) {
+                g.dflash2_mixed_tap(s.residual.input, tap);
+                ++dispatches;
+            }
+#endif
+            const auto& tape = v.tapes[i];
+            const uint32_t raw = static_cast<uint32_t>(gdn_qkv_count(shape.recurrent));
+            const uint32_t qk = shape.recurrent.value_heads * 128u;
+            const uint32_t value = shape.recurrent.value_heads * shape.recurrent.value_width;
+            const uint32_t vh = shape.recurrent.value_heads;
+            require(live_group_gdn_supported(g),
+                "grouped live verification requires standard row-batched GDN core");
+            if (verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)) {
+                encode_verify_nax_dense_q8_seg2(g, w->attention.qkv, w->attention.gate, s.residual.input, tape.projected, s.gdn.gate, shape.recurrent.channels, raw, value, total_steps);
+                ++dispatches;
+            } else {
+                encode_verify_nax_projection(g, w->attention.qkv, s.residual.input, tape.projected, shape.recurrent.channels, raw, total_steps);
+                encode_verify_nax_projection(g, w->attention.gate, s.residual.input, s.gdn.gate, shape.recurrent.channels, value, total_steps);
+                dispatches += verify_nax_projection_dispatches(g, w->attention.qkv, shape.recurrent.channels, raw, total_steps) +
+                              verify_nax_projection_dispatches(g, w->attention.gate, shape.recurrent.channels, value, total_steps);
+            }
+            const bool gdn_qwen4_fused = verify_nax_gdn_qwen4_fused_supported(g, w->attention, shape.recurrent, total_steps, false);
+            if (gdn_qwen4_fused) {
+                g.verify_nax_gdn_gates_decay_bf16(w->attention.alpha.view, w->attention.beta.view,
+                    slice_rows(s.residual.input, shape.recurrent.channels, 0, total_steps),
+                    w->attention.negative_rates, w->attention.dt_bias,
+                    slice_rows(tape.decay, vh, 0, total_steps),
+                    slice_rows(tape.write_gate, vh, 0, total_steps),
+                    shape.recurrent.channels, vh, total_steps);
+                ++dispatches;
+                for (const auto& lane : lanes) {
+                    const auto& r_pair = std::get<RecurrentPair>((*lane.layers)[i]);
+                    const StateTile lane_tile{lane.lane_cap, lane.steps};
+                    const auto proj_l = slice_rows(tape.projected, raw, lane.row_offset, lane.lane_cap);
+                    const auto q_l = slice_rows(tape.query, qk, lane.row_offset, lane.lane_cap);
+                    const auto k_l = slice_rows(tape.key, qk, lane.row_offset, lane.lane_cap);
+                    const auto v_l = slice_rows(tape.value, value, lane.row_offset, lane.lane_cap);
+                    const auto decay_l = slice_rows(tape.decay, vh, lane.row_offset, lane.lane_cap);
+                    const auto wg_l = slice_rows(tape.write_gate, vh, lane.row_offset, lane.lane_cap);
+                    const auto raw_out_l = slice_rows(s.gdn.raw, value, lane.row_offset, lane.lane_cap);
+                    g.gdn_conv_silu_prepare_qwen4(r_pair.current.convolution, proj_l, w->attention.convolution,
+                        r_pair.next.convolution, q_l, k_l, v_l, shape.recurrent, policy.recurrent, lane_tile);
+                    g.gdn_delta_tile(r_pair.current.matrix, q_l, k_l, v_l, decay_l, wg_l,
+                        r_pair.next.matrix, raw_out_l, vh, shape.recurrent.value_width, lane_tile);
+                    dispatches += 2ull;
+                }
+            } else {
+                const uint64_t core_single = verify_nax_gdn_core_dispatches(g, w->attention, shape.recurrent, total_steps, false);
+                const uint64_t proj_in = verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)
+                    ? 1ull
+                    : (verify_nax_projection_dispatches(g, w->attention.qkv, shape.recurrent.channels, raw, total_steps) +
+                       verify_nax_projection_dispatches(g, w->attention.gate, shape.recurrent.channels, value, total_steps));
+                const uint64_t proj_out = verify_nax_projection_dispatches(g, w->attention.output, value, shape.recurrent.channels, total_steps);
+                const uint64_t gates_f32 = core_single - proj_in - proj_out - 5ull;
+                auto gdn_s = bind_gdn_core_tape(s.gdn, tape);
+                encode_verify_nax_gdn_f32_gates(g, w->attention, gdn_s, s.residual.input, shape.recurrent, policy.recurrent, total_steps);
+                g.gdn_gates_verify_rows(gdn_s.alpha, gdn_s.beta, w->attention.negative_rates, w->attention.dt_bias,
+                    tape.decay, tape.write_gate, vh, {v.capacity, total_steps});
+                dispatches += gates_f32 + 1ull;
+                for (const auto& lane : lanes) {
+                    const auto& r_pair = std::get<RecurrentPair>((*lane.layers)[i]);
+                    const StateTile lane_tile{lane.lane_cap, lane.steps};
+                    g.gdn_convolution_tile(r_pair.current.convolution,
+                        slice_rows(tape.projected, raw, lane.row_offset, lane.lane_cap),
+                        w->attention.convolution, r_pair.next.convolution,
+                        slice_rows(s.gdn.convolved, raw, lane.row_offset, lane.lane_cap),
+                        raw, lane_tile);
+                    ++dispatches;
+                }
+                g.gdn_silu_prepare_verify_rows(s.gdn.convolved, tape.query, tape.key, tape.value,
+                    shape.recurrent, policy.recurrent, {v.capacity, total_steps});
+                ++dispatches;
+                for (const auto& lane : lanes) {
+                    const auto& r_pair = std::get<RecurrentPair>((*lane.layers)[i]);
+                    const StateTile lane_tile{lane.lane_cap, lane.steps};
+                    g.gdn_delta_tile(r_pair.current.matrix,
+                        slice_rows(tape.query, qk, lane.row_offset, lane.lane_cap),
+                        slice_rows(tape.key, qk, lane.row_offset, lane.lane_cap),
+                        slice_rows(tape.value, value, lane.row_offset, lane.lane_cap),
+                        slice_rows(tape.decay, vh, lane.row_offset, lane.lane_cap),
+                        slice_rows(tape.write_gate, vh, lane.row_offset, lane.lane_cap),
+                        r_pair.next.matrix,
+                        slice_rows(s.gdn.raw, value, lane.row_offset, lane.lane_cap),
+                        vh, shape.recurrent.value_width, lane_tile);
+                    ++dispatches;
+                }
+            }
+            g.rms_sigmoid_gate(slice_rows(s.gdn.raw, value, 0, total_steps), w->attention.gains,
+                slice_rows(s.gdn.gate, value, 0, total_steps), slice_rows(s.gdn.gated, value, 0, total_steps),
+                shape.recurrent.value_width, policy.recurrent.rms_epsilon);
+            ++dispatches;
+            encode_verify_nax_projection(g, w->attention.output, s.gdn.gated, s.attention_output, value, shape.recurrent.channels, total_steps);
+            dispatches += verify_nax_projection_dispatches(g, w->attention.output, value, shape.recurrent.channels, total_steps);
+            encode_verify_nax_residual_write_read(g, w->ffn_read, s.residual, input, s.attention_output, s.residual.scales,
+                s.intermediate_streams, shape.residual, total_steps, policy.recurrent.rms_epsilon);
+            dispatches += verify_nax_residual_write_read_dispatches(g, w->ffn_read, shape.residual, total_steps);
+            const bool fuse_mix_write = out_fuse.enabled &&
+                verify_nax_fused_mixture_hc_write_rms_supported(g, w->ffn, shape.experts, out_fuse.next_gains, shape.residual, total_steps);
+            encode_verify_nax_moe(g, w->ffn, s.moe, v.nax_moe, s.residual.input, s.ffn_output, shape.experts,
+                policy.router, policy.normalize_selected, total_steps, fuse_mix_write);
+            dispatches += verify_nax_moe_dispatches(g, w->ffn, shape.experts, total_steps) - (fuse_mix_write ? 1ull : 0ull);
+            if (fuse_mix_write) {
+                encode_verify_nax_mixture_residual_write_rms(g, s.moe, s.intermediate_streams, s.ffn_output, s.residual.scales,
+                    out_fuse.next_gains, output, s.residual.normalized, shape.experts, shape.residual, total_steps, out_fuse.next_epsilon);
+                ++dispatches;
+            } else if (out_fuse.next_gains.owner != 0) {
+                encode_verify_nax_residual_write_rms(g, s.intermediate_streams, s.ffn_output, s.residual.scales,
+                    out_fuse.next_gains, output, s.residual.normalized, shape.residual, total_steps, out_fuse.next_epsilon);
+                ++dispatches;
+            } else {
+                encode_verify_nax_residual_write(g, s.intermediate_streams, s.ffn_output, s.residual.scales, output, shape.residual, total_steps);
+                dispatches += verify_nax_residual_write_dispatches(g, shape.residual, total_steps);
+            }
+            return dispatches;
+        }
+#if defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_QSA_PREFILL) && defined(TOKSPUR_PRIVATE_GDN_CHUNK)
+        const auto& aw = std::get<AttentionLayerWeights>(weights.layers[i]);
+        const auto& qsa = shape.attention;
+        require(v.qsa_rows_memory.config.mode == QsaVerifyRowsMode::core_and_q8 &&
+            verify_nax_qsa_batch_supported(qsa), "grouped live verification requires NAX QSA batch mode");
+        const auto& s = v.recurrent;
+        const auto& ar = v.qsa_rows;
+        const uint32_t c = qsa.channels, q = qsa.query_heads * qsa.head_width, k = qsa.kv_heads * qsa.head_width;
+        const uint32_t iq = qsa.index_heads * qsa.index_width, ik = qsa.index_width, pairs = qsa.rotary_width / 2u;
+        if (in_prenorm) {
+            encode_verify_nax_residual_read_prenorm(g, aw.attention_read, s.residual, shape.residual, total_steps);
+            dispatches += verify_nax_residual_read_dispatches(g, aw.attention_read, shape.residual, total_steps) - 1ull;
+        } else {
+            encode_verify_nax_residual_read(g, aw.attention_read, s.residual, input, shape.residual, total_steps, policy.attention.rms_epsilon);
+            dispatches += verify_nax_residual_read_dispatches(g, aw.attention_read, shape.residual, total_steps);
+        }
+        if (verify_nax_dense_q8_seg3_supported(g, aw.attention.query_gate, aw.attention.key, aw.attention.value, c, 2 * q, k, k, total_steps)) {
+            encode_verify_nax_dense_q8_seg3(g, aw.attention.query_gate, aw.attention.key, aw.attention.value,
+                s.residual.input, ar.packed, ar.raw_key, ar.raw_value, c, 2 * q, k, k, total_steps);
+            ++dispatches;
+        } else {
+            encode_verify_nax_projection(g, aw.attention.query_gate, s.residual.input, ar.packed, c, 2 * q, total_steps);
+            encode_verify_nax_projection(g, aw.attention.key, s.residual.input, ar.raw_key, c, k, total_steps);
+            encode_verify_nax_projection(g, aw.attention.value, s.residual.input, ar.raw_value, c, k, total_steps);
+            dispatches += verify_nax_projection_dispatches(g, aw.attention.query_gate, c, 2 * q, total_steps) +
+                          verify_nax_projection_dispatches(g, aw.attention.key, c, k, total_steps) +
+                          verify_nax_projection_dispatches(g, aw.attention.value, c, k, total_steps);
+        }
+        if (verify_nax_bf16_seg2_supported(g, aw.attention.index_query, aw.attention.index_key, c, iq, ik, total_steps)) {
+            encode_verify_nax_bf16_seg2(g, aw.attention.index_query, aw.attention.index_key,
+                s.residual.input, ar.raw_index_query, ar.raw_index_key, c, iq, ik, total_steps);
+            ++dispatches;
+        } else {
+            encode_verify_nax_projection(g, aw.attention.index_query, s.residual.input, ar.raw_index_query, c, iq, total_steps);
+            encode_verify_nax_projection(g, aw.attention.index_key, s.residual.input, ar.raw_index_key, c, ik, total_steps);
+            dispatches += verify_nax_projection_dispatches(g, aw.attention.index_query, c, iq, total_steps) +
+                          verify_nax_projection_dispatches(g, aw.attention.index_key, c, ik, total_steps);
+        }
+        const uint32_t block_cap = qsa_block_capacity(qsa), budget = qsa_block_budget(qsa);
+        const uint32_t slots = ((block_cap + 511u) / 512u) * budget;
+        const uint32_t eps_bits = std::bit_cast<uint32_t>(policy.attention.rms_epsilon);
+        auto& live = *chunked->live;
+        std::array<uint32_t, 4> root_holder{};
+        std::array<uint32_t, 4> root_holder_end{};
+        for (uint32_t r = 0; r < live.count; ++r) {
+            if (r == lanes.front().root_slot) {
+                root_holder[r] = lanes.front().slot;
+                root_holder_end[r] = lanes.front().base;
+            } else {
+                root_holder[r] = r;
+                root_holder_end[r] = r == live.active ? prefix : live.slots[r].prefix;
+            }
+        }
+        for (size_t l_idx = 0; l_idx < lanes.size(); ++l_idx) {
+            const auto& lane = lanes[l_idx];
+            const auto& a_pair = std::get<AttentionPair>((*lane.layers)[i]);
+            const uint32_t holder_slot = root_holder[lane.root_slot];
+            const uint32_t holder_end = root_holder_end[lane.root_slot];
+            const bool need_swap = holder_slot != lane.slot;
+            const auto& holder_layers = holder_slot == live.active ? states : live.slots[holder_slot].state.layers;
+            const auto& active_cache = std::get<AttentionPair>(holder_layers[i]).cache;
+            if (need_swap) {
+                dispatches += encode_grouped_qsa_tail_exchange(
+                    i, active_cache, a_pair.cache, lane.cut, holder_end, lane.base);
+            }
+            const auto kv_append = active_cache.append(g, qsa, lane.base, lane.steps);
+            const uint32_t first_pool = lane.base / 4u, max_blocks = (lane.base + lane.steps) / 4u;
+            const uint32_t pool_count = max_blocks - first_pool;
+            const auto packed_l = slice_rows(ar.packed, 2u * q, lane.row_offset, lane.steps);
+            const auto raw_k_l = slice_rows(ar.raw_key, k, lane.row_offset, lane.steps);
+            const auto raw_v_l = slice_rows(ar.raw_value, k, lane.row_offset, lane.steps);
+            const auto raw_iq_l = slice_rows(ar.raw_index_query, iq, lane.row_offset, lane.steps);
+            const auto raw_ik_l = slice_rows(ar.raw_index_key, ik, lane.row_offset, lane.steps);
+            const auto rot_q_l = slice_rows(ar.rotary_query, q, 0, lane.steps);
+            const auto gate_l = slice_rows(ar.gate, q, 0, lane.steps);
+            const auto rot_iq_l = slice_rows(ar.rotary_index_query, iq, 0, lane.steps);
+            const auto prefix_sums_l = slice_rows(v.prefix_sums[i], ik, lane.prefix_offset, lane.steps - 1u);
+            const bool fuse_qsa_prep = g.verify_m8_fused() && g.verify_hc_gdn_fused_enabled() &&
+                lane.steps >= 2u && lane.steps <= 16u && qsa.compression == 4u && ik >= 32u && ik <= 128u &&
+                aw.attention.query_gains.bytes == uint64_t(qsa.head_width) * 4ull &&
+                aw.attention.key_gains.bytes == uint64_t(qsa.head_width) * 4ull &&
+                aw.attention.index_query_gains.bytes == uint64_t(ik) * 4ull &&
+                aw.attention.index_key_gains.bytes == uint64_t(ik) * 4ull;
+            if (fuse_qsa_prep) {
+                const auto ik_slice = pool_count
+                    ? g.slice(active_cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)
+                    : g.slice(active_cache.index_keys, 0, 2);
+                g.verify_fused_qsa_prep_qwen4(
+                    packed_l, raw_k_l, raw_v_l, raw_iq_l, raw_ik_l,
+                    a_pair.current, aw.attention.frequencies,
+                    aw.attention.query_gains, aw.attention.key_gains,
+                    aw.attention.index_query_gains, aw.attention.index_key_gains,
+                    rot_q_l, gate_l,
+                    kv_append[0], kv_append[1],
+                    rot_iq_l, prefix_sums_l, a_pair.next, ar.pooled, ik_slice,
+                    qsa, policy.attention, lane.base, lane.steps);
+                ++dispatches;
+            } else {
+                auto qpf = [&](QsaPrefillOp operation, std::initializer_list<GpuView> bufs, const QsaPrefillParams& qp) {
+                    g.qsa_prefill_dispatch(operation, std::span<const GpuView>(bufs.begin(), bufs.size()), qp);
+                    ++dispatches;
+                };
+                qpf(QsaPrefillOp::prep_query, {packed_l, aw.attention.query_gains, aw.attention.frequencies, rot_q_l, gate_l},
+                    {lane.steps, qsa.query_heads, qsa.head_width, pairs, lane.base, uint32_t(policy.attention.packing), 2u * q, q, uint32_t(policy.attention.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::prep_kv, {raw_k_l, raw_v_l, aw.attention.key_gains, aw.attention.frequencies, kv_append[0], kv_append[1]},
+                    {lane.steps, qsa.kv_heads, qsa.head_width, pairs, lane.base, k, k, k, uint32_t(policy.attention.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::prep_index_query, {raw_iq_l, aw.attention.index_query_gains, aw.attention.frequencies, rot_iq_l},
+                    {lane.steps, qsa.index_heads, ik, pairs, lane.base, iq, iq, uint32_t(policy.attention.rotary_pairs), eps_bits});
+                qpf(QsaPrefillOp::verify_index_pool, {raw_ik_l, a_pair.current, ar.pooled, prefix_sums_l, a_pair.next},
+                    {lane.steps, ik, lane.base, ik, ik, pool_count, 4u});
+                if (pool_count) {
+                    g.rms_rows({g.slice(ar.pooled, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
+                        aw.attention.index_key_gains, {g.slice(ar.normalized_index_key, 0, uint64_t(pool_count) * ik * 4), pool_count, ik, uint64_t(ik) * 4},
+                        ik, policy.attention.rms_epsilon, true);
+                    ++dispatches;
+                    qpf(QsaPrefillOp::rope_rows, {ar.normalized_index_key, aw.attention.frequencies, ar.rotary_index_key},
+                        {pool_count, 1u, ik, pairs, first_pool * 4u, 4u, ik, ik, uint32_t(policy.attention.rotary_pairs)});
+                    qpf(QsaPrefillOp::store_bf16,
+                        {ar.rotary_index_key, g.slice(active_cache.index_keys, uint64_t(first_pool) * ik * 2, uint64_t(pool_count) * ik * 2)},
+                        {pool_count, ik, ik, ik});
+                }
+            }
+            if (max_blocks > budget) {
+                auto qpf = [&](QsaPrefillOp operation, std::initializer_list<GpuView> bufs, const QsaPrefillParams& qp) {
+                    g.qsa_prefill_dispatch(operation, std::span<const GpuView>(bufs.begin(), bufs.size()), qp);
+                    ++dispatches;
+                };
+                qpf(QsaPrefillOp::index_scores, {rot_iq_l, active_cache.index_keys, ar.scores},
+                    {lane.steps, lane.base, qsa.index_heads, ik, block_cap, iq, budget});
+                qpf(QsaPrefillOp::select_sort, {ar.scores, ar.selection.scores_a, ar.selection.ids_a},
+                    {lane.steps, lane.base, block_cap, slots, budget});
+                GpuView in_scores = ar.selection.scores_a, in_ids = ar.selection.ids_a;
+                GpuView out_scores = ar.selection.scores_b, out_ids = ar.selection.ids_b;
+                for (uint32_t span = 512u; span < max_blocks; span *= 2u) {
+                    qpf(QsaPrefillOp::select_merge, {in_scores, in_ids, out_scores, out_ids},
+                        {lane.steps, lane.base, slots, budget, span});
+                    std::swap(in_scores, out_scores);
+                    std::swap(in_ids, out_ids);
+                }
+                qpf(QsaPrefillOp::select_ids, {in_ids, ar.selected_ids},
+                    {lane.steps, lane.base, slots, budget, budget});
+            }
+            active_cache.publish(g, qsa, lane.base, lane.steps);
+            dispatches += qsa.compact_kv;
+            const auto attn_l = slice_rows(ar.attention, q, 0, lane.steps);
+            const auto gated_l = slice_rows(ar.gated, q, lane.row_offset, lane.steps);
+            if (g.verify_nax_qsa_attention_supported(qsa, lane.base)) {
+                const bool qsa_gate_fused = qsa_verify_attention_splits(lane.base, qsa) > 1u;
+                g.nax_qsa_attention(
+                    rot_q_l, active_cache.keys, active_cache.values,
+                    g.slice(ar.selected_ids, 0, uint64_t(lane.steps) * budget * 4),
+                    qsa_gate_fused ? gated_l : attn_l,
+                    lane.base, lane.steps, qsa, budget,
+                    qsa_gate_fused ? gate_l : GpuView{});
+                dispatches += qsa_nax_attention_dispatches(lane.base, lane.steps, qsa, true);
+                if (!qsa_gate_fused) {
+                    g.multiply(attn_l, gate_l, gated_l, true);
+                    ++dispatches;
+                }
+            } else {
+                g.sparse_attention_rows_chronological(ar.rotary_query, active_cache.keys, active_cache.values,
+                    ar.selected_ids, ar.attention, v.qsa_scores, v.qsa_factors, lane.base, lane.steps, qsa);
+                const uint64_t tiles = (lane.steps + qsa_verify_rows_capacity - 1u) / qsa_verify_rows_capacity;
+                dispatches += (
+#ifdef TOKSPUR_PRIVATE_QSA_SPARSE
+                    (g.qsa_sparse_enabled() || g.qwen4_dflash2_verify()) ? tiles :
+#endif
+                    3ull * tiles);
+                g.multiply(attn_l, gate_l, gated_l, true);
+                ++dispatches;
+            }
+            if (need_swap) {
+                dispatches += encode_grouped_qsa_tail_exchange(
+                    i, active_cache, a_pair.cache, lane.cut, lane.base + lane.steps, holder_end);
+            } else {
+                root_holder_end[lane.root_slot] = lane.base + lane.steps;
+            }
+        }
+        encode_verify_nax_projection(g, aw.attention.output, ar.gated, s.attention_output, q, c, total_steps);
+        dispatches += verify_nax_projection_dispatches(g, aw.attention.output, q, c, total_steps);
+        encode_verify_nax_residual_write_read(g, aw.ffn_read, s.residual, input, s.attention_output, s.residual.scales,
+            s.intermediate_streams, shape.residual, total_steps, policy.attention.rms_epsilon);
+        dispatches += verify_nax_residual_write_read_dispatches(g, aw.ffn_read, shape.residual, total_steps);
+        const bool fuse_mix_write = out_fuse.enabled &&
+            verify_nax_fused_mixture_hc_write_rms_supported(g, aw.ffn, shape.experts, out_fuse.next_gains, shape.residual, total_steps);
+        encode_verify_nax_moe(g, aw.ffn, s.moe, v.nax_moe, s.residual.input, s.ffn_output, shape.experts,
+            policy.router, policy.normalize_selected, total_steps, fuse_mix_write);
+        dispatches += verify_nax_moe_dispatches(g, aw.ffn, shape.experts, total_steps) - (fuse_mix_write ? 1ull : 0ull);
+        if (fuse_mix_write) {
+            encode_verify_nax_mixture_residual_write_rms(g, s.moe, s.intermediate_streams, s.ffn_output, s.residual.scales,
+                out_fuse.next_gains, output, s.residual.normalized, shape.experts, shape.residual, total_steps, out_fuse.next_epsilon);
+            ++dispatches;
+        } else if (out_fuse.next_gains.owner != 0) {
+            encode_verify_nax_residual_write_rms(g, s.intermediate_streams, s.ffn_output, s.residual.scales,
+                out_fuse.next_gains, output, s.residual.normalized, shape.residual, total_steps, out_fuse.next_epsilon);
+            ++dispatches;
+        } else {
+            encode_verify_nax_residual_write(g, s.intermediate_streams, s.ffn_output, s.residual.scales, output, shape.residual, total_steps);
+            dispatches += verify_nax_residual_write_dispatches(g, shape.residual, total_steps);
+        }
+        return dispatches;
+#endif
+#endif
+        throw FormatError("grouped live verification is unavailable in this build configuration");
+    }
+#endif
     void encode_verification8_layer(size_t i, uint32_t steps) {
         TOKSPUR_OPERATOR_CONTEXT(g,"verification_layer",int32_t(i),prefix,steps);
         auto& v = *verification8;
@@ -2469,6 +2947,499 @@ uint32_t TextStack::live_prompt_children(uint32_t slot) const {
     return std::popcount(p.chunked->live->slots[slot].state.family.borrowers);
 }
 
+uint32_t TextStack::active_live_lane() const {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->live, "live lanes are not prepared");
+    return p.chunked->live->active;
+}
+
+uint32_t TextStack::live_lane_position(uint32_t slot) const {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->live && slot < p.chunked->live->count, "invalid live target slot");
+    const auto& live = *p.chunked->live;
+    return slot == live.active ? p.prefix : live.slots[slot].prefix;
+}
+
+NgramHistory TextStack::live_lane_committed_history(uint32_t slot) const {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->live && slot < p.chunked->live->count, "invalid live target slot");
+    const auto& live = *p.chunked->live;
+    return slot == live.active ? p.history : live.slots[slot].history;
+}
+
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+std::array<StackVerificationLookup, 8> TextStack::sampled_verification8_live_lookups(
+        uint32_t slot, std::span<const uint32_t> tokens) const {
+    const auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && slot < p.chunked->live->count, "invalid live target slot");
+    const uint32_t slot_prefix = live_lane_position(slot);
+    require(p.sampled_verification_prepared && !tokens.empty() && tokens.size() <= 8 &&
+        slot_prefix <= p.shape.attention.capacity && tokens.size() <= p.shape.attention.capacity - slot_prefix,
+        "sampled live verification8 requires one to eight inputs within context");
+    std::array<StackVerificationLookup, 8> out{};
+    auto history = live_lane_committed_history(slot);
+    for (size_t t = 0; t < tokens.size(); ++t) {
+        history = ngram_step(p.spec, p.policy.ngram, history, tokens[t], p.verification8->lookup_rows[t]);
+        out[t] = {history, p.verification8->lookup_rows[t]};
+    }
+    return out;
+}
+
+StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
+        std::span<const StackLiveGroupedVerifyInput> inputs,
+        StackVerificationCancellation cancellation) {
+    const auto started = std::chrono::steady_clock::now();
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && !p.chunked->live->suffix.steps && !p.chunked->point.capturing,
+        "grouped live verification requires idle prepared live lanes without paused suffix");
+    auto& live = *p.chunked->live;
+    require(inputs.size() >= 2 && inputs.size() <= 4 && inputs.size() <= live.count,
+        "grouped live verification requires two to four prepared live slots");
+    const bool has_verify_tap = bool(p.final_hc_tap)
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        || bool(p.dflash_tap)
+#endif
+        ;
+    require(has_verify_tap && p.sampled_verification_prepared && !p.checkpoints,
+        "grouped live verification requires prepared sampled verification8 and output tap");
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+    require(p.g.verify_nax(), "grouped live verification requires active verify NAX capability");
+#else
+    throw FormatError("grouped live verification requires verify NAX build");
+#endif
+    require(inputs.front().slot == live.active,
+        "grouped live verification requires the first lane to be the currently selected live slot");
+
+    auto& v = *p.verification8;
+    const uint32_t channels = p.shape.residual.channels, vocabulary = p.shape.vocabulary;
+    const uint64_t width = uint64_t(p.shape.residual.branches) * channels;
+    const uint32_t emb_width = p.shape.memory.embedding;
+
+    std::array<Impl::GroupedVerifyLaneContext, 4> ctxs{};
+    std::array<std::array<NgramHistory, 8>, 4> next_histories{};
+    uint32_t seen_mask = 0, total_steps = 0;
+    for (size_t l = 0; l < inputs.size(); ++l) {
+        const auto& in = inputs[l];
+        require(in.slot < live.count && (seen_mask & (1u << in.slot)) == 0u,
+            "grouped live verification requires distinct valid live slots");
+        seen_mask |= (1u << in.slot);
+        require(in.tokens.size() >= 2 && in.tokens.size() <= 8, "each grouped verification lane requires 2..8 tokens");
+        const uint32_t steps_l = uint32_t(in.tokens.size());
+        require(live_group_tile_fits(total_steps, steps_l, v.capacity),
+            "grouped live verification exceeds eight rows or the available GDN scratch");
+
+        auto& ctx = ctxs[l];
+        ctx.slot = in.slot;
+        ctx.steps = steps_l;
+        ctx.lane_cap = live_group_tile_capacity(steps_l);
+        ctx.row_offset = total_steps;
+        ctx.prefix_offset = total_steps - uint32_t(l);
+        if (in.slot == live.active) {
+            ctx.layers = &p.states;
+            ctx.current_memory = &p.current_memory;
+            ctx.next_memory = &p.next_memory;
+            ctx.history = &p.history;
+            ctx.prefix = &p.prefix;
+            require(!p.chunked->point.capturing, "active live slot is capturing a prefill point");
+        } else {
+            auto& sl = live.slots[in.slot];
+            ctx.layers = &sl.state.layers;
+            ctx.current_memory = &sl.state.memory;
+            ctx.next_memory = &sl.state.next_memory;
+            ctx.history = &sl.history;
+            ctx.prefix = &sl.prefix;
+            require(!sl.point.capturing, "inactive live slot is capturing a prefill point");
+        }
+        ctx.base = *ctx.prefix;
+        const auto& sl_meta = live.slots[in.slot].state;
+        if (sl_meta.borrowed_epoch) {
+            const auto& family = live.slots[sl_meta.parent].state.family;
+            require(family.owns(in.slot, sl_meta.borrowed_epoch), "stale borrowed live branch in grouped verify");
+            ctx.borrows_root = true;
+            ctx.root_slot = sl_meta.parent;
+            ctx.cut = family.root.rows;
+        } else {
+            ctx.borrows_root = false;
+            ctx.root_slot = in.slot;
+            ctx.cut = sl_meta.family.borrowers ? sl_meta.family.root.rows : 0u;
+        }
+        require(in.committed_prefix == ctx.base && in.selector.choose,
+            "grouped live verification requires matching committed prefix and selector on every lane");
+        require(ctx.base <= p.shape.attention.capacity && steps_l <= p.shape.attention.capacity - ctx.base,
+            "grouped live verification lane exceeds attention context capacity");
+        require(in.token_rows.size() == uint64_t(steps_l) * channels &&
+            in.memory_rows.size() == uint64_t(steps_l) * emb_width,
+            "grouped live verification flattened input shape mismatch");
+        require_all_finite(in.token_rows, "nonfinite grouped sampled token embedding");
+        require_all_finite(in.memory_rows, "nonfinite grouped sampled lookup embedding");
+
+        auto hist = *ctx.history;
+        for (uint32_t t = 0; t < steps_l; ++t) {
+            require(in.tokens[t] < vocabulary, "grouped verification token outside vocabulary");
+            hist = ngram_step(p.spec, p.policy.ngram, hist, in.tokens[t], v.lookup_rows[total_steps + t]);
+            next_histories[l][t] = hist;
+        }
+        total_steps += steps_l;
+    }
+
+    StackLiveGroupedVerifyResult result;
+    result.total_steps = total_steps;
+    result.lane_count = uint32_t(inputs.size());
+    for (size_t l = 0; l < inputs.size(); ++l) {
+        auto& lr = result.lanes[l];
+        lr.slot = ctxs[l].slot;
+        lr.position = ctxs[l].base;
+        lr.row_offset = ctxs[l].row_offset;
+        lr.evaluated_count = ctxs[l].steps;
+        lr.evaluated.position = ctxs[l].base;
+        lr.evaluated.count = ctxs[l].steps;
+        lr.evaluated.residual_width = uint32_t(width);
+        lr.evaluated.vocabulary = vocabulary;
+    }
+
+    p.pending_verification = true;
+    struct Pending { bool& value; ~Pending() { value = false; } } pending{p.pending_verification};
+    const auto poll = [&] {
+        require(!cancellation.requested || !cancellation.requested(cancellation.context),
+            "grouped sampled verification cancelled before publication");
+        p.check_verification8_policy();
+    };
+
+    try {
+        poll();
+        std::vector<float> combined_memory(uint64_t(total_steps) * emb_width);
+        for (size_t l = 0; l < inputs.size(); ++l) {
+            const auto& in = inputs[l];
+            const uint32_t off = ctxs[l].row_offset, steps_l = ctxs[l].steps;
+            for (uint32_t t = 0; t < steps_l; ++t) {
+                for (uint32_t b = 0; b < p.shape.residual.branches; ++b) {
+                    std::copy_n(in.token_rows.begin() + uint64_t(t) * channels, channels,
+                        v.host_streams.begin() + uint64_t(off + t) * width + uint64_t(b) * channels);
+                }
+            }
+            std::copy(in.memory_rows.begin(), in.memory_rows.end(),
+                combined_memory.begin() + uint64_t(off) * emb_width);
+        }
+
+        p.invalidate_aliased_final_hc(v.streams, v.second);
+        const uint64_t stream_floats = uint64_t(total_steps) * width;
+        p.g.write(p.g.slice(v.streams, 0, stream_floats * sizeof(float)),
+            std::as_bytes(std::span(v.host_streams).first(stream_floats)));
+        p.g.write(p.g.slice(v.embeddings, 0, uint64_t(combined_memory.size()) * sizeof(float)),
+            std::as_bytes(std::span(combined_memory)));
+
+        const auto allocations = p.g.memory().allocations;
+        bool any_topk = false;
+        for (const auto& in : inputs) {
+            if (p.sampled_logit_topk && in.selector.allow_topk) any_topk = true;
+        }
+#ifdef TOKSPUR_PRIVATE_MTP_DISPATCH_PROFILE
+        p.g.set_mtp_profile_phase(MtpProfilePhase::verification);
+#endif
+        const auto streams = p.weights.layers.size() % 2 ? v.second : v.streams;
+        const bool staged_verification = channels == qwen4_geometry.channels ||
+            channels == flash_next_geometry.channels;
+        const auto active_ctx_span = std::span<const Impl::GroupedVerifyLaneContext>(ctxs).first(inputs.size());
+        uint64_t expected_dispatches = 0;
+        {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            VerifyNaxScopeGuard scope_guard(p.g, true, true);
+#endif
+            p.g.begin();
+            live.use_suspended_banks(seen_mask);
+            for (size_t i = 0; i < p.weights.layers.size(); ++i) {
+                expected_dispatches += p.encode_grouped_verification8_layer(i, active_ctx_span, total_steps);
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                if (p.dflash_tap) {
+                    p.encode_dflash_tap_layer(i, i % 2 ? v.streams : v.second, p.dflash_tap->verify_gpu, total_steps);
+                    if (p.dflash_tap->slot_for_layer[i] >= 0 && channels != qwen4_geometry.channels) {
+                        ++expected_dispatches;
+                    }
+                }
+#endif
+                const bool staged_split = staged_verification && (i + 1 == 8u || i + 1 == 20u);
+                if (p.verify_early_commit > 0 &&
+                    (i + 1 == size_t(p.verify_early_commit) || staged_split) &&
+                    i + 1 < p.weights.layers.size()) {
+                    static_cast<void>(p.g.commit_partial());
+                }
+            }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            require(verify_nax_final_supported(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual, p.shape.residual, vocabulary),
+                "grouped live verification requires verify NAX final head");
+            const bool final_prenorm = !p.weights.layers.empty() &&
+                p.verify8_boundary_fusion(p.weights.layers.size() - 1, total_steps).enabled;
+            encode_verify_nax_final_logits(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual,
+                streams, v.mixed, v.logits, p.shape.residual, vocabulary, total_steps,
+                p.policy.attention.rms_epsilon, final_prenorm);
+            expected_dispatches += verify_nax_final_dispatches(p.g, p.weights.mixer, p.weights.output,
+                v.recurrent.residual, p.shape.residual, vocabulary, total_steps, final_prenorm);
+#endif
+            if (any_topk) {
+                p.g.logit_topk(
+                    GpuRowsF32{p.g.slice(v.logits, 0, uint64_t(total_steps) * vocabulary * sizeof(float)),
+                               total_steps, vocabulary, uint64_t(vocabulary) * sizeof(float)},
+                    v.topk_scratch,
+                    p.g.slice(v.topk_rows, 0, uint64_t(total_steps) * sizeof(GpuLogitTopKRow)));
+                expected_dispatches += 2ull;
+            }
+            result.verification = p.g.submit();
+        }
+        require(result.verification.dispatches == expected_dispatches &&
+            !result.verification.capture_executes &&
+            p.g.memory().allocations == allocations,
+            "grouped sampled verification dispatch/allocation invariant failed");
+
+        std::array<GpuLogitTopKRow, 8> all_topk{};
+        if (any_topk) {
+            p.g.read(p.g.slice(v.topk_rows, 0, uint64_t(total_steps) * sizeof(GpuLogitTopKRow)),
+                     std::as_writable_bytes(std::span(all_topk).first(total_steps)));
+            for (uint32_t t = 0; t < total_steps; ++t) {
+                require(all_topk[t].vocabulary == vocabulary, "GPU logit top-k vocabulary mismatch");
+                require(all_topk[t].first_nonfinite_col == 0xffffffffu, "nonfinite grouped sampled target logits");
+            }
+        }
+
+        const bool any_full_logits = std::any_of(inputs.begin(), inputs.end(), [&](const auto& in) {
+            return !(p.sampled_logit_topk && in.selector.allow_topk);
+        });
+        const float* shared_logits = nullptr;
+        if (any_full_logits) {
+            if (p.sampled_logit_views) {
+                shared_logits = p.g.host_floats(v.logits);
+            } else {
+                p.g.read(p.g.slice(v.logits, 0, uint64_t(total_steps) * vocabulary * sizeof(float)),
+                    std::as_writable_bytes(std::span(v.host_logits).subspan(vocabulary, uint64_t(total_steps) * vocabulary)));
+            }
+        }
+
+        if (p.final_hc_tap) {
+            if (p.final_hc_gpu_mode) {
+                require_all_finite(std::span<const float>(p.g.host_floats(streams), uint64_t(total_steps) * width),
+                    "nonfinite final HC residual tap");
+                p.capture_final_hc_gpu_only(streams, total_steps);
+            } else {
+                p.capture_final_hc(streams, total_steps);
+            }
+        }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (p.dflash_tap) {
+            require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->verify_gpu), total_steps,
+                "nonfinite DFlash2 tap");
+        }
+#endif
+
+        struct GroupedTopkFallbackReader {
+            Impl& p;
+            VerificationStore8& v;
+            uint32_t row_offset;
+            uint32_t steps;
+            uint32_t vocabulary;
+            std::array<bool, 8> loaded{};
+            std::array<std::span<const float>, 8> cached{};
+            static std::span<const float> read(void* raw, uint32_t local_row) {
+                auto& self = *static_cast<GroupedTopkFallbackReader*>(raw);
+                require(local_row < self.steps, "out-of-bounds grouped verification logit row fallback");
+                if (!self.loaded[local_row]) {
+                    const uint32_t global_row = self.row_offset + local_row;
+                    std::span<const float> row_span;
+                    if (self.p.sampled_logit_views) {
+                        const float* shared = self.p.g.host_floats(self.v.logits);
+                        row_span = std::span<const float>(shared + uint64_t(global_row) * self.vocabulary, self.vocabulary);
+                    } else {
+                        auto dst = std::span<float>(self.v.host_logits).subspan(
+                            uint64_t(global_row + 1u) * self.vocabulary, self.vocabulary);
+                        self.p.g.read(
+                            self.p.g.slice(self.v.logits, uint64_t(global_row) * self.vocabulary * sizeof(float),
+                                           uint64_t(self.vocabulary) * sizeof(float)),
+                            std::as_writable_bytes(dst));
+                        row_span = dst;
+                    }
+                    require_all_finite(row_span, "nonfinite grouped sampled target logits");
+                    self.cached[local_row] = row_span;
+                    self.loaded[local_row] = true;
+                }
+                return self.cached[local_row];
+            }
+        };
+
+        for (size_t l = 0; l < inputs.size(); ++l) {
+            const auto& in = inputs[l];
+            const auto& ctx = ctxs[l];
+            auto& lr = result.lanes[l];
+            const bool lane_topk = p.sampled_logit_topk && in.selector.allow_topk;
+            if (p.final_hc_tap) {
+                lr.evaluated.final_hc_gpu_rows = p.g.slice(
+                    p.final_hc_candidate_gpu,
+                    uint64_t(ctx.row_offset) * width * sizeof(float),
+                    uint64_t(ctx.steps) * width * sizeof(float));
+                if (!p.final_hc_gpu_mode) {
+                    lr.evaluated.final_hc_rows = std::span<const float>(p.final_hc_tap->candidate).subspan(
+                        uint64_t(ctx.row_offset) * width, uint64_t(ctx.steps) * width);
+                }
+            }
+            GroupedTopkFallbackReader fallback{p, v, ctx.row_offset, ctx.steps, vocabulary};
+            struct ClearFallbackGuard {
+                StackSampledVerificationRows& rows;
+                ~ClearFallbackGuard() {
+                    rows.read_logit_row = nullptr;
+                    rows.read_logit_row_context = nullptr;
+                }
+            } clear_fallback{lr.evaluated};
+            if (lane_topk) {
+                for (uint32_t t = 0; t < ctx.steps; ++t) {
+                    lr.evaluated.topk[t] = all_topk[ctx.row_offset + t];
+                }
+                lr.evaluated.has_topk = true;
+                lr.evaluated.read_logit_row = GroupedTopkFallbackReader::read;
+                lr.evaluated.read_logit_row_context = &fallback;
+            } else {
+                for (uint32_t t = 0; t < ctx.steps; ++t) {
+                    const uint32_t global_row = ctx.row_offset + t;
+                    const auto row_logits = shared_logits
+                        ? std::span<const float>(shared_logits + uint64_t(global_row) * vocabulary, vocabulary)
+                        : std::span<const float>(v.host_logits).subspan(uint64_t(global_row + 1u) * vocabulary, vocabulary);
+                    for (size_t base = 0; base < row_logits.size(); base += 4096) {
+                        poll();
+                        const size_t count = std::min<size_t>(4096, row_logits.size() - base);
+                        require_all_finite(row_logits.subspan(base, count), "nonfinite grouped sampled target logits");
+                    }
+                    lr.evaluated.logits[t] = row_logits;
+                }
+            }
+            poll();
+            lr.committed = in.selector.choose(in.selector.context, lr.evaluated);
+            require(lr.committed && lr.committed <= ctx.steps,
+                "grouped sampled selector returned an invalid consumed prefix");
+            lr.logits = lr.evaluated.logits[lr.committed - 1u];
+        }
+        poll();
+
+        uint32_t lanes_needing_recovery = 0;
+        for (size_t l = 0; l < inputs.size(); ++l) {
+            if (result.lanes[l].committed < ctxs[l].steps) ++lanes_needing_recovery;
+        }
+        if (lanes_needing_recovery) {
+            uint64_t recurrent_layers = 0;
+            for (const auto& state : p.states) recurrent_layers += std::holds_alternative<RecurrentPair>(state);
+            if (recurrent_layers) {
+#ifdef TOKSPUR_PRIVATE_MTP_DISPATCH_PROFILE
+                p.g.set_mtp_profile_phase(MtpProfilePhase::recovery);
+#endif
+                const uint32_t raw = static_cast<uint32_t>(gdn_qkv_count(p.shape.recurrent));
+                const uint32_t qk = p.shape.recurrent.value_heads * 128u;
+                const uint32_t value = p.shape.recurrent.value_heads * p.shape.recurrent.value_width;
+                const uint32_t vh = p.shape.recurrent.value_heads;
+                const auto slice_rows = [&](GpuView view, uint64_t cols, uint32_t row_off, uint32_t row_cnt) {
+                    return p.g.slice(view, checked_mul(checked_mul(row_off, cols), 4), checked_mul(checked_mul(row_cnt, cols), 4));
+                };
+                p.g.begin();
+                uint64_t rec_encoded = 0;
+                for (size_t i = 0; i < p.states.size(); ++i) {
+                    if (!std::holds_alternative<RecurrentPair>(p.states[i])) continue;
+                    const auto& conv_w = std::get<RecurrentWeights>(p.weights.layers[i]).attention.convolution;
+                    const auto& full_tape = v.tapes[i];
+                    for (size_t l = 0; l < inputs.size(); ++l) {
+                        const auto& ctx = ctxs[l];
+                        const uint32_t comm = result.lanes[l].committed;
+                        if (comm >= ctx.steps) continue;
+                        const auto& r_pair = std::get<RecurrentPair>((*ctx.layers)[i]);
+                        const GdnCoreTape lane_tape{
+                            slice_rows(full_tape.projected, raw, ctx.row_offset, ctx.lane_cap),
+                            slice_rows(full_tape.query, qk, ctx.row_offset, ctx.lane_cap),
+                            slice_rows(full_tape.key, qk, ctx.row_offset, ctx.lane_cap),
+                            slice_rows(full_tape.value, value, ctx.row_offset, ctx.lane_cap),
+                            slice_rows(full_tape.decay, vh, ctx.row_offset, ctx.lane_cap),
+                            slice_rows(full_tape.write_gate, vh, ctx.row_offset, ctx.lane_cap),
+                        };
+                        const GdnCoreReplayScratch lane_replay{
+                            slice_rows(v.replay.convolution_output, raw, 0, ctx.lane_cap),
+                            slice_rows(v.replay.delta_output, value, 0, ctx.lane_cap),
+                        };
+                        encode_gdn_core_tape_prefix(p.g, conv_w, lane_tape, r_pair.current, r_pair.next,
+                            lane_replay, p.shape.recurrent, {ctx.lane_cap, comm});
+                    }
+                    if (++rec_encoded == 6u && rec_encoded < recurrent_layers) {
+                        static_cast<void>(p.g.commit_partial());
+                    }
+                }
+                result.recovery = p.g.submit();
+                require(result.recovery.dispatches == 2ull * recurrent_layers * lanes_needing_recovery &&
+                    !result.recovery.capture_executes &&
+                    p.g.memory().allocations == allocations,
+                    "grouped sampled verification prefix recovery invariant failed");
+            }
+            std::array<GraphCopy, 513> copies{};
+            size_t copy_count = 0;
+            for (size_t l = 0; l < inputs.size(); ++l) {
+                const auto& ctx = ctxs[l];
+                const uint32_t comm = result.lanes[l].committed;
+                if (comm >= ctx.steps) continue;
+                copies[copy_count++] = {
+                    p.known_row(v.prefix_memory, p.current_memory.bytes / 4, ctx.prefix_offset + comm - 1u),
+                    *ctx.next_memory
+                };
+                for (size_t i = 0; i < p.states.size(); ++i) {
+                    if (const auto* a = std::get_if<AttentionPair>(&(*ctx.layers)[i])) {
+                        copies[copy_count++] = {
+                            p.known_row(v.prefix_sums[i], p.shape.attention.index_width, ctx.prefix_offset + comm - 1u),
+                            a->next
+                        };
+                    }
+                }
+            }
+            if (copy_count) p.g.copy(std::span(copies).first(copy_count));
+        }
+
+        poll();
+        require(p.g.memory().allocations == allocations,
+            "grouped sampled selector changed prepared GPU allocation count");
+        result.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+
+        // Atomic publication across all participating live slots.
+        for (size_t l = 0; l < inputs.size(); ++l) {
+            auto& ctx = ctxs[l];
+            auto& lr = result.lanes[l];
+            for (auto& state : *ctx.layers) {
+                if (auto* pair = std::get_if<RecurrentPair>(&state)) std::swap(pair->current, pair->next);
+                else {
+                    auto& attn = std::get<AttentionPair>(state);
+                    std::swap(attn.current, attn.next);
+                }
+            }
+            std::swap(*ctx.current_memory, *ctx.next_memory);
+            *ctx.history = next_histories[l][lr.committed - 1u];
+            *ctx.prefix += lr.committed;
+            if (ctx.slot != live.active) live.slots[ctx.slot].suspended = true;
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            if (p.dflash_tap) {
+                const uint64_t elem_bytes = dflash2_tap_element_bytes(p.dflash_tap->tap_dtype);
+                const uint64_t stride = uint64_t(p.dflash_tap->slot_count) * p.dflash_tap->slot_width * elem_bytes;
+                lr.dflash_capture = StackDFlashCapture{
+                    p.g.slice(p.dflash_tap->verify_gpu, uint64_t(ctx.row_offset) * stride, uint64_t(lr.committed) * stride),
+                    lr.committed,
+                    p.dflash_tap->slot_count,
+                    p.dflash_tap->slot_width,
+                    stride
+                };
+            }
+#endif
+        }
+        p.publish_final_hc(result.lanes[0].committed);
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (p.dflash_tap) {
+            p.dflash_tap->last_capture = result.lanes[0].dflash_capture;
+        }
+#endif
+        return result;
+    } catch (...) {
+        p.clear_final_hc_candidate();
+        try { p.g.abort(); } catch (const FormatError&) {}
+        throw;
+    }
+}
+#endif
+
 void TextStack::capture_live_latest_point() {
     auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
     require(p.chunked && p.chunked->live && !p.live_pinned() && !p.chunked->live->suffix.steps &&
@@ -2476,6 +3447,7 @@ void TextStack::capture_live_latest_point() {
             "live decode capture requires an idle parent past its retained prompt");
     auto& live = *p.chunked->live;
     auto& latest = live.slots[live.active].latest;
+    require(!latest.edit, "live edit occupies latest-answer bank");
     // A failed replacement must not expose a partially overwritten image.
     latest.cut = 0;
     p.copy_live_state(latest.state, false);
@@ -2487,7 +3459,8 @@ uint32_t TextStack::live_latest_point_position() const {
     auto& p = *impl_; p.check_thread();
     if (!p.chunked || !p.chunked->live) return 0;
     const auto& live = *p.chunked->live;
-    return live.slots[live.active].latest.cut;
+    const auto& latest = live.slots[live.active].latest;
+    return latest.edit ? 0 : latest.cut;
 }
 
 uint64_t TextStack::inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool latest) {
@@ -2500,7 +3473,7 @@ uint64_t TextStack::inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool
     const auto& point = parent.point;
     const auto state = latest ? parent.latest.state : point.state;
     require(!parent.state.borrowed_epoch && point.position && !point.capturing && !point.repeat_position &&
-            cut == (latest ? parent.latest.cut : point.position) && cut <= parent.prefix &&
+            !parent.latest.edit && cut == (latest ? parent.latest.cut : point.position) && cut <= parent.prefix &&
             state.bytes == p.checkpoint_payload_bytes(),
             "missing or mismatched live target point");
     auto family = parent.state.family;
@@ -2519,6 +3492,69 @@ uint64_t TextStack::inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool
     // point already contains every inherited tap, including the last row.
     p.invalidate_output_taps();
     return checked_add(transferred, state.bytes);
+}
+
+void TextStack::capture_live_edit_point() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && p.prefix && p.chunked->point.empty() &&
+            !p.live_pinned() && !p.chunked->live->staging(), "invalid live edit capture");
+    auto& live = *p.chunked->live;
+    auto& edit = live.slots[live.active].latest;
+    require(!edit.cut, "occupied live edit bank");
+    p.copy_live_state(edit.state, false);
+    edit.history = p.history;
+    edit.edit = true;
+    edit.cut = p.prefix;
+}
+
+uint32_t TextStack::live_edit_point_position() const {
+    auto& p = *impl_; p.check_thread();
+    if (!p.chunked || !p.chunked->live || p.live_pinned()) return 0;
+    const auto& live = *p.chunked->live;
+    const auto& edit = live.slots[live.active].latest;
+    return edit.edit && edit.cut <= p.prefix ? edit.cut : 0;
+}
+
+void TextStack::discard_live_edit_point() {
+    auto& p = *impl_; p.check_thread();
+    if (!p.chunked || !p.chunked->live) return;
+    auto& live = *p.chunked->live;
+    auto& edit = live.slots[live.active].latest;
+    if (edit.edit) {
+        edit.cut = 0;
+        edit.edit = false;
+    }
+}
+
+uint32_t TextStack::restore_live_edit_point() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    const auto cut = live_edit_point_position();
+    require(cut && !p.chunked->point.capturing && !p.chunked->point.position &&
+            !p.chunked->live->staging(), "missing or busy live edit point");
+    const auto& live = *p.chunked->live;
+    const auto& edit = live.slots[live.active].latest;
+    // Appends have not changed KV below the cut. Restore only the paired
+    // recurrent buffers, unfinished index pool and n-gram history.
+    p.copy_live_state(edit.state, true);
+    p.publish_pairs();
+    p.history = edit.history;
+    p.prefix = cut;
+    p.invalidate_prefill_point(true);
+    p.invalidate_output_taps();
+    return cut;
+}
+
+void TextStack::refresh_live_page_from_edit() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    const auto cut = live_edit_point_position();
+    require(cut && !p.chunked->point.capturing && !p.chunked->point.position &&
+            !p.chunked->live->staging() && !p.chunked->live->page.cut,
+            "missing live edit point or busy page");
+    auto& live = *p.chunked->live;
+    const auto& edit = live.slots[live.active].latest;
+    p.copy_live_state(live.page.state, false, cut, edit.state);
+    live.page.history = edit.history;
+    live.page.cut = cut;
 }
 
 void TextStack::capture_live_page() {
@@ -2612,7 +3648,7 @@ uint32_t TextStack::prefill_point_position() const {
     return p.chunked ? p.chunked->point.position : 0;
 }
 
-void TextStack::discard_prefill_point() {
+void TextStack::discard_prefill_point(bool keep_live_edit) {
     auto& p = *impl_; p.check_thread();
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
     // Children may discard their own temporary marker. They never own the
@@ -2622,7 +3658,7 @@ void TextStack::discard_prefill_point() {
         require(!live.slots[live.active].state.family.borrowers, "cannot discard a shared live point");
     }
 #endif
-    p.invalidate_prefill_point();
+    p.invalidate_prefill_point(keep_live_edit);
 }
 
 void TextStack::capture_current_prefill_point() {
@@ -3001,9 +4037,13 @@ void TextStack::configure_sampled_logit_topk(bool enabled) {
 }
 bool TextStack::sampled_logit_topk() const { impl_->check_thread(); return impl_->sampled_logit_topk; }
 void TextStack::read_verified_committed_logits(uint32_t committed_1based, std::span<float> destination) {
+    require(committed_1based >= 1, "invalid committed verification logit row readback");
+    read_verified_row_logits(committed_1based - 1u, destination);
+}
+void TextStack::read_verified_row_logits(uint32_t row_0based, std::span<float> destination) {
     auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
     const uint32_t vocabulary = p.shape.vocabulary;
-    require(p.sampled_verification_prepared && committed_1based >= 1 && committed_1based <= p.verification8->capacity &&
+    require(p.sampled_verification_prepared && row_0based < p.verification8->capacity &&
         destination.size() == vocabulary, "invalid committed verification logit row readback");
     // A preemptible generation retains a row on every packet so another
     // slot may immediately reuse verification scratch. Use the same full
@@ -3020,11 +4060,11 @@ void TextStack::read_verified_committed_logits(uint32_t committed_1based, std::s
     auto& v = *p.verification8;
     if (p.sampled_logit_views) {
         const float* shared = p.g.host_floats(v.logits);
-        const auto src = std::span<const float>(shared + uint64_t(committed_1based - 1u) * vocabulary, vocabulary);
+        const auto src = std::span<const float>(shared + uint64_t(row_0based) * vocabulary, vocabulary);
         validate(src);
         std::copy(src.begin(), src.end(), destination.begin());
     } else {
-        p.g.read(p.g.slice(v.logits, uint64_t(committed_1based - 1u) * vocabulary * sizeof(float),
+        p.g.read(p.g.slice(v.logits, uint64_t(row_0based) * vocabulary * sizeof(float),
                            uint64_t(vocabulary) * sizeof(float)),
                  std::as_writable_bytes(destination));
         validate(destination);
@@ -3917,7 +4957,7 @@ void TextStack::prepare_sampled_verification2(uint64_t budget
         || bool(p.dflash_tap)
 #endif
         ;
-    const bool allow_known_4k =
+    [[maybe_unused]] const bool allow_known_4k =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         p.g.prefill_nax_4k();
 #else
@@ -4187,11 +5227,8 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
         // Keep work queued while the CPU encodes the rest of a verification
         // after a lane switch. These boundaries only submit encoded layers.
         // They do not split verification rows or publish a partial result.
-        bool staged_verification = channels == qwen4_geometry.channels;
-#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
-        if (use_verify_nax && channels == flash_next_geometry.channels && p.chunked && p.chunked->live)
-            staged_verification = true;
-#endif
+        bool staged_verification = channels == qwen4_geometry.channels ||
+            (use_verify_nax && channels == flash_next_geometry.channels);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         uint32_t capture_first_layer = 0;
 #endif
@@ -4396,7 +5433,7 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
                 for (size_t i = 0; i < p.states.size(); ++i) if (const auto* r = std::get_if<RecurrentPair>(&p.states[i])) {
                     encode_gdn_core_tape_prefix(p.g, std::get<RecurrentWeights>(p.weights.layers[i]).attention.convolution,
                         v.tapes[i], r->current, r->next, v.replay, p.shape.recurrent, {v.capacity, result.committed});
-                    if (channels == qwen4_geometry.channels && ++rec_encoded == 6u && rec_encoded < recurrent_layers)
+                    if ((channels == qwen4_geometry.channels || use_verify_nax) && ++rec_encoded == 6u && rec_encoded < recurrent_layers)
                         static_cast<void>(p.g.commit_partial());
                 }
                 result.recovery = p.g.submit();
@@ -4514,7 +5551,7 @@ void TextStack::prepare_transient_verification8_impl(uint64_t budget
         || p.verification8_branch_reuse
 #endif
         ;
-    const bool allow_known_4k =
+    [[maybe_unused]] const bool allow_known_4k =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         p.g.prefill_nax_4k();
 #else
@@ -4685,11 +5722,8 @@ StackVerificationResult8 TextStack::verify_greedy8(std::span<const uint32_t> tok
         p.g.write(p.g.slice(v.embeddings, 0, uint64_t(steps) * p.shape.memory.embedding * 4), std::as_bytes(memory.first(uint64_t(steps) * p.shape.memory.embedding)));
         const uint32_t chunks = p.g.q8_many_chunks(steps);
         const auto allocations = p.g.memory().allocations;
-        const bool use_verify_nax =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            p.g.verify_nax() && steps >= 2;
-#else
-            false;
+        const bool use_verify_nax = p.g.verify_nax() && steps >= 2;
 #endif
         const auto expected = (
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32

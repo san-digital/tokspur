@@ -49,7 +49,8 @@ Json ready_fixture(std::string_view execution = "direct", bool broker = false, u
         ready.emplace_back("flash_next_yarn_factor", Json::integer(4));
     }
     for (const auto* env_name : {"TOKSPUR_KV_MODE", "TOKSPUR_AGENT_BATCH", "TOKSPUR_QSA_RANGE",
-                                 "TOKSPUR_PERF_KV", "TOKSPUR_PERF_BATCH", "TOKSPUR_PERF_QSA_RANGE", "HF_TOKEN"}) {
+                                 "TOKSPUR_PERF_KV", "TOKSPUR_PERF_BATCH", "TOKSPUR_PERF_QSA_RANGE",
+                                 "TOKSPUR_WEIGHT_LEASE", "TOKSPUR_PERF_WEIGHT_LEASE", "HF_TOKEN"}) {
         if (const char* v = std::getenv(env_name)) ready.emplace_back(std::string("env_") + env_name, Json(std::string(v)));
     }
     if (execution == "recurrent-replay") {
@@ -386,12 +387,14 @@ void extended_startup_and_large_write_cases(const std::filesystem::path& executa
         setenv("TOKSPUR_KV_MODE", "share", 1);
         setenv("TOKSPUR_AGENT_BATCH", "lookup", 1);
         setenv("TOKSPUR_QSA_RANGE", "2", 1);
+        setenv("TOKSPUR_PERF_WEIGHT_LEASE", "1", 1);
         setenv("HF_TOKEN", "secret-must-not-leak", 1);
         struct EnvGuard {
             ~EnvGuard() {
                 unsetenv("TOKSPUR_KV_MODE");
                 unsetenv("TOKSPUR_AGENT_BATCH");
                 unsetenv("TOKSPUR_QSA_RANGE");
+                unsetenv("TOKSPUR_PERF_WEIGHT_LEASE");
                 unsetenv("HF_TOKEN");
             }
         } env_guard;
@@ -407,6 +410,8 @@ void extended_startup_and_large_write_cases(const std::filesystem::path& executa
         check(r.find("env_TOKSPUR_KV_MODE") && r.find("env_TOKSPUR_KV_MODE")->string() == "share", "TOKSPUR_KV_MODE was stripped");
         check(r.find("env_TOKSPUR_AGENT_BATCH") && r.find("env_TOKSPUR_AGENT_BATCH")->string() == "lookup", "TOKSPUR_AGENT_BATCH was stripped");
         check(r.find("env_TOKSPUR_QSA_RANGE") && r.find("env_TOKSPUR_QSA_RANGE")->string() == "2", "TOKSPUR_QSA_RANGE was stripped");
+        check(r.find("env_TOKSPUR_PERF_WEIGHT_LEASE") && r.find("env_TOKSPUR_PERF_WEIGHT_LEASE")->string() == "1",
+              "optional residency flag was stripped");
         check(!r.find("env_HF_TOKEN"), "non-allowlisted secret env leaked to child");
         worker.close();
 

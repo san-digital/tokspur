@@ -16,6 +16,11 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "native/third_party/sources.json"
+DRAFTER_MANIFEST = "drafter/sources.json"
+# Source archives lack the Git history needed to check retired files against their original revisions.
+RETIRED_CONTROLS_SHA256 = (
+    "b98478c53644b0563f5ff9b8566ffd838e137bd8ce94a46aa020d35be328aec7"
+)
 MAX_SOURCE = 5 << 20
 PROJECT = re.compile(
     r"llama\.cpp|oMLX|mlx-vlm|Splash|m5-max-kernels|z-lab/dflash|ggml authors", re.I
@@ -66,9 +71,32 @@ def local_bytes(root: Path, name: str) -> bytes:
     return path.read_bytes()
 
 
+def read_manifest(root: Path) -> dict:
+    runtime = json.loads(local_bytes(root, MANIFEST))
+    training = json.loads(local_bytes(root, DRAFTER_MANIFEST))
+    need(
+        runtime.get("schema") == training.get("schema") == 1,
+        "unsupported source manifest",
+    )
+    need(
+        "drafter_files" not in runtime
+        and all(
+            p.get("distribution", "runtime") == "runtime" for p in runtime["projects"]
+        ),
+        "runtime manifest includes training sources",
+    )
+    need(
+        not {"native_files", "rust_files"}.intersection(training)
+        and all(p.get("distribution") == "source-only" for p in training["projects"]),
+        "training manifest includes runtime sources",
+    )
+    runtime["projects"].extend(training["projects"])
+    runtime["drafter_files"] = training["drafter_files"]
+    return runtime
+
+
 def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
-    manifest = json.loads(local_bytes(root, MANIFEST))
-    need(manifest.get("schema") == 1, "unsupported source manifest")
+    manifest = read_manifest(root)
     projects = {}
     fetched = 0
     for project in manifest["projects"]:
@@ -87,16 +115,12 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
             "source repository must be an explicit GitHub project",
         )
         need(
-            project["pin_kind"] in {"recorded-source", "comparison-only"},
-            "source pin must distinguish an import claim from a comparison",
+            project["pin_kind"] == "recorded-source",
+            "only recorded sources belong in distributed manifests",
         )
+        licence = local_bytes(root, project["licence_file"])
         need(
-            project.get("distribution", "runtime") in {"runtime", "source-only"},
-            "source project distribution must be runtime or source-only",
-        )
-        need(
-            digest(local_bytes(root, project["licence_file"]))
-            == project["licence_sha256"],
+            digest(licence) == project["licence_sha256"],
             "bundled licence differs from source record",
         )
         seen = set()
@@ -109,6 +133,13 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
                 "source SHA-256 required",
             )
             need(0 < source["bytes"] <= MAX_SOURCE, "upstream file exceeds audit bound")
+            if source["path"] == "LICENSE":
+                need(
+                    source["sha256"] == project["licence_sha256"]
+                    and source["bytes"] == len(licence)
+                    and source.get("lines") == len(licence.splitlines()),
+                    f"{name} upstream licence differs from the bundled copy",
+                )
             if fetch:
                 repository = project["repository"].removeprefix("https://github.com/")
                 url = f"https://raw.githubusercontent.com/{repository}/{project['revision']}/{source['path']}"
@@ -119,6 +150,19 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
                     "upstream bytes differ from source record",
                 )
                 fetched += 1
+        need("LICENSE" in seen, f"{name} upstream licence is missing")
+        if name == "Splash":
+            notices = local_bytes(root, "native/third_party/splash/THIRD_PARTY_NOTICES")
+            need(
+                any(
+                    row["path"] == "THIRD_PARTY_NOTICES"
+                    and row["sha256"] == digest(notices)
+                    and row["bytes"] == len(notices)
+                    and row.get("lines") == len(notices.splitlines())
+                    for row in project["files"]
+                ),
+                "Splash upstream notices are missing or differ from the bundled copy",
+            )
 
     listed = {}
     for key, prefix, kind, runtime_shipped in (
@@ -170,6 +214,11 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
                     f"credited {kind} source is unrecorded",
                 )
 
+    need(
+        {source for entry in listed.values() for source in entry["sources"]}
+        == projects.keys(),
+        "source project has no recorded use",
+    )
     gaps = manifest["unresolved"]
     need(len({gap["id"] for gap in gaps}) == len(gaps), "duplicate source gap")
     affected = set()
@@ -185,6 +234,7 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
         == {name for name, entry in listed.items() if entry["status"] == "unresolved"},
         "unresolved source files and gaps disagree",
     )
+    controls = []
     for retired in manifest.get("retired_sources", []):
         need(retired["reason"] and retired["resolution"], "retirement needs evidence")
         need(
@@ -202,6 +252,18 @@ def validate(root: Path, *, fetch: bool = False, opener=None) -> dict:
                 re.fullmatch(r"[0-9a-f]{64}", control["sha256"]),
                 "retirement needs a control hash",
             )
+            controls.append(
+                (
+                    retired["id"],
+                    retired["control_revision"],
+                    control["path"],
+                    control["sha256"],
+                )
+            )
+    need(
+        digest(json.dumps(sorted(controls)).encode()) == RETIRED_CONTROLS_SHA256,
+        "historical control records have changed",
+    )
     retired_symbols = manifest.get("retired_shader_symbols", [])
     for symbol in retired_symbols:
         need(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol), "invalid retired symbol")

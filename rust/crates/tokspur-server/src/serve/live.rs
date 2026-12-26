@@ -16,11 +16,32 @@ type WorkerResult<T> = Result<T, WorkerError>;
 // The HTTP parser and SSE sink run outside the GPU permit. Give the next
 // packet a brief chance to arrive before declaring its foreground blocked.
 const HANDOFF: Duration = Duration::from_millis(2);
+const GROUP_COALESCE: Duration = Duration::from_micros(1500);
 const CANCEL_POLL: Duration = Duration::from_millis(5);
 const FG_PER_BG: i128 = 12;
 // Charge four units of foreground time per unit of child startup.
 // Require a separate foreground publication for every grant.
 const FG_PER_START: i128 = 4;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GroupPolicy {
+    max_unrelated_lanes: usize,
+    max_fork_lanes: usize,
+}
+
+impl GroupPolicy {
+    const fn enabled(self) -> bool {
+        self.max_unrelated_lanes >= 2 || self.max_fork_lanes >= 2
+    }
+
+    fn limit_for(self, any_fork_bound: bool) -> usize {
+        if any_fork_bound {
+            self.max_fork_lanes
+        } else {
+            self.max_unrelated_lanes
+        }
+    }
+}
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     let Ok(guard) = mutex.lock() else {
@@ -83,6 +104,17 @@ impl Kind {
         !self.needs_prefill() && !matches!(self, Self::Abort | Self::TrySeal)
     }
 
+    fn can_group_decode(self) -> bool {
+        matches!(
+            self,
+            Self::Decode
+                | Self::UnbufferedDecode
+                | Self::LateDecode
+                | Self::Tail
+                | Self::ChildDecode
+        )
+    }
+
     // The probe and the actual packet must agree on the compute frontier.
     // The scheduler rechecks the waiting children at both boundaries.
     fn publication(remaining: u64) -> Self {
@@ -105,8 +137,18 @@ impl Kind {
             if let Some(value) = root {
                 tokspur_wire::worker::LivePrefillPlan::validate_root(value)?;
             }
+            let repeat = request.find("live_repeat_restore")?;
+            let edit = request.find("live_edit_restore")?;
             if prompt.array()?.is_empty()
-                || request.object()?.len() != 2 + usize::from(root.is_some())
+                || request.object()?.len()
+                    != 2 + usize::from(root.is_some())
+                        + usize::from(repeat.is_some())
+                        + usize::from(edit.is_some())
+                || (edit.is_some() && (repeat.is_none() || edit != Some(&Json::Bool(true))))
+                || (repeat.is_some()
+                    && (repeat != Some(&Json::Bool(true))
+                        || root.is_some()
+                        || request.find("retain_live_prompt")? != Some(&Json::Bool(false))))
                 || !matches!(request.find("retain_live_prompt")?, Some(Json::Bool(_)))
             {
                 return Err(WorkerError::Refused("invalid live prefill plan request").into());
@@ -156,23 +198,48 @@ impl Kind {
 struct Packet {
     priority: Priority,
     kind: Kind,
+    is_plan: bool,
+    fork_bound: bool,
+    rows_left: u64,
 }
 
 impl Packet {
-    fn new(priority: Priority, kind: Kind) -> Self {
+    #[cfg(test)]
+    const fn new(priority: Priority, kind: Kind) -> Self {
+        Self::with_rows(priority, kind, 0)
+    }
+
+    const fn with_rows(priority: Priority, kind: Kind, rows_left: u64) -> Self {
+        Self::build(priority, kind, false, rows_left)
+    }
+
+    const fn with_decode(priority: Priority, kind: Kind, fork_bound: bool) -> Self {
+        Self::build(priority, kind, fork_bound, 0)
+    }
+
+    const fn build(priority: Priority, kind: Kind, fork_bound: bool, rows_left: u64) -> Self {
+        let is_plan = matches!(kind, Kind::Plan | Kind::ChildPlan);
         // A plan is read-only control traffic. It competes for the same
         // turn as prefill but does not advance MTP or earn decode credit.
         let kind = match kind {
             Kind::Plan => Kind::Prefill,
             Kind::Tail | Kind::LateDecode | Kind::UnbufferedDecode
-                if priority == Priority::Background =>
+                if matches!(priority, Priority::Background) =>
             {
                 Kind::Decode
             }
-            Kind::Publish | Kind::LatePublish if priority == Priority::Background => Kind::Drain,
+            Kind::Publish | Kind::LatePublish if matches!(priority, Priority::Background) => {
+                Kind::Drain
+            }
             other => other,
         };
-        Self { priority, kind }
+        Self {
+            priority,
+            kind,
+            is_plan,
+            fork_bound,
+            rows_left,
+        }
     }
 }
 
@@ -181,6 +248,8 @@ struct Waiter {
     packet: Packet,
     since: Instant,
     peer_prefill_wait_ns: u64,
+    has_decode_request: bool,
+    deadline: Option<Instant>,
 }
 
 struct Grant {
@@ -188,10 +257,63 @@ struct Grant {
     peer_prefill_wait_ns: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Picked {
+    Solo(usize),
+    Group(Vec<usize>),
+}
+
+struct GroupMemberPlan {
+    slot: usize,
+    packet: Packet,
+    since: Instant,
+    deadline: Instant,
+    charged: bool,
+    peer_prefill_wait_ns: u64,
+    request: Json,
+}
+
+struct GroupGrant {
+    epoch: u64,
+    exec_slot: usize,
+    priority: Priority,
+    members: Vec<GroupMemberPlan>,
+}
+
+struct GroupSlotOutcome {
+    charged: bool,
+    peer_prefill_wait_ns: u64,
+    wait_ns: u64,
+    elapsed_ns: u64,
+    submitted: bool,
+    result: WorkerResult<tokspur_wire::worker::LiveGroupReply>,
+}
+
+enum DecodeTurn {
+    Solo(Grant),
+    Leader(GroupGrant),
+    Follower(GroupSlotOutcome),
+}
+
+fn reply_generation_active(done: &Json) -> bool {
+    done.find("native_mtp_generation")
+        .ok()
+        .flatten()
+        .and_then(|g| g.find("active").ok().flatten())
+        .and_then(|a| a.boolean().ok())
+        .unwrap_or(false)
+}
+
 #[derive(Default)]
 struct Schedule {
+    policy: GroupPolicy,
     waiting: [Option<Waiter>; LIVE_SLOTS],
+    decode_requests: [Option<Json>; LIVE_SLOTS],
     handoff: [Option<Instant>; LIVE_SLOTS],
+    decode_handoff: [Option<(Priority, bool, Instant)>; LIVE_SLOTS],
+    in_flight_group: [Option<u64>; LIVE_SLOTS],
+    completed_outcomes: [Option<GroupSlotOutcome>; LIVE_SLOTS],
+    group_epoch: u64,
     // A client may issue foreground work in response to a stream opening.
     // This window is never a runnable foreground and earns no credit.
     stream_open: Option<(usize, Instant)>,
@@ -201,6 +323,9 @@ struct Schedule {
     // Mirrors the worker's acknowledgement, even after a cancelled HTTP
     // request. Release or final publication relinquishes prefill scratch.
     suffix_owner: Option<usize>,
+    // Brief handoff between a child's plan/suffix stage and its immediate
+    // next stage so siblings or overflow drains do not preempt mid-suffix.
+    suffix_handoff: Option<(usize, Instant)>,
     charge_return: bool,
     // In foreground nanoseconds. An underestimated background quantum incurs
     // debt. No additional grant until both the debt and the next cost fit.
@@ -208,6 +333,10 @@ struct Schedule {
     last_fg_ns: i128,
     last_bg_ns: [i128; LIVE_SLOTS],
     fresh_fg: bool,
+    slot_rows_left: [Option<u64>; LIVE_SLOTS],
+    prefill_packets_left: [usize; LIVE_SLOTS],
+    awaiting_first_output: [bool; LIVE_SLOTS],
+    decoded_since_prefill: [bool; LIVE_SLOTS],
 }
 
 impl Schedule {
@@ -240,17 +369,28 @@ impl Schedule {
             })
     }
 
-    fn background_work(&self) -> Option<usize> {
-        // Let each child publish once before spending credit on a second
-        // round for a sibling. Only the scratch owner can resume a packet.
+    fn background_startup(&self) -> Option<usize> {
+        // Drain read-only child plans together before a sibling claims prefill
+        // scratch, and let each child publish once before spending credit on a
+        // second decode round for an already-started sibling. Only the scratch
+        // owner can resume a paused suffix packet.
         let waiting = |matches: fn(Kind) -> bool| {
             self.next(self.next_bg, |p| {
                 p.priority == Priority::Background && matches(p.kind)
             })
         };
-        waiting(|kind| kind == Kind::ChildStart)
+        waiting(|kind| kind == Kind::ChildPlan)
+            .or_else(|| waiting(|kind| kind == Kind::ChildStart))
             .or_else(|| waiting(Kind::starts_child))
-            .or_else(|| waiting(|kind| matches!(kind, Kind::Decode | Kind::ChildDecode)))
+    }
+
+    fn background_work(&self) -> Option<usize> {
+        self.background_startup().or_else(|| {
+            self.next(self.next_bg, |p| {
+                p.priority == Priority::Background
+                    && matches!(p.kind, Kind::Decode | Kind::ChildDecode)
+            })
+        })
     }
 
     fn last_child_start(&self, kind: Kind) -> bool {
@@ -295,16 +435,30 @@ impl Schedule {
             // verification. The queued publish uses already committed IDs.
             let estimate = match kind {
                 Kind::ChildPlan => 250_000,
-                Kind::SuffixStage(2..=5) | Kind::SuffixFinish => 15_000_000,
+                Kind::SuffixStage(1..=5) | Kind::SuffixFinish => 15_000_000,
                 _ => self.last_fg_ns,
             };
             // A full pool can run out of publications before the last
-            // child produces any text. When all other background slots
-            // are waiting for more output, advance at most half of this
-            // first round's estimate. Charge the full turn in complete()
-            // and keep the protected foreground tail intact.
+            // child produces any text, and siblings arriving together should
+            // begin staging as a cohort instead of waiting four rounds ahead.
+            // Advance at most half of this startup quantum's estimate while
+            // charging the full turn in complete() and keeping the protected
+            // foreground tail intact.
+            let sibling_cohort = self
+                .waiting
+                .iter()
+                .flatten()
+                .filter(|w| {
+                    w.packet.priority == Priority::Background && w.packet.kind.starts_child()
+                })
+                .count()
+                >= 2;
             let cost = FG_PER_START * estimate;
-            let threshold = if last_start { cost / 2 } else { cost };
+            let threshold = if last_start || (sibling_cohort && foreground == Kind::Publish) {
+                cost / 2
+            } else {
+                cost
+            };
             if foreground.is_publication() && estimate > 0 && self.balance >= threshold {
                 return Some(background);
             }
@@ -360,6 +514,101 @@ impl Schedule {
                 .any(|w| w.packet.priority == Priority::Foreground && w.packet.kind.needs_prefill())
     }
 
+    fn set_plan(&mut self, slot: usize, packets: usize, rows_left: u64) {
+        if packets > 0 {
+            self.prefill_packets_left[slot] = packets;
+            self.slot_rows_left[slot] = Some(rows_left);
+            self.awaiting_first_output[slot] = true;
+        } else {
+            self.clear_plan(slot);
+        }
+    }
+
+    fn advance_prefill(&mut self, slot: usize, packets_left: usize, rows_left: u64) {
+        self.prefill_packets_left[slot] = packets_left;
+        self.slot_rows_left[slot] = (packets_left > 0).then_some(rows_left);
+    }
+
+    fn clear_plan(&mut self, slot: usize) {
+        self.prefill_packets_left[slot] = 0;
+        self.slot_rows_left[slot] = None;
+        self.awaiting_first_output[slot] = false;
+    }
+
+    fn has_foreground_prefill(&self, now: Instant) -> bool {
+        (0..LIVE_SLOTS).any(|i| {
+            self.waiting[i].is_some_and(|w| {
+                w.packet.priority == Priority::Foreground
+                    && !w.packet.is_plan
+                    && w.packet.kind.needs_prefill()
+                    && self.runnable(i, w.packet.kind)
+            }) || (self.waiting[i].is_none()
+                && self.prefill_packets_left[i] > 0
+                && self.handoff[i].is_some_and(|until| now < until)
+                && self.runnable(i, Kind::Prefill))
+        })
+    }
+
+    fn pick_foreground(&self, now: Instant) -> Option<usize> {
+        // Run read-only plans and live seals first so newly arrived prompts
+        // publish their cache-adjusted remaining rows before a long prefill.
+        if let Some(control) = self.next(self.next_fg, |p| {
+            p.priority == Priority::Foreground
+                && (p.is_plan || matches!(p.kind, Kind::TrySeal | Kind::Seal))
+        }) {
+            return Some(control);
+        }
+        let has_prefill = self.has_foreground_prefill(now);
+        if !has_prefill {
+            return self.next(self.next_fg, |p| {
+                p.priority == Priority::Foreground && p.kind.output()
+            });
+        }
+        // Give each streaming client one decode round (plus any zero-compute
+        // overflow drain) between prefill packets.
+        for offset in 0..LIVE_SLOTS {
+            let slot = (self.next_fg + offset) % LIVE_SLOTS;
+            if let Some(w) = self.waiting[slot]
+                && w.packet.priority == Priority::Foreground
+                && w.packet.kind.output()
+                && self.runnable(slot, w.packet.kind)
+                && (!self.decoded_since_prefill[slot]
+                    || matches!(
+                        w.packet.kind,
+                        Kind::Publish | Kind::LatePublish | Kind::Drain
+                    ))
+            {
+                return Some(slot);
+            }
+        }
+        // At each packet boundary, run the runnable prompt with the fewest rows left.
+        let mut best: Option<(usize, u64)> = None;
+        for offset in 0..LIVE_SLOTS {
+            let slot = (self.next_fg + offset) % LIVE_SLOTS;
+            if let Some(w) = self.waiting[slot]
+                && w.packet.priority == Priority::Foreground
+                && !w.packet.is_plan
+                && w.packet.kind.needs_prefill()
+                && self.runnable(slot, w.packet.kind)
+                && best.is_none_or(|(_, best_rows)| w.packet.rows_left < best_rows)
+            {
+                best = Some((slot, w.packet.rows_left));
+            }
+        }
+        let (best_slot, best_rows) = best?;
+        let yield_to_handoff = (0..LIVE_SLOTS).any(|i| {
+            self.waiting[i].is_none()
+                && self.handoff[i].is_some_and(|until| now < until)
+                && ((self.awaiting_first_output[i]
+                    && self.prefill_packets_left[i] == 0
+                    && !self.decoded_since_prefill[i])
+                    || (self.prefill_packets_left[i] > 0
+                        && self.runnable(i, Kind::Prefill)
+                        && self.slot_rows_left[i].is_some_and(|rows| rows < best_rows)))
+        });
+        (!yield_to_handoff).then_some(best_slot)
+    }
+
     fn pick(&self, now: Instant) -> Option<usize> {
         if self.busy {
             return None;
@@ -380,27 +629,241 @@ impl Schedule {
             if self.stream_open.is_some_and(|(_, until)| now < until) {
                 return None;
             }
-            return self.next(self.next_bg, |p| p.priority == Priority::Background);
+            // Drain any already-waiting child plans before waiting on a staged
+            // sibling's micro-handoff, and keep a staging sibling sticky across
+            // its five suffix groups + first output before peer ChildDecode turns.
+            if self.suffix_owner.is_none()
+                && let Some(plan) = self.next(self.next_bg, |p| {
+                    p.priority == Priority::Background && p.kind == Kind::ChildPlan
+                })
+            {
+                return Some(plan);
+            }
+            if let Some((owner, until)) = self.suffix_handoff
+                && now < until
+            {
+                return self.waiting[owner]
+                    .is_some_and(|w| self.runnable(owner, w.packet.kind))
+                    .then_some(owner);
+            }
+            return self
+                .background_startup()
+                .or_else(|| self.next(self.next_bg, |p| p.priority == Priority::Background));
         }
-        let next = self.next(self.next_fg, |p| p.priority == Priority::Foreground);
+        let next = self.pick_foreground(now);
         // Require the actual next foreground command. During handoff we
         // cannot yet know if it will be a prefill, drain or protected tail.
         if fg == 1
             && let Some(waiter) = next.and_then(|slot| self.waiting[slot])
-            && let Some(background) = self.affordable_background(waiter.packet.kind)
         {
-            return Some(background);
+            if let Some(background) = self.affordable_background(waiter.packet.kind) {
+                return Some(background);
+            }
+            if waiter.packet.kind == Kind::Publish
+                && self.fresh_fg
+                && self
+                    .suffix_handoff
+                    .is_some_and(|(owner, until)| now < until && self.waiting[owner].is_none())
+            {
+                return None;
+            }
         }
         next
     }
 
+    fn bg_decode_estimate_ns(&self, slot: usize) -> i128 {
+        match self.last_bg_ns[slot] {
+            0 => self.last_fg_ns,
+            ns => ns,
+        }
+    }
+
+    fn arm_decode_handoff(
+        &mut self,
+        slot: usize,
+        priority: Priority,
+        fork_bound: bool,
+        now: Instant,
+    ) {
+        if self.policy.enabled() {
+            self.decode_handoff[slot] = Some((priority, fork_bound, now + GROUP_COALESCE));
+        }
+    }
+
+    fn pick_action(&self, now: Instant) -> Option<Picked> {
+        let slot = self.pick(now)?;
+        // Grouped verification needs the scratch space held by a paused suffix.
+        if !self.policy.enabled() || self.suffix_owner.is_some() {
+            return Some(Picked::Solo(slot));
+        }
+        let waiter = self.waiting[slot]?;
+        if !waiter.has_decode_request
+            || !waiter.packet.kind.can_group_decode()
+            || waiter.deadline.is_some_and(|dl| now >= dl)
+        {
+            return Some(Picked::Solo(slot));
+        }
+        let mut group = vec![slot];
+        let mut any_fork = waiter.packet.fork_bound;
+        match waiter.packet.priority {
+            Priority::Foreground => {
+                let has_prefill = self.has_foreground_prefill(now);
+                for offset in 1..LIVE_SLOTS {
+                    let peer = (slot + offset) % LIVE_SLOTS;
+                    let Some(pw) = self.waiting[peer] else {
+                        continue;
+                    };
+                    if pw.packet.priority == Priority::Foreground
+                        && pw.has_decode_request
+                        && pw.packet.kind.can_group_decode()
+                        && pw.deadline.is_none_or(|dl| now < dl)
+                        && self.runnable(peer, pw.packet.kind)
+                        && (!has_prefill || !self.decoded_since_prefill[peer])
+                    {
+                        let next_fork = any_fork || pw.packet.fork_bound;
+                        if group.len() < self.policy.limit_for(next_fork) {
+                            group.push(peer);
+                            any_fork = next_fork;
+                        }
+                    }
+                }
+                if !has_prefill && group.len() < self.policy.limit_for(any_fork) {
+                    let should_wait = (0..LIVE_SLOTS).any(|peer| {
+                        self.waiting[peer].is_none()
+                            && self.decode_handoff[peer].is_some_and(|(prio, p_fork, until)| {
+                                prio == Priority::Foreground
+                                    && now < until
+                                    && group.len() < self.policy.limit_for(any_fork || p_fork)
+                            })
+                    });
+                    if should_wait {
+                        return None;
+                    }
+                }
+            }
+            Priority::Background => {
+                let fg = self.foregrounds(now);
+                if fg == 0 {
+                    for offset in 1..LIVE_SLOTS {
+                        let peer = (slot + offset) % LIVE_SLOTS;
+                        let Some(pw) = self.waiting[peer] else {
+                            continue;
+                        };
+                        if pw.packet.priority == Priority::Background
+                            && pw.has_decode_request
+                            && matches!(pw.packet.kind, Kind::Decode | Kind::ChildDecode)
+                            && pw.deadline.is_none_or(|dl| now < dl)
+                            && self.runnable(peer, pw.packet.kind)
+                        {
+                            let next_fork = any_fork || pw.packet.fork_bound;
+                            if group.len() < self.policy.limit_for(next_fork) {
+                                group.push(peer);
+                                any_fork = next_fork;
+                            }
+                        }
+                    }
+                    if group.len() < self.policy.limit_for(any_fork) {
+                        let should_wait = (0..LIVE_SLOTS).any(|peer| {
+                            self.waiting[peer].is_none()
+                                && self.decode_handoff[peer].is_some_and(|(prio, p_fork, until)| {
+                                    prio == Priority::Background
+                                        && now < until
+                                        && group.len() < self.policy.limit_for(any_fork || p_fork)
+                                })
+                        });
+                        if should_wait {
+                            return None;
+                        }
+                    }
+                } else if fg == 1 && matches!(waiter.packet.kind, Kind::Decode | Kind::ChildDecode)
+                {
+                    let fg_kind = self
+                        .pick_foreground(now)
+                        .and_then(|fg_slot| self.waiting[fg_slot])
+                        .map(|w| w.packet.kind);
+                    let first_est = self.bg_decode_estimate_ns(slot);
+                    let base_cost = FG_PER_BG * first_est;
+                    let mut required = if fg_kind == Some(Kind::UnbufferedDecode) {
+                        base_cost + base_cost / 2
+                    } else {
+                        base_cost
+                    };
+                    if first_est > 0 {
+                        for offset in 1..LIVE_SLOTS {
+                            let peer = (slot + offset) % LIVE_SLOTS;
+                            let Some(pw) = self.waiting[peer] else {
+                                continue;
+                            };
+                            if pw.packet.priority == Priority::Background
+                                && pw.has_decode_request
+                                && matches!(pw.packet.kind, Kind::Decode | Kind::ChildDecode)
+                                && pw.deadline.is_none_or(|dl| now < dl)
+                                && (pw.packet.kind != Kind::ChildDecode
+                                    || fg_kind == Some(Kind::Publish))
+                                && self.runnable(peer, pw.packet.kind)
+                            {
+                                let next_fork = any_fork || pw.packet.fork_bound;
+                                let peer_est = self.bg_decode_estimate_ns(peer);
+                                let next_req = required + FG_PER_BG * peer_est;
+                                if group.len() < self.policy.limit_for(next_fork)
+                                    && peer_est > 0
+                                    && self.balance >= next_req
+                                {
+                                    group.push(peer);
+                                    any_fork = next_fork;
+                                    required = next_req;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if group.len() >= 2 {
+            Some(Picked::Group(group))
+        } else {
+            Some(Picked::Solo(slot))
+        }
+    }
+
     fn register(&mut self, slot: usize, packet: Packet, since: Instant) {
+        self.register_entry(slot, packet, since, None, None);
+    }
+
+    fn register_decode(
+        &mut self,
+        slot: usize,
+        packet: Packet,
+        request: Json,
+        since: Instant,
+        deadline: Instant,
+    ) {
+        self.register_entry(slot, packet, since, Some(request), Some(deadline));
+    }
+
+    fn register_entry(
+        &mut self,
+        slot: usize,
+        packet: Packet,
+        since: Instant,
+        request: Option<Json>,
+        deadline: Option<Instant>,
+    ) {
         debug_assert!(self.waiting[slot].is_none());
+        debug_assert!(self.in_flight_group[slot].is_none());
         self.handoff[slot] = None;
+        self.decode_handoff[slot] = None;
+        if self.suffix_handoff.is_some_and(|(owner, _)| owner == slot) {
+            self.suffix_handoff = None;
+        }
+        let has_decode_request = request.is_some();
+        self.decode_requests[slot] = request;
         self.waiting[slot] = Some(Waiter {
             packet,
             since,
             peer_prefill_wait_ns: 0,
+            has_decode_request,
+            deadline,
         });
     }
 
@@ -421,6 +884,7 @@ impl Schedule {
         let Some(waiter) = self.waiting[slot].take() else {
             std::process::abort()
         };
+        self.decode_requests[slot] = None;
         self.busy = true;
         self.stream_open = None;
         if charged && let Some(publish) = self.next(self.next_fg, |p| p.kind.is_publication()) {
@@ -439,6 +903,143 @@ impl Schedule {
         }
     }
 
+    fn grant_group(&mut self, slots: &[usize], exec_slot: usize, now: Instant) -> GroupGrant {
+        debug_assert!(slots.len() >= 2 && slots.contains(&exec_slot));
+        let fg_before = self.foregrounds(now);
+        let blocked = self.blocked_input();
+        self.group_epoch = self.group_epoch.wrapping_add(1).max(1);
+        let epoch = self.group_epoch;
+        let mut members = Vec::with_capacity(slots.len());
+        let mut priority = Priority::Foreground;
+        let mut any_charged = false;
+        for (idx, &s) in slots.iter().enumerate() {
+            let (Some(waiter), Some(request)) =
+                (self.waiting[s].take(), self.decode_requests[s].take())
+            else {
+                std::process::abort()
+            };
+            if idx == 0 {
+                priority = waiter.packet.priority;
+            }
+            let charged = waiter.packet.priority == Priority::Background
+                && waiter.packet.kind.metered()
+                && (fg_before == 1 || blocked);
+            any_charged |= charged;
+            if s != exec_slot {
+                self.in_flight_group[s] = Some(epoch);
+            }
+            members.push(GroupMemberPlan {
+                slot: s,
+                packet: waiter.packet,
+                since: waiter.since,
+                deadline: waiter.deadline.unwrap_or(now),
+                charged,
+                peer_prefill_wait_ns: waiter.peer_prefill_wait_ns,
+                request,
+            });
+        }
+        self.busy = true;
+        self.stream_open = None;
+        if any_charged && let Some(publish) = self.next(self.next_fg, |p| p.kind.is_publication()) {
+            self.next_fg = publish;
+        }
+        // A group can span a waiting plan or drain. Give the first unserved packet its turn before the decoders requeue.
+        let next = self
+            .next(slots[0], |p| p.priority == priority)
+            .unwrap_or_else(|| (slots[slots.len() - 1] + 1) % LIVE_SLOTS);
+        match priority {
+            Priority::Foreground => self.next_fg = next,
+            Priority::Background => self.next_bg = next,
+        }
+        GroupGrant {
+            epoch,
+            exec_slot,
+            priority,
+            members,
+        }
+    }
+
+    fn complete_group(
+        &mut self,
+        grant: &GroupGrant,
+        still_decoding: &[bool],
+        elapsed: Duration,
+        now: Instant,
+    ) {
+        self.busy = false;
+        for m in &grant.members {
+            if m.slot != grant.exec_slot {
+                debug_assert_eq!(self.in_flight_group[m.slot], Some(grant.epoch));
+                self.in_flight_group[m.slot] = None;
+            }
+        }
+        let ns = elapsed.as_nanos() as i128;
+        match grant.priority {
+            Priority::Foreground => {
+                let mut earns_credit = false;
+                for (m, &still) in grant.members.iter().zip(still_decoding) {
+                    self.handoff[m.slot] = Some(now + HANDOFF);
+                    if still {
+                        self.arm_decode_handoff(
+                            m.slot,
+                            Priority::Foreground,
+                            m.packet.fork_bound,
+                            now,
+                        );
+                    }
+                    self.awaiting_first_output[m.slot] = false;
+                    if matches!(
+                        m.packet.kind,
+                        Kind::Decode | Kind::UnbufferedDecode | Kind::LateDecode | Kind::Tail
+                    ) {
+                        self.decoded_since_prefill[m.slot] = true;
+                    }
+                    let late_start = m.packet.kind == Kind::LateDecode
+                        && self
+                            .waiting
+                            .iter()
+                            .flatten()
+                            .any(|w| self.last_child_start(w.packet.kind));
+                    earns_credit |= matches!(m.packet.kind, Kind::Decode | Kind::UnbufferedDecode)
+                        || late_start;
+                }
+                if earns_credit {
+                    self.last_fg_ns = ns;
+                    self.balance += ns;
+                    self.fresh_fg = self.background_work().is_some();
+                    if !self.fresh_fg {
+                        self.balance = self.balance.min(0);
+                    }
+                }
+            }
+            Priority::Background => {
+                let n = grant.members.len().max(1) as i128;
+                let solo_est_ns = ((ns * 3) / 4).max((ns / n).max(1));
+                let mut any_charged = false;
+                for (m, &still) in grant.members.iter().zip(still_decoding) {
+                    if still {
+                        self.arm_decode_handoff(
+                            m.slot,
+                            Priority::Background,
+                            m.packet.fork_bound,
+                            now,
+                        );
+                    }
+                    if m.packet.kind.output() {
+                        self.last_bg_ns[m.slot] = solo_est_ns;
+                    }
+                    any_charged |= m.charged;
+                }
+                if any_charged {
+                    self.balance -= FG_PER_BG * ns;
+                } else {
+                    self.balance = self.balance.min(0);
+                }
+                self.fresh_fg = false;
+            }
+        }
+    }
+
     fn complete(
         &mut self,
         slot: usize,
@@ -451,6 +1052,17 @@ impl Schedule {
         let ns = elapsed.as_nanos() as i128;
         if packet.priority == Priority::Foreground {
             self.handoff[slot] = Some(now + HANDOFF);
+            if !packet.is_plan && packet.kind.needs_prefill() {
+                self.decoded_since_prefill = [false; LIVE_SLOTS];
+            } else if packet.kind.output() {
+                self.awaiting_first_output[slot] = false;
+                if matches!(
+                    packet.kind,
+                    Kind::Decode | Kind::UnbufferedDecode | Kind::LateDecode | Kind::Tail
+                ) {
+                    self.decoded_since_prefill[slot] = true;
+                }
+            }
             let late_start = packet.kind == Kind::LateDecode
                 && self
                     .waiting
@@ -475,7 +1087,6 @@ impl Schedule {
             if packet.kind.output() {
                 self.last_bg_ns[slot] = ns;
             }
-            self.fresh_fg = false;
             if charged {
                 let weight = if packet.kind.starts_child() {
                     FG_PER_START
@@ -487,13 +1098,35 @@ impl Schedule {
                 // Any old credit predates this unopposed background round.
                 self.balance = self.balance.min(0);
             }
+            if packet.kind == Kind::ChildPlan {
+                // A read-only child plan dispatches zero GPU work. Keep the
+                // publication window open so waiting siblings plan together
+                // and immediately enter the first suffix stage.
+                self.fresh_fg = self.fresh_fg
+                    && (self.background_work().is_some() || self.suffix_handoff.is_some());
+            } else {
+                self.fresh_fg = false;
+                if matches!(packet.kind, Kind::SuffixStage(_) | Kind::SuffixFinish)
+                    && self.foregrounds(now) == 0
+                {
+                    self.suffix_handoff = Some((slot, now + HANDOFF));
+                }
+            }
         }
     }
 
     fn end(&mut self, slot: usize, priority: Priority) {
         self.handoff[slot] = None;
+        self.decode_handoff[slot] = None;
+        self.decode_requests[slot] = None;
+        self.completed_outcomes[slot] = None;
+        self.clear_plan(slot);
+        self.decoded_since_prefill[slot] = false;
         if self.stream_open.is_some_and(|(owner, _)| owner == slot) {
             self.stream_open = None;
+        }
+        if self.suffix_handoff.is_some_and(|(owner, _)| owner == slot) {
+            self.suffix_handoff = None;
         }
         debug_assert!(self.waiting[slot].is_none());
         if priority == Priority::Foreground {
@@ -528,6 +1161,24 @@ impl Gate<'_> {
         Json::new_object([("drain", Json::Bool(drain))])
     }
 
+    fn wait_duration(&self, schedule: &Schedule, now: Instant, deadline: Instant) -> Duration {
+        schedule
+            .handoff
+            .iter()
+            .flatten()
+            .chain(
+                schedule
+                    .decode_handoff
+                    .iter()
+                    .flatten()
+                    .map(|(_, _, until)| until),
+            )
+            .chain(schedule.stream_open.iter().map(|(_, until)| until))
+            .chain(schedule.suffix_handoff.iter().map(|(_, until)| until))
+            .filter_map(|until| until.checked_duration_since(now))
+            .fold(CANCEL_POLL.min(deadline - now), Duration::min)
+    }
+
     fn acquire(
         &self,
         slot: usize,
@@ -543,6 +1194,7 @@ impl Gate<'_> {
             let available = self.available.load(Ordering::SeqCst);
             if !available || now >= deadline || cancelled() {
                 schedule.waiting[slot] = None;
+                schedule.decode_requests[slot] = None;
                 self.changed.notify_all();
                 return Err(if available {
                     WorkerError::Cancelled("live worker request cancelled or expired")
@@ -550,16 +1202,69 @@ impl Gate<'_> {
                     WorkerError::Refused("live GPU slots are unavailable")
                 });
             }
-            if schedule.pick(now) == Some(slot) {
+            if matches!(schedule.pick_action(now), Some(Picked::Solo(s)) if s == slot) {
                 return Ok(schedule.grant(slot, packet, now));
             }
-            let wait = schedule
-                .handoff
-                .iter()
-                .flatten()
-                .chain(schedule.stream_open.iter().map(|(_, until)| until))
-                .filter_map(|until| until.checked_duration_since(now))
-                .fold(CANCEL_POLL.min(deadline - now), Duration::min);
+            let wait = self.wait_duration(&schedule, now, deadline);
+            let Ok((guard, _)) = self.changed.wait_timeout(schedule, wait) else {
+                std::process::abort()
+            };
+            schedule = guard;
+        }
+    }
+
+    fn acquire_decode(
+        &self,
+        slot: usize,
+        packet: Packet,
+        request: &Json,
+        queued: Instant,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> WorkerResult<DecodeTurn> {
+        let mut schedule = lock(&self.schedule);
+        schedule.register_decode(slot, packet, request.clone(), queued, deadline);
+        self.changed.notify_all();
+        loop {
+            if let Some(epoch) = schedule.in_flight_group[slot] {
+                while schedule.in_flight_group[slot] == Some(epoch) {
+                    let Ok(guard) = self.changed.wait(schedule) else {
+                        std::process::abort()
+                    };
+                    schedule = guard;
+                }
+                let Some(outcome) = schedule.completed_outcomes[slot].take() else {
+                    std::process::abort()
+                };
+                return Ok(DecodeTurn::Follower(outcome));
+            }
+            if let Some(outcome) = schedule.completed_outcomes[slot].take() {
+                return Ok(DecodeTurn::Follower(outcome));
+            }
+            let now = Instant::now();
+            let available = self.available.load(Ordering::SeqCst);
+            if !available || now >= deadline || cancelled() {
+                schedule.waiting[slot] = None;
+                schedule.decode_requests[slot] = None;
+                self.changed.notify_all();
+                return Err(if available {
+                    WorkerError::Cancelled("live worker request cancelled or expired")
+                } else {
+                    WorkerError::Refused("live GPU slots are unavailable")
+                });
+            }
+            match schedule.pick_action(now) {
+                Some(Picked::Solo(s)) if s == slot => {
+                    return Ok(DecodeTurn::Solo(schedule.grant(slot, packet, now)));
+                }
+                Some(Picked::Group(slots)) if slots.contains(&slot) => {
+                    let grant = schedule.grant_group(&slots, slot, now);
+                    self.changed.notify_all();
+                    return Ok(DecodeTurn::Leader(grant));
+                }
+                _ => {}
+            }
+            let wait = self.wait_duration(&schedule, now, deadline);
             let Ok((guard, _)) = self.changed.wait_timeout(schedule, wait) else {
                 std::process::abort()
             };
@@ -667,6 +1372,30 @@ struct Stats {
     bind_ns: u64,
     copied_state_bytes: u64,
     command_ns: u64,
+    prefill_chunk_rows: std::collections::VecDeque<u64>,
+    prefill_rows_left: u64,
+}
+
+fn planned_prefill_chunks(plan: &Json) -> Option<(std::collections::VecDeque<u64>, u64)> {
+    let chunks = plan.find("chunks").ok()??.array().ok()?;
+    let mut restored = plan
+        .find("restored")
+        .ok()?
+        .map(Json::unsigned_integer)
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
+    let mut per_packet = std::collections::VecDeque::with_capacity(chunks.len());
+    let mut total_compute = 0u64;
+    for item in chunks {
+        let width = item.unsigned_integer().ok()?;
+        let used_restore = restored.min(width);
+        restored -= used_restore;
+        let compute = width - used_restore;
+        per_packet.push_back(compute);
+        total_compute = total_compute.saturating_add(compute);
+    }
+    Some((per_packet, total_compute))
 }
 
 fn timing_ns(record: &Json, key: &str) -> Option<u64> {
@@ -856,8 +1585,40 @@ pub(super) struct Lane<'a, 'w> {
     pool: &'a Pool<'w>,
     slot: usize,
     priority: Priority,
+    fork_bound: bool,
     stats: &'a mut Stats,
     owner: Option<Owner<'a>>,
+}
+
+struct GroupLeaderGuard<'a, 'g> {
+    gate: &'a Gate<'a>,
+    grant: &'g GroupGrant,
+    completed: bool,
+}
+
+impl Drop for GroupLeaderGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut schedule = lock(&self.gate.schedule);
+        schedule.busy = false;
+        for m in &self.grant.members {
+            if m.slot != self.grant.exec_slot {
+                schedule.in_flight_group[m.slot] = None;
+                schedule.completed_outcomes[m.slot] = Some(GroupSlotOutcome {
+                    charged: m.charged,
+                    peer_prefill_wait_ns: m.peer_prefill_wait_ns,
+                    wait_ns: 0,
+                    elapsed_ns: 0,
+                    submitted: false,
+                    result: Err(WorkerError::Refused("live GPU slots are unavailable")),
+                });
+            }
+        }
+        drop(schedule);
+        self.gate.fail();
+    }
 }
 
 impl Lane<'_, '_> {
@@ -939,10 +1700,42 @@ impl Lane<'_, '_> {
         let child =
             root.is_some() && request.find("retain_live_prompt")? == Some(&Json::Bool(false));
         let kind = if child { Kind::ChildPlan } else { Kind::Plan };
-        let (plan, can_stage) = self.execute(kind, deadline, cancelled, |worker| {
-            let enabled = worker.ready().find("live_suffix_stages_v1")? == Some(&Json::Bool(true));
-            Ok((worker.plan_live_prefill(request, deadline)?, enabled))
-        })?;
+        let priority = self.priority;
+        let slot = self.slot;
+        let (plan, can_stage) = self.execute_with(
+            kind,
+            deadline,
+            cancelled,
+            |worker| {
+                let enabled =
+                    worker.ready().find("live_suffix_stages_v1")? == Some(&Json::Bool(true));
+                Ok((worker.plan_live_prefill(request, deadline)?, enabled))
+            },
+            |(plan, can_stage), stats, schedule| {
+                let staged_child = child
+                    && *can_stage
+                    && plan
+                        .find("chunks")
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.array().ok())
+                        .is_some_and(|arr| {
+                            matches!(arr.as_slice(), [rows] if rows.unsigned_integer().is_ok_and(|r| (2..=32).contains(&r)))
+                        });
+                if staged_child {
+                    stats.prefill_chunk_rows.clear();
+                    stats.prefill_rows_left = 0;
+                    schedule.clear_plan(slot);
+                    schedule.suffix_handoff = Some((slot, Instant::now() + HANDOFF));
+                } else if let Some((per_packet, total_compute)) = planned_prefill_chunks(plan) {
+                    if priority == Priority::Foreground {
+                        schedule.set_plan(slot, per_packet.len(), total_compute);
+                    }
+                    stats.prefill_chunk_rows = per_packet;
+                    stats.prefill_rows_left = total_compute;
+                }
+            },
+        )?;
         // The worker has validated the exact child IDs and the original
         // partition. Never combine chunks to make a short suffix eligible.
         if let Some(root) = root
@@ -973,7 +1766,23 @@ impl Lane<'_, '_> {
         cancelled: &dyn Fn() -> bool,
         command: impl FnOnce(&mut OwnedWorker) -> WorkerResult<T>,
     ) -> WorkerResult<T> {
-        let packet = Packet::new(self.priority, kind);
+        self.execute_with(kind, deadline, cancelled, command, |_, _, _| {})
+    }
+
+    fn execute_with<T>(
+        &mut self,
+        kind: Kind,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        command: impl FnOnce(&mut OwnedWorker) -> WorkerResult<T>,
+        on_ok: impl FnOnce(&T, &mut Stats, &mut Schedule),
+    ) -> WorkerResult<T> {
+        let rows_left = if matches!(kind, Kind::Prefill) {
+            self.stats.prefill_rows_left
+        } else {
+            0
+        };
+        let packet = Packet::with_rows(self.priority, kind, rows_left);
         let gate = &self.pool.gate;
         let queued = Instant::now();
         let grant = gate.acquire(self.slot, packet, deadline, cancelled)?;
@@ -1043,6 +1852,43 @@ impl Lane<'_, '_> {
         drop(worker);
         let mut schedule = lock(&gate.schedule);
         schedule.suffix_owner = suffix_owner;
+        match &result {
+            Ok(val) => {
+                on_ok(val, self.stats, &mut schedule);
+                if matches!(kind, Kind::Prefill) {
+                    let done_rows = self.stats.prefill_chunk_rows.pop_front().unwrap_or(0);
+                    self.stats.prefill_rows_left =
+                        self.stats.prefill_rows_left.saturating_sub(done_rows);
+                    if self.priority == Priority::Foreground {
+                        schedule.advance_prefill(
+                            self.slot,
+                            self.stats.prefill_chunk_rows.len(),
+                            self.stats.prefill_rows_left,
+                        );
+                    }
+                    if self.stats.prefill_chunk_rows.is_empty() {
+                        schedule.arm_decode_handoff(
+                            self.slot,
+                            self.priority,
+                            self.fork_bound,
+                            finished,
+                        );
+                    }
+                } else if matches!(kind, Kind::SuffixFinish) {
+                    schedule.arm_decode_handoff(
+                        self.slot,
+                        self.priority,
+                        self.fork_bound,
+                        finished,
+                    );
+                }
+            }
+            Err(_) => {
+                self.stats.prefill_chunk_rows.clear();
+                self.stats.prefill_rows_left = 0;
+                schedule.clear_plan(self.slot);
+            }
+        }
         // A grant pays for both switches. Exclude the return switch from
         // any new foreground credit, including a second client's arrival.
         let mut elapsed = finished - started;
@@ -1050,7 +1896,8 @@ impl Lane<'_, '_> {
             schedule.balance -= FG_PER_START * selection.as_nanos() as i128;
             elapsed -= selection;
         }
-        schedule.charge_return = grant.charged && packet.kind.starts_child();
+        schedule.charge_return =
+            grant.charged && packet.kind.starts_child() && packet.kind != Kind::ChildPlan;
         if let Some((start, end)) = prefill {
             schedule.account_prefill(start, end);
         }
@@ -1058,6 +1905,255 @@ impl Lane<'_, '_> {
         drop(schedule);
         gate.changed.notify_all();
         result
+    }
+
+    fn execute_decode(
+        &mut self,
+        kind: Kind,
+        request: &Json,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> WorkerResult<(Vec<Json>, Json)> {
+        let packet = Packet::with_decode(self.priority, kind, self.fork_bound);
+        let gate = &self.pool.gate;
+        let queued = Instant::now();
+        match gate.acquire_decode(self.slot, packet, request, queued, deadline, cancelled)? {
+            DecodeTurn::Solo(grant) => {
+                let mut worker = lock(&self.pool.worker);
+                let started = Instant::now();
+                let wait_ns = (started - queued).as_nanos() as u64;
+                self.stats.wait_ns += wait_ns;
+                self.stats.peer_prefill_wait_ns += grant.peer_prefill_wait_ns;
+                let mut selection = Duration::ZERO;
+                let mut events = Vec::new();
+                let result = if !gate.available.load(Ordering::SeqCst) {
+                    Err(WorkerError::Refused("live GPU slots are unavailable"))
+                } else if started >= deadline || cancelled() {
+                    Err(WorkerError::Cancelled(
+                        "live worker request cancelled or expired",
+                    ))
+                } else if let Err(error) = worker.select_live_lane(self.slot, deadline) {
+                    if !matches!(error, WorkerError::Cancelled(_)) || !worker.alive() {
+                        gate.fail();
+                    }
+                    Err(error)
+                } else {
+                    let selected = Instant::now();
+                    let (drain, bind) = worker.live_switch_times();
+                    selection = selected - started;
+                    self.stats.select_ns += selection.as_nanos() as u64;
+                    self.stats.drain_ns += drain;
+                    self.stats.bind_ns += bind;
+                    self.stats.copied_state_bytes += worker.live_switch_copy_bytes();
+                    self.stats.submitted(kind);
+                    let mut probe = || Ok::<bool, CallbackFailed>(cancelled());
+                    let mut buffer = |event: &Json| {
+                        events.push(event.clone());
+                        Ok(())
+                    };
+                    let command_start = Instant::now();
+                    let res =
+                        worker.request(request, deadline, Some(&mut probe), Some(&mut buffer));
+                    let command_end = Instant::now();
+                    let elapsed_ns = (command_end - command_start).as_nanos() as u64;
+                    if grant.charged {
+                        self.stats.charged_command(wait_ns, elapsed_ns);
+                    }
+                    self.stats.command_ns += elapsed_ns;
+                    self.stats.output_command_ns += elapsed_ns;
+                    if matches!(res, Err(WorkerError::HostMemoryPressure)) || !worker.alive() {
+                        gate.fail();
+                    }
+                    res
+                };
+                let finished = Instant::now();
+                let suffix_owner = worker.live_staging_slot();
+                drop(worker);
+                let mut schedule = lock(&gate.schedule);
+                schedule.suffix_owner = suffix_owner;
+                if let Ok(done) = &result
+                    && reply_generation_active(done)
+                {
+                    schedule.arm_decode_handoff(
+                        self.slot,
+                        self.priority,
+                        self.fork_bound,
+                        finished,
+                    );
+                }
+                let mut elapsed = finished - started;
+                if schedule.charge_return && packet.priority == Priority::Foreground {
+                    schedule.balance -= FG_PER_START * selection.as_nanos() as i128;
+                    elapsed -= selection;
+                }
+                schedule.charge_return = false;
+                schedule.complete(self.slot, packet, grant.charged, elapsed, finished);
+                drop(schedule);
+                gate.changed.notify_all();
+                result.map(|done| (events, done))
+            }
+            DecodeTurn::Leader(grant) => {
+                let mut guard = GroupLeaderGuard {
+                    gate,
+                    grant: &grant,
+                    completed: false,
+                };
+                let mut worker = lock(&self.pool.worker);
+                let started = Instant::now();
+                let group_deadline = grant
+                    .members
+                    .iter()
+                    .map(|m| m.deadline)
+                    .max()
+                    .unwrap_or(deadline);
+                let available = gate.available.load(Ordering::SeqCst);
+                let mut submitted = false;
+                let mut elapsed_ns = 0u64;
+                let group_result = if !available {
+                    Err(WorkerError::Refused("live GPU slots are unavailable"))
+                } else if started >= group_deadline {
+                    Err(WorkerError::Cancelled(
+                        "live worker request cancelled or expired",
+                    ))
+                } else {
+                    submitted = true;
+                    let wire_members: Vec<tokspur_wire::worker::LiveGroupMember<'_>> = grant
+                        .members
+                        .iter()
+                        .map(|m| tokspur_wire::worker::LiveGroupMember {
+                            slot: m.slot,
+                            request: &m.request,
+                            max_verify_rows: None,
+                            preserve_solo_width: Some(m.packet.fork_bound),
+                        })
+                        .collect();
+                    let command_start = Instant::now();
+                    let res = worker.request_live_group(&wire_members, group_deadline);
+                    let command_end = Instant::now();
+                    elapsed_ns = (command_end - command_start).as_nanos() as u64;
+                    if let Err(err) = &res
+                        && (!matches!(err, WorkerError::Cancelled(_)) || !worker.alive())
+                    {
+                        gate.fail();
+                    }
+                    res
+                };
+                let finished = Instant::now();
+                let suffix_owner = worker.live_staging_slot();
+                drop(worker);
+
+                let mut schedule = lock(&gate.schedule);
+                schedule.suffix_owner = suffix_owner;
+                if schedule.charge_return && grant.priority == Priority::Foreground {
+                    schedule.charge_return = false;
+                }
+                let mut leader_outcome: Option<GroupSlotOutcome> = None;
+                match group_result {
+                    Ok(replies) => {
+                        let still_decoding: Vec<bool> = replies
+                            .iter()
+                            .map(|r| reply_generation_active(&r.done))
+                            .collect();
+                        schedule.complete_group(
+                            &grant,
+                            &still_decoding,
+                            finished - started,
+                            finished,
+                        );
+                        for (m, reply) in grant.members.iter().zip(replies) {
+                            let wait_ns =
+                                started.saturating_duration_since(m.since).as_nanos() as u64;
+                            let outcome = GroupSlotOutcome {
+                                charged: m.charged,
+                                peer_prefill_wait_ns: m.peer_prefill_wait_ns,
+                                wait_ns,
+                                elapsed_ns,
+                                submitted,
+                                result: Ok(reply),
+                            };
+                            if m.slot == grant.exec_slot {
+                                leader_outcome = Some(outcome);
+                            } else {
+                                schedule.completed_outcomes[m.slot] = Some(outcome);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        schedule.busy = false;
+                        let is_pressure = matches!(err, WorkerError::HostMemoryPressure);
+                        let cancel_reason = match &err {
+                            WorkerError::Cancelled(reason) => Some(*reason),
+                            _ => None,
+                        };
+                        let mut err_opt = Some(err);
+                        for m in &grant.members {
+                            let wait_ns =
+                                started.saturating_duration_since(m.since).as_nanos() as u64;
+                            if m.slot == grant.exec_slot {
+                                leader_outcome = Some(GroupSlotOutcome {
+                                    charged: m.charged,
+                                    peer_prefill_wait_ns: m.peer_prefill_wait_ns,
+                                    wait_ns,
+                                    elapsed_ns,
+                                    submitted,
+                                    result: Err(err_opt.take().unwrap_or(WorkerError::Refused(
+                                        "live GPU slots are unavailable",
+                                    ))),
+                                });
+                            } else {
+                                debug_assert_eq!(
+                                    schedule.in_flight_group[m.slot],
+                                    Some(grant.epoch)
+                                );
+                                schedule.in_flight_group[m.slot] = None;
+                                let follower_err = if is_pressure {
+                                    WorkerError::HostMemoryPressure
+                                } else if let Some(reason) = cancel_reason {
+                                    WorkerError::Cancelled(reason)
+                                } else {
+                                    WorkerError::Refused("live GPU slots are unavailable")
+                                };
+                                schedule.completed_outcomes[m.slot] = Some(GroupSlotOutcome {
+                                    charged: m.charged,
+                                    peer_prefill_wait_ns: m.peer_prefill_wait_ns,
+                                    wait_ns,
+                                    elapsed_ns,
+                                    submitted,
+                                    result: Err(follower_err),
+                                });
+                            }
+                        }
+                    }
+                }
+                guard.completed = true;
+                drop(schedule);
+                gate.changed.notify_all();
+                let Some(outcome) = leader_outcome else {
+                    std::process::abort()
+                };
+                self.record_group_outcome(kind, outcome)
+            }
+            DecodeTurn::Follower(outcome) => self.record_group_outcome(kind, outcome),
+        }
+    }
+
+    fn record_group_outcome(
+        &mut self,
+        kind: Kind,
+        outcome: GroupSlotOutcome,
+    ) -> WorkerResult<(Vec<Json>, Json)> {
+        self.stats.wait_ns += outcome.wait_ns;
+        self.stats.peer_prefill_wait_ns += outcome.peer_prefill_wait_ns;
+        if outcome.submitted {
+            self.stats.submitted(kind);
+            if outcome.charged {
+                self.stats
+                    .charged_command(outcome.wait_ns, outcome.elapsed_ns);
+            }
+            self.stats.command_ns += outcome.elapsed_ns;
+            self.stats.output_command_ns += outcome.elapsed_ns;
+        }
+        outcome.result.map(|reply| (reply.events, reply.done))
     }
 }
 
@@ -1084,6 +2180,7 @@ fn release_slot(pool: &Pool<'_>, session: &mut ServeSession, slot: usize, root: 
         pool,
         slot,
         priority: Priority::Background,
+        fork_bound: true,
         stats: &mut stats,
         owner: None,
     };
@@ -1235,17 +2332,43 @@ impl<'a, 'w> Dispatch<'a, 'w> {
                     other => other,
                 };
                 let slot = lane.slot;
-                let mut events = Vec::new();
-                let done = lane.execute(kind, deadline, cancelled, |worker| {
-                    let mut buffer = |event: &Json| {
-                        events.push(event.clone());
-                        Ok(())
-                    };
-                    let done =
-                        worker.request(request, deadline, Some(&mut probe), Some(&mut buffer))?;
-                    debug_assert_eq!(worker.live_lane_response(slot), &done);
-                    Ok(done)
-                })?;
+                let (events, done) = if kind.can_group_decode() {
+                    lane.execute_decode(kind, request, deadline, cancelled)?
+                } else {
+                    let priority = lane.priority;
+                    let fork_bound = lane.fork_bound;
+                    let mut events = Vec::new();
+                    let done = lane.execute_with(
+                        kind,
+                        deadline,
+                        cancelled,
+                        |worker| {
+                            let mut buffer = |event: &Json| {
+                                events.push(event.clone());
+                                Ok(())
+                            };
+                            let done = worker.request(
+                                request,
+                                deadline,
+                                Some(&mut probe),
+                                Some(&mut buffer),
+                            )?;
+                            debug_assert_eq!(worker.live_lane_response(slot), &done);
+                            Ok(done)
+                        },
+                        |done: &Json, _, schedule| {
+                            if kind.output() && reply_generation_active(done) {
+                                schedule.arm_decode_handoff(
+                                    slot,
+                                    priority,
+                                    fork_bound,
+                                    Instant::now(),
+                                );
+                            }
+                        },
+                    )?;
+                    (events, done)
+                };
                 if kind.output() {
                     lane.stats.observe_output(&done);
                 }
@@ -1426,12 +2549,33 @@ pub(super) fn generation_loop(
     diagnostic_errors: bool,
 ) {
     debug_assert_eq!(sessions.len(), LIVE_SLOTS);
+    let group_policy = if matches!(
+        worker.ready().find("live_grouped_decode_v1"),
+        Ok(Some(Json::Bool(true)))
+    ) {
+        if worker.options().qwen4 {
+            GroupPolicy {
+                max_unrelated_lanes: 2,
+                max_fork_lanes: 2,
+            }
+        } else {
+            GroupPolicy {
+                max_unrelated_lanes: 4,
+                max_fork_lanes: 2,
+            }
+        }
+    } else {
+        GroupPolicy::default()
+    };
     let pool = Pool {
         drain_timeout: worker.options().drain_timeout,
         bank_bytes: worker.live_bank_bytes(),
         worker: Mutex::new(worker),
         gate: Gate {
-            schedule: Mutex::new(Schedule::default()),
+            schedule: Mutex::new(Schedule {
+                policy: group_policy,
+                ..Schedule::default()
+            }),
             changed: Condvar::new(),
             available,
         },
@@ -1441,19 +2585,31 @@ pub(super) fn generation_loop(
             let pool = &pool;
             scope.spawn(move || {
                 loop {
-                    let Ok((mut queue, _)) = condition.wait_timeout_while(
-                        lock(pending),
-                        Duration::from_millis(100),
-                        |queue| {
-                            let roots = lock(registry);
-                            !shutdown.load(Ordering::SeqCst)
-                                && queue.next_live_slot() != Some(slot)
-                                && roots.completed_request(slot).is_none()
-                                && !roots.next_retired().is_some_and(|root| root.slot == slot)
-                        },
-                    ) else {
-                        std::process::abort()
-                    };
+                    let mut queue = lock(pending);
+                    let poll = Instant::now() + Duration::from_millis(100);
+                    loop {
+                        let now = Instant::now();
+                        let (winner, wait) = queue.live_choice(now);
+                        let roots = lock(registry);
+                        if shutdown.load(Ordering::SeqCst)
+                            || winner == Some(slot)
+                            || roots.completed_request(slot).is_some()
+                            || roots.next_retired().is_some_and(|root| root.slot == slot)
+                            || now >= poll
+                        {
+                            break;
+                        }
+                        drop(roots);
+                        // Re-evaluate on every enqueue. A short handoff must
+                        // never inherit the worker-health poll's 100 ms wait.
+                        let until = wait.map_or(poll, |remaining| (now + remaining).min(poll));
+                        let Ok((next, _)) = condition
+                            .wait_timeout(queue, until.saturating_duration_since(Instant::now()))
+                        else {
+                            std::process::abort()
+                        };
+                        queue = next;
+                    }
                     if shutdown.load(Ordering::SeqCst) {
                         queue.drain();
                         return;
@@ -1507,6 +2663,7 @@ pub(super) fn generation_loop(
                             pool,
                             slot,
                             priority: Priority::Background,
+                            fork_bound: true,
                             stats: &mut stats,
                             owner: Some(Owner {
                                 root: ticket.root,
@@ -1601,6 +2758,7 @@ pub(super) fn generation_loop(
                         pool,
                         slot,
                         priority,
+                        fork_bound: parent.is_some() || child.is_some(),
                         stats: &mut stats,
                         owner: parent.map(|root| Owner {
                             root,
@@ -1656,22 +2814,10 @@ pub(super) fn generation_loop(
 mod tests {
     use super::*;
 
-    const FG: Packet = Packet {
-        priority: Priority::Foreground,
-        kind: Kind::Decode,
-    };
-    const BG: Packet = Packet {
-        priority: Priority::Background,
-        kind: Kind::Decode,
-    };
-    const UNBUFFERED: Packet = Packet {
-        priority: Priority::Foreground,
-        kind: Kind::UnbufferedDecode,
-    };
-    const PUBLISH: Packet = Packet {
-        priority: Priority::Foreground,
-        kind: Kind::Publish,
-    };
+    const FG: Packet = Packet::new(Priority::Foreground, Kind::Decode);
+    const BG: Packet = Packet::new(Priority::Background, Kind::Decode);
+    const UNBUFFERED: Packet = Packet::new(Priority::Foreground, Kind::UnbufferedDecode);
+    const PUBLISH: Packet = Packet::new(Priority::Foreground, Kind::Publish);
 
     #[test]
     fn an_unrelated_suffix_cannot_force_a_streaming_seal_to_wait_for_every_layer() {
@@ -2298,6 +3444,36 @@ mod tests {
             ]);
             assert!(matches!(Kind::from_request(&query), Ok(Kind::Plan)));
         }
+        let repeat = |retain, flag| {
+            Json::new_object([
+                (
+                    "live_prefill_plan",
+                    Json::Array(vec![Json::integer(7); 513]),
+                ),
+                ("retain_live_prompt", Json::Bool(retain)),
+                ("live_repeat_restore", flag),
+            ])
+        };
+        assert!(matches!(
+            Kind::from_request(&repeat(false, Json::Bool(true))),
+            Ok(Kind::Plan)
+        ));
+        assert!(Kind::from_request(&repeat(true, Json::Bool(true))).is_err());
+        assert!(Kind::from_request(&repeat(false, Json::Bool(false))).is_err());
+        assert!(Kind::from_request(&repeat(false, Json::integer(1))).is_err());
+        let edit = |mut request: Json, value| {
+            if let Json::Object(fields) = &mut request {
+                fields.push((b"live_edit_restore".to_vec(), value));
+            }
+            Kind::from_request(&request)
+        };
+        assert!(matches!(
+            edit(repeat(false, Json::Bool(true)), Json::Bool(true)),
+            Ok(Kind::Plan)
+        ));
+        assert!(edit(repeat(true, Json::Bool(true)), Json::Bool(true)).is_err());
+        assert!(edit(repeat(false, Json::Bool(true)), Json::Bool(false)).is_err());
+        assert!(edit(repeat(false, Json::Bool(false)), Json::Bool(true)).is_err());
         let bound = |slot, epoch, generation, cut| {
             Json::new_object([
                 ("live_prefill_plan", Json::Array(vec![Json::integer(7); 8])),
@@ -2933,6 +4109,7 @@ read -r line
                 pool: &pool,
                 slot: 1,
                 priority: Priority::Foreground,
+                fork_bound: false,
                 stats: &mut stats,
                 owner: None,
             };
@@ -3067,5 +4244,420 @@ read -r line
             Packet::new(Priority::Background, Kind::UnbufferedDecode).kind,
             Kind::Decode
         );
+    }
+
+    #[test]
+    fn srpt_completes_fewest_rows_left_and_grants_one_streaming_round_between_packets() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        let plan = Packet::new(Priority::Foreground, Kind::Plan);
+        // Four unrelated 2K prompts (3 chunks: 512, 512, 244 = 1268 rows) arrive together.
+        for slot in 0..LIVE_SLOTS {
+            s.register(slot, plan, now);
+        }
+        for slot in 0..LIVE_SLOTS {
+            assert!(!run(&mut s, now, slot, plan, 1));
+            s.set_plan(slot, 3, 1268);
+            s.register(
+                slot,
+                Packet::with_rows(Priority::Foreground, Kind::Prefill, 1268),
+                now,
+            );
+        }
+        // Slot 0 runs packet 1 (leaving 756 < 1268), stays ahead across handoffs,
+        // finishes prefill, and emits its first decode round before Slot 1 prefills.
+        for &(pkts_left, rows_after) in &[(2usize, 756u64), (1, 244), (0, 0)] {
+            let cur_rows = s.waiting[0].unwrap().packet.rows_left;
+            let pkt = Packet::with_rows(Priority::Foreground, Kind::Prefill, cur_rows);
+            assert!(!run(&mut s, now, 0, pkt, 35));
+            s.advance_prefill(0, pkts_left, rows_after);
+            // Active handoff[0] prevents Slots 1..3 (1268 rows) from stealing the GPU.
+            assert_eq!(s.pick(now), None);
+            if pkts_left > 0 {
+                s.register(
+                    0,
+                    Packet::with_rows(Priority::Foreground, Kind::Prefill, rows_after),
+                    now,
+                );
+            } else {
+                s.register(0, UNBUFFERED, now);
+            }
+        }
+        // Slot 0 emits its first token; now Slot 1 starts prefill, giving Slot 0
+        // exactly one decode round after each of Slot 1's prefill packets.
+        assert!(!run(&mut s, now, 0, UNBUFFERED, 20));
+        s.register(0, FG, now);
+        for &(pkts_left, rows_after) in &[(2usize, 756u64), (1, 244), (0, 0)] {
+            let cur_rows = s.waiting[1].unwrap().packet.rows_left;
+            let pkt = Packet::with_rows(Priority::Foreground, Kind::Prefill, cur_rows);
+            assert!(!run(&mut s, now, 1, pkt, 35));
+            s.advance_prefill(1, pkts_left, rows_after);
+            if pkts_left > 0 {
+                s.register(
+                    1,
+                    Packet::with_rows(Priority::Foreground, Kind::Prefill, rows_after),
+                    now,
+                );
+            } else {
+                s.register(1, UNBUFFERED, now);
+            }
+            // Streaming Slot 0 gets one round, then yields back to prefill (or Slot 1's first token).
+            assert!(!run(&mut s, now, 0, FG, 20));
+            s.register(0, FG, now);
+            if pkts_left > 0 {
+                assert_eq!(s.pick(now), Some(1));
+            } else {
+                assert!(!run(&mut s, now, 1, UNBUFFERED, 20));
+                s.register(1, FG, now);
+            }
+        }
+        // With Slots 0 and 1 both streaming, Slot 2 runs prefill packet 1 and THEN
+        // both streaming clients each get one round before Slot 2's packet 2.
+        let pkt2 = Packet::with_rows(Priority::Foreground, Kind::Prefill, 1268);
+        assert!(!run(&mut s, now, 2, pkt2, 35));
+        s.advance_prefill(2, 2, 756);
+        s.register(
+            2,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 756),
+            now,
+        );
+        let first_stream = s.pick(now).unwrap();
+        assert!(matches!(first_stream, 0 | 1));
+        assert!(!run(&mut s, now, first_stream, FG, 20));
+        s.register(first_stream, FG, now);
+        let second_stream = 1 - first_stream;
+        assert!(!run(&mut s, now, second_stream, FG, 20));
+        s.register(second_stream, FG, now);
+        assert_eq!(s.pick(now), Some(2));
+    }
+
+    #[test]
+    fn live_edit_with_few_rows_left_preempts_long_cold_prefill_at_packet_boundary() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        let plan_json = Json::new_object([
+            (
+                "chunks",
+                Json::Array(vec![Json::integer(25_600), Json::integer(80)]),
+            ),
+            ("restored", Json::integer(25_600)),
+        ]);
+        let (chunks, total) = planned_prefill_chunks(&plan_json).unwrap();
+        assert_eq!(
+            (chunks.into_iter().collect::<Vec<_>>(), total),
+            (vec![0, 80], 80)
+        );
+
+        // Slot 0 is mid-prefill on a cold 26K prompt (20,000 rows left).
+        s.set_plan(0, 10, 20_000);
+        s.register(
+            0,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 20_000),
+            now,
+        );
+        // Slot 1 arrives with a live-edited 26K prompt (only 80 rows left!).
+        let plan = Packet::new(Priority::Foreground, Kind::Plan);
+        s.register(1, plan, now);
+        assert!(!run(&mut s, now, 1, plan, 1));
+        s.set_plan(1, 2, 80);
+        // Slot 0 cannot jump in during Slot 1's handoff because 80 < 20_000.
+        assert_eq!(s.pick(now), None);
+        s.register(
+            1,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 80),
+            now,
+        );
+        assert!(!run(
+            &mut s,
+            now,
+            1,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 80),
+            3
+        ));
+        s.advance_prefill(1, 1, 80);
+        assert_eq!(s.pick(now), None);
+        s.register(
+            1,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 80),
+            now,
+        );
+        assert!(!run(
+            &mut s,
+            now,
+            1,
+            Packet::with_rows(Priority::Foreground, Kind::Prefill, 80),
+            12
+        ));
+        s.advance_prefill(1, 0, 0);
+        assert_eq!(s.pick(now), None);
+        s.register(1, UNBUFFERED, now);
+        assert!(!run(&mut s, now, 1, UNBUFFERED, 20));
+        s.register(1, FG, now);
+        // Now Slot 0 resumes its long prefill, giving Slot 1 one round after each packet.
+        assert_eq!(s.pick(now), Some(0));
+    }
+
+    #[test]
+    fn waiting_siblings_drain_child_plans_together_and_enter_suffix_on_first_publish() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        let plan = Packet::new(Priority::Background, Kind::ChildPlan);
+        let stage1 = Packet::new(Priority::Background, Kind::SuffixStage(1));
+        for slot in [1, 2, 3] {
+            s.register(slot, plan, now);
+        }
+        // A single 32 ms foreground round earns 32 ms, which already satisfies the
+        // sibling cohort threshold (30 ms = (4 * 15 ms) / 2) for SuffixStage(1) too!
+        s.register(0, FG, now);
+        assert!(!run(&mut s, now, 0, FG, 32));
+        assert!(s.can_publish(0, Priority::Foreground, now, Kind::Publish));
+        s.register(0, PUBLISH, now);
+
+        // All three siblings drain their zero-GPU ChildPlans in one Publish window
+        // without consuming fresh_fg or letting Publish close the turn prematurely.
+        for slot in [1, 2, 3] {
+            assert_eq!(s.pick(now), Some(slot));
+            let grant = s.grant(slot, plan, now);
+            assert!(grant.charged);
+            s.suffix_handoff = Some((slot, now + HANDOFF));
+            s.complete(slot, plan, grant.charged, Duration::from_micros(100), now);
+            assert!(s.fresh_fg);
+        }
+        // Even before slot 1 registers SuffixStage(1), Publish waits on the brief
+        // suffix_handoff rather than wasting the publication opportunity.
+        assert_eq!(s.pick(now), None);
+        for slot in [1, 2, 3] {
+            s.register(slot, stage1, now);
+        }
+        // Immediately on that very same Publish turn, the first sibling runs SuffixStage(1)!
+        assert!(run(&mut s, now, 1, stage1, 14));
+        assert!(!s.fresh_fg);
+        // Then Publish completes cleanly to flush the committed foreground tokens.
+        assert!(!run(&mut s, now, 0, PUBLISH, 1));
+    }
+
+    #[test]
+    fn unopposed_siblings_finish_suffix_and_first_output_before_peer_child_decode() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        let child_decode = Packet::new(Priority::Background, Kind::ChildDecode);
+        let stage1 = Packet::new(Priority::Background, Kind::SuffixStage(1));
+        let stage2 = Packet::new(Priority::Background, Kind::SuffixStage(2));
+        let finish = Packet::new(Priority::Background, Kind::SuffixFinish);
+        let start = Packet::new(Priority::Background, Kind::ChildStart);
+
+        // Slot 1 already emitted its first output and wants ChildDecode, while Slot 2
+        // is starting its suffix with no foreground active (fg == 0).
+        s.register(1, child_decode, now);
+        s.register(2, stage1, now);
+        assert!(!run(&mut s, now, 2, stage1, 13));
+        s.suffix_owner = Some(2);
+        // During Slot 2's micro-handoff between stage 1 and stage 2, Slot 1's ChildDecode
+        // must not preempt Slot 2 and force two QSA tail exchanges.
+        assert_eq!(s.pick(now), None);
+        s.register(2, stage2, now);
+        assert!(!run(&mut s, now, 2, stage2, 13));
+        s.register(2, finish, now);
+        assert!(!run(&mut s, now, 2, finish, 13));
+        s.suffix_owner = None;
+        assert_eq!(s.pick(now), None);
+        s.register(2, start, now);
+        assert!(!run(&mut s, now, 2, start, 18));
+        s.register(2, child_decode, now);
+
+        // Once Slot 2 has emitted its first output, both siblings rotate fairly,
+        // and any foreground arrival immediately preempts even an active suffix_handoff.
+        assert_eq!(s.pick(now), Some(1));
+        s.suffix_handoff = Some((2, now + HANDOFF));
+        s.register(0, FG, now);
+        assert_eq!(s.pick(now), Some(0));
+    }
+
+    #[test]
+    fn paused_suffix_keeps_foreground_decodes_solo_until_release() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let request = Json::new_object([("generate", Json::integer(1))]);
+        for kind in [
+            Kind::Decode,
+            Kind::UnbufferedDecode,
+            Kind::LateDecode,
+            Kind::Tail,
+        ] {
+            let mut s = Schedule {
+                policy: GroupPolicy {
+                    max_unrelated_lanes: 4,
+                    max_fork_lanes: 2,
+                },
+                suffix_owner: Some(2),
+                ..Schedule::default()
+            };
+            let packet = Packet::with_decode(Priority::Foreground, kind, false);
+            for slot in [0, 1] {
+                s.register_decode(slot, packet, request.clone(), now, deadline);
+            }
+            assert_eq!(s.pick_action(now), Some(Picked::Solo(0)));
+            run(&mut s, now, 0, packet, 20);
+            s.register_decode(0, packet, request.clone(), now, deadline);
+            assert_eq!(s.pick_action(now), Some(Picked::Solo(1)));
+            s.suffix_owner = None;
+            assert_eq!(s.pick_action(now), Some(Picked::Group(vec![1, 0])));
+        }
+    }
+
+    #[test]
+    fn decoders_yield_to_pending_packets_across_the_slot_wrap() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let request = Json::new_object([("generate", Json::integer(1))]);
+        for (decode, kind) in [
+            (FG, Kind::Drain),
+            (FG, Kind::Publish),
+            (FG, Kind::LatePublish),
+            (BG, Kind::Plan),
+            (BG, Kind::Prefill),
+            (BG, Kind::Drain),
+        ] {
+            for limit in [0, 2] {
+                let mut s = Schedule {
+                    policy: GroupPolicy {
+                        max_unrelated_lanes: limit,
+                        max_fork_lanes: limit,
+                    },
+                    next_bg: 3,
+                    next_fg: 3,
+                    ..Schedule::default()
+                };
+                let packet = Packet::new(decode.priority, kind);
+                s.register(1, packet, now);
+                for slot in [2, 3] {
+                    s.register_decode(slot, decode, request.clone(), now, deadline);
+                }
+                if limit == 0 {
+                    assert_eq!(s.pick_action(now), Some(Picked::Solo(3)));
+                    run(&mut s, now, 3, decode, 20);
+                } else {
+                    assert_eq!(s.pick_action(now), Some(Picked::Group(vec![3, 2])));
+                    let grant = s.grant_group(&[3, 2], 2, now);
+                    s.complete_group(&grant, &[true, true], Duration::from_millis(20), now);
+                    s.register_decode(2, decode, request.clone(), now, deadline);
+                }
+                s.register_decode(3, decode, request.clone(), now, deadline);
+                assert_eq!(s.pick_action(now), Some(Picked::Solo(1)), "{kind:?}");
+                run(&mut s, now, 1, packet, 10);
+                let next = if limit == 0 {
+                    Picked::Solo(2)
+                } else {
+                    Picked::Group(vec![2, 3])
+                };
+                assert_eq!(s.pick_action(now), Some(next));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_foreground_tiers_coalesce_briefly_and_expire_slow_readers_once() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        let dummy = Json::new_object([("generate", Json::integer(1))]);
+        let fg_pkt = Packet::with_decode(Priority::Foreground, Kind::Decode, false);
+
+        // Qwen4 policy (max_unrelated_lanes = 2): 4 active foreground slots rotate as [0, 1] -> [2, 3].
+        let mut qwen = Schedule {
+            policy: GroupPolicy {
+                max_unrelated_lanes: 2,
+                max_fork_lanes: 2,
+            },
+            ..Schedule::default()
+        };
+        for slot in 0..LIVE_SLOTS {
+            qwen.register_decode(slot, fg_pkt, dummy.clone(), now, later);
+        }
+        assert_eq!(qwen.pick_action(now), Some(Picked::Group(vec![0, 1])));
+        let g0 = qwen.grant_group(&[0, 1], 1, now);
+        qwen.complete_group(&g0, &[true, true], Duration::from_millis(26), now);
+        assert_eq!(qwen.pick_action(now), Some(Picked::Group(vec![2, 3])));
+        let g1 = qwen.grant_group(&[2, 3], 2, now);
+        qwen.complete_group(&g1, &[true, false], Duration::from_millis(26), now);
+
+        // Slot 0 registers while Slot 1 is still in its 1.5 ms decode_handoff -> coalesces!
+        qwen.register_decode(0, fg_pkt, dummy.clone(), now, later);
+        assert_eq!(qwen.pick_action(now), None);
+        // If Slot 1 is a slow reader and exceeds GROUP_COALESCE, Slot 0 runs solo immediately
+        // and does not wait again on subsequent rounds while Slot 1 remains stalled.
+        let expired = now + GROUP_COALESCE;
+        assert_eq!(qwen.pick_action(expired), Some(Picked::Solo(0)));
+        let solo = qwen.grant(0, fg_pkt, expired);
+        qwen.arm_decode_handoff(0, Priority::Foreground, false, expired);
+        qwen.complete(0, fg_pkt, solo.charged, Duration::from_millis(19), expired);
+        // Slot 2 is still in decode_handoff? No, Slot 2's handoff from `now` also expired at `expired`,
+        // and Slot 3 finished (`still = false`), so Slot 0 runs solo with zero wait!
+        qwen.register_decode(0, fg_pkt, dummy.clone(), expired, later);
+        assert_eq!(qwen.pick_action(expired), Some(Picked::Solo(0)));
+
+        // Flash-Next policy (max_unrelated_lanes = 4): 4 unrelated slots fuse as [0, 1, 2, 3].
+        let mut flash = Schedule {
+            policy: GroupPolicy {
+                max_unrelated_lanes: 4,
+                max_fork_lanes: 2,
+            },
+            ..Schedule::default()
+        };
+        for slot in 0..LIVE_SLOTS {
+            flash.register_decode(slot, fg_pkt, dummy.clone(), now, later);
+        }
+        assert_eq!(
+            flash.pick_action(now),
+            Some(Picked::Group(vec![0, 1, 2, 3]))
+        );
+    }
+
+    #[test]
+    fn fork_siblings_group_in_pairs_when_unopposed_and_respect_foreground_credit() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        let dummy = Json::new_object([("generate", Json::integer(1))]);
+        let sib_pkt = Packet::with_decode(Priority::Background, Kind::ChildDecode, true);
+
+        let mut s = Schedule {
+            policy: GroupPolicy {
+                max_unrelated_lanes: 4,
+                max_fork_lanes: 2,
+            },
+            next_bg: 1,
+            ..Schedule::default()
+        };
+        for slot in 1..LIVE_SLOTS {
+            s.register_decode(slot, sib_pkt, dummy.clone(), now, later);
+        }
+        // Unopposed (fg == 0): 3 fork-bound siblings rotate fairly in 2-lane pairs [1, 2] -> [3, 1] -> [2, 3].
+        for expected in [[1, 2], [3, 1], [2, 3]] {
+            assert_eq!(s.pick_action(now), Some(Picked::Group(expected.to_vec())));
+            let g = s.grant_group(&expected, expected[0], now);
+            assert!(g.members.iter().all(|m| !m.charged && m.packet.fork_bound));
+            s.complete_group(&g, &[true, true], Duration::from_millis(28), now);
+            for &sl in &expected {
+                s.register_decode(sl, sib_pkt, dummy.clone(), now, later);
+            }
+        }
+
+        // With 1 active foreground at Publish: 1 quantum of credit runs 1 solo sibling;
+        // 2 quanta of credit group 2 siblings together without extra foreground debt.
+        s.last_fg_ns = 20_000_000;
+        s.last_bg_ns = [0, 20_000_000, 20_000_000, 20_000_000];
+        s.balance = FG_PER_BG * 20_000_000;
+        s.fresh_fg = true;
+        s.next_bg = 1;
+        s.register(0, PUBLISH, now);
+        assert_eq!(s.pick_action(now), Some(Picked::Solo(1)));
+        s.balance = 2 * FG_PER_BG * 20_000_000;
+        assert_eq!(s.pick_action(now), Some(Picked::Group(vec![1, 2])));
+        let g = s.grant_group(&[1, 2], 1, now);
+        assert!(g.members.iter().all(|m| m.charged));
+        s.complete_group(&g, &[true, true], Duration::from_millis(26), now);
+        assert_eq!(s.balance, (480_000_000 - 12 * 26_000_000));
+        assert!(!s.fresh_fg);
+        // Publish drains immediately afterwards.
+        assert_eq!(s.pick_action(now), Some(Picked::Solo(0)));
     }
 }

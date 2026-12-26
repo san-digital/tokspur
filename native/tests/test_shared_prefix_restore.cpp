@@ -1,5 +1,6 @@
 #include "tokspur/resident_rows.hpp"
 #include "tokspur/checkpoint_bytes.hpp"
+#include "tokspur/dflash2_checkpoint.hpp"
 #include "tokspur/shared_prefix_restore.hpp"
 #include "tokspur/prefill_partition.hpp"
 
@@ -160,11 +161,13 @@ void live_partitions() {
         for (const auto n : expected) check(a.chunks()[i++].rows == n, "changed arithmetic partition");
     };
     sizes(513, {511, 2});
+    sizes(1088, {1088});
     sizes(2049, {2049});
     sizes(2290, {2048, 242});
     sizes(4097, {3584, 511, 2});
     sizes(8192, {4096, 3584, 512});
     sizes(8195, {4096, 3584, 512, 3});
+    sizes(25692, {4096, 4096, 4096, 4096, 4096, 4096, 1024, 92});
     for (const bool fused : {false, true}) {
         const PrefillPartition variant{4096, 512, fused, true, true};
         for (size_t length = 1; length <= 32766; ++length) {
@@ -234,6 +237,23 @@ void live_partitions() {
           "changed question did not finish");
     rejects([&] { a.prepare_prompt(grid, prompt, 8192, 0, 2048, true, true); });
     rejects([&] { a.prepare_prompt(grid, prompt, 1024, 0, 2048, false, true); });
+    for (const auto packet : {512u, 8192u}) {
+        for (auto n : {packet + 1u, 8891u, 25681u, 32766u}) {
+            std::vector<uint32_t> long_ids(n, 32);
+            rejects([&] { a.prepare_prompt(grid, long_ids, packet, 0, 0, false, true); });
+            rejects([&] { a.prepare_prompt(grid, long_ids, packet, 0, 0, true, true, true); });
+            a.prepare_prompt(grid, long_ids, packet, 0, 0, false, false, true);
+            for (auto c : a.chunks()) check(c.rows <= packet, "oversized physical projection");
+            a.prepare_prompt(grid, long_ids, packet, 0, 0, false, true, true);
+            check(a.restored() && a.chunks().size() == 1, "long repeat split");
+            auto wrong = long_ids;
+            ++wrong.back();
+            rejects([&] { (void)a.consume(n, true, true, wrong, {}); });
+            rejects([&] { (void)a.consume(n, true, false, long_ids, {}); });
+            check(a.consume(n, true, true, long_ids, {}).rows == n && !a.pending(), "repeat lost frontier");
+            rejects([&] { (void)a.consume(n, true, true, long_ids, {}); });
+        }
+    }
     rejects([&] { a.prepare_prompt(grid, prompt, 8192, 0, 2049, false, false); });
     a.prepare_prompt(grid, prompt, 8192, 0, lcp, false, true);
     check(a.restored() && a.chunks().size() == 1, "whole repeat split");
@@ -281,9 +301,67 @@ void live_partitions() {
         b.prepare_prompt(grid, input, 1024, cut, 0, false, false);
         check(!b.page_widths(cut), "restore crossed the first logical packet");
     }
+    for (const size_t packet : {512u, 8192u}) {
+        const PrefillPartition live{std::min<size_t>(packet, 4096), 512, false, true, true};
+        for (const size_t n : {2291u, 8400u, 8767u, 8891u, 25681u, 32766u}) {
+            const size_t cut = (n - 64) / 512 * 512;
+            std::vector<uint32_t> ids(n, 9);
+            a.prepare_prompt(live, ids, packet, cut, 0, false, false, n > packet);
+            const auto saved = a.edit_widths(cut);
+            check(saved && (cut <= packet) == a.page_widths(cut).has_value(),
+                  "incorrect packet coverage for slot and page");
+            if (cut == 25600 && packet == 512)
+                check((*saved)[49] == 512 && !(*saved)[50], "truncated long slot grid");
+            ids.pop_back();
+            ++ids.back();
+            const auto all = std::span(ids);
+            b.prepare_prompt(live, ids, packet, cut, cut, false, false, ids.size() > packet);
+            const auto cold = b;
+            auto wrong = *saved;
+            ++wrong.front();
+            check(!b.restore_edit(cut, wrong) && !b.restore_edit(cut - 512, *saved) &&
+                  b.restore_edit(cut, *saved) && !b.restore_edit(cut, *saved),
+                  "slot accepted an incompatible grid or rejected a one-token edit");
+            auto invalid = ids;
+            ++invalid[8];
+            rejects([&] { (void)b.consume(0, true, false, all.first(cut), invalid); });
+            const auto debt = b.consume(0, true, false, all.first(cut), all).remaining_after;
+            size_t pos = 0;
+            for (auto c : cold.chunks()) {
+                if (pos + c.rows == cut)
+                    check(debt == c.remaining_after, "restored parent's suffix debt");
+                if (pos >= cut)
+                    check(b.consume(pos, false, pos + c.rows == ids.size(), all.subspan(pos, c.rows), {})
+                          .remaining_after == c.remaining_after, "changed suffix grid");
+                pos += c.rows;
+            }
+            check(!b.pending(), "incomplete live edit");
+            b.prepare_prompt(live, ids, packet, cut, 0, false, true, ids.size() > packet);
+            check(b.restored() && !b.restore_edit(cut, *saved), "repeat reused an edit plan");
+            if (packet == 8192) {
+                b.prepare_prompt(live, ids, packet, cut, 600, false, false, ids.size() > packet);
+                check(!b.restore_edit(cut, *saved), "different shared opening reused a slot image");
+            }
+        }
+    }
 }
 
 void live_child_partitions() {
+    {
+        LivePrefillPlan plan;
+        const PrefillPartition live{4096, 512, false, true, true};
+        std::vector<uint32_t> ids(8200);
+        plan.prepare_prompt(live, ids, 8192, 7680, 0, false, false, true);
+        const auto saved = plan.edit_widths(7680).value();
+        const auto page = plan.page_widths(7680).value();
+        plan.prepare_prompt(live, ids, 8192, 7680, 8200, false, false, true);
+        check(!plan.page_widths(7680) && LivePrefillPlan::saved_page(7680, saved) == page,
+              "exact repeat substituted a different grid for the saved page");
+        check(!LivePrefillPlan::saved_page(8192, saved), "incomplete page published");
+        ids.pop_back();
+        plan.prepare_prompt(live, ids, 8192, 7680, 8164, false, false, true);
+        check(plan.restore_page(7680, page), "sub-packet edit lost after repeat");
+    }
     const PrefillPartition grid{4096, 512, true, true, true};
     const auto rejects = [](auto operation) {
         try { operation(); } catch (const std::invalid_argument&) { return; }
@@ -311,6 +389,9 @@ void live_child_partitions() {
         check(chunk.rows == expected[i].rows && chunk.remaining_after == expected[i].remaining_after,
               "child lost absolute checkpoint or suffix packet remainder");
         const auto input = full.subspan(pos, chunk.rows);
+        const auto preview = child.next_chunk_tokens();
+        check(preview.size() == input.size() && std::equal(preview.begin(), preview.end(), input.begin()),
+              "child next_chunk_tokens preview diverged before consume");
         rejects([&] { (void)child.consume(pos, true, final, input, final ? std::span<const uint32_t>{} : full); });
         rejects([&] { (void)child.consume(pos - 1, false, final, input, {}); });
         rejects([&] { (void)child.consume(pos, false, !final, input, {}); });
@@ -322,6 +403,15 @@ void live_child_partitions() {
         ids[pos] ^= 1;
         check(child.consume(pos, false, final, input, {}).rows == chunk.rows, "valid child chunk rejected");
         pos += chunk.rows;
+        const auto after_preview = child.next_chunk_tokens();
+        if (final) {
+            check(after_preview.empty(), "completed plan still returned next_chunk_tokens");
+        } else {
+            const auto want_next = full.subspan(pos, expected[i + 1].rows);
+            check(after_preview.size() == want_next.size() &&
+                  std::equal(after_preview.begin(), after_preview.end(), want_next.begin()),
+                  "child next_chunk_tokens preview diverged after consume");
+        }
     }
     check(!child.pending() && pos == ids.size() && pos - child.inherited() == suffix.size(),
           "child replayed inherited IDs or skipped suffix rows");
@@ -343,8 +433,13 @@ void live_child_partitions() {
     // position 3584, the asynchronous PLE path aligns to the next 4K row.
     std::vector<uint32_t> aligned(ids.begin(), ids.begin() + 3584 + 2049);
     child.prepare_child(grid, full.first(3584), aligned, packet, 2048);
-    check(child.chunks().size() == 5 && child.chunks()[0].rows == 512 &&
-          child.chunks()[3].rows == 511 && child.chunks()[4].rows == 2,
+    check(child.chunks().size() == 2 && child.chunks()[0].rows == 512 &&
+          child.chunks()[1].rows == 1537,
+          "child alignment or 1024-row tail policy changed");
+    std::vector<uint32_t> aligned_short(ids.begin(), ids.begin() + 3584 + 1025);
+    child.prepare_child(grid, full.first(3584), aligned_short, packet, 2048);
+    check(child.chunks().size() == 3 && child.chunks()[0].rows == 512 &&
+          child.chunks()[1].rows == 511 && child.chunks()[2].rows == 2,
           "child alignment or single-row tail policy changed");
 
     // Reusing the slot in either direction must clear repeat, retention
@@ -619,6 +714,318 @@ void short_prompts() {
     check(short_prompt_split(anchors, next, 512) == 0, "long anchor trained short split");
 }
 
+void ordinary_four_slot_checkpoints_and_detachment() {
+    const auto identity = [](size_t x) { return x; };
+    const PrefillPartition flash_m4{4096, 512, false, true, true};
+    const PrefillPartition qwen_wide_m4{4096, 512, true, true, true};
+    const PrefillPartition flash_m3{512, 512, false, true, true};
+    const PrefillPartition qwen_m4{512, 512, false, true, true};
+
+    const auto cold_widths = [&](const PrefillPartition& grid, size_t packet, size_t length,
+                                 uint32_t root, size_t fine, uint32_t pred) {
+        std::vector<size_t> out;
+        for (size_t pos = 0; pos < length;) {
+            const size_t rem = std::min(length - pos, packet - pos % packet);
+            size_t n = grid.rows(pos, rem, fine, 0, 0, false, identity);
+            if (pred && pos < pred) n = std::min(n, size_t(pred) - pos);
+            if (root && pos < root) n = std::min(n, size_t(root) - pos);
+            check(n > 0 && n <= rem, "invalid simulated prefill width");
+            out.push_back(n);
+            pos += n;
+        }
+        return out;
+    };
+
+    const auto check_draft_window = [&](const std::vector<size_t>& widths, size_t packet, size_t length,
+                                        uint32_t pred, uint32_t root, size_t fine, size_t target_cut) {
+        constexpr size_t window = 2048;
+        std::array<size_t, window> tags{};
+        tags.fill(SIZE_MAX);
+        size_t pos = 0;
+        for (const size_t rows : widths) {
+            if (pos >= target_cut) break;
+            const size_t end = pos + rows;
+            check(end <= target_cut, "target cut is not a physical chunk boundary");
+            const size_t pkt_end = std::min(length, (pos / packet + 1) * packet);
+            const size_t rem_in_pkt = pkt_end - end;
+            const auto until = dflash2_rows_until_capture(rem_in_pkt, uint32_t(end), pred, 0, root, uint32_t(fine));
+            const auto rem = dflash2_prefill_remaining_after(until, true, end, window);
+            const auto plan = dflash2_context_commit_plan(uint32_t(rows), rem, window);
+            for (size_t i = pos + plan.keep_from; i < end; ++i) tags[i % window] = i;
+            pos = end;
+        }
+        check(pos == target_cut, "target cut missed during prefill");
+        for (size_t i = target_cut - std::min(target_cut, window); i < target_cut; ++i) {
+            check(tags[i % window] == i, "incomplete DFlash2 ring window at checkpoint");
+        }
+    };
+
+    // Proposed-change test (#168): 25,681-token Flash-Next prompt with 25,600 cut.
+    // Arming predecessor on the fine 25,600 cut would yield 23,552 and split 20,480..24,576.
+    {
+        constexpr size_t len = 25681;
+        const uint32_t root = ordinary_shared_root(len, flash_m4.cap, flash_m4.page, 32768, true, true);
+        const size_t fine = first_prompt_boundary(len, flash_m4.page, root, [&](size_t p) {
+            check(p > root, "fine probe did not exceed resident root");
+            return (p - root) <= 4096;
+        });
+        const uint32_t pred = ordinary_shared_predecessor(len, root, flash_m4.cap);
+        check(root == 24576 && fine == 25600 && pred == 0, "unexpected 26K Flash-Next cuts");
+        const auto widths = cold_widths(flash_m4, 8192, len, root, fine, pred);
+        const std::vector<size_t> expected{4096, 4096, 4096, 4096, 4096, 4096, 1024, 81};
+        check(widths == expected, "25,681 Flash-Next physical width sequence changed");
+        // Negative control: predecessor armed on 25,600 would split chunk 5 into 3072 + 1024.
+        const uint32_t bad_pred = ResidentRows::predecessor(len, uint32_t(fine));
+        check(bad_pred == 23552, "expected 23,552 negative-control predecessor");
+        const auto split_widths = cold_widths(flash_m4, 8192, len, root, fine, bad_pred);
+        const std::vector<size_t> bad_expected{4096, 4096, 4096, 4096, 4096, 3072, 1024, 1024, 81};
+        check(split_widths == bad_expected, "negative control did not exhibit 20,480..24,576 split");
+        check_draft_window(widths, 8192, len, pred, root, fine, root);
+        check_draft_window(widths, 8192, len, pred, root, fine, fine);
+    }
+
+    // Exhaustive Metal 4 wide-prefill sweep across 1..32,766 for both Flash-Next and wide Qwen4:
+    // four-slot physical chunk widths must match one-slot widths and stop at the 512-row checkpoint.
+    for (const auto* wide_grid : {&flash_m4, &qwen_wide_m4}) {
+        for (size_t len = 1; len <= 32766; ++len) {
+            const size_t solo_fine = first_prompt_boundary(len, 512, 0, [](size_t) { return true; });
+            const auto solo_widths = cold_widths(*wide_grid, 8192, len, 0, solo_fine, 0);
+            const uint32_t root = ordinary_shared_root(len, wide_grid->cap, wide_grid->page, 32768, true, true);
+            const size_t fine = first_prompt_boundary(len, 512, root, [&](size_t p) {
+                check(p > root && p >= 2048, "invalid fine boundary probe");
+                return true;
+            });
+            const uint32_t pred = ordinary_shared_predecessor(len, root, wide_grid->cap);
+            const auto four_widths = cold_widths(*wide_grid, 8192, len, root, fine, pred);
+            check(four_widths == solo_widths, "wide four-slot width sequence diverged from one-slot split");
+            check((fine ? fine : size_t(root)) == solo_fine, "wide four-slot lost the one-slot 512-row target cut");
+            if (len == 8881) check(root == 8192 && fine == 8704, "9K target cut mismatch");
+            if (len == 2281) check(root == 0 && fine == 2048, "2K target cut mismatch");
+            if (wide_grid == &qwen_wide_m4 && len == 25692) {
+                const std::vector<size_t> expected_26k{4096, 4096, 4096, 4096, 4096, 4096, 1024, 92};
+                check(root == 24576 && fine == 25600 && four_widths == expected_26k,
+                      "wide Qwen4 26K four-slot lost 1024-row tail or 25,600 checkpoint");
+                check_draft_window(four_widths, 8192, len, pred, root, fine, root);
+                check_draft_window(four_widths, 8192, len, pred, root, fine, fine);
+            }
+        }
+    }
+
+    // Qwen4 and M1-M4 (#119) fallback sweeps across boundary + {0, 1, 63, 64, 65, 511} tails.
+    for (const bool metal4 : {true, false}) {
+        const auto& f_grid = metal4 ? flash_m4 : flash_m3;
+        const size_t f_pkt = metal4 ? 8192 : 512;
+        for (const size_t base : {512u, 2048u, 4096u, 8192u, 8704u, 12288u, 16384u, 24576u, 25600u}) {
+            for (const size_t tail : {0u, 1u, 63u, 64u, 65u, 511u}) {
+                const size_t len = base + tail;
+                if (len > 32766) continue;
+                const size_t ideal = first_prompt_boundary(len, 512, 0, [](size_t) { return true; });
+                // Qwen4 512-row packets
+                const uint32_t q_root = ordinary_shared_root(len, qwen_m4.cap, 512, 32768, metal4, false);
+                const size_t q_fine = first_prompt_boundary(len, 512, q_root, [&](size_t p) {
+                    check(p > q_root, "Qwen4 fine boundary duplicated or preceded root");
+                    return true;
+                });
+                const uint32_t q_pred = ordinary_shared_predecessor(len, q_root, qwen_m4.cap);
+                const auto q_widths = cold_widths(qwen_m4, 512, len, q_root, q_fine, q_pred);
+                const auto q_signed = cold_widths(qwen_m4, 512, len, q_root, 0, q_pred);
+                check(q_widths == q_signed, "Qwen4 fine checkpoint altered signed four-slot chunk widths");
+                check(q_fine ? q_fine == ideal : q_root >= ideal, "Qwen4 missed eligible 512-row cut");
+                if (q_pred) check_draft_window(q_widths, 512, len, q_pred, q_root, q_fine, q_pred);
+                if (q_root) check_draft_window(q_widths, 512, len, q_pred, q_root, q_fine, q_root);
+                if (q_fine) check_draft_window(q_widths, 512, len, q_pred, q_root, q_fine, q_fine);
+
+                // Flash-Next (including M1-M4 fallback when !metal4)
+                const uint32_t f_root = ordinary_shared_root(len, f_grid.cap, 512, 32768, metal4, true);
+                const size_t f_fine = first_prompt_boundary(len, 512, f_root, [](size_t) { return true; });
+                const uint32_t f_pred = ordinary_shared_predecessor(len, f_root, f_grid.cap);
+                const auto f_widths = cold_widths(f_grid, f_pkt, len, f_root, f_fine, f_pred);
+                if (f_pred) check_draft_window(f_widths, f_pkt, len, f_pred, f_root, f_fine, f_pred);
+                if (f_root) check_draft_window(f_widths, f_pkt, len, f_pred, f_root, f_fine, f_root);
+                if (f_fine) check_draft_window(f_widths, f_pkt, len, f_pred, f_root, f_fine, f_fine);
+            }
+        }
+    }
+
+    // Budget fallback binary-search test with non-zero resident root.
+    {
+        size_t probes = 0;
+        const size_t p1 = first_prompt_boundary(25681, 512, 24576, [&](size_t p) {
+            ++probes;
+            check(p > 24576 && p % 512 == 0, "probed at or below resident root");
+            return p - 24576 <= 512;
+        });
+        check(p1 == 25088 && probes == 2, "failed to step down to 25,088 delta");
+        const size_t p0 = first_prompt_boundary(25681, 512, 24576, [](size_t) { return false; });
+        check(p0 == 0, "unaffordable delta did not fall back to resident root");
+    }
+
+    // Detachment test: A -> unrelated B -> C -> changed A, reverse arrivals, repeats, and retry roots.
+    struct SimEntry {
+        uint64_t lineage = 0;
+        uint32_t resident = 0;
+        std::vector<uint32_t> tokens;
+        bool has_logits = false;
+        bool prompt_boundary = false;
+        bool retry_root = false;
+        uint64_t stack_bytes = 0, mtp_bytes = 0;
+        std::vector<float> logits;
+        CheckpointBytes payload;
+        uint64_t last_access_tick = 0;
+        uint64_t ram_bytes() const {
+            return uint64_t(payload.size()) + uint64_t(logits.size()) * sizeof(float) +
+                   uint64_t(tokens.size()) * sizeof(uint32_t);
+        }
+    };
+    const auto full_bytes_for = [](uint32_t n) -> uint64_t { return 40 + uint64_t(n); };
+    const auto saved_bytes_for = [](uint32_t n, uint32_t res) -> uint64_t { return 40 + uint64_t(n - res); };
+    std::vector<std::byte> gpu_kv(30000, std::byte{0});
+
+    const auto make_entry = [&](uint32_t doc_id, uint32_t n, const ResidentRows& res, uint64_t tick,
+                                bool prompt_b = false, bool retry_r = false) {
+        SimEntry e;
+        e.tokens.assign(n, doc_id);
+        res.tag(e, n);
+        e.has_logits = prompt_b || retry_r;
+        e.prompt_boundary = prompt_b;
+        e.retry_root = retry_r;
+        e.stack_bytes = saved_bytes_for(n, e.resident);
+        e.mtp_bytes = 16;
+        e.payload.allocate(size_t(e.stack_bytes + e.mtp_bytes));
+        std::fill(e.payload.view().begin(), e.payload.view().begin() + ptrdiff_t(e.stack_bytes),
+                  std::byte(uint8_t(doc_id)));
+        std::fill(e.payload.view().begin() + ptrdiff_t(e.stack_bytes), e.payload.view().end(),
+                  std::byte(uint8_t(0x80 | doc_id)));
+        e.last_access_tick = tick;
+        return e;
+    };
+
+    const auto materialize = [&](uint32_t n, uint32_t res, std::span<const std::byte> saved, std::span<std::byte> full) {
+        if (!res || saved.size() != saved_bytes_for(n, res) || full.size() != full_bytes_for(n)) return false;
+        std::memcpy(full.data(), saved.data(), 40);
+        std::memcpy(full.data() + 40, gpu_kv.data(), res);
+        std::memcpy(full.data() + 40 + res, saved.data() + 40, n - res);
+        return true;
+    };
+
+    // Budget holds up to three full 25,600 entries (~3 * 102,460 = 307,380 bytes), not four.
+    // Document A captures 24,576 + 25,600; when B and C arrive, B's redundant 24,576 must NOT evict A's 25,600.
+    constexpr uint64_t anchor_budget = 340000;
+    ResidentRows res;
+    std::vector<SimEntry> anchors;
+    uint64_t occupied = 0, retries = 0, skips = 0, evictions = 0;
+    uint64_t tick = 0;
+
+    const auto capture_doc = [&](uint32_t doc_id) {
+        std::fill(gpu_kv.begin(), gpu_kv.begin() + 24576, std::byte(uint8_t(0x40 | doc_id)));
+        res.begin(24576);
+        for (const uint32_t cut : {24576u, 25600u}) {
+            auto e = make_entry(doc_id, cut, res, ++tick);
+            while (!anchors.empty() && occupied + e.ram_bytes() > anchor_budget) {
+                const auto oldest = std::min_element(anchors.begin(), anchors.end(),
+                    [](const SimEntry& a, const SimEntry& b) { return a.last_access_tick < b.last_access_tick; });
+                occupied -= oldest->ram_bytes();
+                anchors.erase(oldest);
+            }
+            occupied += e.ram_bytes();
+            anchors.push_back(std::move(e));
+        }
+    };
+    const auto miss_and_retire = [&]() {
+        detach_resident_entries(res, 0, anchors, occupied, anchor_budget, false, static_cast<const SimEntry*>(nullptr),
+            retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+        res.retire(anchors, occupied, 0);
+        res.rewind(0);
+        check(occupied <= anchor_budget, "anchor occupancy exceeded budget");
+        uint64_t sum = 0;
+        for (const auto& a : anchors) {
+            check(a.resident == 0 && a.lineage == 0 && res.valid(a, uint32_t(a.tokens.size())),
+                  "retired lineage survived detachment");
+            sum += a.ram_bytes();
+        }
+        check(sum == occupied, "anchor byte accounting drifted");
+    };
+
+    capture_doc(1); // Document A
+    miss_and_retire(); // Unrelated B arrives: both A@25600 and A@24576 fit initially
+    check(anchors.size() == 2, "A anchors lost on first unrelated document");
+    // Verify A@25600 materialised GPU prefix bytes + saved delta + MTP tail intact.
+    for (const auto& a : anchors) {
+        if (a.tokens.size() == 25600) {
+            const auto v = a.payload.view();
+            check(v[0] == std::byte{1} && v[40] == std::byte{0x41} && v[40 + 24575] == std::byte{0x41} &&
+                  v[40 + 24576] == std::byte{1} && v.back() == std::byte{0x81},
+                  "materialised checkpoint corrupted prefix, suffix, or drafter bytes");
+        }
+    }
+    capture_doc(2); // Document B runs
+    miss_and_retire(); // Unrelated C arrives: B@25600 evicts A@24576 (redundant prefix), keeping A@25600 & B@25600!
+    bool has_a_25600 = false, has_b_25600 = false;
+    for (const auto& a : anchors) {
+        if (a.tokens.size() == 25600 && a.tokens[0] == 1) has_a_25600 = true;
+        if (a.tokens.size() == 25600 && a.tokens[0] == 2) has_b_25600 = true;
+    }
+    check(has_a_25600 && has_b_25600, "A -> B -> C lost A's or B's 25,600 checkpoint");
+
+    // Verify pinned reference stability + parked whole-prompt repeat & retry_root priority.
+    std::vector<SimEntry> lanes;
+    uint64_t lane_bytes = 0;
+    retries = skips = evictions = 0;
+    std::fill(gpu_kv.begin(), gpu_kv.begin() + 24576, std::byte{0x55});
+    res.begin(24576);
+    {
+        auto root_lane = make_entry(7, 25000, ResidentRows{}, ++tick, true, true); // already detached retry_root
+        root_lane.stack_bytes = full_bytes_for(25000);
+        root_lane.payload.allocate(size_t(root_lane.stack_bytes + root_lane.mtp_bytes));
+        lane_bytes += root_lane.ram_bytes();
+        lanes.push_back(std::move(root_lane));
+
+        auto old_detached = make_entry(8, 25000, ResidentRows{}, ++tick, false, false);
+        old_detached.stack_bytes = full_bytes_for(25000);
+        old_detached.payload.allocate(size_t(old_detached.stack_bytes + old_detached.mtp_bytes));
+        lane_bytes += old_detached.ram_bytes();
+        lanes.push_back(std::move(old_detached));
+
+        auto prompt_lane = make_entry(9, 25681, res, ++tick, true, false); // whole-prompt repeat
+        lane_bytes += prompt_lane.ram_bytes();
+        lanes.push_back(std::move(prompt_lane));
+
+        auto tail_lane = make_entry(9, 25873, res, ++tick, false, false); // turn continuation
+        lane_bytes += tail_lane.ram_bytes();
+        lanes.push_back(std::move(tail_lane));
+    }
+    const SimEntry* pinned_ptr = &lanes[0];
+    detach_resident_entries(res, 0, lanes, lane_bytes, 260000, true, pinned_ptr,
+        retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+    check(&lanes[0] == pinned_ptr && lanes[0].tokens.size() == 25000, "pinned lane invalidated during detachment");
+    res.retire(lanes, lane_bytes, 0);
+    res.rewind(0);
+    bool kept_retry_root = false, kept_prompt_repeat = false;
+    for (const auto& l : lanes) {
+        if (l.retry_root && l.tokens[0] == 7) kept_retry_root = true;
+        if (l.prompt_boundary && l.tokens.size() == 25681 && l.tokens[0] == 9) kept_prompt_repeat = true;
+    }
+    check(kept_retry_root && kept_prompt_repeat && lanes.size() == 2 && lane_bytes <= 260000,
+          "parked detachment dropped protected retry root or whole-prompt repeat");
+
+    // Two questions share a document. Only one full checkpoint fits alongside an abbreviated copy.
+    res.begin(24576);
+    for (bool parked : {true, false}) {
+        lanes.clear();
+        lanes.push_back(make_entry(1, 25681, res, 1));
+        lanes.push_back(make_entry(2, 25681, res, 2, parked));
+        for (auto& lane : lanes) std::fill_n(lane.tokens.begin(), res.rows, 42u);
+        lane_bytes = lanes[0].ram_bytes() + lanes[1].ram_bytes();
+        retries = skips = evictions = 0;
+        detach_resident_entries(res, 0, lanes, lane_bytes, 240000, parked, static_cast<const SimEntry*>(nullptr),
+            retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+        res.retire(lanes, lane_bytes);
+        check(lanes.size() == 1 && lanes[0].tokens.back() == 2 && lanes[0].prompt_boundary == parked,
+              "older sibling evicted the higher priority checkpoint");
+        check(!evictions && lane_bytes == lanes[0].ram_bytes(), "sibling detachment accounting mismatch");
+    }
+}
+
 }
 
 int main() {
@@ -627,6 +1034,7 @@ int main() {
         checkpoint_bytes();
         private_suffix_isolation(); first_checkpoint(); live_partitions(); live_child_partitions();
         resident_lifetime(); rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp(); short_prompts();
+        ordinary_four_slot_checkpoints_and_detachment();
         std::cout << "Shared-prefix production transaction checks=" << checks << "; fault-injected checkpoint interfaces, no GPU state qualification\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

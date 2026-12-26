@@ -5,7 +5,7 @@ mod fork_request;
 mod forks;
 mod live;
 
-use crate::agent_queue::{AgentQueue, LIVE_SLOTS, Priority};
+use crate::agent_queue::{AgentQueue, LIVE_SLOTS, LiveRoute, Priority};
 use crate::session::{AgentTurn, WaveFailure};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -1778,7 +1778,40 @@ fn pack_startup_message(ready: &Json, requested_pack: bool) -> &'static [u8] {
     }
 }
 
+// A long first user message with a separate final question can identify an
+// edited document. Scope the hint to the same system messages. A common
+// opening (or a short chat) alone is insufficient. This hash only influences
+// placement, never which tokens or saved state the worker can reuse.
+fn document_hint(render: &Json) -> Option<[u8; 32]> {
+    let mut scope = Vec::new();
+    for message in render.find("messages").ok()??.array().ok()? {
+        let role = message.find("role").ok()??.string().ok()?;
+        let content = message.find("content").ok()??.string().ok()?;
+        match role {
+            b"system" => scope.extend_from_slice(&sha256(content)),
+            b"user" => {
+                let end = content.iter().rposition(|&b| !b.is_ascii_whitespace())? + 1;
+                if end < 2048 {
+                    return None;
+                }
+                // An unbroken first turn still identifies an appending chat.
+                // Ignore a separate short question only after a long body.
+                let cut = content[..end]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .filter(|&line| line >= 2048 && end - line <= 2048)
+                    .unwrap_or(end);
+                scope.extend_from_slice(&sha256(&content[..cut]));
+                return Some(sha256(&scope));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 struct Job {
+    route: Option<Arc<LiveRoute>>,
     connection: Connection,
     retain_live_prompt: bool,
     child: Option<(forks::Child, Vec<u32>)>,
@@ -2124,6 +2157,18 @@ where
         }
     };
 
+    if read_aliased_env(
+        "TOKSPUR_WEIGHT_LEASE",
+        "TOKSPUR_PERF_WEIGHT_LEASE",
+        "conflicting TOKSPUR_WEIGHT_LEASE and TOKSPUR_PERF_WEIGHT_LEASE",
+        "TOKSPUR_WEIGHT_LEASE requires 0 or 1",
+        &lookup,
+    )?
+    .is_some_and(|value| value != "0" && value != "1")
+    {
+        return Err(ServerError::Refused("TOKSPUR_WEIGHT_LEASE requires 0 or 1"));
+    }
+
     let qsa_range = match read_aliased_env(
         "TOKSPUR_QSA_RANGE",
         "TOKSPUR_PERF_QSA_RANGE",
@@ -2448,7 +2493,11 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     // GPU banks debit the same allowance that ordinary serving uses for
     // parked lanes. The switch handshake checks this sum before publication.
     let (target_bytes, draft_bytes) = worker.live_bank_bytes();
-    let pending = Mutex::new(AgentQueue::new(perf_env.agents));
+    let pending = Mutex::new(if config.live_forks {
+        AgentQueue::with_routes(perf_env.agents, |job: &Job| job.route.as_ref())
+    } else {
+        AgentQueue::new(perf_env.agents)
+    });
     let condition = Condvar::new();
     let raw_api_key = state.key.clone();
     let authorization = format!("Bearer {raw_api_key}");
@@ -3015,13 +3064,14 @@ fn run_job(
             };
             response
         } else {
-            session.complete_admitted(
+            session.complete_with_prompt(
                 &job.admitted,
                 protocol,
                 response_id.as_bytes(),
                 &mut target,
                 &mut sink,
                 Some(named),
+                job.route.as_ref().map(|r| r.ids()),
             )?
         };
         let mut connection = connection.borrow_mut();
@@ -3049,6 +3099,10 @@ fn run_job(
             if let (Some(timing), Some(start)) = (timing.as_ref(), write_start) {
                 timing.borrow_mut().json_write(start, Instant::now());
             }
+        }
+        // A blocked or failed socket must not make another job wait for it.
+        if let Some(route) = &job.route {
+            route.delivered();
         }
         Ok(())
     })();
@@ -3742,6 +3796,19 @@ impl Serving<'_> {
         arrival: Instant,
     ) -> std::result::Result<(), (Connection, Failure)> {
         let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
+        // Prepare only ordinary live work, outside both locks. Explicit fork
+        // handles keep the registry's own reservation and tokenisation rules.
+        // Invalid or oversized inputs follow the existing session error path.
+        let prepared = if self.live_forks && !live.retain_prompt && live.child.is_none() {
+            self.encode_live_prompt
+                .and_then(|encode| encode(&admitted.render).ok())
+                .filter(|ids| {
+                    !ids.is_empty() && ids.len() <= (self.context_length as usize).saturating_sub(2)
+                })
+                .map(|ids| (ids, document_hint(&admitted.render)))
+        } else {
+            None
+        };
         let Ok(mut slot) = self.pending.lock() else {
             std::process::abort();
         };
@@ -3795,8 +3862,10 @@ impl Serving<'_> {
         // GPU releases. A single absolute deadline bounds multiple evictions.
         let start = Instant::now();
         let deadline = arrival + Duration::from_secs(u64::from(self.request_seconds));
+        // A slow live render must not evict a retained parent on behalf of
+        // an expired or disconnected client. Recheck before each eviction.
         let mut abandoned = || {
-            child.is_some()
+            self.live_forks
                 && (Instant::now() >= deadline
                     || tokspur_sys::stop_requested()
                     || connection.disconnected())
@@ -3825,7 +3894,7 @@ impl Serving<'_> {
             } else {
                 Duration::from_millis(25)
             };
-            let end = if child.is_some() {
+            let end = if self.live_forks {
                 (start + allowance)
                     .min(deadline)
                     .min(now + Duration::from_millis(25))
@@ -3867,7 +3936,10 @@ impl Serving<'_> {
             .map_err(|failure| (connection, failure));
         }
         let agent = slot.cooperative().then(AgentTurn::default);
+        let enqueued = Instant::now();
         let job = Job {
+            route: prepared
+                .map(|(ids, document)| Arc::new(LiveRoute::new(ids, document, enqueued, deadline))),
             child,
             fork_capability: None,
             connection,
@@ -3878,7 +3950,7 @@ impl Serving<'_> {
             protocol,
             admitted,
             arrival,
-            enqueued: Instant::now(),
+            enqueued,
             deadline,
         };
         slot.admit_with_priority(job.priority, job);
@@ -4247,6 +4319,55 @@ impl Serving<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_hint_needs_a_body_and_keeps_the_system_scope() {
+        let hint = |system: &str, text: &str| {
+            let messages = [("system", system), ("user", text)].map(|(role, content)| {
+                Json::new_object([("role", Json::from(role)), ("content", Json::from(content))])
+            });
+            document_hint(&Json::new_object([(
+                "messages",
+                Json::Array(messages.to_vec()),
+            )]))
+        };
+        let body = "full document row\n".repeat(160);
+        let prompt = format!("{body}\nquestion one");
+        let first = hint("project", &prompt);
+        assert!(first.is_some());
+        assert_eq!(first, hint("project", &format!("{body}\nquestion two\n")));
+        assert_ne!(first, hint("other", &prompt));
+        assert_ne!(
+            first,
+            hint("project", &format!("{body}amended\nquestion one"))
+        );
+        assert!(hint("project", "short boilerplate\nquestion").is_none());
+        let plain = "x".repeat(4096);
+        let owner = hint("project", &plain);
+        assert!(owner.is_some());
+        assert_ne!(owner, hint("project", &format!("{plain} revised")));
+        assert_ne!(
+            first,
+            hint("project", &format!("{body}\n{}", "x".repeat(2048)))
+        );
+        let thread = [
+            ("system", "project"),
+            ("user", plain.as_str()),
+            ("assistant", "ok"),
+            ("user", "and now?"),
+        ]
+        .map(|(role, content)| {
+            Json::new_object([("role", Json::from(role)), ("content", Json::from(content))])
+        });
+        assert_eq!(
+            owner,
+            document_hint(&Json::new_object([(
+                "messages",
+                Json::Array(thread.to_vec())
+            )]))
+        );
+        assert!(document_hint(&Json::Null).is_none());
+    }
 
     #[cfg(feature = "fast-math")]
     #[test]
@@ -5417,6 +5538,17 @@ mod tests {
                     ),
                 )
             };
+            // Expiry during ordinary pre-tokenisation cannot retire any
+            // of the four parents, even with a full queue.
+            let seconds = forkable.request_seconds;
+            forkable.request_seconds = 0;
+            let expired = post(
+                "/v1/chat/completions",
+                r#"{"model":"tokspur","messages":[{"role":"user","content":"hi"}]}"#,
+            );
+            assert!(answered(route_raw(&forkable, &expired)).starts_with("HTTP/1.1 408 "));
+            assert!(live::lock(&registry).next_retired().is_none());
+            forkable.request_seconds = seconds;
             let child = fork(0, "");
             let rejected = |req: &str, status: i32| {
                 let response = answered(route_raw(&forkable, req));
@@ -5807,6 +5939,13 @@ mod tests {
                 "2",
                 "conflicting TOKSPUR_QSA_RANGE and TOKSPUR_PERF_QSA_RANGE",
             ),
+            (
+                "TOKSPUR_WEIGHT_LEASE",
+                "0",
+                "TOKSPUR_PERF_WEIGHT_LEASE",
+                "1",
+                "conflicting TOKSPUR_WEIGHT_LEASE and TOKSPUR_PERF_WEIGHT_LEASE",
+            ),
         ] {
             let err = validate_perf_env_with(
                 &valid_share_worker,
@@ -5827,6 +5966,8 @@ mod tests {
             ("TOKSPUR_PERF_BATCH", "2"),
             ("TOKSPUR_QSA_RANGE", "3"),
             ("TOKSPUR_PERF_QSA_RANGE", "-1"),
+            ("TOKSPUR_WEIGHT_LEASE", "anything"),
+            ("TOKSPUR_PERF_WEIGHT_LEASE", "30"),
         ] {
             assert!(
                 validate_perf_env_with(&valid_share_worker, true, env_from(&[(key, bad_val)]))
@@ -6387,6 +6528,7 @@ for raw in sys.stdin:
             let (conn, peer) = peered();
             peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let job = Job {
+                route: None,
                 connection: conn,
                 retain_live_prompt: false,
                 child: None,

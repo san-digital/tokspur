@@ -1,6 +1,9 @@
 //! One worker owns the GPU. An admitted agent retains its place in the
 //! memory budget while it runs, including the instant it yields the worker.
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Priority {
@@ -10,6 +13,52 @@ pub(crate) enum Priority {
 }
 
 pub(crate) const LIVE_SLOTS: usize = 4;
+
+// Routing is a hint. Only the native worker can validate a repeat image.
+// Never include prompt IDs or document keys in Debug or telemetry.
+pub(crate) struct LiveRoute {
+    ids: Vec<u32>,
+    document: Option<[u8; 32]>,
+    wait_until: Instant,
+    delivered: AtomicBool,
+}
+
+impl LiveRoute {
+    pub(crate) fn new(
+        ids: Vec<u32>,
+        document: Option<[u8; 32]>,
+        enqueued: Instant,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            ids,
+            document,
+            wait_until: deadline.min(enqueued + Duration::from_millis(5)),
+            delivered: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    // The final socket write succeeded. The job still owns its lane until
+    // finish_live, even if the client sends the next request immediately.
+    pub(crate) fn delivered(&self) {
+        self.delivered.store(true, Ordering::Release);
+    }
+
+    fn same_document(&self, other: &Self) -> bool {
+        self.document.is_some() && self.document == other.document
+    }
+}
+
+struct LiveOwner {
+    route: Arc<LiveRoute>,
+    priority: Priority,
+    claimed: u64,
+    last_used: u64,
+}
 
 pub(crate) struct AgentQueue<T> {
     ready: VecDeque<T>,
@@ -23,6 +72,9 @@ pub(crate) struct AgentQueue<T> {
     // Completed parents retain a physical bank until the matching native
     // release has drained. Active parents already count as running jobs.
     pinned: [bool; LIVE_SLOTS],
+    route: fn(&T) -> Option<&Arc<LiveRoute>>,
+    owners: [Option<LiveOwner>; LIVE_SLOTS],
+    clock: u64,
 }
 
 impl<T> std::fmt::Debug for AgentQueue<T> {
@@ -36,6 +88,10 @@ impl<T> std::fmt::Debug for AgentQueue<T> {
 
 impl<T> AgentQueue<T> {
     pub(crate) fn new(agents: usize) -> Self {
+        Self::with_routes(agents, |_| None)
+    }
+
+    pub(crate) fn with_routes(agents: usize, route: fn(&T) -> Option<&Arc<LiveRoute>>) -> Self {
         Self {
             ready: VecDeque::new(),
             background: VecDeque::new(),
@@ -44,6 +100,9 @@ impl<T> AgentQueue<T> {
             running_priority: Priority::Foreground,
             live: [None; LIVE_SLOTS],
             pinned: [false; LIVE_SLOTS],
+            route,
+            owners: [const { None }; LIVE_SLOTS],
+            clock: 0,
         }
     }
 
@@ -113,6 +172,7 @@ impl<T> AgentQueue<T> {
     // slots until their threads have dropped the session and HTTP state.
     pub(crate) fn clear_live_pins(&mut self) {
         self.pinned.fill(false);
+        self.owners = [const { None }; LIVE_SLOTS];
     }
 
     pub(crate) fn failed_live_jobs(&mut self) -> Vec<T> {
@@ -124,6 +184,7 @@ impl<T> AgentQueue<T> {
 
     pub(crate) fn pin_completed(&mut self, slot: usize) {
         debug_assert!(self.live[slot].is_none() && !self.pinned[slot]);
+        self.owners[slot] = None;
         self.pinned[slot] = true;
     }
 
@@ -160,18 +221,85 @@ impl<T> AgentQueue<T> {
         job
     }
 
-    // Stable slot assignment keeps a solo foreground on the same lane,
-    // including when the first three background lanes are already busy.
-    pub(crate) fn next_live_slot(&self) -> Option<usize> {
+    // Only the newest claim at the highest priority steers edits. Earlier
+    // questions remain exact candidates. Derive this from four hints so a
+    // failed or released primary leaves the remaining owner usable.
+    fn spare(&self, owner: &LiveOwner) -> bool {
+        let rank = |o: &LiveOwner| (o.priority == Priority::Foreground, o.claimed);
+        self.owners
+            .iter()
+            .flatten()
+            .any(|other| owner.route.same_document(&other.route) && rank(other) > rank(owner))
+    }
+
+    // Always consider just the priority FIFO head. Recompute after each
+    // wake under the same queue lock. A handoff never extends its deadline.
+    pub(crate) fn live_choice(&self, now: Instant) -> (Option<usize>, Option<Duration>) {
         debug_assert_eq!(self.agents, LIVE_SLOTS);
         debug_assert_eq!(self.running, 0);
-        if !self.ready.is_empty() {
-            (0..LIVE_SLOTS).find(|&i| self.live[i].is_none() && !self.pinned[i])
-        } else if !self.background.is_empty() {
-            (0..LIVE_SLOTS).rfind(|&i| self.live[i].is_none() && !self.pinned[i])
-        } else {
-            None
+        let Some(job) = self.front() else {
+            return (None, None);
+        };
+        let background = self.ready.is_empty();
+        let route = (self.route)(job);
+        let mut best = None;
+        let mut handoff = None;
+        for slot in 0..LIVE_SLOTS {
+            if self.pinned[slot] {
+                continue;
+            }
+            let owner = self.owners[slot].as_ref();
+            let busy = self.live[slot].is_some();
+            let spare = owner.is_some_and(|o| self.spare(o));
+            let mut same_document = false;
+            if let (Some(request), Some(owner)) = (route, owner) {
+                let exact = request.ids() == owner.route.ids();
+                if exact && !busy {
+                    return (Some(slot), None);
+                }
+                same_document = !spare
+                    && (!background || owner.priority == Priority::Background)
+                    && request.same_document(&owner.route);
+                if busy
+                    && (exact || same_document)
+                    && now < request.wait_until
+                    && owner.route.delivered.load(Ordering::Acquire)
+                {
+                    // A later slot might hold this exact question already.
+                    handoff = Some(request.wait_until - now);
+                }
+            }
+            if busy {
+                continue;
+            }
+            // Prefer the document's slot even for a cold edit. Empty slots
+            // precede LRU eviction, with foreground images protected last.
+            let class = match owner {
+                _ if same_document => 0,
+                None => 1,
+                Some(o) if spare && (!background || o.priority == Priority::Background) => 2,
+                Some(o) if o.priority == Priority::Background => 3,
+                Some(_) if spare => 4,
+                Some(_) => 5,
+            };
+            let tie = if background {
+                LIVE_SLOTS - 1 - slot
+            } else {
+                slot
+            };
+            let key = (class, owner.map_or(0, |o| o.last_used), tie, slot);
+            if best.is_none_or(|previous| key < previous) {
+                best = Some(key);
+            }
         }
+        if handoff.is_some() {
+            return (None, handoff);
+        }
+        (best.map(|key| key.3), None)
+    }
+
+    pub(crate) fn next_live_slot(&self) -> Option<usize> {
+        self.live_choice(Instant::now()).0
     }
 
     pub(crate) fn take_live(&mut self, slot: usize) -> Option<T> {
@@ -184,12 +312,53 @@ impl<T> AgentQueue<T> {
             (Priority::Background, self.background.pop_front()?)
         };
         self.live[slot] = Some(priority);
+        // Replacing a job also invalidates its old hint, including for
+        // explicit parent and child jobs that have no ordinary route.
+        let previous = self.owners[slot].take();
+        if let Some(route) = (self.route)(&job) {
+            // A lower priority repeat may use the exact prompt without
+            // demoting a foreground owner. Scheduling still uses job priority.
+            let keep_foreground = previous.is_some_and(|owner| {
+                owner.priority == Priority::Foreground && owner.route.ids() == route.ids()
+            });
+            // Revoke only an identical outstanding claim. The new job can
+            // supersede its token sequence, never a different question.
+            for owner in &mut self.owners {
+                if let Some(old) = owner
+                    && route.ids() == old.route.ids()
+                {
+                    if priority == Priority::Background && old.priority == Priority::Foreground {
+                        return Some(job);
+                    }
+                    *owner = None;
+                }
+            }
+            self.clock = self.clock.saturating_add(1);
+            self.owners[slot] = Some(LiveOwner {
+                route: Arc::clone(route),
+                priority: if keep_foreground {
+                    Priority::Foreground
+                } else {
+                    priority
+                },
+                claimed: self.clock,
+                last_used: 0,
+            });
+        }
         Some(job)
     }
 
     pub(crate) fn finish_live(&mut self, slot: usize) {
         debug_assert!(self.live[slot].is_some());
         self.live[slot] = None;
+        if let Some(owner) = &mut self.owners[slot] {
+            if owner.route.delivered.load(Ordering::Acquire) {
+                self.clock = self.clock.saturating_add(1);
+                owner.last_used = self.clock;
+            } else {
+                self.owners[slot] = None;
+            }
+        }
     }
 
     pub(crate) fn front(&self) -> Option<&T> {
@@ -228,12 +397,270 @@ impl<T> AgentQueue<T> {
     pub(crate) fn drain(&mut self) {
         self.ready.clear();
         self.background.clear();
+        self.owners = [const { None }; LIVE_SLOTS];
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentQueue, Priority::*};
+    use super::{AgentQueue, LiveRoute, Priority, Priority::*};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    type Routes = AgentQueue<Option<Arc<LiveRoute>>>;
+
+    fn route(token: u32, document: Option<u8>) -> Arc<LiveRoute> {
+        let now = Instant::now();
+        Arc::new(LiveRoute::new(
+            vec![token],
+            document.map(|key| [key; 32]),
+            now,
+            now + Duration::from_secs(1),
+        ))
+    }
+
+    fn start(q: &mut Routes, priority: Priority, job: &Arc<LiveRoute>, slot: usize) {
+        q.admit_with_priority(priority, Some(Arc::clone(job)));
+        assert_eq!(q.next_live_slot(), Some(slot));
+        assert!(
+            q.take_live(slot)
+                .flatten()
+                .is_some_and(|r| Arc::ptr_eq(&r, job))
+        );
+    }
+
+    fn complete(q: &mut Routes, priority: Priority, job: &Arc<LiveRoute>, slot: usize) {
+        start(q, priority, job, slot);
+        job.delivered();
+        q.finish_live(slot);
+    }
+
+    #[test]
+    fn repeat_waits_only_after_delivery_and_never_restarts_the_handoff() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let current = route(1, None);
+        start(&mut q, Foreground, &current, 0);
+        let start = Instant::now();
+        let repeat = Arc::new(LiveRoute::new(
+            vec![1],
+            None,
+            start,
+            start + Duration::from_secs(1),
+        ));
+        q.admit(Some(repeat));
+        // An active decoder or a blocked writer must not stall the queue.
+        assert_eq!(q.live_choice(start), (Some(1), None));
+        current.delivered();
+        for us in [0, 1_000, 4_999, 5_000, 5_001] {
+            let choice = q.live_choice(start + Duration::from_micros(us));
+            if us < 5_000 {
+                assert_eq!(choice, (None, Some(Duration::from_micros(5_000 - us))));
+            } else {
+                assert_eq!(choice, (Some(1), None));
+            }
+        }
+        q.finish_live(0);
+        assert!(q.take_live(1).is_none());
+        assert!(q.take_live(0).is_some());
+    }
+
+    #[test]
+    fn handoff_respects_the_request_deadline_for_repeats_and_edits() {
+        for next in [1, 2] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let current = route(1, Some(42));
+            start(&mut q, Foreground, &current, 0);
+            current.delivered();
+            let now = Instant::now();
+            let limit = Duration::from_millis(1);
+            q.admit(Some(Arc::new(LiveRoute::new(
+                vec![next],
+                Some([42; 32]),
+                now,
+                now + limit,
+            ))));
+            assert_eq!(q.live_choice(now), (None, Some(limit)));
+            assert_eq!(q.live_choice(now + limit), (Some(1), None));
+        }
+    }
+
+    #[test]
+    fn an_edit_during_cleanup_keeps_neighbouring_documents() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let first = route(1, Some(1));
+        start(&mut q, Foreground, &first, 0);
+        for slot in 1..4 {
+            complete(&mut q, Foreground, &route(10 + slot as u32, None), slot);
+        }
+        let now = Instant::now();
+        q.admit(Some(Arc::new(LiveRoute::new(
+            vec![2],
+            Some([1; 32]),
+            now,
+            now + Duration::from_secs(1),
+        ))));
+        assert_eq!(q.live_choice(now), (Some(1), None));
+        first.delivered();
+        assert_eq!(q.live_choice(now), (None, Some(Duration::from_millis(5))));
+        q.finish_live(0);
+        q.take_live(0).unwrap().unwrap().delivered();
+        q.finish_live(0);
+        for slot in 1..4 {
+            assert_eq!(
+                q.owners[slot].as_ref().unwrap().route.ids(),
+                &[10 + slot as u32]
+            );
+        }
+    }
+
+    #[test]
+    fn four_overlapping_questions_retain_exact_routes_in_any_finish_order() {
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            for _ in 0..2 {
+                let requests = [0, 1, 2, 3].map(|n| route(n, Some(5)));
+                for (slot, request) in requests.iter().enumerate() {
+                    start(&mut q, Foreground, request, slot);
+                }
+                for slot in order {
+                    requests[slot].delivered();
+                    q.finish_live(slot);
+                }
+                // The same slot order alone could just be a series of cold misses.
+                for (slot, request) in requests.iter().enumerate() {
+                    assert!(
+                        q.owners[slot]
+                            .as_ref()
+                            .is_some_and(|o| Arc::ptr_eq(&o.route, request))
+                    );
+                }
+            }
+            for slot in [2, 0, 3, 1] {
+                complete(&mut q, Foreground, &route(slot as u32, Some(5)), slot);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_then_spare_before_displacing_an_idle_document() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &route(0, Some(0)), 0);
+        let first = route(1, Some(1));
+        start(&mut q, Foreground, &first, 1);
+        complete(&mut q, Foreground, &route(2, Some(1)), 2);
+        first.delivered();
+        q.finish_live(1);
+        complete(&mut q, Foreground, &route(3, Some(3)), 3);
+        complete(&mut q, Foreground, &route(4, Some(4)), 1);
+        complete(&mut q, Foreground, &route(0, Some(0)), 0);
+        complete(&mut q, Foreground, &route(2, Some(1)), 2);
+    }
+
+    #[test]
+    fn an_idle_exact_match_precedes_a_delivered_edit_and_survives_its_failure() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let first = route(1, Some(8));
+        let next = route(2, Some(8));
+        start(&mut q, Foreground, &first, 0);
+        start(&mut q, Foreground, &next, 1);
+        first.delivered();
+        q.finish_live(0);
+        q.finish_live(1);
+        assert!(q.owners[0].is_some());
+        // Repeat the arrangement with the lower index finishing last.
+        let a = route(3, Some(8));
+        start(&mut q, Foreground, &a, 0);
+        complete(&mut q, Foreground, &route(4, Some(8)), 1);
+        a.delivered();
+        complete(&mut q, Foreground, &route(4, Some(8)), 1);
+        q.finish_live(0);
+    }
+
+    #[test]
+    fn alternating_documents_and_edits_reuse_one_owner_each() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &route(1, Some(1)), 0);
+        complete(&mut q, Foreground, &route(2, Some(2)), 1);
+        complete(&mut q, Foreground, &route(1, Some(1)), 0);
+        for token in 3..8 {
+            complete(&mut q, Foreground, &route(token, Some(1)), 0);
+        }
+        complete(&mut q, Foreground, &route(2, Some(2)), 1);
+        complete(&mut q, Foreground, &route(8, None), 2);
+        complete(&mut q, Foreground, &route(9, None), 3);
+        // No document key means no prefix affinity, even between two None keys.
+        complete(&mut q, Foreground, &route(10, None), 0);
+    }
+
+    #[test]
+    fn background_replaces_background_before_an_idle_foreground() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &route(1, Some(1)), 0);
+        for (token, slot) in [(2, 3), (3, 2), (4, 1), (5, 3)] {
+            complete(&mut q, Background, &route(token, None), slot);
+        }
+        for _ in 0..2 {
+            complete(&mut q, Background, &route(1, Some(1)), 0);
+            assert_eq!(q.owners[0].as_ref().unwrap().priority, Foreground);
+        }
+        // A background edit cannot take over the foreground document.
+        complete(&mut q, Background, &route(6, Some(1)), 2);
+        complete(&mut q, Foreground, &route(1, Some(1)), 0);
+        // Slot 2 is spare. Evict it before either independent background chat.
+        complete(&mut q, Foreground, &route(7, None), 2);
+        complete(&mut q, Foreground, &route(8, None), 1);
+        complete(&mut q, Foreground, &route(9, None), 3);
+    }
+
+    #[test]
+    fn all_foreground_owners_allow_the_least_recent_slot_as_a_last_resort() {
+        for priority in [Foreground, Background] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            for slot in 0..4 {
+                complete(&mut q, Foreground, &route(slot as u32, None), slot);
+            }
+            // Refresh slot zero so neither fixed end of the array wins.
+            complete(&mut q, Foreground, &route(0, None), 0);
+            complete(&mut q, priority, &route(4, None), 1);
+        }
+    }
+
+    #[test]
+    fn busy_duplicate_cannot_resurrect_an_older_owner() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let first = route(1, Some(42));
+        start(&mut q, Foreground, &first, 0);
+        complete(&mut q, Foreground, &route(1, Some(42)), 1);
+        first.delivered();
+        q.finish_live(0);
+        complete(&mut q, Foreground, &route(2, Some(42)), 1);
+        complete(&mut q, Foreground, &route(3, None), 0);
+    }
+
+    #[test]
+    fn failed_writes_unrouted_claims_pins_and_worker_loss_forget_hints() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        start(&mut q, Foreground, &route(1, None), 0);
+        q.finish_live(0);
+        assert!(q.owners[0].is_none());
+        for slot in 0..4 {
+            complete(&mut q, Foreground, &route(slot as u32, None), slot);
+        }
+        q.admit(None);
+        assert!(q.take_live(0).is_some());
+        q.finish_live(0);
+        assert!(q.owners[0].is_none());
+        q.pin_completed(1);
+        assert!(q.owners[1].is_none());
+        complete(&mut q, Foreground, &route(1, None), 0);
+        q.unpin_completed(1);
+        let active = route(4, None);
+        start(&mut q, Foreground, &active, 1);
+        q.clear_live_pins();
+        active.delivered();
+        q.finish_live(1);
+        assert!(q.owners.iter().all(Option::is_none));
+    }
 
     #[test]
     fn failed_worker_returns_both_queues_for_refusal() {

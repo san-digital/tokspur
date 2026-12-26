@@ -506,7 +506,7 @@ uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
             "DFlash2 measured budget selected out-of-bounds row count");
     } else if (options.adaptive_budget || options.qwen4_adaptive) {
         if (cap_rows <= 8u) {
-            verify_rows = verify_budget.choose_verify_rows(first7_conf, cap_rows);
+            verify_rows = verify_budget.choose_verify_rows(first7_conf, cap_rows, options.cost_profile);
             if (options.qwen4_adaptive && verify_rows >= 3u && verify_rows < cap_rows && first7_conf[0] >= 0.90f) {
                 float min_bridge = 1.0f;
                 for (uint32_t pos = verify_rows - 1u; pos + 1u < cap_rows; ++pos) {
@@ -518,15 +518,18 @@ uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
                 }
             }
         } else {
-            const uint32_t base8 = verify_budget.choose_verify_rows(first7_conf, 8u);
-            if (base8 < 7u && !verify_budget.explores()) {
+            const uint32_t base8 = verify_budget.choose_verify_rows(first7_conf, 8u, options.cost_profile);
+            const bool do_explore = verify_budget.explores(options.cost_profile);
+            if (base8 < 7u && !do_explore) {
                 verify_rows = base8;
-            } else if (verify_budget.explores()) {
+            } else if (do_explore) {
                 verify_rows = cap_rows;
             } else {
-                const auto row_costs = verify_budget.costs();
+                const auto row_costs = verify_budget.costs(options.cost_profile);
                 const auto& acc = verify_budget.acceptance();
                 const float tail_intercept = std::max(acc.intercepts[DFlash2VerifyBudget::kPositions - 1u], -0.45f);
+                const double burst_slope =
+                    options.cost_profile == DFlash2VerifyCostProfile::flash_next ? 0.072 : 0.022;
                 double survival = 1.0;
                 double expected_tokens = 1.0;
                 double best_efficiency = expected_tokens / std::max(double(row_costs[1]), 1.0e-9);
@@ -544,7 +547,7 @@ uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
                     const uint32_t rows = pos + 2u;
                     const double row_cost = rows <= 8u
                         ? double(row_costs[rows])
-                        : double(row_costs[8]) * (1.0 + 0.022 * double(rows - 8u));
+                        : double(row_costs[8]) * (1.0 + burst_slope * double(rows - 8u));
                     const double efficiency = expected_tokens / std::max(row_cost, 1.0e-9);
                     if (efficiency > best_efficiency) {
                         best_efficiency = efficiency;
@@ -611,7 +614,7 @@ struct DFlash2Drafter::PrefillPoint {
     uint64_t charge = 0;
     // A marker precedes the header (cut < end). Complete snapshots end at their cut.
     uint32_t cut = 0, end = 0;
-    bool sealed = false;
+    bool sealed = false, edit = false;
 
     static constexpr uint64_t host_bytes() {
         return sizeof(PrefillPoint) + uint64_t(DFlash2VerifyBudget::kLabels) * sizeof(DFlash2VerifyBudget::Label);
@@ -1467,8 +1470,9 @@ uint32_t DFlash2Drafter::prefill_point_position() const noexcept {
         ? prefill_point_->cut : 0;
 }
 
-void DFlash2Drafter::discard_prefill_point() noexcept {
-    invalidate_latest_after(0);
+void DFlash2Drafter::discard_prefill_point(bool keep_live_edit) noexcept {
+    if (!keep_live_edit || !live_lanes_ || !live_lanes_->latest[live_lanes_->active]->edit)
+        invalidate_latest_after(0);
     if (prefill_point_) {
         prefill_point_->cut = prefill_point_->end = 0;
         prefill_point_->sealed = false;
@@ -1494,7 +1498,8 @@ uint32_t DFlash2Drafter::restore_prefill_point() {
     return cut;
 }
 
-void DFlash2Drafter::copy_live_window(const PrefillPoint& point, bool restoring) {
+void DFlash2Drafter::copy_live_window(const PrefillPoint& point, bool restoring, const PrefillPoint* source) {
+    require(!source || !restoring, "invalid DFlash2 window transfer");
     // Copy every physical slot unchanged. This preserves wrapped keys and
     // both contiguous and transposed values without reprojecting any rows.
     // Keep the ring on Metal. A host memcpy touches the entire saved
@@ -1507,8 +1512,8 @@ void DFlash2Drafter::copy_live_window(const PrefillPoint& point, bool restoring)
     try {
         for (uint32_t l = 0; l < num_layers_; ++l) {
             const auto& saved = point.layers[l];
-            copy(layers_[l].ring_k, saved.key);
-            copy(layers_[l].ring_v, saved.value);
+            copy(source ? source->layers[l].key : layers_[l].ring_k, saved.key);
+            copy(source ? source->layers[l].value : layers_[l].ring_v, saved.value);
         }
         static_cast<void>(gpu_.submit());
     } catch (...) {
@@ -1536,6 +1541,57 @@ uint32_t DFlash2Drafter::live_repeat_point_position() const noexcept {
     if (!point.sealed || !point.cut || point.cut != point.end ||
         point.cut > context_len_ || point.cut > max_context_) return 0;
     return point.complete_window() ? point.cut : 0;
+}
+
+void DFlash2Drafter::capture_live_edit_point() {
+    require(live_lanes_ && prefill_point_ && (!prefill_point_->cut ||
+                (prefill_point_->recording() && context_len_ < prefill_point_->cut)) &&
+            context_len_ && context_len_ <= max_context_ && ane_mode_ == DFlash2AneMode::off &&
+            !pending_context_.rows() && ring_window_clean(),
+            "DFlash2 live edit requires a materialized input boundary");
+    auto& edit = *live_lanes_->latest[live_lanes_->active];
+    require(!edit.cut, "occupied DFlash2 edit bank");
+    capture_live_window(edit);
+    edit.edit = true;
+}
+
+uint32_t DFlash2Drafter::live_edit_point_position() const noexcept {
+    if (!live_lanes_ || ring_faulted_ || restore_cursor_.active || ane_mode_ != DFlash2AneMode::off) return 0;
+    const auto& edit = *live_lanes_->latest[live_lanes_->active];
+    return edit.edit && edit.sealed && edit.cut == edit.end && edit.cut <= context_len_ &&
+            edit.complete_window() ? edit.cut : 0;
+}
+
+void DFlash2Drafter::discard_live_edit_point() noexcept {
+    if (live_lanes_ && live_lanes_->latest[live_lanes_->active]->edit)
+        invalidate_latest_after(0);
+}
+
+uint32_t DFlash2Drafter::restore_live_edit_point() {
+    const auto cut = live_edit_point_position();
+    require(cut && prefill_point_ && (!prefill_point_->cut || live_repeat_point_position()),
+            "missing or busy DFlash2 edit point");
+    restore_live_window(*live_lanes_->latest[live_lanes_->active]);
+    discard_prefill_point(true);
+    return cut;
+}
+
+void DFlash2Drafter::refresh_live_page_from_edit() {
+    const auto cut = live_edit_point_position();
+    require(cut >= 2048 && cut <= 8192 && cut % 512 == 0 && !live_lanes_->page.sealed,
+            "invalid DFlash2 edit point or occupied page");
+    // Keep the active ring, including the entire new suffix, untouched.
+    // Saving it here would substitute future rows for wrapped prefix slots.
+    const auto& edit = *live_lanes_->latest[live_lanes_->active];
+    auto& page = live_lanes_->page;
+    require(edit.controller.verify_budget.label_count() <= page.controller.verify_budget.labels_.capacity(),
+            "DFlash2 edit controller exceeds page storage");
+    static_cast<void>(gpu_.last_profile());
+    copy_live_window(page, false, &edit);
+    page.controller = edit.controller;
+    page.tags = edit.tags;
+    page.cut = page.end = cut;
+    page.sealed = true;
 }
 
 void DFlash2Drafter::capture_live_page() {
@@ -1569,6 +1625,7 @@ void DFlash2Drafter::capture_live_latest_point() {
     require(live_lanes_ && prefill_point_position() && prefill_point_->end <= context_len_ &&
             context_len_ <= max_context_ && ane_mode_ == DFlash2AneMode::off && ring_window_clean(),
             "DFlash2 latest capture requires a healthy live parent with a sealed prompt");
+    require(!live_lanes_->latest[live_lanes_->active]->edit, "DFlash2 edit occupies latest-answer bank");
     const auto rows = pending_context_.rows();
     if (rows) {
         require(defer_context_ && rows <= checkpoint_block_size_ && rows <= context_len_ &&
@@ -1586,7 +1643,7 @@ void DFlash2Drafter::capture_live_latest_point() {
 uint32_t DFlash2Drafter::live_latest_point_position() const noexcept {
     if (!live_lanes_ || !prefill_point_position() || ring_faulted_ || restore_cursor_.active) return 0;
     const auto& point = *live_lanes_->latest[live_lanes_->active];
-    return point.sealed && point.cut == point.end && point.cut >= prefill_point_->end &&
+    return !point.edit && point.sealed && point.cut == point.end && point.cut >= prefill_point_->end &&
         point.cut <= context_len_ && point.complete_window() ? point.cut : 0;
 }
 
@@ -1594,7 +1651,7 @@ void DFlash2Drafter::invalidate_latest_after(uint32_t position) noexcept {
     if (!live_lanes_) return;
     auto& point = *live_lanes_->latest[live_lanes_->active];
     if (position >= point.cut) return;
-    point.sealed = false;
+    point.sealed = point.edit = false;
     point.cut = point.end = 0;
     point.controller.verify_budget.reset(); // Keep the precharged label storage.
 }
@@ -1655,7 +1712,8 @@ uint64_t DFlash2Drafter::inherit_live_prompt(uint32_t parent_slot, uint32_t cut,
     // have advanced, wrapped, or deferred its newest rows since capture.
     const auto& prompt = *parent->point;
     const auto& point = latest ? *live_lanes_->latest[parent_slot] : prompt;
-    require(prompt.sealed && prompt.cut && prompt.cut < prompt.end && prompt.end - prompt.cut <= 7 &&
+    require(!live_lanes_->latest[parent_slot]->edit && prompt.sealed && prompt.cut &&
+            prompt.cut < prompt.end && prompt.end - prompt.cut <= 7 &&
             (!latest || (prompt.end <= cut && point.end == cut)) && point.sealed && point.cut == cut &&
             point.end <= parent->position && parent->position <= max_context_ && point.complete_window(),
             "missing or stale DFlash2 live prompt point");
@@ -1856,7 +1914,9 @@ bool DFlash2Drafter::write_ssd_cache_span(uint32_t first, uint32_t rows, uint64_
 void DFlash2Drafter::truncate(uint32_t position) {
     require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(position <= context_len_, "cannot extend DFlash2 context via truncate");
-    if (prefill_point_ && (prefill_point_->recording() || position < prefill_point_->cut)) discard_prefill_point();
+    // A rejected suffix may cross the marker without touching the document.
+    // Check its separately saved window against the actual rewind position.
+    if (prefill_point_ && (prefill_point_->recording() || position < prefill_point_->cut)) discard_prefill_point(true);
     invalidate_latest_after(position);
     context_len_ = position;
     invalidate_ring_positions_from(position);
@@ -2200,7 +2260,7 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                 rows <= point->end - start_position && remaining_after <= point->end - start_position - rows,
                 "DFlash2 prefill point requires contiguous input within the declared prompt");
     } else if (prefill_point_ && start_position < prefill_point_->cut) {
-        discard_prefill_point();
+        discard_prefill_point(true); // invalidate_latest_after checks the edit cut below.
     }
     const auto plan = dflash2_context_commit_plan(rows, remaining_after, sliding_window_);
     BatchResult total{};
@@ -2529,6 +2589,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
         ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
     };
 
+    const uint32_t committed_pending_rows = pending_context_.rows();
     BatchResult batch{};
     if (ane_mode_ == DFlash2AneMode::full) {
         require(k <= 7u, "DFlash2 full ANE mode supports up to 7 draft proposals (S = 8)");
@@ -2688,7 +2749,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
                 const GpuView next_norm_out = (l + 1u < num_layers_) ? draft_norm_ : draft_final_;
                 gpu_.dflash2_conv_finish_rms_f32(draft_proj_, draft_dynamic_, layer.mlp_conv_base, draft_residual_,
                     next_gains, draft_hidden_[nxt], next_norm_out, hidden_size_, rms_eps_, block_rows);
-                if (l == 0u && gpu_.qwen4_dflash2_verify()) static_cast<void>(gpu_.commit_partial());
+                if (l == 0u && (gpu_.qwen4_dflash2_verify() || gpu_.verify_nax_m8())) static_cast<void>(gpu_.commit_partial());
             }
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "draft_layers", {block_rows, hidden_size_, intermediate_size_, num_layers_});
             project();
@@ -2742,8 +2803,19 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     out.batch = batch;
 
     const bool qwen4_adaptive = checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify() && !optimistic_burst_;
+    const DFlash2VerifyCostProfile cost_profile =
+        (checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify())
+            ? DFlash2VerifyCostProfile::qwen4
+            : ((checkpoint_block_size_ == 16u && gpu_.verify_nax_m8())
+                ? DFlash2VerifyCostProfile::flash_next
+                : DFlash2VerifyCostProfile::legacy);
+    out.deferred_context_rows = committed_pending_rows;
+    out.consecutive_full_accepts = consecutive_full_accepts_;
+    out.explores = verify_budget_.explores(cost_profile);
+    out.qwen4_adaptive = qwen4_adaptive;
+    out.optimistic_burst = optimistic_burst_;
     const DFlash2VerifyRowSelectionOptions selection_opts{
-        base_position, k, max_verify_rows, adaptive_budget, qwen4_adaptive
+        base_position, k, max_verify_rows, adaptive_budget, qwen4_adaptive, cost_profile
     };
     auto selected = dflash2_adaptive_selector_proposals(
         host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor,
@@ -2759,6 +2831,10 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
         const auto* ids16 = reinterpret_cast<const uint32_t*>(host_sel_span.data());
         const auto* unary = reinterpret_cast<const float*>(ids16 + max_pos * 16);
         const auto* edges = unary + max_pos * 16;
+        for (uint32_t pos = 0; pos < k; ++pos) {
+            out.trace_unary_top1[pos] = ids16[pos * 16];
+            std::copy_n(ids16 + pos * 16, 16, out.trace_shortlist[pos].begin());
+        }
         uint32_t prev = 0;
         out.trace_depth = std::min(3u, k);
         for (uint32_t pos = 0; pos < out.trace_depth; ++pos) {
@@ -2826,8 +2902,11 @@ namespace {
 
 constexpr uint32_t kBudgetParams = 1u + DFlash2VerifyBudget::kPositions;
 constexpr uint32_t kBudgetMaxIters = 16u;
-// Stepped verify-row seed costs reflecting 1-row GEMV (r=1), narrow M4 NAX matmul2d(4,32,32) (r=2..4), and wide M8 NAX matmul2d(8,32,32) plus MoE union scaling (r=5..8).
+// Stepped verify-row seed costs: legacy generic seed curve plus per-model M5 measured round cost curves
+// for Qwen4-35B-A3B (sunk 8-row draft + M8 NAX dense/HC + raw Q4_K MoE) and Qwen3.8-Flash-Next (planar M4/M8 MoE).
 constexpr std::array<double, DFlash2VerifyBudget::kBlockRows> kSeedCosts{0.60, 0.68, 0.71, 0.74, 0.83, 0.885, 0.942, 1.0};
+constexpr std::array<double, DFlash2VerifyBudget::kBlockRows> kQwen4SeedCosts{0.720, 0.782, 0.821, 0.854, 0.900, 0.935, 0.976, 1.0};
+constexpr std::array<double, DFlash2VerifyBudget::kBlockRows> kFlashNextSeedCosts{0.610, 0.665, 0.720, 0.780, 0.855, 0.905, 0.950, 1.0};
 
 using BudgetVector = std::array<double, kBudgetParams>;
 
@@ -2895,20 +2974,25 @@ BudgetVector solve_spd_system(std::array<BudgetVector, kBudgetParams> h, BudgetV
 
 } // namespace
 
-double DFlash2VerifyBudget::seed_cost(uint32_t rows) {
+double DFlash2VerifyBudget::seed_cost(uint32_t rows, DFlash2VerifyCostProfile profile) {
     require(rows >= 1u && rows <= kBlockRows, "invalid DFlash2VerifyBudget row count");
+    switch (profile) {
+    case DFlash2VerifyCostProfile::qwen4: return kQwen4SeedCosts[rows - 1u];
+    case DFlash2VerifyCostProfile::flash_next: return kFlashNextSeedCosts[rows - 1u];
+    case DFlash2VerifyCostProfile::legacy: break;
+    }
     return kSeedCosts[rows - 1u];
 }
 
-std::array<float, DFlash2VerifyBudget::kBlockRows + 1> DFlash2VerifyBudget::costs() const {
+std::array<float, DFlash2VerifyBudget::kBlockRows + 1> DFlash2VerifyBudget::costs(DFlash2VerifyCostProfile profile) const {
     std::array<float, kBlockRows + 1> result{};
     double weighted_seed = 0.0;
     for (uint32_t r = 1u; r <= kBlockRows; ++r) {
-        weighted_seed += cost_.row_weight[r] * seed_cost(r);
+        weighted_seed += cost_.row_weight[r] * seed_cost(r, profile);
     }
     if (cost_.weight <= 0.0 || weighted_seed <= 0.0) {
         for (uint32_t r = 1u; r <= kBlockRows; ++r) {
-            result[r] = float(seed_cost(r));
+            result[r] = float(seed_cost(r, profile));
         }
         return result;
     }
@@ -2916,7 +3000,7 @@ std::array<float, DFlash2VerifyBudget::kBlockRows + 1> DFlash2VerifyBudget::cost
     const double floor_cost = 0.05 * (cost_.time / cost_.weight);
     double prev = floor_cost;
     for (uint32_t r = 1u; r <= kBlockRows; ++r) {
-        const double prior_ms = base_scale * seed_cost(r);
+        const double prior_ms = base_scale * seed_cost(r, profile);
         const double estimate = (cost_.row_time[r] + kPriorRowCycles * prior_ms) / (cost_.row_weight[r] + kPriorRowCycles);
         prev = std::max(estimate, prev);
         result[r] = float(prev);
@@ -2925,10 +3009,10 @@ std::array<float, DFlash2VerifyBudget::kBlockRows + 1> DFlash2VerifyBudget::cost
 }
 
 uint32_t DFlash2VerifyBudget::choose_verify_rows(
-    std::span<const float, kPositions> confidences, uint32_t max_rows) const {
+    std::span<const float, kPositions> confidences, uint32_t max_rows, DFlash2VerifyCostProfile profile) const {
     require(max_rows >= 1u && max_rows <= kBlockRows, "invalid DFlash2VerifyBudget max_rows");
-    if (max_rows == 1u || explores()) return max_rows;
-    const auto row_costs = costs();
+    if (max_rows == 1u || explores(profile)) return max_rows;
+    const auto row_costs = costs(profile);
     double survival = 1.0;
     double expected_tokens = 1.0;
     double best_efficiency = expected_tokens / std::max(double(row_costs[1]), 1.0e-9);

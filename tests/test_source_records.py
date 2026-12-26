@@ -28,8 +28,12 @@ def checker():
 
 @pytest.fixture
 def reviewed_tree(tmp_path, checker):
-    manifest = json.loads((ROOT / checker.MANIFEST).read_text())
-    paths = [checker.MANIFEST]
+    manifest = checker.read_manifest(ROOT)
+    paths = [
+        checker.MANIFEST,
+        checker.DRAFTER_MANIFEST,
+        "native/third_party/splash/THIRD_PARTY_NOTICES",
+    ]
     paths.extend(row["path"] for row in manifest["native_files"])
     paths.extend(row["path"] for row in manifest.get("rust_files", []))
     paths.extend(row["path"] for row in manifest.get("drafter_files", []))
@@ -59,7 +63,33 @@ def reviewed_tree(tmp_path, checker):
 
 
 def save(root, checker, manifest):
+    runtime = dict(manifest)
+    training = {
+        "schema": manifest["schema"],
+        "drafter_files": runtime.pop("drafter_files"),
+        "projects": [],
+    }
+    runtime["projects"] = []
+    for project in manifest["projects"]:
+        target = training if project.get("distribution") == "source-only" else runtime
+        target["projects"].append(project)
+    (root / checker.MANIFEST).write_text(json.dumps(runtime))
+    (root / checker.DRAFTER_MANIFEST).write_text(json.dumps(training))
+
+
+def test_comparison_pins_stay_out_of_distribution(checker, reviewed_tree):
+    root, manifest = reviewed_tree
+    manifest["projects"][0]["pin_kind"] = "comparison-only"
+    save(root, checker, manifest)
+    with pytest.raises(ValueError, match="only recorded sources"):
+        checker.validate(root)
+
+
+def test_training_credits_cannot_move_into_runtime(checker, reviewed_tree):
+    root, manifest = reviewed_tree
     (root / checker.MANIFEST).write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="runtime manifest includes training"):
+        checker.validate(root)
 
 
 def test_ordinary_source_checks_stay_offline(checker):
@@ -196,6 +226,18 @@ def test_retired_shader_file_cannot_return(checker, reviewed_tree):
         checker.validate(root)
 
 
+def test_retired_control_rejects_the_current_file_hash(checker, reviewed_tree):
+    root, manifest = reviewed_tree
+    retired = next(row for row in manifest["retired_sources"] if row["id"] == "S02")
+    control = retired["control_files"][0]
+    control["sha256"] = hashlib.sha256(
+        (root / control["path"]).read_bytes()
+    ).hexdigest()
+    save(root, checker, manifest)
+    with pytest.raises(ValueError, match="historical control records"):
+        checker.validate(root)
+
+
 def test_retired_shader_cannot_move_to_another_file(checker, reviewed_tree):
     root, manifest = reviewed_tree
     symbol = manifest["retired_shader_symbols"][0]
@@ -210,6 +252,38 @@ def test_bundled_licence_changes_are_refused(checker, reviewed_tree):
     root, manifest = reviewed_tree
     (root / manifest["projects"][0]["licence_file"]).write_text("Different notice\n")
     with pytest.raises(ValueError, match="bundled licence differs"):
+        checker.validate(root)
+
+
+@pytest.mark.parametrize("change", ["file", "hash", "missing pin"])
+def test_splash_notices_are_checked_offline(checker, reviewed_tree, change):
+    root, manifest = reviewed_tree
+    splash = next(p for p in manifest["projects"] if p["id"] == "Splash")
+    notice = next(f for f in splash["files"] if f["path"] == "THIRD_PARTY_NOTICES")
+    if change == "file":
+        (root / "native/third_party/splash/THIRD_PARTY_NOTICES").write_text("Changed\n")
+    elif change == "hash":
+        notice["sha256"] = "0" * 64
+    else:
+        splash["files"].remove(notice)
+    save(root, checker, manifest)
+    with pytest.raises(ValueError, match="Splash upstream notices"):
+        checker.validate(root)
+
+
+@pytest.mark.parametrize("field", ["sha256", "bytes", "lines", "missing"])
+def test_upstream_licence_is_checked_offline(checker, reviewed_tree, field):
+    root, manifest = reviewed_tree
+    files = manifest["projects"][0]["files"]
+    licence = next(row for row in files if row["path"] == "LICENSE")
+    if field == "missing":
+        files.remove(licence)
+    elif field == "sha256":
+        licence[field] = hashlib.sha256((ROOT / "LICENSE").read_bytes()).hexdigest()
+    else:
+        licence[field] += 1
+    save(root, checker, manifest)
+    with pytest.raises(ValueError, match="upstream licence"):
         checker.validate(root)
 
 
@@ -234,12 +308,16 @@ def test_manifest_paths_cannot_leave_the_source_tree(checker, reviewed_tree, pat
 def test_an_explicit_fetch_checks_bytes_without_executing_them(checker, reviewed_tree):
     root, manifest = reviewed_tree
     data = b"Pinned public source fixture\n"
+    (root / "native/third_party/splash/THIRD_PARTY_NOTICES").write_bytes(data)
+    sha256 = hashlib.sha256(data).hexdigest()
     count = 0
     for project in manifest["projects"]:
+        (root / project["licence_file"]).write_bytes(data)
+        project["licence_sha256"] = sha256
         for source in project["files"]:
-            source.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            source.update(bytes=len(data), lines=1, sha256=sha256)
             count += 1
-    manifest["model_licence"]["sha256"] = hashlib.sha256(data).hexdigest()
+    manifest["model_licence"]["sha256"] = sha256
     (root / manifest["model_licence"]["file"]).write_bytes(data)
     save(root, checker, manifest)
     urls = []
@@ -290,13 +368,15 @@ def test_changed_rust_library_notices_are_refused(checker, reviewed_tree):
 
 def test_notice_the_manifest_and_the_release_licences_agree(checker):
     notice = (ROOT / "NOTICE").read_text()
-    manifest = json.loads((ROOT / checker.MANIFEST).read_text())
+    training_notice = (ROOT / "drafter/NOTICE").read_text()
+    manifest = checker.read_manifest(ROOT)
     spec = importlib.util.spec_from_file_location(
         "release_licences", ROOT / "scripts/release.py"
     )
     release = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(release)
     shipped = set(release.LICENCES.values())
+    assert "native/third_party/splash/THIRD_PARTY_NOTICES" in shipped
     adapted = {
         name
         for key in ("native_files", "rust_files", "drafter_files")
@@ -307,11 +387,13 @@ def test_notice_the_manifest_and_the_release_licences_agree(checker):
     for project in manifest["projects"]:
         name = project["id"]
         distribution = project.get("distribution", "runtime")
-        assert project["revision"] in notice, name
-        assert Path(project["licence_file"]).parent.as_posix() in notice, name
+        credit = training_notice if distribution == "source-only" else notice
+        assert project["revision"] in credit, name
+        assert project["licence_file"] in credit, name
         assert (project["licence_file"] in shipped) == (distribution == "runtime"), name
         if distribution == "source-only":
             source_only.add(name)
+            assert project["revision"] not in notice
         # A pin is a recorded source exactly when a recorded file adapts it.
         assert (project["pin_kind"] == "recorded-source") == (name in adapted), name
     assert source_only == {"DFlash"}
@@ -321,11 +403,11 @@ def test_notice_the_manifest_and_the_release_licences_agree(checker):
     recorded = {project["revision"] for project in manifest["projects"]}
     unrecorded = [
         line
-        for line in notice.splitlines()
+        for line in (notice + training_notice).splitlines()
         if set(re.findall(r"\b[0-9a-f]{40}\b", line)) - recorded
     ]
     assert not unrecorded
-    assert "except DFlash" not in notice
+    assert "omlx" not in (notice + training_notice).lower()
     assert (ROOT / "third_party/dflash/LICENSE").is_file()
     assert not any("dflash" in source for source in shipped)
 

@@ -243,10 +243,13 @@ void dequantize_row_at(std::span<const std::byte> source, uint32_t encoding_type
     }
     decode_one_row(pread_source, source, encoding_type, row_bytes, row, destination);
 }
+static void decode_row_pairs(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
+                             uint64_t row_bytes, std::span<float> destination, PleGatherScratch& scratch,
+                             uint32_t max_threads, PreadSource pread_source, bool short_child, bool balance_reads);
 void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                                   uint64_t stored_rows, uint64_t logical_rows, std::span<const uint64_t> ids,
                                   std::span<float> destination, PleGatherScratch& scratch, uint32_t max_threads,
-                                  PreadSource pread_source, bool short_child) {
+                                  PreadSource pread_source, bool short_child, bool balance_reads) {
     const auto& e = encoding(encoding_type);
     if (!can_decode(encoding_type) || !row_width || row_width > 65536 || row_width % e.elements_per_block ||
         !logical_rows || logical_rows > stored_rows) {
@@ -267,6 +270,14 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
     }
     scratch.pairs.resize(ids.size());
     for (size_t i = 0; i < ids.size(); ++i) scratch.pairs[i] = {ids[i], uint32_t(i)};
+    decode_row_pairs(source, encoding_type, row_width, row_bytes, destination, scratch, max_threads, pread_source, short_child, balance_reads);
+}
+
+// The caller has checked every source row and output slot. Cached rows can
+// leave gaps in the destination, so keep the original indices through sorting.
+static void decode_row_pairs(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
+                             uint64_t row_bytes, std::span<float> destination, PleGatherScratch& scratch,
+                             uint32_t max_threads, PreadSource pread_source, bool short_child, bool balance_reads) {
     std::sort(scratch.pairs.begin(), scratch.pairs.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first < b.first : a.second < b.second;
     });
@@ -376,13 +387,33 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
     std::array<size_t, 17> bounds{};
     bounds[0] = 0;
     bounds[workers] = total;
-    for (size_t w = 1; w < workers; ++w) {
-        // A repeated row may extend past several nominal partitions, so later boundaries cannot move backwards.
-        size_t pos = std::max(bounds[w - 1], (total * w) / workers);
-        while (pos > bounds[w - 1] && pos < total && scratch.pairs[pos - 1].first == scratch.pairs[pos].first) {
-            ++pos;
+    if (balance_reads && pread_source.valid() && total > 4096) {
+        // Repeated n-grams need one disk read for the entire run. Distribute
+        // distinct rows evenly and keep each run on a single reader.
+        size_t distinct = 1;
+        for (size_t i = 1; i < total; ++i)
+            distinct += scratch.pairs[i - 1].first != scratch.pairs[i].first;
+        workers = std::min(workers, distinct);
+        bounds[workers] = total;
+        size_t pos = 0, assigned = 0;
+        for (size_t w = 1; w < workers; ++w) {
+            const size_t target = distinct * w / workers;
+            while (assigned < target) {
+                const auto row = scratch.pairs[pos].first;
+                do { ++pos; } while (pos < total && scratch.pairs[pos].first == row);
+                ++assigned;
+            }
+            bounds[w] = pos;
         }
-        bounds[w] = pos;
+    } else {
+        for (size_t w = 1; w < workers; ++w) {
+            // A repeated row may extend past several nominal partitions, so later boundaries cannot move backwards.
+            size_t pos = std::max(bounds[w - 1], (total * w) / workers);
+            while (pos > bounds[w - 1] && pos < total && scratch.pairs[pos - 1].first == scratch.pairs[pos].first) {
+                ++pos;
+            }
+            bounds[w] = pos;
+        }
     }
     std::array<std::exception_ptr, 16> errors{};
     std::vector<std::thread> pool;
@@ -539,6 +570,34 @@ void EmbeddingRows::insert_decoded(uint64_t row, std::span<const float> decoded,
 void EmbeddingRows::record_failure() {
     if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
     ++stats_.failures;
+}
+void EmbeddingRows::consume_prefetched_hits(std::span<uint64_t> ids, std::span<const float> embeddings, const PleGatherScratch& pending) {
+    if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
+    if (pending.pairs.size() > ids.size() || embeddings.size() != ids.size() * width_)
+        throw FormatError("invalid prefetched embedding packet");
+    // Leave only evicted hits in the ID scratch. Refresh the resident rows before any insertion can displace them.
+    if (capacity_) {
+        for (const auto& [row, index] : pending.pairs) {
+            if (index >= ids.size() || ids[index] != row) throw FormatError("invalid prefetched embedding miss");
+            ids[index] = logical_rows_;
+        }
+        bool evicted = false;
+        for (auto& row : ids) {
+            if (row == logical_rows_) continue;
+            const auto slot = table_[find(row)];
+            if (slot == none) {
+                evicted = true;
+                continue;
+            }
+            touch(slot);
+            row = logical_rows_;
+        }
+        if (evicted) {
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] != logical_rows_) insert_decoded(ids[i], embeddings.subspan(i * width_, width_), false);
+        }
+    }
+    stats_.hits += ids.size() - pending.pairs.size();
 }
 void EmbeddingRows::seed_from_dedup(const PleGatherScratch& scratch, std::span<const float> embeddings) {
     if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
@@ -747,25 +806,80 @@ void EmbeddingRows::gather(std::span<const uint64_t> ids, std::span<float> out) 
         std::memcpy(out.data() + uint64_t(i) * width_, rows_.data() + uint64_t(slot) * width_, width_ * sizeof(float));
     }
 }
-// For an edited prompt, the row cache can often serve most of the suffix.
-// Probe first so that a cold packet keeps its parallel, deduplicated I/O.
-// gather() rechecks each hit after insertions that may have evicted rows.
-bool EmbeddingRows::gather_warm_suffix(std::span<const uint64_t> ids, std::span<float> out) {
+// A fresh document can share embedding rows even when its KV prefix is
+// different. Probe without advancing the LRU or touching the destination.
+// Keep cold packets on the parallel deduplicated reader.
+bool EmbeddingRows::gather_warm_packet(std::span<const uint64_t> ids, std::span<float> out, PleGatherScratch& pending) {
     if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
-    constexpr size_t batch = 256;
-    if (!capacity_ || ids.size() <= batch || ids.size() > 4096) return false;
-    if (out.size() != ids.size() * width_) throw FormatError("invalid embedding suffix shape");
+    constexpr size_t batch = 256, max_rows = 4096 * 16;
+    if (!capacity_ || ids.size() <= batch || ids.size() > max_rows) return false;
+    if (out.size() != ids.size() * width_) throw FormatError("invalid embedding packet shape");
+    for (const auto row : ids)
+        if (row >= logical_rows_) throw FormatError("invalid embedding packet row");
+
+    // Count duplicate misses conservatively. A full row cache can still
+    // serve a mostly resident document if we defer insertion until all
+    // initial hits have been copied out.
+    const size_t limit = ids.size() > 4096 ? ids.size() / 4 : std::min(ids.size() / 4, batch);
     size_t misses = 0;
-    for (const auto row : ids) {
-        if (row >= logical_rows_) throw FormatError("invalid embedding suffix row");
-        if (table_[find(row)] == none) ++misses;
+    for (const auto row : ids)
+        if (table_[find(row)] == none && ++misses > limit) return false;
+
+    pending.pairs.clear();
+    if (misses > batch || (ids.size() > 4096 && misses > capacity_ - used_)) {
+        // Resolve hits on the owner thread. The parallel reader sees only
+        // missing rows. The caller seeds them after the read succeeds.
+        pending.pairs.reserve(misses);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto slot = table_[find(ids[i])];
+            if (slot == none) {
+                pending.pairs.emplace_back(ids[i], uint32_t(i));
+            } else {
+                ++stats_.hits;
+                touch(slot);
+                std::memcpy(out.data() + i * width_, rows_.data() + uint64_t(slot) * width_, width_ * sizeof(float));
+            }
+        }
+        decode_row_pairs(source_, encoding_, width_, row_bytes_, out, pending, parallel_gather_ ? 16u : 1u, pread_source_, false, true);
+        return true;
     }
-    if (misses > std::min(batch, ids.size() / 4)) return false;
     for (size_t i = 0; i < ids.size(); i += batch) {
         const auto n = std::min(batch, ids.size() - i);
         gather(ids.subspan(i, n), out.subspan(i * width_, n * width_));
     }
     return true;
+}
+
+uint64_t EmbeddingRows::prefetch_packet_readonly(std::span<const uint64_t> ids, std::span<float> out,
+                                                 PleGatherScratch& pending, uint32_t max_threads) const {
+    constexpr size_t max_rows = 4096 * 16;
+    if (ids.empty() || ids.size() > max_rows || out.size() != uint64_t(ids.size()) * width_) {
+        throw FormatError("invalid readonly embedding packet shape");
+    }
+    for (const auto row : ids) {
+        if (row >= logical_rows_) throw FormatError("invalid readonly embedding packet row");
+    }
+    pending.pairs.clear();
+    uint64_t hits = 0;
+    if (capacity_) {
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto slot = table_[find(ids[i])];
+            if (slot == none) {
+                pending.pairs.emplace_back(ids[i], uint32_t(i));
+            } else {
+                ++hits;
+                std::memcpy(out.data() + i * width_, rows_.data() + uint64_t(slot) * width_, width_ * sizeof(float));
+            }
+        }
+    } else {
+        pending.pairs.resize(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) pending.pairs[i] = {ids[i], uint32_t(i)};
+    }
+    if (!pending.pairs.empty()) {
+        decode_row_pairs(source_, encoding_, width_, row_bytes_, out, pending,
+                         max_threads ? max_threads : 1u, pread_source_, false, hits > 0);
+    }
+    return hits;
 }
 
 void EmbeddingRows::gather_chunk_dedup(std::span<const uint64_t> ids, std::span<float> out, PleGatherScratch& scratch) {

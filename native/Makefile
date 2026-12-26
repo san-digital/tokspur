@@ -184,7 +184,7 @@ COMMON = measured_controller gguf numeric tokenizer unicode json chat operators 
 OBJECTS = $(addprefix $(OBJDIR)/,$(addsuffix .o,$(COMMON)))
 # The CPU-only host telemetry collector links only into its own test and diagnostic.
 TELEMETRY_OBJECTS = $(OBJDIR)/host_telemetry.o
-CPU_TESTS = pipeline_key dflash2_checkpoint shared_prefix_restore speculative_controls gguf numeric tokenizer unicode json chat operators model routing gdn reference attention_math memory sampling response response_protocol q8_layout q8_many gdn_tile recurrent_timing_protocol recurrent_replay_timing_protocol serve_protocol http owned_worker prompt_lookup transcript_replay derived_pack host_telemetry
+CPU_TESTS = pipeline_key weight_lease dflash2_checkpoint shared_prefix_restore speculative_controls gguf numeric tokenizer unicode json chat operators model routing gdn reference attention_math memory sampling response response_protocol q8_layout q8_many gdn_tile recurrent_timing_protocol recurrent_replay_timing_protocol serve_protocol http owned_worker prompt_lookup transcript_replay derived_pack host_telemetry
 CPU_TESTS += carrier_diagnostic measured_controller nax_split_policy ssd_checkpoint literal_markers shared_prefix_eviction numerical_band dvfs_gate
 PATTERN_TESTS = $(filter-out host_telemetry speculative_controls ssd_checkpoint,$(CPU_TESTS))
 TEST_BINS = $(addprefix $(BUILD)/test-,$(CPU_TESTS))
@@ -413,7 +413,9 @@ $(addprefix $(BUILD)/test-,$(PATTERN_TESTS)): $(BUILD)/test-%: tests/test_%.cpp 
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread "$<" $(OBJECTS) $(ACCELERATE_FLAGS) -o "$@"
 
 $(BUILD)/test-pipeline_key: include/tokspur/pipeline_key.hpp
+$(BUILD)/test-weight_lease: include/tokspur/weight_lease.hpp include/tokspur/mtp_anchor_state.hpp
 $(BUILD)/test-dflash2_checkpoint: include/tokspur/dflash2_checkpoint.hpp
+$(BUILD)/test-shared_prefix_restore: include/tokspur/shared_prefix_restore.hpp include/tokspur/prefill_partition.hpp
 $(BUILD)/test-derived_pack: tests/grouped_mm_fixture.hpp
 $(BUILD)/test-numerical_band: include/tokspur/numerical_band.hpp
 $(BUILD)/test-dvfs_gate: include/tokspur/dvfs_gate.hpp
@@ -725,6 +727,7 @@ test-m4_s3_abba_benchmark: $(BUILD)/test-m4_s3_abba_benchmark $(METAL_LIBRARY)
 test: $(TEST_BINS)
 	"$(BUILD)/test-literal_markers"
 	"$(BUILD)/test-pipeline_key"
+	"$(BUILD)/test-weight_lease"
 	"$(BUILD)/test-dflash2_checkpoint"
 	"$(BUILD)/test-shared_prefix_restore"
 	"$(BUILD)/test-speculative_controls"

@@ -723,6 +723,29 @@ pub(crate) fn validate_live_prompt_points(ready: &Json, enabled: bool) -> Result
     Ok(())
 }
 
+// A long edit needs the same page reservation and cancellation protocol as
+// a one-packet hit. Never infer it from support for whole-prompt restores.
+pub fn live_edits_enabled(ready: &Json) -> Result<bool> {
+    let Some(flag) = ready.find("live_edit_restore_v1")? else {
+        return Ok(false);
+    };
+    need(
+        flag.boolean()?
+            && get(ready, "live_repeat_restore_v1")?.boolean()?
+            && get(ready, "live_page_restore_v1")?.boolean()?
+            && get(ready, "live_page_reservations_v1")?.boolean()?,
+        "live edits require repeat and reserved page support",
+    )?;
+    validate_live_prompt_forks(ready)?;
+    Ok(true)
+}
+
+// This trial admits a single boundary, even if the preceding page fits.
+pub(crate) fn live_edit_cut(length: usize) -> Option<usize> {
+    let cut = length.saturating_sub(64) / 512 * 512;
+    (length <= 32_766 && cut >= 2048).then_some(cut)
+}
+
 fn validate_live_prompt_forks(ready: &Json) -> Result<()> {
     validate_live_prompt_points(ready, true)?;
     need(
@@ -863,9 +886,19 @@ pub fn validate_mtp_ready(
         "owned worker readiness/execution identity mismatch",
     )?;
     reject_live_inheritance(ready)?;
+    live_edits_enabled(ready)?;
     let stages = ready.find("live_suffix_stages_v1")?;
+    let grouped = ready.find("live_grouped_decode_v1")?;
+    if let Some(flag) = ready.find("live_repeat_restore_v1")? {
+        need(flag.boolean()?, "invalid live repeat capability")?;
+        validate_live_prompt_forks(ready)?;
+    }
     let pages = ready.find("live_page_restore_v1")?;
-    if stages.is_some() || pages.is_some() || ready.find("live_prompt_forks_v1")?.is_some() {
+    if stages.is_some()
+        || grouped.is_some()
+        || pages.is_some()
+        || ready.find("live_prompt_forks_v1")?.is_some()
+    {
         validate_live_prompt_forks(ready)?;
     }
     if let Some(pages) = pages {
@@ -879,6 +912,12 @@ pub fn validate_mtp_ready(
     }
     if let Some(stages) = stages {
         need(stages.boolean()?, "invalid live suffix stage capability")?;
+    }
+    if let Some(grouped) = grouped {
+        need(
+            grouped.boolean()? && mtp_depth(ready)? == 7,
+            "invalid live grouped decode capability",
+        )?;
     }
     need(
         integer(ready, "maximum_generated_tokens")? == 4096,
@@ -1050,6 +1089,22 @@ fn stop(id: u32, job: &Json) -> Result<bool> {
     Ok(false)
 }
 
+/// A single oversized reset selected by the worker's validated live plan.
+/// Its IDs identify an image. No enlarged GPU command may run on a miss.
+#[derive(Clone, Copy)]
+pub enum LiveReset {
+    Repeat(usize),
+    Edit(usize),
+}
+
+impl LiveReset {
+    pub(crate) fn rows(self) -> usize {
+        match self {
+            Self::Repeat(n) | Self::Edit(n) => n,
+        }
+    }
+}
+
 /// MTP wire reply session and admission tracker.
 pub struct MtpWireReply<'a> {
     ready: &'a Json,
@@ -1080,6 +1135,7 @@ pub struct MtpWireReply<'a> {
     stopped: bool,
     finished: bool,
     restored_input_tokens: u32,
+    live_reset: bool,
     lane_prompt: u32,
     lane_restored_prefix: u32,
     lane_seed: Option<u64>,
@@ -1111,6 +1167,28 @@ fn ready_context_limit(ready: &Json) -> Result<u64> {
 
 impl<'a> MtpWireReply<'a> {
     pub fn new(ready: &'a Json, previous: &'a Json, job: &'a Json, resync: bool) -> Result<Self> {
+        Self::with_live_reset(ready, previous, job, resync, None)
+    }
+
+    /// Supply a length only from the selected slot's validated whole-prompt
+    /// repeat ACK. The IDs in this reset name an image, never a larger GPU packet.
+    pub fn with_live_repeat(
+        ready: &'a Json,
+        previous: &'a Json,
+        job: &'a Json,
+        resync: bool,
+        repeat: Option<usize>,
+    ) -> Result<Self> {
+        Self::with_live_reset(ready, previous, job, resync, repeat.map(LiveReset::Repeat))
+    }
+
+    pub fn with_live_reset(
+        ready: &'a Json,
+        previous: &'a Json,
+        job: &'a Json,
+        resync: bool,
+        restore: Option<LiveReset>,
+    ) -> Result<Self> {
         validate_mapped_weight_identity(ready, previous)?;
         validate_prefill_identity(ready, previous)?;
         let depth = mtp_depth(ready)?;
@@ -1162,6 +1240,20 @@ impl<'a> MtpWireReply<'a> {
         if let Some(cmd) = job.find("mtp_generation")? {
             need(scoped, "MTP generation command lacks explicit scope")?;
             generation = mtp_generation_command(cmd)?;
+            if generation.v2 && ready.find("live_grouped_decode_v1")? == Some(&Json::Bool(true)) {
+                if generation.begin && generation.total_budget == 0 {
+                    generation.total_budget = generation.remaining;
+                } else if !generation.begin {
+                    let budget = integer(get(previous, "native_mtp_generation")?, "total_budget")?;
+                    need(
+                        (1..=131_072).contains(&budget)
+                            && (cmd.find("total_budget")?.is_none()
+                                || u64::from(generation.total_budget) == budget),
+                        "live continuation changed the generation budget",
+                    )?;
+                    generation.total_budget = budget as u32;
+                }
+            }
             abort = generation.abort;
         }
 
@@ -1215,8 +1307,35 @@ impl<'a> MtpWireReply<'a> {
         let input_packet_limit = mtp_input_packet(ready)?;
         let output_packet_limit = mtp_output_packet(ready)?;
 
+        if let Some(plan) = restore {
+            let exact = matches!(plan, LiveReset::Repeat(_));
+            if exact {
+                validate_live_prompt_forks(ready)?;
+            } else {
+                let prompt = get(job, "lane_prompt")?.array()?;
+                need(
+                    live_edits_enabled(ready)? && live_edit_cut(prompt.len()) == Some(plan.rows()),
+                    "invalid live edit boundary",
+                )?;
+            }
+            need(
+                get(ready, "live_repeat_restore_v1")?.boolean()?
+                    && plan.rows() == tokens.len()
+                    && plan.rows() <= 32_766
+                    && inputs > input_packet_limit
+                    && outputs == 0
+                    && reset
+                    && !resync
+                    && get(job, "prefill_final")?.boolean()? == exact
+                    && real(get(job, "sampling")?, "temperature")? == 0.0
+                    && job.find("seed")?.is_some()
+                    && job.object()?.len() == if exact { 6 } else { 7 },
+                "invalid live restore command",
+            )?;
+        }
         need(
-            (inputs >= 1 && inputs <= input_packet_limit && outputs == 0)
+            restore.is_some()
+                || (inputs >= 1 && inputs <= input_packet_limit && outputs == 0)
                 || (inputs == 0 && outputs >= 1 && outputs <= u64::from(output_packet_limit))
                 || (abort && inputs == 0 && outputs == 0)
                 || (repeat_batch && outputs == 0),
@@ -1539,6 +1658,7 @@ impl<'a> MtpWireReply<'a> {
             stopped: false,
             finished: false,
             restored_input_tokens: 0,
+            live_reset: restore.is_some(),
             lane_prompt,
             lane_restored_prefix: 0,
             lane_seed: None,
@@ -1799,6 +1919,19 @@ impl<'a> MtpWireReply<'a> {
             }
         };
 
+        if self.live_reset {
+            need(
+                restored_input_tokens == self.inputs
+                    && lane_restored.is_none()
+                    && get(done, "checkpoint_reuse")?.string()? == b"restored"
+                    && get(done, "logits_available")?.boolean()? == self.final_input
+                    && matches!(
+                        done.find("checkpoint_ssd_restored")?,
+                        None | Some(Json::Bool(false))
+                    ),
+                "incomplete live reset restore",
+            )?;
+        }
         need(
             !exact || restored_input_tokens == self.inputs,
             "incomplete exact prompt restore",
@@ -1907,30 +2040,38 @@ impl<'a> MtpWireReply<'a> {
             )?;
         }
 
-        if let Some(marker) = done.find("live_round")? {
-            // Compact DONE is intermediate only. Derive both frontiers from
-            // admitted events before callbacks or cancellation can use them.
+        let remaining = if self.maximum > 0 && !self.stopped {
+            self.generation.remaining.saturating_sub(count)
+        } else {
+            0
+        };
+        let compact = done.find("live_round")?;
+        if let Some(marker) = compact {
             need(
                 marker.boolean()?
                     && self.generation.v2
                     && self.depth == 7
-                    && self.maximum > 0
-                    && !self.stopped
-                    && count < self.generation.remaining
-                    && get(self.ready, "live_gpu_lanes_v1")?.boolean()?
-                    && get(done, "finish_reason")?.string()? == b"length"
-                    && get(done, "stop_id")? == &Json::Null,
+                    && remaining > 0
+                    && get(self.ready, "live_gpu_lanes_v1")?.boolean()?,
                 "unexpected compact live generation completion",
             )?;
+        }
+        // A grouped worker can return a full DONE mid-generation. Terminal replies retain the ID but clear the V2 counters.
+        let live = compact.is_some()
+            || (self.generation.v2
+                && self.maximum > 0
+                && self.ready.find("live_grouped_decode_v1")? == Some(&Json::Bool(true)));
+        if live && remaining > 0 {
             let observed = get(done, "native_mtp_generation")?;
             let overflow = actual_prefix
                 .checked_sub(u64::from(self.position))
-                .ok_or(MtpWireError::Refused("compact live prefix behind emission"))?;
+                .ok_or(MtpWireError::Refused("live prefix behind emission"))?;
             let emitted = u64::from(self.generation.emitted) + u64::from(count);
             let committed = emitted + overflow;
             let budget = u64::from(self.generation.total_budget);
             need(
-                integer(observed, "id")? == self.generation.id
+                get(done, "finish_reason")?.string()? == b"length"
+                    && get(done, "stop_id")? == &Json::Null
                     && integer(observed, "emitted")? == emitted
                     && integer(observed, "committed")? == committed
                     && integer(observed, "overflow")? == overflow
@@ -1939,19 +2080,15 @@ impl<'a> MtpWireReply<'a> {
                     && get(observed, "continuation_allowed")?.boolean()?
                     && !get(observed, "stop_drained")?.boolean()?
                     && (!get(observed, "stop_queued")?.boolean()? || overflow > 0),
-                "compact live generation frontier differs",
+                "live generation frontier differs",
             )?;
         }
 
         if self.scoped {
             let observed = get(done, "native_mtp_generation")?;
-            let remaining = if self.maximum > 0 && !self.stopped {
-                self.generation.remaining.saturating_sub(count)
-            } else {
-                0
-            };
             need(
-                get(observed, "active")?.boolean()? == (remaining > 0)
+                (!live || integer(observed, "id")? == self.generation.id)
+                    && get(observed, "active")?.boolean()? == (remaining > 0)
                     && integer(observed, "remaining")? == u64::from(remaining)
                     && get(observed, "pending")?.boolean()? == (remaining > 0 && self.carry),
                 "MTP generation completion identity/budget/pending differs",
@@ -2151,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_live_round_validates_overflow_before_publication() {
+    fn live_round_validates_generation_and_overflow_before_publication() {
         let ready = parse(
             r#"{"event":"ready","live_gpu_lanes_v1":true,"mapped_weight_region_limit_bytes":0,"native_mtp_depth":7,"native_mtp_carry_scope":"http-generation-v2","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false}}"#,
         );
@@ -2170,13 +2307,23 @@ mod tests {
         let done = parse(
             r#"{"event":"done","live_round":true,"mapped_weight_region_limit_bytes":0,"committed_prefix":7,"generated_ids":[42],"status":"length","finish_reason":"length","stop_id":null,"continuation_allowed":true,"sampling":{"valid":true,"entropy_prefix":7,"entropy_words":0},"native_mtp_generation":{"id":1,"active":true,"remaining":7,"pending":false,"committed":3,"emitted":1,"overflow":2,"remaining_compute":5,"total_budget":8,"continuation_allowed":true,"stop_queued":true,"stop_drained":false},"native_mtp_head_calls":2,"native_mtp_prime_calls":7,"native_mtp_rounds":1,"native_mtp_proposed":2,"native_mtp_accepted":2,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0}"#,
         );
-        let finish = |response: &Json| {
-            let mut reply = MtpWireReply::new(&ready, &prior, &job, false).unwrap();
+        let begin = |worker: &Json, request: &Json, response: &Json| {
+            let mut reply = MtpWireReply::new(worker, &prior, request, false).unwrap();
             reply.event(&round).unwrap();
             reply.event(&token).unwrap();
             reply.finish(response)
         };
-        finish(&done).expect("a queued stop in overflow is still active");
+        let finish = |worker: &Json, response: &Json| begin(worker, &job, response);
+        finish(&ready, &done).expect("a queued stop in overflow is still active");
+        let grouped = with(&ready, "live_grouped_decode_v1", Json::Bool(true));
+        let full = without(&done, "live_round");
+        finish(&grouped, &full).expect("full active reply from a grouped worker");
+        let zero = with(
+            get(&job, "mtp_generation").unwrap(),
+            "total_budget",
+            Json::integer(0),
+        );
+        begin(&grouped, &with(&job, "mtp_generation", zero), &full).unwrap();
         let key = "native_mtp_generation";
         let generation = get(&done, key).unwrap();
         for field in [
@@ -2188,25 +2335,54 @@ mod tests {
             "remaining_compute",
         ] {
             let wrong = with(generation, field, Json::integer(9));
-            assert!(finish(&with(&done, key, wrong)).is_err(), "wrong {field}");
-            let mut fields = generation.object().unwrap().to_vec();
-            fields.retain(|(name, _)| name != field.as_bytes());
-            let missing = with(&done, key, Json::Object(fields));
-            assert!(finish(&missing).is_err(), "missing {field}");
+            let missing = without(generation, field);
+            for (worker, packet) in [(&ready, &done), (&grouped, &full)] {
+                assert!(
+                    finish(worker, &with(packet, key, wrong.clone())).is_err(),
+                    "wrong {field}"
+                );
+                assert!(
+                    finish(worker, &with(packet, key, missing.clone())).is_err(),
+                    "missing {field}"
+                );
+            }
         }
         let drained = with(generation, "stop_drained", Json::Bool(true));
-        assert!(finish(&with(&done, key, drained)).is_err());
-        assert!(finish(&with(&done, "live_round", Json::Bool(false))).is_err());
+        assert!(finish(&ready, &with(&done, key, drained.clone())).is_err());
+        assert!(finish(&grouped, &with(&full, key, drained)).is_err());
+        assert!(finish(&ready, &with(&done, "live_round", Json::Bool(false))).is_err());
 
-        // Draining the queued stop ends generation. Only full DONE is legal.
         let drain = parse(
             r#"{"tokens":[],"generate":3,"reset":false,"stop_ids":[99],"mtp_generation":{"id":1,"begin":false,"remaining":7,"committed":3,"emitted":1,"pending":2,"remaining_compute":5,"total_budget":8}}"#,
         );
+        // Publish just one overflow token. The original budget is still eight although only seven tokens remain.
+        let command = get(&drain, "mtp_generation").unwrap();
+        let one = with(&drain, "generate", Json::integer(1));
+        let omitted = with(&one, "mtp_generation", without(command, "total_budget"));
+        let next = with(
+            &with(&token, "id", Json::integer(43)),
+            "token_prefix",
+            Json::integer(6),
+        );
+        let progress = with(generation, "remaining", Json::integer(6));
+        let progress = with(&progress, "emitted", Json::integer(2));
+        let progress = with(&progress, "overflow", Json::integer(1));
+        for packet in [&done, &full] {
+            let mut reply = MtpWireReply::new(&grouped, packet, &omitted, false).unwrap();
+            reply.event(&next).unwrap();
+            let ids = with(packet, "generated_ids", parse("[43]"));
+            reply.finish(&with(&ids, key, progress.clone())).unwrap();
+        }
+        let conflict = with(command, "total_budget", Json::integer(7));
+        let bad = with(&one, "mtp_generation", conflict);
+        assert!(MtpWireReply::new(&grouped, &full, &bad, false).is_err());
+
+        // Draining the queued stop ends generation. Only full DONE is legal.
         let terminal = parse(
             r#"{"event":"done","mapped_weight_region_limit_bytes":0,"committed_prefix":7,"generated_ids":[43,99],"status":"stopped","finish_reason":"stop","stop_id":99,"continuation_allowed":false,"sampling":{"valid":true,"entropy_prefix":7,"entropy_words":0},"native_mtp_generation":{"id":1,"active":false,"remaining":0,"pending":false},"native_mtp_head_calls":2,"native_mtp_prime_calls":7,"native_mtp_rounds":1,"native_mtp_proposed":2,"native_mtp_accepted":2,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0}"#,
         );
         let finish_drain = |response: &Json| {
-            let mut reply = MtpWireReply::new(&ready, &done, &drain, false).unwrap();
+            let mut reply = MtpWireReply::new(&grouped, &done, &drain, false).unwrap();
             for (id, position) in [(43, 6), (99, 7)] {
                 let next = with(&token, "id", Json::integer(id));
                 reply
@@ -2216,6 +2392,10 @@ mod tests {
             reply.finish(response)
         };
         finish_drain(&terminal).expect("full queued-stop drain");
+        let cleared = get(&terminal, key).unwrap();
+        let other = with(cleared, "id", Json::integer(9));
+        assert!(finish_drain(&with(&terminal, key, other)).is_err());
+        assert!(finish_drain(&with(&terminal, key, without(cleared, "id"))).is_err());
         assert!(finish_drain(&with(&terminal, "live_round", Json::Bool(true))).is_err());
     }
 
@@ -2591,6 +2771,12 @@ mod tests {
         for value in [Json::Bool(false), Json::integer(1), Json::Null] {
             assert!(validate(&with(&ready, "live_suffix_stages_v1", value)).is_err());
         }
+        let grouped = with(&ready, "live_grouped_decode_v1", Json::Bool(true));
+        validate(&grouped).unwrap();
+        assert!(validate(&without(&grouped, "live_prompt_forks_v1")).is_err());
+        for value in [Json::Bool(false), Json::integer(1), Json::Null] {
+            assert!(validate(&with(&ready, "live_grouped_decode_v1", value)).is_err());
+        }
     }
 
     #[test]
@@ -2615,6 +2801,147 @@ mod tests {
         for value in [Json::Bool(false), Json::integer(1), Json::Null] {
             assert!(validate(&with(&pages, "live_page_reservations_v1", value.clone())).is_err());
             assert!(validate(&with(&ready, "live_page_restore_v1", value)).is_err());
+        }
+    }
+
+    #[test]
+    fn live_repeat_is_a_complete_restore_and_never_changes_normal_packet_bounds() {
+        let (base, job, mut done) = child_prefill();
+        let ready = with(&base, "live_repeat_restore_v1", Json::Bool(true));
+        let validate = |r: &Json| validate_mtp_ready(r, "split16", true, 7);
+        validate(&ready).unwrap();
+        assert!(validate(&without(&ready, "live_gpu_lanes_v1")).is_err());
+        assert!(validate(&with(&base, "live_repeat_restore_v1", Json::Bool(false))).is_err());
+        let n = 2059;
+        let ids = Json::Array(vec![Json::integer(42); n]);
+        let job = with(&without(&job, "live_inherited"), "tokens", ids);
+        assert!(MtpWireReply::new(&ready, &ready, &job, false).is_err());
+        assert!(MtpWireReply::with_live_repeat(&base, &base, &job, false, Some(n)).is_err());
+        assert!(MtpWireReply::with_live_repeat(&ready, &ready, &job, true, Some(n)).is_err());
+        assert!(MtpWireReply::with_live_repeat(&ready, &ready, &job, false, Some(n - 1)).is_err());
+        for bad in [
+            with(&job, "prefill_final", Json::Bool(false)),
+            with(&job, "reset", Json::Bool(false)),
+            with(&job, "live_inherited", Json::integer(1)),
+            with(&job, "sampling", parse(r#"{"temperature":0.2}"#)),
+            with(&job, "retain_live_prompt", Json::Bool(true)),
+        ] {
+            assert!(MtpWireReply::with_live_repeat(&ready, &ready, &bad, false, Some(n)).is_err());
+        }
+        for field in COPY_FIELDS {
+            done = without(&done, field);
+        }
+        for (field, value) in [
+            ("native_mtp_prime_calls", Json::integer(n as u64)),
+            ("checkpoint_restored_tokens", Json::integer(n as u64)),
+            ("replayed_input_tokens", Json::integer(0)),
+            ("logits_available", Json::Bool(true)),
+            ("checkpoint_reuse", Json::from("restored")),
+        ] {
+            done = with(&done, field, value);
+        }
+        let request =
+            || MtpWireReply::with_live_repeat(&ready, &ready, &job, false, Some(n)).unwrap();
+        request().finish(&done).unwrap();
+        for bad in [
+            with(&done, "checkpoint_ssd_restored", Json::Bool(true)),
+            with(&done, "checkpoint_reuse", Json::from("off")),
+            without(&done, "logits_available"),
+            with(
+                &with(&done, "checkpoint_restored_tokens", Json::integer(2058)),
+                "replayed_input_tokens",
+                Json::integer(1),
+            ),
+        ] {
+            assert!(request().finish(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn long_edit_needs_a_committed_prefix_and_an_unconsumed_suffix() {
+        let (mut ready, job, mut done) = child_prefill();
+        let flags = [
+            "live_page_restore_v1",
+            "live_page_reservations_v1",
+            "live_repeat_restore_v1",
+            "live_edit_restore_v1",
+        ];
+        for flag in flags {
+            ready = with(&ready, flag, Json::Bool(true));
+        }
+        validate_mtp_ready(&ready, "split16", true, 7).unwrap();
+        for flag in flags {
+            assert!(
+                validate_mtp_ready(&with(&ready, flag, Json::Bool(false)), "split16", true, 7)
+                    .is_err()
+            );
+        }
+        let cut = 8704;
+        let ids = |n| Json::Array(vec![Json::integer(42); n]);
+        let mut job = without(&job, "live_inherited");
+        for (field, value) in [
+            ("tokens", ids(cut)),
+            ("lane_prompt", ids(cut + 176)),
+            ("prefill_final", Json::Bool(false)),
+        ] {
+            job = with(&job, field, value);
+        }
+        let plan = Some(LiveReset::Edit(cut));
+        for flag in flags {
+            let bad = without(&ready, flag);
+            assert!(MtpWireReply::with_live_reset(&bad, &bad, &job, false, plan).is_err());
+        }
+        assert!(MtpWireReply::new(&ready, &ready, &job, false).is_err());
+        assert!(MtpWireReply::with_live_reset(&ready, &ready, &job, true, plan).is_err());
+        assert!(MtpWireReply::with_live_repeat(&ready, &ready, &job, false, Some(cut)).is_err());
+        let mut changed = vec![Json::integer(42); cut + 176];
+        changed[cut - 1] = Json::integer(43);
+        for bad in [
+            with(&job, "tokens", ids(cut - 1)),
+            with(&job, "lane_prompt", Json::Array(changed)),
+            with(&job, "lane_prompt", ids(cut + 63)),
+            with(&job, "lane_prompt", ids(cut + 576)),
+            with(&job, "reset", Json::Bool(false)),
+            with(&job, "prefill_final", Json::Bool(true)),
+            with(&job, "live_inherited", Json::integer(1)),
+            with(&job, "sampling", parse(r#"{"temperature":0.2}"#)),
+            with(&job, "retain_live_prompt", Json::Bool(true)),
+        ] {
+            assert!(MtpWireReply::with_live_reset(&ready, &ready, &bad, false, plan).is_err());
+        }
+        for field in COPY_FIELDS {
+            done = without(&done, field);
+        }
+        for (field, value) in [
+            ("committed_prefix", Json::integer(cut as u64)),
+            ("native_mtp_prime_calls", Json::integer(cut as u64)),
+            ("checkpoint_restored_tokens", Json::integer(cut as u64)),
+            ("replayed_input_tokens", Json::integer(0)),
+            ("logits_available", Json::Bool(false)),
+            ("continuation_allowed", Json::Bool(false)),
+            ("checkpoint_reuse", Json::from("restored")),
+            (
+                "sampling",
+                parse(r#"{"valid":true,"seed":123,"entropy_prefix":8704,"entropy_words":0}"#),
+            ),
+        ] {
+            done = with(&done, field, value);
+        }
+        let request = || MtpWireReply::with_live_reset(&ready, &ready, &job, false, plan).unwrap();
+        request().finish(&done).unwrap();
+        for bad in [
+            with(&done, "checkpoint_ssd_restored", Json::Bool(true)),
+            with(&done, "checkpoint_reuse", Json::from("off")),
+            with(&done, "logits_available", Json::Bool(true)),
+            with(&done, "continuation_allowed", Json::Bool(true)),
+            with(&done, "lane_restored_prefix", Json::integer(8705)),
+            with(
+                &with(&done, "checkpoint_restored_tokens", Json::integer(8703)),
+                "replayed_input_tokens",
+                Json::integer(1),
+            ),
+        ] {
+            assert!(request().finish(&bad).is_err());
         }
     }
 

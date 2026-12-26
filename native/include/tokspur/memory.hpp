@@ -99,7 +99,7 @@ private:
 void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                                   uint64_t stored_rows, uint64_t logical_rows, std::span<const uint64_t> ids,
                                   std::span<float> destination, PleGatherScratch& scratch, uint32_t max_threads = 1,
-                                  PreadSource pread_source = {}, bool short_child = false);
+                                  PreadSource pread_source = {}, bool short_child = false, bool balance_reads = false);
 void dequantize_row_at(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                        uint64_t stored_rows, uint64_t logical_rows, uint64_t row,
                        std::span<float> destination, PreadSource pread_source = {});
@@ -116,9 +116,18 @@ public:
     [[nodiscard]] bool try_copy(uint64_t row, std::span<float> destination);
     void insert_decoded(uint64_t row, std::span<const float> decoded, bool count_miss = true);
     void record_failure();
+    // Consume the prefetch ID scratch on the owner thread before seeding the pending misses.
+    void consume_prefetched_hits(std::span<uint64_t> ids, std::span<const float> embeddings, const PleGatherScratch& pending);
     void seed_from_dedup(const PleGatherScratch& scratch, std::span<const float> embeddings);
     void gather(std::span<const uint64_t> rows, std::span<float> destination);
-    [[nodiscard]] bool gather_warm_suffix(std::span<const uint64_t> ids, std::span<float> out);
+    // False leaves the packet untouched. On success only newly decoded rows
+    // are left in pending for seed_from_dedup.
+    [[nodiscard]] bool gather_warm_packet(std::span<const uint64_t> ids, std::span<float> out, PleGatherScratch& pending);
+    // Read-only background gather while the owner thread is blocked in GPU execution
+    // without mutating the cache's table, LRU links, or counters. Copies resident rows
+    // directly from RAM and decodes only missing rows into pending.pairs.
+    [[nodiscard]] uint64_t prefetch_packet_readonly(std::span<const uint64_t> ids, std::span<float> out,
+                                                    PleGatherScratch& pending, uint32_t max_threads = 4) const;
     void gather_chunk_dedup(std::span<const uint64_t> rows, std::span<float> destination, PleGatherScratch& scratch);
     // Release optional slabs and continue decoding from the immutable source without retaining rows.
     uint64_t reclaim();

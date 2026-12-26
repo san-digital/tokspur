@@ -615,9 +615,10 @@ uint64_t verify_nax_moe_dispatches(const MetalGraph& g, const MoeWeights& weight
     const bool fuse_router_shared = !router_win && g.verify_m8_fused() && steps <= 8u &&
         verify_fused_expert_gate_supported(g, weights, shape) &&
         verify_fused_shared_logit_supported(g, weights, shape);
-    const bool fuse_router_topk_shared = fuse_router_shared && g.qwen4_dflash2_verify() &&
+    const bool fuse_router_topk_shared = fuse_router_shared &&
         shape.channels >= 128u && (shape.channels % 128u) == 0u &&
-        shape.experts == 256u && shape.selected == 8u &&
+        ((g.qwen4_dflash2_verify() && shape.experts == 256u && shape.selected == 8u) ||
+         (shape.experts == 512u && shape.selected == 10u)) &&
         verify_nax_batch_top10_supported(shape, steps);
     const uint64_t router_proj = verify_fused_expert_gate_supported(g, weights, shape)
         ? 1ull
@@ -670,9 +671,10 @@ void encode_verify_nax_moe(MetalGraph& g, const MoeWeights& weights, const MoeSc
     const bool fuse_router_shared = !router_win && g.verify_m8_fused() && steps <= 8u &&
         verify_fused_expert_gate_supported(g, weights, shape) &&
         verify_fused_shared_logit_supported(g, weights, shape);
-    const bool fuse_router_topk_shared = fuse_router_shared && g.qwen4_dflash2_verify() &&
+    const bool fuse_router_topk_shared = fuse_router_shared &&
         shape.channels >= 128u && (shape.channels % 128u) == 0u &&
-        shape.experts == 256u && shape.selected == 8u &&
+        ((g.qwen4_dflash2_verify() && shape.experts == 256u && shape.selected == 8u) ||
+         (shape.experts == 512u && shape.selected == 10u)) &&
         verify_nax_batch_top10_supported(shape, steps);
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
     if (router_win) {

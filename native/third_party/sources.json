@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reviewed_date": "2026-11-16",
-  "scope": "Source credits, licence notices and hashes for the distributed runtime and source-only training code.",
+  "scope": "Source credits, licence notices and hashes for the distributed runtime.",
   "projects": [
     {
       "id": "llama.cpp",
@@ -75,47 +75,6 @@
       ]
     },
     {
-      "id": "omlx",
-      "repository": "https://github.com/jundot/omlx",
-      "revision": "09d7e2d9c074e7900025dcf20c46d26c8a6bf9d6",
-      "pin_kind": "comparison-only",
-      "licence": "Apache-2.0",
-      "licence_file": "native/third_party/omlx/LICENSE",
-      "licence_sha256": "de69b4352c9952cd5f0f4b8cb4584782a07f02c9ba82aeb5d496aa2b7fe5457d",
-      "files": [
-        {
-          "path": "LICENSE",
-          "sha256": "de69b4352c9952cd5f0f4b8cb4584782a07f02c9ba82aeb5d496aa2b7fe5457d",
-          "bytes": 10768,
-          "lines": 190
-        },
-        {
-          "path": "omlx/custom_kernels/qwen35_prefill/gdn.py",
-          "sha256": "ed383cc5e680e6e9b3d1e6f4b63a21ccc96e626558eef206252ded04f3862a6c",
-          "bytes": 35862,
-          "lines": 934
-        },
-        {
-          "path": "omlx/patches/qwen35_gdn_verify_fused.py",
-          "sha256": "981bb79878b1c879e485aee494d074c0fce86cb3dc7f5e49d4cb9047585666f6",
-          "bytes": 20083,
-          "lines": 562
-        },
-        {
-          "path": "omlx/patches/qwen35_moe_router.py",
-          "sha256": "7ae83d75dc08dffb2874cfa22beff3b61ebc71a4ddf7760b26cae8ed1edf9d72",
-          "bytes": 28309,
-          "lines": 805
-        },
-        {
-          "path": "omlx/patches/qwen35_moe_weighted_sum.py",
-          "sha256": "3f5b959d5795e31833f4c21f09b7cb0ef6a3c17aca6b0c3f9b3ee728d5ef015f",
-          "bytes": 8043,
-          "lines": 232
-        }
-      ]
-    },
-    {
       "id": "mlx-vlm",
       "repository": "https://github.com/Blaizzy/mlx-vlm",
       "revision": "1ecf1ecdd28af102eded679be0daa5c76ab2a068",
@@ -157,7 +116,7 @@
       "revision": "1482f6bbc2abf12375332725302019594150b6cb",
       "pin_kind": "recorded-source",
       "licence": "Apache-2.0",
-      "licence_file": "native/third_party/splash/LICENSE",
+      "licence_file": "LICENSE",
       "licence_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "files": [
         {
@@ -243,36 +202,6 @@
           "sha256": "d90aca7841e8ffb281085bc520590d9a9349e403a46235124c50fd9911ddcef9",
           "bytes": 782,
           "lines": 18
-        }
-      ]
-    },
-    {
-      "id": "DFlash",
-      "repository": "https://github.com/z-lab/dflash",
-      "revision": "95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c",
-      "pin_kind": "recorded-source",
-      "distribution": "source-only",
-      "licence": "MIT",
-      "licence_file": "third_party/dflash/LICENSE",
-      "licence_sha256": "6fd2aebd899c0b48ea9abb845aef043c6dadff00a6726a10a1bc32db528a5422",
-      "files": [
-        {
-          "path": "LICENSE",
-          "sha256": "6fd2aebd899c0b48ea9abb845aef043c6dadff00a6726a10a1bc32db528a5422",
-          "bytes": 1062,
-          "lines": 21
-        },
-        {
-          "path": "dflash/model.py",
-          "sha256": "f55b7fe0a4c0b3073e0f9cdce547cce29f4b8e2168c4d2818760007c43b7651e",
-          "bytes": 25722,
-          "lines": 659
-        },
-        {
-          "path": "dflash/model_mlx.py",
-          "sha256": "2f8598eaca4cb814e63ea69e791c1bdf55ba82280bfd299f9141906356b7cb87",
-          "bytes": 35272,
-          "lines": 907
         }
       ]
     }
@@ -367,7 +296,7 @@
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "9fd56dd0513aa266f4fa9710d054de82a2decfd14ee6edc73c8e88221d2304f6",
+      "sha256": "786eb7ae8c01ec3c5ae39af7fbaee8b47e187d00e66086705b6e6387c9a9e999",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -378,11 +307,11 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 12139
+      "lines": 12376
     },
     {
       "path": "native/kernels/verify_hc_gdn_fused.metal",
-      "sha256": "e9c07a436a5551af76d290ea4533e1e2794e2c8a07a55ce4f6a61aebcb90428a",
+      "sha256": "fa72906ed24adf7133ec79ea2b8029f319d7435ccd5687f4315f532e0e79eb47",
       "sources": [
         "Splash"
       ],
@@ -394,7 +323,7 @@
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "5254505f928d60d83f1f6120f8f46da076710204cedd5dc0609ca1afb216eaf1",
+      "sha256": "1af69a7995b6edbdf3eee571ba38b9fe342ceb6ff2ccdc5216567e7644fffe55",
       "sources": [
         "llama.cpp"
       ],
@@ -403,7 +332,7 @@
         "row-batched Q4_K expert gate, up and down projections"
       ],
       "status": "recorded-adaptation",
-      "lines": 406
+      "lines": 409
     },
     {
       "path": "native/src/raw_decode_component.cpp",
@@ -479,7 +408,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "c497dc96f0fed6882d136e693458180b070e42c7be51de152dd8dbd23bee54f8",
+      "sha256": "02d6259cf520911b33ea4104f1b8de8d7ddb6b9ad7157b4e31a5f9cdf4f6d9a4",
       "sources": [
         "Splash"
       ],
@@ -487,11 +416,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 3056
+      "lines": 3140
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "d4391655b79240b25aa32ac4afd1babe7aab4aa8a7ab579c4aba53f05f5cf1a5",
+      "sha256": "baeaf71296067f004fddbcc5a8c352ca8d6af88189cd8a7afdcd94d0a08edecd",
       "sources": [
         "Splash"
       ],
@@ -499,7 +428,7 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 567
+      "lines": 597
     },
     {
       "path": "native/kernels/gemv.metal",
@@ -631,20 +560,6 @@
       ],
       "status": "recorded-adaptation",
       "lines": 200
-    }
-  ],
-  "drafter_files": [
-    {
-      "path": "drafter/model.py",
-      "sha256": "9a4dc04b8fdd8e9f4d2a0f93b0c311e811e71f8990f1446de6482f9ed30b86e1",
-      "sources": [
-        "DFlash"
-      ],
-      "routines": [
-        "layer structure, grouped dynamic convolution and candidate selector after dflash/model.py and dflash/model_mlx.py"
-      ],
-      "status": "recorded-adaptation",
-      "lines": 414
     }
   ],
   "unresolved": [],

@@ -10,6 +10,8 @@ struct GpuMatrix { GpuView view; uint32_t encoding; };
 struct MoeShape { uint32_t channels, hidden, experts, selected; };
 struct MoeWeights {
     GpuMatrix router, gate, up, down, shared_gate, shared_up, shared_down, shared_router;
+    // Only set for wide Qwen4 DFlash2 prefill. Other models retain their own routing.
+    uint32_t qwen4_prefill_layer = UINT32_MAX;
 };
 struct MoeScratch {
     GpuView logits, indices, weights, gate, up, down, shared_gate, shared_up, shared_down, shared_logit;

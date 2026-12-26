@@ -29,7 +29,7 @@ struct PrefillPartition {
                               size_t shared_lcp, size_t short_split, bool split_tail,
                               Milestone milestone) const {
         size_t n = std::min(cap, remaining);
-        if (fused_4k && n < 2048) n = std::min<size_t>(n, 512);
+        if (fused_4k && n < 1024) n = std::min<size_t>(n, 512);
         if (split_tail && remaining > 16) {
             n = std::min(n, remaining - 16);
         } else if (asynchronous && align_ple && cap >= 2048 && position % 512 == 0 && position % cap != 0) {
@@ -52,6 +52,9 @@ struct PrefillPartition {
 // The first 8192-row logical packet has at most sixteen 512-row pages.
 // Finer or irregular grids exceeding that bound simply miss the cache.
 using LivePageWidths = std::array<uint32_t, 16>;
+// A private 32K slot can have fifty 512-row packets before a 25,600 cut.
+// Keep room for the whole grid. A more fragmented prefix falls back to cold.
+using LiveEditWidths = std::array<uint32_t, 64>;
 
 struct LivePrefillChunk {
     size_t rows;
@@ -66,7 +69,7 @@ class LivePrefillPlan {
     size_t inherited_ = 0;
     size_t position_ = 0;
     size_t next_ = 0;
-    bool bound_ = false, retain_ = false, restored_ = false;
+    bool bound_ = false, retain_ = false, restored_ = false, collapsed_ = false;
     std::vector<LivePrefillChunk> chunks_;
     std::vector<uint32_t> prompt_;
 
@@ -74,7 +77,7 @@ class LivePrefillPlan {
                       size_t shared_lcp, size_t inherited) {
         if (inherited >= length || length > 32766 || !packet || !grid.cap || checkpoint >= length || shared_lcp > length)
             throw std::invalid_argument("invalid live prefill dimensions");
-        bound_ = retain_ = restored_ = false;
+        bound_ = retain_ = restored_ = collapsed_ = false;
         prompt_.clear();
         chunks_.clear();
         length_ = length;
@@ -100,6 +103,11 @@ public:
     [[nodiscard]] size_t length() const { return length_; }
     [[nodiscard]] size_t inherited() const { return inherited_; }
     [[nodiscard]] std::span<const LivePrefillChunk> chunks() const { return chunks_; }
+    [[nodiscard]] std::span<const uint32_t> next_chunk_tokens() const {
+        if (!pending() || prompt_.size() != length_ || position_ + chunks_[next_].rows > prompt_.size())
+            return {};
+        return std::span<const uint32_t>(prompt_).subspan(position_, chunks_[next_].rows);
+    }
 
     void prepare(const PrefillPartition& grid, size_t length, size_t packet, size_t checkpoint,
                  size_t shared_lcp = 0) {
@@ -109,8 +117,12 @@ public:
     // Bind the control query to all submitted IDs, including the suffix of a
     // multi-packet prompt. Planning alone cannot advance or restore a slot.
     void prepare_prompt(const PrefillPartition& grid, std::vector<uint32_t> ids, size_t packet,
-                        size_t checkpoint, size_t shared_lcp, bool retain, bool restore) {
-        if (restore && (retain || ids.size() > packet))
+                        size_t checkpoint, size_t shared_lcp, bool retain, bool restore,
+                        bool long_repeat = false) {
+        // A negotiated exact reset consumes verified IDs, never a larger
+        // physical projection. Misses keep all original packet boundaries.
+        if ((long_repeat && (retain || ids.size() <= packet)) ||
+            (restore && (retain || (ids.size() > packet && !long_repeat))))
             throw std::invalid_argument("invalid live repeat request");
         prepare(grid, ids.size(), packet, checkpoint, shared_lcp);
         if (restore) chunks_.assign(1, LivePrefillChunk{ids.size(), 0});
@@ -120,13 +132,15 @@ public:
         restored_ = restore;
     }
 
-    // Do not recut any physical projection to obtain a cache hit. A saved
-    // image is interchangeable only at the same sequence of reductions.
-    [[nodiscard]] std::optional<LivePageWidths> page_widths(size_t cut) const {
-        if (!bound_ || next_ || inherited_ || restored_ || retain_ || cut < 2048 || cut % 512 ||
-            cut >= length_ || length_ - cut < 64 || chunks_.empty() ||
-            cut > chunks_[0].rows + chunks_[0].remaining_after) return std::nullopt;
-        LivePageWidths widths{};
+private:
+    // Do not recut any physical projection to obtain a cache hit. Packet
+    // size is fixed by the worker. The last packet may end at a different
+    // suffix, so keep the consumer's remaining_after for draft priming.
+    template<class Widths>
+    [[nodiscard]] std::optional<Widths> widths_at(size_t cut) const {
+        if (!bound_ || next_ || inherited_ || restored_ || collapsed_ || retain_ || cut < 2048 || cut % 512 ||
+            cut >= length_ || length_ - cut < 64) return std::nullopt;
+        Widths widths{};
         size_t rows = 0;
         for (size_t i = 0; i < widths.size() && i + 1 < chunks_.size(); ++i) {
             rows += chunks_[i].rows;
@@ -137,15 +151,46 @@ public:
         return std::nullopt;
     }
 
-    // A restore transfers state once, without a physical kernel for each
-    // skipped chunk. Keep all following widths and packet offsets intact.
-    bool restore_page(size_t cut, const LivePageWidths& saved) {
-        const auto widths = page_widths(cut);
+    template<class Widths>
+    bool collapse(size_t cut, const Widths& saved, const std::optional<Widths>& widths) {
         if (!widths || *widths != saved) return false;
         const auto count = std::find(saved.begin(), saved.end(), 0u) - saved.begin();
         chunks_.erase(chunks_.begin(), chunks_.begin() + (count - 1));
+        collapsed_ = true;
         chunks_.front().rows = cut;
         return true;
+    }
+
+public:
+    [[nodiscard]] std::optional<LivePageWidths> page_widths(size_t cut) const {
+        if (chunks_.empty() || cut > chunks_[0].rows + chunks_[0].remaining_after)
+            return std::nullopt;
+        return widths_at<LivePageWidths>(cut);
+    }
+    [[nodiscard]] std::optional<LiveEditWidths> edit_widths(size_t cut) const {
+        if (cut != first_prompt_boundary(length_, 512, 0, [](size_t) { return true; }))
+            return std::nullopt;
+        return widths_at<LiveEditWidths>(cut);
+    }
+    bool restore_page(size_t cut, const LivePageWidths& saved) {
+        return collapse(cut, saved, page_widths(cut));
+    }
+    bool restore_edit(size_t cut, const LiveEditWidths& saved) {
+        return collapse(cut, saved, edit_widths(cut));
+    }
+    // A repeat projected no rows. Re-publish the original reductions,
+    // even if a different recent neighbour would change a new cold plan.
+    static std::optional<LivePageWidths> saved_page(size_t cut, const LiveEditWidths& saved) {
+        if (cut < 2048 || cut > 8192 || cut % 512) return std::nullopt;
+        LivePageWidths widths{};
+        size_t rows = 0;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            if (!saved[i]) return rows == cut ? std::optional(widths) : std::nullopt;
+            if (i == widths.size() || saved[i] > cut - rows) return std::nullopt;
+            widths[i] = saved[i];
+            rows += saved[i];
+        }
+        return std::nullopt;
     }
 
     // The worker supplies the trusted IDs of the sealed point. Bind the

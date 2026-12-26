@@ -1615,6 +1615,61 @@ void test_dflash2_live_prompt(MetalGraph& g, DFlash2Drafter& live, DFlash2Drafte
     live.discard_live_page();
     need(!live.live_page_position() && g.memory().live_bytes == bytes, "live document leak");
 
+    // A repeat restores the whole prompt. A later edit and a shared-page
+    // refresh must both see the earlier ring, tags and pre-suffix controller.
+    static_cast<void>(live.begin_prefill_point(2057, 2064));
+    live.capture_live_edit_point();
+    refuses([&] { live.capture_live_edit_point(); }, "overwrote an occupied DFlash2 edit bank");
+    live.reset_controller_state();
+    static_cast<void>(live.commit_context(clean, 16, 2048));
+    need(live.live_edit_point_position() == 2048 && !live.live_latest_point_position() &&
+         live.prefill_point_position() == 2057, "edit did not coexist with the temporary marker");
+    refuses([&] { live.capture_live_latest_point(); }, "relabelled an edit as a latest answer");
+    live.discard_prefill_point(true);
+    live.capture_live_repeat_point();
+    static_cast<void>(live.commit_context(poison, 13, 2064));
+    need(live.restore_live_repeat_point() == 2064 && image(live) == source,
+         "DFlash2 repeat lost after preserving the edit ring");
+    live.refresh_live_page_from_edit();
+    refuses([&] { live.refresh_live_page_from_edit(); }, "DFlash2 edit overwrote a reserved page");
+    need(image(live) == source && !live.verify_budget().cycles(), "page refresh changed the active draft");
+    live.select_live_lane(1);
+    live.reset();
+    refuses([&] { (void)live.restore_live_edit_point(); }, "DFlash2 foreign edit accepted");
+    need(live.write_ssd_cache_span(1, 2048, 0, seed), "alternate live edit seed");
+    live.capture_live_edit_point();
+    need(live.restore_live_page() == 2048 && image(live) == document && !live.live_edit_point_position() &&
+         live.verify_budget().label_count() == 7 && live.consecutive_full_accepts() == 1,
+         "refreshed DFlash2 page contains private suffix state");
+    live.discard_live_page();
+    live.select_live_lane(0);
+    live.stage_context_commit(poison, 5, 2064);
+    need(live.restore_live_edit_point() == 2048 && !live.deferred_context_rows() &&
+         !live.live_repeat_point_position() && image(live) == document && live.verify_budget().cycles() == 1,
+         "edit restore kept a pending suffix or lost ring and controller state");
+    static_cast<void>(live.begin_prefill_point(2055, 2061));
+    static_cast<void>(live.commit_context(poison, 13, 2048));
+    need(live.prefill_point_position() == 2055, "rearming the marker after an edit failed");
+    live.truncate(2050);
+    need(!live.prefill_point_position() && live.restore_live_edit_point() == 2048 && image(live) == document,
+         "suffix rewind lost the saved edit or used stale draft rows");
+    static_cast<void>(live.begin_prefill_point(2057, 2064));
+    static_cast<void>(live.commit_context(clean, 16, 2048));
+    static_cast<void>(live.commit_context(poison, 13, 2048));
+    need(!live.prefill_point_position() && live.restore_live_edit_point() == 2048 && image(live) == document,
+         "replacing the suffix displaced the edit window");
+    live.truncate(2047);
+    need(!live.live_edit_point_position(), "edit survived truncation through the document");
+    live.reset();
+    need(live.write_ssd_cache_span(0, 2048, 0, seed), "edit reseed");
+    live.capture_live_edit_point();
+    live.discard_live_edit_point();
+    refuses([&] { (void)live.restore_live_edit_point(); }, "discarded DFlash2 edit restored");
+    live.capture_live_edit_point();
+    live.reset();
+    need(!live.live_edit_point_position() && g.memory().live_bytes == bytes,
+         "DFlash2 reset kept the edit bank or incurred new Metal storage");
+
     // Compare snapshot-time materialization with an ordinary inline draft.
     // Keep the pre-header checkpoint alive across both sibling restores.
     constexpr uint32_t marker = 2057, prompt = 2064, latest = prompt + 5;
@@ -1626,7 +1681,9 @@ void test_dflash2_live_prompt(MetalGraph& g, DFlash2Drafter& live, DFlash2Drafte
         static_cast<void>(d->commit_context(clean, 15, 2049));
     }
     live.capture_live_latest_point();
-    need(live.live_latest_point_position() == prompt, "missing materialized latest frontier");
+    live.discard_live_edit_point();
+    need(!live.live_edit_point_position() && live.live_latest_point_position() == prompt,
+         "edit discard damaged materialized latest frontier");
     for (auto* d : {&live, &solo}) {
         d->stage_context_commit(poison, 5, prompt);
         d->observe_verify_round(confidence, 8, 7, 5.0);

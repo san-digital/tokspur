@@ -32,7 +32,14 @@ struct DFlash2Options {
 
 struct DFlash2DraftResult {
     std::array<uint32_t, 3> trace_sibling{};
+    std::array<uint32_t, 15> trace_unary_top1{};
+    std::array<std::array<uint32_t, 16>, 15> trace_shortlist{};
     uint32_t trace_depth = 0;
+    uint32_t deferred_context_rows = 0;
+    uint32_t consecutive_full_accepts = 0;
+    bool explores = false;
+    bool qwen4_adaptive = false;
+    bool optimistic_burst = false;
     std::array<SampledProposalRow, 15> proposals{};
     std::array<float, 15> confidences{};
     uint32_t count = 0;
@@ -58,6 +65,12 @@ struct DFlash2SelectorProposals {
     uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy,
     DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock,
     Utf8MaskView mask_after_anchor = {});
+
+enum class DFlash2VerifyCostProfile : uint8_t {
+    legacy = 0,
+    qwen4 = 1,
+    flash_next = 2,
+};
 
 // Adapted from incoai/splash 1.4.0 runtime/model/VerifyBudget.hpp (Apache-2.0).
 class DFlash2VerifyBudget {
@@ -90,16 +103,24 @@ public:
     DFlash2VerifyBudget(DFlash2VerifyBudget&& other) noexcept;
     DFlash2VerifyBudget& operator=(DFlash2VerifyBudget&& other) noexcept;
 
-    static double seed_cost(uint32_t rows);
+    static double seed_cost(uint32_t rows,
+                            DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy);
     static Acceptance fit(std::span<const Label> labels, const Acceptance& start);
 
     [[nodiscard]] const Acceptance& acceptance() const noexcept { return acceptance_; }
     [[nodiscard]] uint64_t cycles() const noexcept { return cycles_; }
     [[nodiscard]] size_t label_count() const noexcept { return labels_.size(); }
     [[nodiscard]] std::vector<Label> labels() const;
-    [[nodiscard]] bool explores() const noexcept { return (cycles_ % kExploreCycles) == (kExploreCycles - 1u); }
-    [[nodiscard]] std::array<float, kBlockRows + 1> costs() const;
-    [[nodiscard]] uint32_t choose_verify_rows(std::span<const float, kPositions> confidences, uint32_t max_rows) const;
+    [[nodiscard]] bool explores(
+        DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy) const noexcept {
+        return profile == DFlash2VerifyCostProfile::legacy &&
+               (cycles_ % kExploreCycles) == (kExploreCycles - 1u);
+    }
+    [[nodiscard]] std::array<float, kBlockRows + 1> costs(
+        DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy) const;
+    [[nodiscard]] uint32_t choose_verify_rows(
+        std::span<const float, kPositions> confidences, uint32_t max_rows,
+        DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy) const;
 
     void observe(std::span<const float, kPositions> confidences, uint32_t verify_rows, uint32_t accepted,
                  double milliseconds, bool record_labels = true);
@@ -163,6 +184,7 @@ struct DFlash2VerifyRowSelectionOptions {
     uint32_t max_verify_rows = 8;
     bool adaptive_budget = true;
     bool qwen4_adaptive = false;
+    DFlash2VerifyCostProfile cost_profile = DFlash2VerifyCostProfile::legacy;
 };
 
 [[nodiscard]] uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
@@ -270,7 +292,7 @@ public:
     BatchResult begin_prefill_point(uint32_t cut, uint32_t end);
     [[nodiscard]] uint32_t prefill_point_position() const noexcept;
     uint32_t restore_prefill_point();
-    void discard_prefill_point() noexcept;
+    void discard_prefill_point(bool keep_live_edit = false) noexcept;
 
     // The active context and its prefill point already fund slot zero.
     // Switching requires a drained packet boundary. Reset affects only the
@@ -297,6 +319,14 @@ public:
     void capture_live_repeat_point();
     [[nodiscard]] uint32_t live_repeat_point_position() const noexcept;
     [[nodiscard]] uint32_t restore_live_repeat_point();
+
+    // An ordinary prompt may use its idle latest-answer bank for a complete
+    // prefix ring. Discard on reset, preserve across rematerialised suffixes.
+    void capture_live_edit_point();
+    [[nodiscard]] uint32_t live_edit_point_position() const noexcept;
+    [[nodiscard]] uint32_t restore_live_edit_point();
+    void discard_live_edit_point() noexcept;
+    void refresh_live_page_from_edit();
 
     // One immutable worker-wide page. Neither switching lanes nor resetting
     // a request can revoke it. The caller pins it from plan through reset.
@@ -398,7 +428,7 @@ private:
     std::unique_ptr<PrefillPoint> prefill_point_;
     struct LiveLanes;
     std::unique_ptr<LiveLanes> live_lanes_;
-    void copy_live_window(const PrefillPoint& point, bool restoring);
+    void copy_live_window(const PrefillPoint& point, bool restoring, const PrefillPoint* source = nullptr);
     void capture_live_window(PrefillPoint& point);
     void invalidate_latest_after(uint32_t position) noexcept;
     void restore_live_window(const PrefillPoint& point);

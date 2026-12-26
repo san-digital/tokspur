@@ -320,23 +320,179 @@ int main() {
             require(ds.hits == ms.hits && ds.misses == ms.misses && ds.evictions == ms.evictions && ds.failures == ms.failures, "default pread cache stats differ");
             require(pread_cache.charged_bytes() <= 2048 && default_pread_cache.charged_bytes() <= 2048 && mem_cache.charged_bytes() <= 2048, "gather mode exceeded its cache budget");
 
+            PleGatherScratch pending;
             {
                 EmbeddingRows warm(bytes_span, 0, width, stored, logical, 4096, ncf.source(), true);
                 std::vector<uint64_t> suffix(1296, 7);
                 suffix[5] = 11;
                 for (size_t i = 1; i <= 80; ++i) suffix[suffix.size() - i] = i % 29;
                 std::vector<float> actual(width * suffix.size(), -1.0f), expected(actual.size());
-                require(!warm.gather_warm_suffix(suffix, actual) && actual.front() == -1.0f,
+                require(!warm.gather_warm_packet(suffix, actual, pending) && actual.front() == -1.0f,
                         "cold suffix must fall back without copying");
                 warm.copy(7, std::span(actual).first(width));
-                require(warm.gather_warm_suffix(suffix, actual), "resident suffix prefix missed");
+                require(warm.gather_warm_packet(suffix, actual, pending), "resident suffix prefix missed");
                 PleGatherScratch oracle;
                 dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, suffix, expected, oracle);
                 require(actual == expected, "warm suffix with changed tail differs from cold gather");
                 suffix.back() = logical;
-                reject([&] { static_cast<void>(warm.gather_warm_suffix(suffix, actual)); });
+                reject([&] { static_cast<void>(warm.gather_warm_packet(suffix, actual, pending)); });
                 warm.reclaim();
-                require(!warm.gather_warm_suffix(suffix, actual), "reclaimed suffix must fall back");
+                require(!warm.gather_warm_packet(suffix, actual, pending), "reclaimed suffix must fall back");
+            }
+            // 16 row IDs per token. A failed probe must leave both the LRU
+            // and the output untouched, even at the end of a full packet.
+            for (size_t count : {2048u, 4096u}) {
+                EmbeddingRows warm(bytes_span, 0, width, stored, logical, 65536, ncf.source(), true);
+                std::vector<uint64_t> ids(count * 16, 7);
+                std::vector<float> actual(ids.size() * width, -1.0f), expected(actual.size());
+                const auto untouched = actual;
+                require(!warm.gather_warm_packet(ids, actual, pending) && actual == untouched, "cold packet must fall back");
+                std::array<float, width> seed{};
+                warm.copy(7, seed);
+                std::fill_n(ids.begin(), 257, 11);
+                const auto start = warm.stats();
+                require(warm.gather_warm_packet(ids, actual, pending) && pending.pairs.size() == 257,
+                        "duplicate misses should not require 257 free slots");
+                require(warm.stats().hits - start.hits == ids.size() - 257 &&
+                        warm.stats().misses == start.misses && warm.stats().evictions == start.evictions,
+                        "inserting misses before the consumer has the full packet");
+                ids.back() = logical;
+                reject([&] { static_cast<void>(warm.gather_warm_packet(ids, actual, pending)); });
+                ids.back() = ids[256] = 7;
+                require(warm.gather_warm_packet(ids, actual, pending), "256 misses must fit");
+                PleGatherScratch oracle;
+                dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, ids, expected, oracle);
+                require(actual == expected, "live packet differs from cold gather");
+                require(warm.gather_warm_packet(ids, actual, pending) && actual == expected, "resident packet differs");
+                warm.reclaim();
+                require(!warm.gather_warm_packet(ids, actual, pending), "reclaimed packet must fall back");
+            }
+            {
+                EmbeddingRows full(bytes_span, 0, width, stored, logical, 1024, ncf.source(), true);
+                require(full.capacity() && full.capacity() < logical, "expected a small row cache");
+                std::array<float, width> seed{};
+                for (uint32_t i = 0; i < full.capacity(); ++i) full.copy(i, seed);
+                std::vector<uint64_t> ids(8192, 0);
+                std::vector<float> out(width * ids.size(), -1.0f);
+                ids.front() = full.capacity(); // inserting here would evict row zero
+                require(full.gather_warm_packet(ids, out, pending) && pending.pairs.size() == 1 &&
+                        full.stats().hits == ids.size() - 1 && !full.stats().evictions,
+                        "full cache lost a later hit");
+                PleGatherScratch oracle;
+                std::vector<float> expected(out.size());
+                dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, ids, expected, oracle);
+                require(out == expected, "full cache changed a packet with one miss");
+                full.seed_from_dedup(pending, out);
+                const auto before = full.stats();
+                require(before.evictions == 1, "missing row was not seeded");
+                std::fill(ids.begin(), ids.end(), ids.front());
+                require(full.gather_warm_packet(ids, out, pending) && pending.pairs.empty() &&
+                        full.stats().hits - before.hits == ids.size(), "seeded packet missed");
+            }
+            for (bool interleave : {false, true}) {
+                EmbeddingRows full(bytes_span, 0, width, stored, logical, 1024, ncf.source(), true);
+                const uint32_t cap = full.capacity();
+                require(cap >= 4 && cap + 1 < logical, "unexpected prefetch test capacity");
+                std::array<float, width> row{};
+                for (uint32_t i = 0; i < cap; ++i) full.copy(i, row);
+                std::array<uint64_t, 4> ids{cap, 0, 1, 0};
+                std::array<float, 4 * width> out{};
+                const auto hits = full.prefetch_packet_readonly(ids, out, pending);
+                require(hits == 3 && pending.pairs.size() == 1 && full.stats().hits == 0, "preview changed owner statistics");
+                if (interleave) {
+                    full.copy(cap + 1, row);
+                    require(!full.try_copy(0, row), "unconsumed preview changed eviction order");
+                }
+                full.consume_prefetched_hits(ids, out, pending);
+                full.seed_from_dedup(pending, out);
+                require(full.stats().hits == hits && full.stats().misses == cap + interleave, "prefetch counted a miss as a hit");
+                require(full.stats().evictions == (interleave ? 3u : 1u), "refresh evicted a resident hit before using it");
+                require(full.try_copy(0, row) && std::equal(row.begin(), row.end(), data.begin()), "consumed prefetch lost row zero");
+                require(full.try_copy(1, row) && full.try_copy(cap, row), "consumed prefetch lost a hit or a seeded miss");
+                require(!full.try_copy(2, row), "consumed prefetch kept the oldest unused row");
+                ids.fill(0);
+                require(full.prefetch_packet_readonly(ids, out, pending) == ids.size() && pending.pairs.empty(), "warm preview missed");
+                full.reclaim();
+                const auto before = full.stats();
+                full.consume_prefetched_hits(ids, out, pending);
+                require(!full.capacity() && full.stats().hits == before.hits + ids.size(), "consumption after reclaim lost staged hits");
+            }
+            {
+                constexpr uint32_t count = 8192, n = 4096;
+                std::vector<float> values(n * width);
+                for (size_t i = 0; i < values.size(); ++i) values[i] = float(i);
+                const auto source = std::as_bytes(std::span(values));
+                const auto large_path = tmp_path.string() + ".packet";
+                Cleanup large_cleanup{large_path};
+                {
+                    std::ofstream file(large_path, std::ios::binary | std::ios::trunc);
+                    file.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
+                    require(bool(file), "packet fixture write failed");
+                }
+                NocacheTensorFile disk(large_path, 0, source.size());
+                EmbeddingRows partial(source, 0, width, n, n, 1 << 20, disk.source(), true);
+                std::vector<uint64_t> ids(count, 0);
+                std::vector<float> got(count * width, -1.0f), expected(got.size());
+                partial.copy(0, std::span(got).first(width));
+                for (uint32_t i = 0; i < count; i += 4) ids[i] = 1 + i % 1024;
+                ids.back() = 9;
+                require(!partial.gather_warm_packet(ids, got, pending), "over a quarter cold must fall back");
+                ids.back() = 0;
+                require(partial.gather_warm_packet(ids, got, pending) && pending.pairs.size() == count / 4,
+                        "partial packet must decode only its misses");
+                PleGatherScratch cold;
+                dequantize_rows_sorted_dedup(source, 0, width, n, n, ids, expected, cold);
+                require(got == expected, "sparse duplicate reads changed the destination order");
+                for (uint32_t unique : {1u, 3u, 15u, 17u, 257u, 4095u}) {
+                    std::vector<uint64_t> skewed(count, 0);
+                    for (uint32_t i = 1; i < unique; ++i) skewed[count - i] = i;
+                    std::vector<float> balanced(got.size(), -1.0f), serial(got.size());
+                    dequantize_rows_sorted_dedup(source, 0, width, n, n, skewed, serial, cold);
+                    dequantize_rows_sorted_dedup(source, 0, width, n, n, skewed, balanced, cold, 16, disk.source(), false, true);
+                    require(serial == balanced, "balancing disk reads split or dropped duplicate rows");
+                }
+                partial.seed_from_dedup(pending, got);
+                std::fill(got.begin(), got.end(), -1.0f);
+                require(partial.gather_warm_packet(ids, got, pending) && pending.pairs.empty() && got == expected,
+                        "fully warm packet retained stale pending rows");
+                {
+                    // Verify read-only background prefetch from a separate thread when partially and fully warm.
+                    EmbeddingRows ro_cache(source, 0, width, n, n, 1 << 20, disk.source(), true);
+                    std::array<float, width> warm_row{};
+                    for (uint64_t r = 0; r < count / 3; ++r) ro_cache.copy(r, warm_row);
+                    const auto stats_before = ro_cache.stats();
+                    std::vector<float> ro_out(got.size(), -2.0f);
+                    PleGatherScratch ro_pending;
+                    uint64_t ro_hits = 0;
+                    std::thread bg([&]() {
+                        ro_hits = ro_cache.prefetch_packet_readonly(ids, ro_out, ro_pending, 4u);
+                    });
+                    bg.join();
+                    require(ro_hits > 0 && ro_hits + ro_pending.pairs.size() == ids.size() && ro_out == expected,
+                            "prefetch_packet_readonly partial-warm output or hit accounting mismatch");
+                    require(ro_cache.stats().hits == stats_before.hits && ro_cache.stats().misses == stats_before.misses,
+                            "prefetch_packet_readonly mutated owner stats on background thread");
+                    auto consumed_ids = ids;
+                    ro_cache.consume_prefetched_hits(consumed_ids, ro_out, ro_pending);
+                    ro_cache.seed_from_dedup(ro_pending, ro_out);
+                    std::fill(ro_out.begin(), ro_out.end(), -3.0f);
+                    uint64_t ro_hits_full = 0;
+                    std::thread bg2([&]() {
+                        ro_hits_full = ro_cache.prefetch_packet_readonly(ids, ro_out, ro_pending, 4u);
+                    });
+                    bg2.join();
+                    require(ro_hits_full == ids.size() && ro_pending.pairs.empty() && ro_out == expected,
+                            "prefetch_packet_readonly full-warm hit miss");
+                }
+
+                // Leave the first several partitions readable, but force a
+                // short read near the end. No missed row may be seeded.
+                EmbeddingRows broken(source, 0, width, n, n, 1 << 20, disk.source(), true);
+                std::array<float, width> row{};
+                broken.copy(0, row);
+                std::filesystem::resize_file(large_path, 512 * width * sizeof(float));
+                reject([&] { static_cast<void>(broken.gather_warm_packet(ids, got, pending)); });
+                require(!broken.try_copy(1, row) && broken.try_copy(0, row), "failed read seeded a partial packet");
             }
             EmbeddingRows seeded_cache(bytes_span, 0, width, stored, logical, 4096, ncf.source());
             seeded_cache.seed_from_dedup(s2, got_dedup);

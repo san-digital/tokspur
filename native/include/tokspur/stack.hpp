@@ -114,6 +114,38 @@ struct StackSampledVerificationResult {
     BatchResult verification{}, recovery{};
     double wall_ms = 0;
 };
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+// Lanes advance by their actual rows, but each GDN view must fit the whole tile.
+[[nodiscard]] constexpr uint32_t live_group_tile_capacity(uint32_t steps) noexcept {
+    return steps <= 2u ? 2u : (steps <= 4u ? 4u : 8u);
+}
+[[nodiscard]] constexpr bool live_group_tile_fits(uint32_t offset, uint32_t steps, uint32_t capacity) noexcept {
+    return steps >= 2u && steps <= 8u && offset <= 8u - steps &&
+        offset + live_group_tile_capacity(steps) <= capacity;
+}
+struct StackLiveGroupedVerifyInput {
+    uint32_t slot = 0;
+    std::span<const uint32_t> tokens{};
+    std::span<const float> token_rows{};
+    std::span<const float> memory_rows{};
+    uint32_t committed_prefix = 0;
+    StackSampledVerificationSelector selector{};
+};
+struct StackLiveGroupedVerifyLaneResult {
+    uint32_t slot = 0, position = 0, row_offset = 0, evaluated_count = 0, committed = 0;
+    std::span<const float> logits{};
+    StackSampledVerificationRows evaluated{};
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+    StackDFlashCapture dflash_capture{};
+#endif
+};
+struct StackLiveGroupedVerifyResult {
+    uint32_t total_steps = 0, lane_count = 0;
+    std::array<StackLiveGroupedVerifyLaneResult, 4> lanes{};
+    BatchResult verification{}, recovery{};
+    double wall_ms = 0;
+};
+#endif
 // Separate opt-in transaction; the old depth-two API/storage stays unchanged.
 struct StackVerificationLookups8 {
     uint32_t count = 0;
@@ -192,6 +224,7 @@ public:
     void configure_sampled_logit_topk(bool enabled);
     [[nodiscard]] bool sampled_logit_topk() const;
     void read_verified_committed_logits(uint32_t committed_1based, std::span<float> destination);
+    void read_verified_row_logits(uint32_t row_0based, std::span<float> destination);
 #endif
     [[nodiscard]] bool known_residual_reuse() const; // Never changes ordinary step.
     void configure_verify_early_commit(uint32_t layers);
@@ -251,7 +284,7 @@ public:
         std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing,
         uint32_t checkpoint_rows);
     void capture_current_prefill_point();
-    void discard_prefill_point();
+    void discard_prefill_point(bool keep_live_edit = false);
     [[nodiscard]] uint32_t prefill_point_position() const;
     uint32_t restore_prefill_point();
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
@@ -282,6 +315,16 @@ public:
     [[nodiscard]] std::optional<StackResult> step_live_suffix(std::span<const uint32_t> tokens,
         std::span<const float> rows, std::span<const float> memory, uint32_t groups, uint32_t marker);
     [[nodiscard]] uint32_t live_prompt_children(uint32_t slot) const;
+    [[nodiscard]] uint32_t active_live_lane() const;
+    [[nodiscard]] uint32_t live_lane_position(uint32_t slot) const;
+    [[nodiscard]] NgramHistory live_lane_committed_history(uint32_t slot) const;
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+    [[nodiscard]] std::array<StackVerificationLookup, 8> sampled_verification8_live_lookups(
+        uint32_t slot, std::span<const uint32_t> tokens) const;
+    StackLiveGroupedVerifyResult verify_sampled8_live_group(
+        std::span<const StackLiveGroupedVerifyInput> lanes,
+        StackVerificationCancellation cancellation = {});
+#endif
     // Drop the active branch after its final packet. Report private KV
     // bytes transferred back to the parent before relinquishing the lease.
     [[nodiscard]] uint64_t release_live_lane();
@@ -292,6 +335,15 @@ public:
     void capture_live_repeat_point();
     [[nodiscard]] uint32_t live_repeat_point_position() const;
     uint32_t restore_live_repeat_point();
+    // Ordinary prompts can retain one edit boundary in the otherwise idle
+    // latest-answer bank. Its immutable KV stays with the owning slot.
+    void capture_live_edit_point();
+    [[nodiscard]] uint32_t live_edit_point_position() const;
+    uint32_t restore_live_edit_point();
+    void discard_live_edit_point();
+    // Rebuild only a vacant page from the saved prefix, preserving the
+    // active suffix, output taps and full repeat image.
+    void refresh_live_page_from_edit();
     // One immutable worker-wide snapshot, including KV and complete QSA pools.
     // Any unpinned slot can restore it. Only explicit discard allows replacement.
     static constexpr uint32_t live_page_capacity(uint32_t capacity) {

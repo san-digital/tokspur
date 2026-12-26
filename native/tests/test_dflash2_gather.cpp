@@ -685,6 +685,69 @@ void test_adaptive_causal_width_selection() {
             check(transcript_hash == 0xce43070fd55cacf7ull, "frozen greedy adaptive selector transcript digest drifted");
         }
 
+        // Check each model's costs, exploration policy and treatment of weak proposals.
+        {
+            for (const auto prof : {DFlash2VerifyCostProfile::legacy, DFlash2VerifyCostProfile::qwen4, DFlash2VerifyCostProfile::flash_next}) {
+                double prev_c = 0.0;
+                for (uint32_t r = 1u; r <= DFlash2VerifyBudget::kBlockRows; ++r) {
+                    const double c = DFlash2VerifyBudget::seed_cost(r, prof);
+                    check(c > prev_c && c <= 1.0, "non-monotone DFlash2VerifyBudget seed_cost");
+                    prev_c = c;
+                }
+                check(std::fabs(prev_c - 1.0) < 1.0e-12, "8-row DFlash2VerifyBudget seed_cost must normalise to 1.0");
+            }
+            DFlash2VerifyBudget vb_cyc{};
+            const std::array<float, 7> low_conf7{0.35f, 0.25f, 0.20f, 0.15f, 0.15f, 0.10f, 0.10f};
+            for (uint32_t c = 0; c < DFlash2VerifyBudget::kExploreCycles - 1u; ++c) {
+                vb_cyc.observe(low_conf7, 2u, 0u, 0.0, true);
+            }
+            check(vb_cyc.explores(DFlash2VerifyCostProfile::legacy), "legacy profile must explore at cycle 31");
+            check(!vb_cyc.explores(DFlash2VerifyCostProfile::qwen4), "qwen4 profile must not force 32-cycle full-width explore");
+            check(!vb_cyc.explores(DFlash2VerifyCostProfile::flash_next), "flash_next profile must not force 32-cycle full-width explore");
+            check(vb_cyc.choose_verify_rows(low_conf7, 8u, DFlash2VerifyCostProfile::legacy) == 8u,
+                  "legacy explore cycle did not select max_rows");
+            check(vb_cyc.choose_verify_rows(low_conf7, 8u, DFlash2VerifyCostProfile::qwen4) < 8u,
+                  "qwen4 suppressed explore unexpectedly forced full width on low confidence");
+            check(vb_cyc.choose_verify_rows(low_conf7, 8u, DFlash2VerifyCostProfile::flash_next) < 8u,
+                  "flash_next suppressed explore unexpectedly forced full width on low confidence");
+
+            const auto tied = pack_synthetic_selector(7u, cands7, std::vector<float>(7u * 16u), std::vector<float>(7u * 256u));
+            for (const auto profile : {DFlash2VerifyCostProfile::qwen4, DFlash2VerifyCostProfile::flash_next}) {
+                DFlash2VerifyBudget budget;
+                const DFlash2VerifyRowSelectionOptions opts{base_pos, 7u, 8u, true, profile == DFlash2VerifyCostProfile::qwen4, profile};
+                std::array<float, 7> ties;
+                ties.fill(1.0f / 16u);
+                for (uint32_t i = 0; i < DFlash2VerifyBudget::kRefitCycles; ++i)
+                    budget.observe(ties, 2u, 0u, 0.0);
+                const SamplingRng rng(42u);
+                const auto greedy = dflash2_adaptive_selector_proposals(
+                    tied, 7u, vocab, base_pos, anchor, SamplingPolicy{}, rng, budget, opts);
+                check(greedy.count == 0u && greedy.proposals[6].position == base_pos + 7u,
+                      "anchor-only greedy decision lost the evaluated draft");
+                const auto sampled = dflash2_adaptive_selector_proposals(
+                    tied, 7u, vocab, base_pos, anchor, policy, rng, budget, opts);
+                check(sampled.count == 0u && sampled.random_after.words_consumed() == rng.words_consumed(),
+                      "anchor-only decision consumed proposal entropy");
+            }
+
+            std::array<float, 15> marginal_burst{};
+            for (uint32_t i = 0; i < 7u; ++i) marginal_burst[i] = 0.96f;
+            for (uint32_t i = 7u; i < 15u; ++i) marginal_burst[i] = 0.72f;
+            const DFlash2VerifyBudget vb_fresh{};
+            const uint32_t legacy_b = dflash2_choose_verify_rows(
+                marginal_burst, vb_fresh, {base_pos, 15u, 16u, true, false, DFlash2VerifyCostProfile::legacy});
+            const uint32_t flash_b = dflash2_choose_verify_rows(
+                marginal_burst, vb_fresh, {base_pos, 15u, 16u, true, false, DFlash2VerifyCostProfile::flash_next});
+            check(flash_b < legacy_b,
+                  "flash_next 0.072 M16 burst slope did not curb marginal 9..16-row burst width");
+
+            std::array<float, 15> strong_burst{};
+            strong_burst.fill(0.995f);
+            const uint32_t flash_strong = dflash2_choose_verify_rows(
+                strong_burst, vb_fresh, {base_pos, 15u, 16u, true, false, DFlash2VerifyCostProfile::flash_next});
+            check(flash_strong == 16u, "flash_next profile suppressed genuinely high-confidence 16-row burst");
+        }
+
         // Measured budget callback cap enforcement: validate against std::min(cap_rows, 8u), refusing 0 and measured_cap + 1.
         {
             const DFlash2VerifyBudget vb_cap{};
