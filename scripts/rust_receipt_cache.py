@@ -44,6 +44,7 @@ ENV_FLAG_KEYS = (
     "TOKSPUR_ALLOW_KNOWN_PROFILE",
     "TOKSPUR_DUMP_VERIFY_PROFILE",
     "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+    "TOKSPUR_S0_TURN_TIMING",
 )
 
 ENV_PATH_KEYS = (
@@ -330,7 +331,8 @@ def _compute_key(
     if clippy_toml.exists():
         config_files.append(("rust/clippy.toml", clippy_toml.read_bytes()))
     for env_k in ENV_FLAG_KEYS:
-        config_files.append((f"env:{env_k}", os.environ.get(env_k, "").encode("utf-8")))
+        if env_k in os.environ:
+            config_files.append((f"env:{env_k}", os.environ[env_k].encode("utf-8")))
     for key, value in os.environ.items():
         if (
             key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))

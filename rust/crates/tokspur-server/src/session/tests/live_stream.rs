@@ -88,6 +88,8 @@ struct PrefillFixture<'a> {
     page: Option<bool>,
     long_edit: bool,
     latest: Option<LatestCase>,
+    wide: bool,
+    preview: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +114,8 @@ fn run_fixture(
         page,
         long_edit,
         latest,
+        wide,
+        preview,
     } = input;
     let terminal = match latest {
         Some(LatestCase::Buffered(id)) => Some(id),
@@ -122,6 +126,14 @@ fn run_fixture(
     let requested = latest.is_some() && !matches!(latest, Some(LatestCase::Idle));
     let drain_latest = requested && stream;
     let mut ready = live_ready();
+    let width = if wide { 16 } else { 4 };
+    let proposals = width as u64 - 1;
+    if wide && let Json::Object(fields) = &mut ready {
+        fields.push((
+            b"native_dflash2_max_drafts".to_vec(),
+            Json::integer(proposals),
+        ));
+    }
     let packet = if long_edit && qwen4 { 512 } else { 8192 };
     if page.is_some()
         && let Json::Object(fields) = &mut ready
@@ -351,7 +363,7 @@ fn run_fixture(
                     Json::integer((budget - emitted - overflow) as u64)
                 )])
             );
-            assert!(speculative && !drain && overflow == 3);
+            assert!(speculative && !drain && overflow == if wide { 7 } else { 3 });
             assert!(budget - emitted - overflow > 8);
             probes += 1;
             drain = slot == 2 && probes % 2 == 1;
@@ -449,7 +461,7 @@ fn run_fixture(
             {
                 assert_eq!(&*published.try_recv().unwrap(), prefix);
             }
-            let cap = if drain || (drain_latest && overflow > 0) {
+            let cap = if drain || (overflow > 0 && (drain_latest || (stream && emitted < width))) {
                 drain = false;
                 overflow
             } else if preempt {
@@ -457,9 +469,16 @@ fn run_fixture(
             } else {
                 8
             };
-            assert_eq!(count, cap.min(budget - emitted));
+            assert_eq!(count, cap.min(8).min(budget - emitted));
             let scope = field(job, "mtp_generation")?;
             assert_eq!(field(scope, "begin")?.boolean()?, emitted == 0);
+            assert_eq!(
+                scope
+                    .find("authoritative_anchor")?
+                    .map(Json::unsigned_integer)
+                    .transpose()?,
+                (preview && emitted == 0).then_some(u64::from(output[0]))
+            );
             for (name, n) in [
                 ("id", prior + 1),
                 ("total_budget", budget as u64),
@@ -482,20 +501,19 @@ fn run_fixture(
         let mut tokens = Vec::new();
         for (i, &id) in output[emitted..emitted + count].iter().enumerate() {
             if speculative {
-                // Commit four IDs together. Deliver one now and drain the
-                // remaining three before the next round, including at EOF.
+                // Only the first token of a new round can share a packet with the preceding overflow.
                 if overflow == 0 {
                     assert_eq!(i + 1, count);
                     let base = committed;
-                    committed += 4;
+                    committed += width as u64;
                     rounds += 1;
-                    overflow = 4;
+                    overflow = width;
                     let next_carry = committed < (prompt.len() + budget) as u64;
                     event(&Json::new_object([
                         ("event", Json::from("mtp_round")),
-                        ("count", Json::integer(4)),
-                        ("proposed", Json::integer(3)),
-                        ("accepted", Json::integer(3)),
+                        ("count", Json::integer(width as u64)),
+                        ("proposed", Json::integer(proposals)),
+                        ("accepted", Json::integer(proposals)),
                         ("base", Json::integer(base)),
                         ("committed_prefix", Json::integer(committed)),
                         ("lookahead_anchor", Json::Bool(true)),
@@ -579,6 +597,10 @@ fn run_fixture(
             ("sampling", sampling),
             ("committed_prefix", Json::integer(committed)),
             (
+                "s0_turn_prefill",
+                Json::new_object([("packets", Json::integer(input_batches as u64))]),
+            ),
+            (
                 "continuation_allowed",
                 Json::Bool(stop_id.is_none() && (!prefill || final_input)),
             ),
@@ -588,9 +610,9 @@ fn run_fixture(
                 Json::integer(prior_primes + committed - inherited as u64),
             ),
             ("native_mtp_rounds", Json::integer(rounds)),
-            ("native_mtp_proposed", Json::integer(rounds * 3)),
-            ("native_mtp_accepted", Json::integer(rounds * 3)),
-            ("native_mtp_head_calls", Json::integer(rounds * 3)),
+            ("native_mtp_proposed", Json::integer(rounds * proposals)),
+            ("native_mtp_accepted", Json::integer(rounds * proposals)),
+            ("native_mtp_head_calls", Json::integer(rounds * proposals)),
             (
                 "native_mtp_carried_anchors",
                 Json::integer(rounds.saturating_sub(1)),
@@ -603,6 +625,13 @@ fn run_fixture(
         ] {
             fields.retain(|(k, _)| k != key.as_bytes());
             fields.push((key.as_bytes().to_vec(), value));
+        }
+        if preview && final_input {
+            fields.push((
+                b"prefill_first_token".to_vec(),
+                Json::integer(u64::from(output[0])),
+            ));
+            fields.push((b"prefill_first_prefix".to_vec(), Json::integer(committed)));
         }
         if child && prefill && input_batches == 1 {
             for (name, value) in [
@@ -696,7 +725,7 @@ fn run_fixture(
         } else {
             assert_eq!(
                 commands.len(),
-                input_commands + if speculative { 3 } else { 2 }
+                input_commands + if speculative { 4 } else { 2 }
             );
             assert_eq!(visible, answer[..if speculative { 5 } else { 7 }]);
         }
@@ -720,6 +749,10 @@ fn run_fixture(
             (prompt.len() - inherited) as u64 - restored
         );
         let terminal_reply = session.apply_request_telemetry(&session.mtp_previous);
+        assert_eq!(
+            field(&terminal_reply, "s0_turn_prefill").unwrap(),
+            &Json::new_object([("packets", Json::integer(chunks.len() as u64))])
+        );
         for (name, value) in [
             ("live_inherited", inherited as u64),
             ("live_target_copy_bytes", 1024),
@@ -740,9 +773,14 @@ fn run_fixture(
             content
         );
         assert_eq!(visible, if stream { content } else { &[] });
-        // Thirteen four-token commits leave more than eight compute tokens.
-        // Lane 2 publishes seven overflows, including one in the late window.
-        assert_eq!(probes, if speculative && !drain_latest { 13 } else { 0 });
+        // The first round always drains before another decode. Lane 2 drains six more times on alternate probes.
+        let expected_probes = match () {
+            _ if !speculative || drain_latest => 0,
+            _ if wide => 2,
+            _ if stream => 12,
+            _ => 13,
+        };
+        assert_eq!(probes, expected_probes);
         let packets = if drain_latest {
             // Byte 8 is inside a Euro sign. The final two nonterminal
             // points are inside the protected tail, still on the same grid.
@@ -751,10 +789,12 @@ fn run_fixture(
                 [4, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60]
             );
             32
+        } else if wide {
+            10
         } else if speculative && slot == 2 {
             24
         } else if speculative {
-            17
+            17 + usize::from(stream)
         } else if preempt {
             64
         } else {
@@ -765,7 +805,14 @@ fn run_fixture(
             input_commands + packets + usize::from(slot == 1)
         );
         assert_eq!(session.phase_stamps().output_packets, packets as u64);
-        assert_eq!(rounds, if speculative { 16 } else { 0 });
+        assert_eq!(
+            rounds,
+            if speculative {
+                (budget / width) as u64
+            } else {
+                0
+            }
+        );
         assert_eq!(
             session.phase_stamps().circuit_breaker,
             (slot == 1).then_some("tail_repetition")
@@ -790,6 +837,37 @@ fn run_fixture(
 }
 
 #[test]
+fn preview_drains_only_committed_overflow() {
+    for preempt in [false, true] {
+        let fixture = PrefillFixture {
+            preview: true,
+            ..Default::default()
+        };
+        let trace = run_fixture(0, true, false, preempt, fixture, || {});
+        let plain = run_lane(0, true, false, preempt, || {});
+        assert_eq!(trace.choices, plain.choices);
+        assert_eq!(trace.committed, plain.committed);
+    }
+}
+
+#[test]
+fn wide_first_round_publishes_both_overflow_packets_before_more_compute() {
+    let fixture = PrefillFixture {
+        wide: true,
+        ..Default::default()
+    };
+    let trace = run_fixture(0, false, false, true, fixture, || {});
+    let counts: Vec<_> = trace
+        .commands
+        .iter()
+        .filter_map(|job| job.find("generate").unwrap())
+        .map(|n| n.unsigned_integer().unwrap())
+        .filter(|n| *n > 0)
+        .collect();
+    assert_eq!(counts, [1, 8, 7, 1, 8, 8, 8, 8, 8, 7]);
+}
+
+#[test]
 fn latest_drains_without_recutting_rounds_or_changing_streamed_content() {
     let prefix = ids(&[b'D'; 1022]);
     for qwen4 in [true, false] {
@@ -797,6 +875,7 @@ fn latest_drains_without_recutting_rounds_or_changing_streamed_content() {
             let input = PrefillFixture {
                 binding: Some(&prefix),
                 latest,
+                preview: matches!(latest, Some(LatestCase::Buffered(_))),
                 ..Default::default()
             };
             run_fixture(3, qwen4, interrupt, true, input, || {})
@@ -896,6 +975,7 @@ fn drained_background() -> Json {
         ("event", Json::from("done")),
         ("status", Json::from("prefilled")),
         ("committed_prefix", Json::integer(17)),
+        ("s0_turn_prefill", Json::new_object([("packets", Json::integer(9))])),
         ("native_mtp_prime_calls", Json::integer(17)),
         ("continuation_allowed", Json::Bool(false)),
         ("generated_ids", Json::Array(Vec::new())),

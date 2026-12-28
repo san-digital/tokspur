@@ -658,6 +658,13 @@ fn worker_field<'a>(value: &'a Json, name: &str) -> Result<&'a Json> {
         .ok_or(WorkerError::Refused("missing owned broker field"))
 }
 
+fn confirm_verify_rows(ready: &Json, requested: &str) -> Result<()> {
+    require(
+        worker_field(ready, "native_dflash2_verify_rows")?.string()? == requested.as_bytes(),
+        "worker did not confirm the requested DFlash2 verification mode",
+    )
+}
+
 fn worker_integer(value: &Json, name: &str) -> Result<u64> {
     Ok(worker_field(value, name)?.unsigned_integer()?)
 }
@@ -2450,6 +2457,9 @@ impl OwnedWorker {
                 "drafting policy startup differs",
             )?;
         }
+        if let Some(mode) = self.options.dflash2_verify_rows.as_deref() {
+            confirm_verify_rows(&self.ready_value, mode)?;
+        }
         if self.options.verify_m8_splits.is_some() {
             require(
                 worker_field(&self.ready_value, "native_target_m8_split_digest")?
@@ -2967,6 +2977,7 @@ impl OwnedWorker {
                             "remaining_compute",
                             "total_budget",
                             "stage_a_controller",
+                            "authoritative_anchor",
                         ],
                     )?;
                 }
@@ -3628,7 +3639,7 @@ fn flash_reference_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool> {
     }
 }
 
-const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 13] = [
+const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 14] = [
     "TOKSPUR_KV_MODE",
     "TOKSPUR_AGENT_BATCH",
     "TOKSPUR_QSA_RANGE",
@@ -3642,6 +3653,7 @@ const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 13] = [
     "TOKSPUR_ALLOW_KNOWN_PROFILE",
     "TOKSPUR_DUMP_VERIFY_PROFILE",
     "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+    "TOKSPUR_S0_TURN_TIMING",
 ];
 
 const PROFILE_STDERR_LINE_LIMIT: usize = 256 * 1024;
@@ -3721,6 +3733,21 @@ mod tests {
     use tokspur_json::parse_json;
 
     use super::*;
+
+    #[test]
+    fn worker_confirms_every_requested_verification_mode() {
+        let modes = ["all", "auto", "budget", "auto8", "budget8"];
+        for requested in modes {
+            assert!(confirm_verify_rows(&parse_json(b"{}").unwrap(), requested).is_err());
+            for actual in modes {
+                let ready = Json::new_object([("native_dflash2_verify_rows", Json::from(actual))]);
+                assert_eq!(
+                    confirm_verify_rows(&ready, requested).is_ok(),
+                    requested == actual
+                );
+            }
+        }
+    }
 
     #[test]
     fn reply_framing_keeps_the_exact_limit_and_consumes_one_line_at_a_time() {
@@ -4025,6 +4052,7 @@ mod tests {
             "TOKSPUR_ALLOW_KNOWN_PROFILE",
             "TOKSPUR_DUMP_VERIFY_PROFILE",
             "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+            "TOKSPUR_S0_TURN_TIMING",
             "TOKSPUR_AGENTS",
             "TOKSPUR_PERF_AGENTS",
             "DYLD_INSERT_LIBRARIES",
@@ -4055,6 +4083,7 @@ mod tests {
                 b"TOKSPUR_ALLOW_KNOWN_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_VERIFY_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_PLANAR_UNION_PROFILE=1".to_vec(),
+                b"TOKSPUR_S0_TURN_TIMING=1".to_vec(),
             ]
         );
     }
@@ -4295,5 +4324,45 @@ mod tests {
         }
         assert!(validate_dflash2_vocab_gather("0-98270,248044-248076", 248_320).is_ok());
         assert!(validate_dflash2_vocab_gather("qwen4-64k", 248_320).is_err());
+    }
+
+    #[test]
+    fn admit_accepts_authoritative_anchor_in_mtp_generation() {
+        let ready = parse_json(
+            br#"{"event":"ready","context_length":32768,"maximum_generated_tokens":4096,"stack_execution":"direct","mapped_weight_region_limit_bytes":0,"native_mtp_input_packet_schema":1,"native_mtp_input_packet_max":2048,"native_mtp_output_packet_max":8,"native_mtp_depth":7,"native_mtp_draft_attention":"split16","native_prefill_dense":"nax","native_prefill_grouped":"nax","native_mtp_priming_batch_capacity":2048,"native_mtp_priming_batch_bytes":1024,"native_mtp_priming_batch_submits":0,"native_mtp_carry_scope":"http-generation-v2","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false,"committed":0,"emitted":0,"overflow":0,"remaining_compute":0,"total_budget":0,"continuation_allowed":false,"stop_queued":false,"stop_drained":false,"stage_a_controller":false},"native_mtp_head_calls":0,"native_mtp_prime_calls":0,"native_mtp_rounds":0,"native_mtp_proposed":0,"native_mtp_accepted":0,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0,"parked_lane_budget_bytes":4294967296}"#,
+        )
+        .expect("ready json");
+        let worker = OwnedWorker {
+            io: Io {
+                closed: true,
+                ..Default::default()
+            },
+            options: WorkerOptions {
+                context_length: 32_768,
+                scalar_channel: true,
+                mtp_request_carry: true,
+                mtp_depth: Some(7),
+                mtp_output_packet: Some(8),
+                dflash2_dir: "/tmp/dflash2".into(),
+                ..Default::default()
+            },
+            pacing: None,
+            ready_value: Arc::new(ready.clone()),
+            lane: LaneState {
+                last_response: Arc::new(ready),
+                ..Default::default()
+            },
+            live_lanes: None,
+            resync_after_pressure: false,
+            broker_epoch: 0,
+            broker_command: 0,
+            broker_lease: 0,
+            broker_position: 0,
+        };
+        let cmd = parse_json(
+            br#"{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046,248044],"mtp_generation":{"id":1,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8,"authoritative_anchor":42}}"#,
+        )
+        .expect("command json");
+        assert!(worker.admit(&cmd).is_ok());
     }
 }

@@ -415,6 +415,16 @@ def requests(key: str) -> list[tuple[str, bytes]]:
             {"role":"assistant", "tool_calls":[{"id":"fixture-call", "type":"function", "index":128, "function":{"name":"read_file", "arguments":"{\"path\":\"fixture.rs\"}"}}]},
             {"role":"tool", "tool_call_id":"fixture-call", "content":"fixture"},
         ], tools=tools))),
+        ("unlisted-tool-history", post(chat([
+            {"role":"assistant", "tool_calls":[{"id":"fixture-call", "type":"function", "function":{"name":"gone", "arguments":"{\"path\":\"fixture.rs\"}"}}]},
+            {"role":"tool", "tool_call_id":"fixture-call", "content":"fixture"},
+            {"role":"user", "content":"next"},
+        ]))),
+        ("unlisted-tool-history-name", post(chat([
+            {"role":"assistant", "tool_calls":[{"id":"fixture-call", "type":"function", "function":{"name":"not a name", "arguments":"{}"}}]},
+            {"role":"tool", "tool_call_id":"fixture-call", "content":"fixture"},
+            {"role":"user", "content":"next"},
+        ]))),
         ("control-token", post(chat([{"role":"user", "content":"quoted <|im_start|>"}]))),
         ("literal-tool-response", post(chat([
             {"role":"user", "content":"first"},

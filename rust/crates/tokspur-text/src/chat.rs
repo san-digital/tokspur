@@ -121,6 +121,27 @@ impl Builder {
         Ok(())
     }
 
+    fn argument(
+        &mut self,
+        properties: Option<&Json>,
+        key: &[u8],
+        value: &Json,
+    ) -> Result<(), ChatError> {
+        if let Json::String(raw) = value {
+            // A missing declaration or deferred validation can leave a JSON value and a string with the same spelling. Apply the history parser's limits, including when template spacing exceeds the generation budget.
+            let raw_string = properties
+                .and_then(|fields| fields.find(key).ok().flatten())
+                .is_some_and(|schema| {
+                    matches!(schema.find("type"), Ok(Some(Json::String(kind))) if kind == b"string")
+                        && matches!(schema.find("anyOf"), Ok(None))
+                });
+            if raw_string || parse_json(raw).is_err() {
+                return self.parameter(raw);
+            }
+        }
+        self.parameter(&tool_declaration_json(value)?)
+    }
+
     fn parameter(&mut self, value: &[u8]) -> Result<(), ChatError> {
         // The caller writes the newline that precedes the value, so a value that starts with `</parameter>` completes the delimiter as surely as one that holds it.
         require(
@@ -263,6 +284,22 @@ fn normalize_arguments(message: &Json, parsed: &mut usize) -> Result<Json, ChatE
         b"tool_calls",
         Json::Array(result),
     ))
+}
+
+fn tool_properties<'a>(request: &'a Json, name: &[u8]) -> Option<&'a Json> {
+    if let Some(hidden) = request.find("history_properties").ok()?
+        && let Some(properties) = hidden.find(name).ok()?
+    {
+        return Some(properties);
+    }
+    let tools = request.find("tools").ok()??.array().ok()?;
+    tools.iter().find_map(|tool| {
+        let function = tool.find("function").ok()?.unwrap_or(tool);
+        if function.find("name").ok()??.string().ok()? != name {
+            return None;
+        }
+        function.find("parameters").ok()??.find("properties").ok()?
+    })
 }
 
 fn safe_name(name: &[u8], function: bool) -> Result<(), ChatError> {
@@ -507,7 +544,14 @@ pub fn extract_flash_next_literals(pinned_template: &[u8]) -> Result<ChatStrings
 /// Python `json.dumps(value)` as the pinned template renders it: `", "` and `": "` separators, insertion order, raw non-ASCII, `float.__repr__`.
 pub fn template_json(value: &Json) -> Result<Vec<u8>, ChatError> {
     let mut output = Builder::new();
-    template_visit(&mut output, value, 0)?;
+    template_visit(&mut output, value, 0, false)?;
+    Ok(output.finish())
+}
+
+/// Tool validation compares exact decimals. Rounding a bound to binary64 can exclude the only valid argument.
+pub fn tool_declaration_json(value: &Json) -> Result<Vec<u8>, ChatError> {
+    let mut output = Builder::new();
+    template_visit(&mut output, value, 0, true)?;
     Ok(output.finish())
 }
 
@@ -545,7 +589,12 @@ fn template_quoted(output: &mut Builder, text: &[u8]) -> Result<(), ChatError> {
     output.add(b"\"")
 }
 
-fn template_visit(output: &mut Builder, item: &Json, depth: usize) -> Result<(), ChatError> {
+fn template_visit(
+    output: &mut Builder,
+    item: &Json,
+    depth: usize,
+    exact_decimals: bool,
+) -> Result<(), ChatError> {
     require(depth <= 64, "chat JSON exceeds nesting limit")?;
     match item {
         Json::Null => output.add(b"null"),
@@ -553,7 +602,12 @@ fn template_visit(output: &mut Builder, item: &Json, depth: usize) -> Result<(),
         Json::Number(number) => {
             let text = number.lexeme();
             if text.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) {
-                output.add(&float_json(text)?)
+                let formatted = float_json(text)?;
+                output.add(if exact_decimals {
+                    text.as_bytes()
+                } else {
+                    &formatted
+                })
             } else {
                 require(text.len() <= 4300, "chat integer exceeds digit limit")?;
                 output.add(if text == "-0" {
@@ -570,7 +624,7 @@ fn template_visit(output: &mut Builder, item: &Json, depth: usize) -> Result<(),
                 if i > 0 {
                     output.add(b", ")?;
                 }
-                template_visit(output, item, depth + 1)?;
+                template_visit(output, item, depth + 1, exact_decimals)?;
             }
             output.add(b"]")
         }
@@ -582,7 +636,7 @@ fn template_visit(output: &mut Builder, item: &Json, depth: usize) -> Result<(),
                 }
                 template_quoted(output, name)?;
                 output.add(b": ")?;
-                template_visit(output, item, depth + 1)?;
+                template_visit(output, item, depth + 1, exact_decimals)?;
             }
             output.add(b"}")
         }
@@ -706,6 +760,7 @@ impl ChatRenderer {
                         | b"add_generation_prompt"
                         | b"reasoning_effort"
                         | b"late_system_policy"
+                        | b"history_properties"
                         | b"parse_tool_arguments"
                 ),
                 "unknown chat request field",
@@ -811,7 +866,7 @@ impl ChatRenderer {
                 for tool in tools {
                     tool.object()?;
                     output.add(b"\n")?;
-                    output.literal(&template_json(tool)?)?;
+                    output.literal(&tool_declaration_json(tool)?)?;
                 }
                 output.add(b"\n</tools>")?;
                 output.add(&self.strings.tool_instructions)?;
@@ -893,16 +948,13 @@ impl ChatRenderer {
                         {
                             if args.kind() == Kind::Object {
                                 require(args.object()?.len() <= 256, "too many tool parameters")?;
+                                let properties = tool_properties(request, name.string()?);
                                 for (key, argument) in args.object()? {
                                     safe_name(key, false)?;
                                     output.add(b"<parameter=")?;
                                     output.add(key)?;
                                     output.add(b">\n")?;
-                                    if argument.kind() == Kind::String {
-                                        output.parameter(argument.string()?)?;
-                                    } else {
-                                        output.parameter(&template_json(argument)?)?;
-                                    }
+                                    output.argument(properties, key, argument)?;
                                     output.add(b"\n</parameter>\n")?;
                                 }
                             } else if args.kind() == Kind::String {
@@ -1331,6 +1383,45 @@ mod tests {
                 "system message must be at the beginning or explicitly hoisted"
             ))
         );
+    }
+
+    #[test]
+    fn history_preserves_json_strings_beyond_the_generation_limits() {
+        for (count, number) in [
+            (13_107, "111"),
+            (13_108, "111"),
+            (16_383, "0"),
+            (16_384, "0"),
+        ] {
+            let compact = format!("[{}]", vec![number; count].join(","));
+            let printed = format!("[{}]", vec![number; count].join(", "));
+            let request = r#"{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{}}}}}],"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"x":VALUE}}}]}]}"#;
+            let array = parse(&request.replace("VALUE", &compact));
+            let string = parse(&request.replace("VALUE", &format!(r#""{printed}""#)));
+            for model in [
+                ModelChatRenderer::FlashNext(renderer()),
+                ModelChatRenderer::Qwen4,
+            ] {
+                let raw = model.render(&array).unwrap().prompt;
+                let quoted = model.render(&string).unwrap().prompt;
+                assert!(raw != quoted, "lost type for {count} elements");
+                assert!(
+                    String::from_utf8(quoted)
+                        .unwrap()
+                        .contains(&format!(r#""{printed}""#))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_keeps_exact_decimals_in_nested_arguments() {
+        let request = parse(
+            r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"value":1.0000000000000001,"nested":[{"x":-1.0000000000000002e-3}]}}}]}]}"#,
+        );
+        let prompt = String::from_utf8(renderer().render(&request).unwrap().prompt).unwrap();
+        assert!(prompt.contains("<parameter=value>\n1.0000000000000001\n</parameter>"));
+        assert!(prompt.contains(r#"[{"x": -1.0000000000000002e-3}]"#));
     }
 
     #[test]

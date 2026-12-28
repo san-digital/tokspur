@@ -50,6 +50,17 @@ def test_cached_command_includes_its_arguments_and_preserves_siblings(tmp_path):
     assert run_cache(tmp_path, action, "raise SystemExit(3)").returncode == 3
 
 
+def test_turn_timing_has_a_separate_receipt(tmp_path, monkeypatch):
+    action = ["--action", "test", "--arm", "ordinary", "--cpp-oracle", "0"]
+    monkeypatch.delenv("TOKSPUR_S0_TURN_TIMING", raising=False)
+    assert "STORE" in run_cache(tmp_path, action, "pass").stdout
+    monkeypatch.setenv("TOKSPUR_S0_TURN_TIMING", "")
+    assert "STORE" in run_cache(tmp_path, action, "pass").stdout
+    monkeypatch.setenv("TOKSPUR_S0_TURN_TIMING", "1")
+    assert "STORE" in run_cache(tmp_path, action, "pass").stdout
+    assert "HIT" in run_cache(tmp_path, action, "pass").stdout
+
+
 def test_fuzz_receipt_requires_every_requested_output(tmp_path):
     cache = tmp_path / "cache"
     built = tmp_path / "built"

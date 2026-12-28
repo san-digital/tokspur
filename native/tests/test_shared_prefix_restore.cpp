@@ -1024,6 +1024,57 @@ void ordinary_four_slot_checkpoints_and_detachment() {
               "older sibling evicted the higher priority checkpoint");
         check(!evictions && lane_bytes == lanes[0].ram_bytes(), "sibling detachment accounting mismatch");
     }
+
+    // Extended 25,600 prompt-boundary resident ownership:
+    // 1. Coarse 24,576 -> fine 25,600 extension keeps both 24,576 and 25,600 valid under the same epoch.
+    // 2. Earlier sibling fork at 24,576 materialises 25,600 anchor + retry root before rewinding to 24,576.
+    // 3. Unrelated B (A -> B -> changed A') materialises 25,600 anchor + retry root to self-contained RAM.
+    res.clear();
+    anchors.clear();
+    lanes.clear();
+    occupied = lane_bytes = retries = skips = evictions = 0;
+    res.begin(24576);
+    const uint64_t epoch_a = res.epoch;
+    anchors.push_back(make_entry(5, 24576, res, ++tick, false, false));
+    occupied += anchors.back().ram_bytes();
+    res.extend(25600);
+    check(res.epoch == epoch_a && res.rows == 25600, "extending to 25,600 rotated resident epoch");
+    anchors.push_back(make_entry(5, 25600, res, ++tick, false, false));
+    occupied += anchors.back().ram_bytes();
+    check(anchors.back().stack_bytes == full_bytes_for(25600) - 25600 &&
+          res.valid(anchors[0], 24576) && res.valid(anchors[1], 25600),
+          "25,600 extended anchor failed 0-KV-row resident borrow");
+    lanes.push_back(make_entry(5, 25681, res, ++tick, true, true)); // Tier-2 retry root at prompt boundary
+    lane_bytes += lanes.back().ram_bytes();
+    lanes.push_back(make_entry(5, 25873, res, ++tick, false, false)); // Post-generation turn tail
+    lane_bytes += lanes.back().ram_bytes();
+
+    // Sibling fork at 24,576 rewinds 25,600 -> 24,576 after detaching 25,600 entries.
+    detach_resident_entries(res, 24576, anchors, occupied, 600000, false, &anchors[0],
+        retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+    detach_resident_entries(res, 24576, lanes, lane_bytes, 600000, true, static_cast<const SimEntry*>(nullptr),
+        retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+    res.retire(anchors, occupied, 24576);
+    res.retire(lanes, lane_bytes, 24576);
+    res.rewind(24576);
+    check(res.rows == 24576 && anchors.size() == 2 && anchors[0].resident == 24576 &&
+          anchors[1].resident == 0 && anchors[1].tokens.size() == 25600 &&
+          lanes[0].resident == 0 && lanes[0].retry_root,
+          "sibling rewind to 24,576 lost 25,600 anchor or retry root");
+
+    // Unrelated B (A -> B -> changed A') rewinds 24,576 -> 0 and starts a new epoch on B; old epoch cannot alias B.
+    detach_resident_entries(res, 0, anchors, occupied, 600000, false, static_cast<const SimEntry*>(nullptr),
+        retries, skips, full_bytes_for, [](uint64_t) { return true; }, materialize, [&]() { ++evictions; });
+    res.retire(anchors, occupied, 0);
+    res.rewind(0);
+    res.begin(8192);
+    check(res.epoch == epoch_a + 1, "unrelated B did not advance resident epoch");
+    SimEntry stale_handle = make_entry(5, 25600, ResidentRows{}, ++tick);
+    stale_handle.resident = 4096;
+    stale_handle.lineage = epoch_a;
+    check(!res.valid(stale_handle, 25600), "stale epoch handle erroneously validated against B's GPU rows");
+    check(anchors[1].resident == 0 && res.valid(anchors[1], 25600) && lanes[0].retry_root && res.valid(lanes[0], 25681),
+          "materialised 25,600 anchor or retry root lost validity across A -> B -> A'");
 }
 
 }

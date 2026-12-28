@@ -66,6 +66,17 @@ struct CheckpointMetadata {
     const std::array<uint8_t, 32>& execution_digest, std::span<const uint32_t> prefix_tokens,
     uint64_t stack_bytes, uint64_t mtp_bytes, bool has_logits);
 
+void apply_verify_flash_env_overrides(
+    std::optional<bool>& verify_flash_fused_mix_hc,
+    std::optional<bool>& verify_flash_native_m16,
+    const char* env_fused_mix_hc,
+    const char* env_native_m16);
+
+void append_verify_flash_ssd_identity(
+    const std::function<void(std::span<const std::byte>)>& sink,
+    std::optional<bool> verify_flash_fused_mix_hc,
+    std::optional<bool> verify_flash_native_m16);
+
 struct SlotHandshake {
     std::atomic<uint64_t> reader_epoch{0};
     std::atomic<bool> cancel_spill{false};

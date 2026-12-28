@@ -386,8 +386,8 @@ public:
     void reset_verify_budget() noexcept { reset_controller_state(); }
     using MeasuredBudget = DFlash2MeasuredBudget;
     void set_measured_budget(MeasuredBudget callback) { measured_budget_ = std::move(callback); }
-    void set_adaptive_budget(bool enabled) noexcept { adaptive_budget_ = enabled; }
-    [[nodiscard]] bool adaptive_budget() const noexcept { return adaptive_budget_; }
+    void set_verify_rows(DFlash2VerifyRows rows) noexcept { verify_rows_ = rows; }
+    [[nodiscard]] bool adaptive_budget() const noexcept { return verify_rows_.adaptive; }
 
     [[nodiscard]] DFlash2Precision precision() const noexcept { return precision_; }
     [[nodiscard]] DFlash2TapDtype tap_dtype() const noexcept { return tap_dtype_; }
@@ -588,7 +588,7 @@ private:
     bool ring_faulted_ = false;
     bool execution_configuration_sealed_ = false;
     uint32_t max_context_ = 65536;
-    bool adaptive_budget_ = false;
+    DFlash2VerifyRows verify_rows_;
     bool optimistic_burst_ = true;
     DFlash2VerifyBudget verify_budget_{};
     MeasuredBudget measured_budget_;

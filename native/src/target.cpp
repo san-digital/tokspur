@@ -9,6 +9,7 @@
 #error "Task4 private target wiring requires the existing full-vector trace component"
 #endif
 #include "tokspur/resident_rows.hpp"
+#include "tokspur/s0_group_timing.hpp"
 #include "tokspur/prefill_partition.hpp"
 #include "tokspur/agent_lookup.hpp"
 #include "tokspur/carrier_phase.hpp"
@@ -19,6 +20,10 @@
 #include <exception>
 #include "tokspur/worker_identity.hpp"
 #include "tokspur/stack.hpp"
+#include "tokspur/qsa_prefill_plan.hpp"
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+#include "tokspur/verify_nax.hpp"
+#endif
 #include "tokspur/checkpoint_bytes.hpp"
 #include "tokspur/shared_prefix_restore.hpp"
 #include "tokspur/memory_guard.hpp"
@@ -28,6 +33,7 @@
 #include "tokspur/raw_decode_wire.hpp"
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
 #include "tokspur/grouped_mm.hpp"
+#include "tokspur/moe_mm_many.hpp"
 #endif
 #endif
 #ifdef TOKSPUR_PRIVATE_PREFILL_HC_DOWN_F32
@@ -1380,6 +1386,76 @@ public:
 [[maybe_unused]] void gdn_old_order_packet(bool selected, size_t inputs) {
     require(!selected || inputs <= 512, "old-order GDN packet exceeds fixed input512 bound");
 }
+// Close before the first byte leaves the worker. A failed write or any later exception must retire the worker without a second reply.
+struct TargetReply {
+    bool closed = false;
+    void finish(std::ostream& output, const std::string& record) {
+        require(!closed, "duplicate target reply");
+        closed = true;
+        output << record << std::endl;
+        require(bool(output), "target reply write failed");
+    }
+};
+
+// Only read-only copies can fail without invalidating the model frontier. Publish a copy after all reads succeed.
+template<class Work>
+[[nodiscard]] bool optional_cache_copy(Work&& copy) {
+    try {
+        return copy();
+    } catch (const FormatError&) {
+        return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+struct ParkedUsage {
+    uint64_t saved = 0, staged = 0;
+    [[nodiscard]] uint64_t total() const { return saved + staged; }
+    [[nodiscard]] bool can_stage(uint64_t budget, uint64_t payload) const {
+        return !staged && saved <= budget && payload <= budget - saved;
+    }
+};
+
+[[maybe_unused]] bool s0_layer_mask_control(bool checkpoint_ssd, const char* initial_mask, const char* allow_changes) {
+    // The SSD execution identity omits the mask. Keep both experiment entry points away from persistent prefixes.
+    require(!checkpoint_ssd || (!initial_mask && !allow_changes), "S0 Qwen4 layer mask experiments require --checkpoint-ssd off");
+    return allow_changes != nullptr;
+}
+using S0GroupPrompts = std::array<std::vector<uint32_t>, 4>;
+struct S0WidthPlan {
+    std::optional<S0GroupPrompts> slots;
+    uint32_t reference_steps;
+    bool run_boundary, only_boundary;
+};
+[[maybe_unused]] S0WidthPlan s0_width_plan(const Json& body, uint32_t position, uint32_t context, uint32_t capacity, uint32_t vocabulary, bool verify16) {
+    const auto* prompts = body.find("live_group_prompts");
+    const auto* sweep = body.find("packet_boundary_2033_2052");
+    const auto* only = body.find("only_packet_boundary");
+    const bool only_boundary = only && only->boolean();
+    const bool run_boundary = sweep ? sweep->boolean() : only_boundary;
+    require(!only_boundary || run_boundary, "only_packet_boundary conflicts with a disabled sweep");
+    require(!run_boundary || (position == 2032u && !prompts && context >= 2068u),
+        "packet_boundary_2033_2052 requires prefix 2032, space for 36 tokens and no live_group_prompts");
+    // Keep the 16-step serial reference and reserve the next token for a full width-16 commit.
+    S0WidthPlan plan{std::nullopt, verify16 ? 17u : 16u, run_boundary, only_boundary};
+    require(uint64_t(position) + plan.reference_steps <= context, "s0_width_audit needs room for the serial reference and probe");
+    if (!prompts) return plan;
+    require(capacity > 0, "live_group_prompts requires known-token prefill");
+    auto& slots = plan.slots.emplace();
+    const auto& arr = prompts->array();
+    require(arr.size() == slots.size(), "live_group_prompts requires exactly 4 prompt token arrays (slots 0..3)");
+    for (size_t sl = 0; sl < slots.size(); ++sl) {
+        const auto& tokens = arr[sl].array();
+        require(!tokens.empty() && tokens.size() <= context - 16u, "invalid live_group_prompts length");
+        for (const auto& item : tokens) {
+            const auto id = item.unsigned_integer();
+            require(id < vocabulary, "live_group_prompts token out of range");
+            slots[sl].push_back(uint32_t(id));
+        }
+    }
+    return plan;
+}
 enum class ParkedMatch { miss, without_logits, with_logits };
 struct Request {
     std::vector<uint32_t> tokens, stops, lane_prompt;
@@ -1421,7 +1497,7 @@ struct Request {
 };
 template<class Anchor> struct ParkedLanes {
     std::vector<Anchor> lanes;
-    uint64_t bytes = 0, parks = 0, restores = 0, restored_tokens = 0, evictions = 0, skips = 0;
+    uint64_t bytes = 0, parks = 0, restores = 0, restored_tokens = 0, evictions = 0, skips = 0, resume_skips = 0;
 
     uint64_t reclaim() {
         const uint64_t released = bytes;
@@ -1430,7 +1506,8 @@ template<class Anchor> struct ParkedLanes {
         bytes = 0;
         return released;
     }
-    std::pair<size_t, ParkedMatch> find(const Request& job, size_t ceiling) const {
+    std::pair<size_t, ParkedMatch> find(const Request& job, size_t ceiling) const { return find(lanes, job, ceiling); }
+    static std::pair<size_t, ParkedMatch> find(const std::vector<Anchor>& lanes, const Request& job, size_t ceiling) {
         size_t best = lanes.size();
         ParkedMatch match = ParkedMatch::miss;
         bool ambiguous_seed = false;
@@ -1470,9 +1547,15 @@ template<class Anchor> struct ParkedLanes {
         lane_tokens.clear();
     }
 }
+struct ParkedLaneOptions {
+    bool is_prompt_boundary = false;
+    size_t restore_ceiling = std::numeric_limits<size_t>::max();
+};
 struct ParkedLanePlan {
     bool skip_without_penalty = false;
     bool budget_exceeded = false;
+    // Refused only because the lane the incoming job resumes was kept.
+    bool refused_for_resume = false;
     std::optional<size_t> refresh_exact_index;
     std::vector<size_t> pre_copy_evictions;
     uint64_t pre_copy_reclaimed_bytes = 0;
@@ -1487,14 +1570,15 @@ template<class Anchor>
     const TargetSampling& live_sampling,
     uint64_t needed_bytes,
     const Request* incoming_reset_job = nullptr,
-    bool live_is_prompt_boundary = false) {
+    ParkedLaneOptions options = {}) {
     ParkedLanePlan plan{};
+    const size_t restore_ceiling = options.restore_ceiling;
     const size_t pfx = live_tokens.size();
     const auto supersedes = [&](const Anchor& old) {
         // A later tool turn cannot replace the initial prompt of a capped
         // repair, and a post-generation turn tail cannot evict its own
         // prompt-boundary repeat checkpoint ahead of older lanes.
-        if ((old.retry_root || (!live_is_prompt_boundary && old.prompt_boundary)) && old.tokens.size() < pfx) return false;
+        if ((old.retry_root || (!options.is_prompt_boundary && old.prompt_boundary)) && old.tokens.size() < pfx) return false;
         return old.lane_sampling.compatible_lane(live_sampling) && old.tokens.size() <= pfx &&
             std::equal(old.tokens.begin(), old.tokens.end(), live_tokens.begin());
     };
@@ -1541,6 +1625,22 @@ template<class Anchor>
         plan.pre_copy_reclaimed_bytes += freed;
         projected_bytes = projected_bytes >= freed ? projected_bytes - freed : 0;
     }
+    // Only known prefill can restore a parked lane. A transient verifier gives no space back because its own lane is discarded.
+    const Request* const resuming =
+        incoming_reset_job && incoming_reset_job->known_prefill && !incoming_reset_job->transient_verifier ? incoming_reset_job : nullptr;
+    bool retries = false;
+    if (resuming) {
+        for (const auto& lane : lanes) retries = retries || resuming->exact_retry_match(lane, restore_ceiling);
+    }
+    const size_t longest = resuming && !retries
+        ? ParkedLanes<Anchor>::find(lanes, *resuming, restore_ceiling).first : lanes.size();
+    // The live lane can replace a saved prefix only if the incoming job can restore it.
+    const bool live_replaces = live_matches_incoming && pfx <= restore_ceiling &&
+        longest != lanes.size() && lanes[longest].tokens.size() <= pfx;
+    const auto resumes = [&](size_t i) {
+        if (!resuming) return false;
+        return retries ? resuming->exact_retry_match(lanes[i], restore_ceiling) : i == longest && !live_replaces;
+    };
     // An unrelated tool sequence can fill the cache before the client
     // retries. Evict the most recent capped root last, even when the tool
     // changed the template. It remains reclaimable under pressure.
@@ -1549,28 +1649,43 @@ template<class Anchor>
         if (lanes[i].retry_root && (latest_root == lanes.size() ||
             lanes[i].last_access_tick > lanes[latest_root].last_access_tick)) latest_root = i;
     }
-    while (projected_bytes + needed_bytes > budget_bytes) {
-        size_t victim = lanes.size();
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            if (chosen[i] || supersedes(lanes[i])) continue;
-            if (victim == lanes.size() || victim == latest_root ||
-                (i != latest_root && lanes[i].last_access_tick < lanes[victim].last_access_tick)) {
-                victim = i;
+    const auto by_age = [&](bool keep_resumed) {
+        ParkedLanePlan aged = plan;
+        std::vector<bool> taken = chosen;
+        uint64_t bytes = projected_bytes;
+        while (bytes + needed_bytes > budget_bytes) {
+            size_t victim = lanes.size();
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                if (taken[i] || supersedes(lanes[i]) || (keep_resumed && resumes(i))) continue;
+                if (victim == lanes.size() || victim == latest_root ||
+                    (i != latest_root && lanes[i].last_access_tick < lanes[victim].last_access_tick)) {
+                    victim = i;
+                }
             }
+            if (victim == lanes.size()) {
+                aged.budget_exceeded = true;
+                aged.pre_copy_evictions.clear();
+                aged.pre_copy_reclaimed_bytes = 0;
+                return aged;
+            }
+            taken[victim] = true;
+            aged.pre_copy_evictions.push_back(victim);
+            const uint64_t freed = lanes[victim].ram_bytes();
+            aged.pre_copy_reclaimed_bytes += freed;
+            bytes = bytes >= freed ? bytes - freed : 0;
         }
-        if (victim == lanes.size()) {
-            plan.budget_exceeded = true;
-            plan.pre_copy_evictions.clear();
-            plan.pre_copy_reclaimed_bytes = 0;
-            return plan;
-        }
-        chosen[victim] = true;
-        plan.pre_copy_evictions.push_back(victim);
-        const uint64_t freed = lanes[victim].ram_bytes();
-        plan.pre_copy_reclaimed_bytes += freed;
-        projected_bytes = projected_bytes >= freed ? projected_bytes - freed : 0;
+        return aged;
+    };
+    ParkedLanePlan kept = by_age(true);
+    if (!resuming) return kept;
+    ParkedLanePlan plain = by_age(false);
+    if (kept.budget_exceeded) {
+        kept.refused_for_resume = !plain.budget_exceeded;
+        return kept;
     }
-    return plan;
+    // Keeping the resumed lane may not cost more saved bytes than giving
+    // it up: a short conversation does not push out a long one.
+    return kept.pre_copy_reclaimed_bytes > plain.pre_copy_reclaimed_bytes ? plain : kept;
 }
 template<class Anchor>
 [[maybe_unused]] inline bool should_park_prompt_boundary(
@@ -1733,6 +1848,58 @@ Request request(const Json& data, uint32_t position, uint32_t current_splits, ui
     return out;
 }
 // END owned target protocol.
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+// BEGIN S0 width audit helpers.
+struct S0LogitTotals {
+    uint64_t bit_mismatches = 0;
+    uint32_t max_ulp = 0;
+    void add(uint64_t mismatches, uint32_t ulp) {
+        bit_mismatches += mismatches;
+        max_ulp = std::max(max_ulp, ulp);
+    }
+};
+
+struct S0WidthQsa {
+    QsaShape shape;
+    const Json* requested;
+    bool canonical = false;
+    S0WidthQsa(QsaShape qsa, const Json* mode, bool canonical_verify = false)
+        : shape(qsa), requested(mode), canonical(canonical_verify) {
+        auto diag = FlashVerifyPerRowQsaDiag::off;
+        if (requested) {
+            require(!canonical, "flash_verify_per_row_qsa_mode requires --verify-canonical off");
+            require(shape.query_heads == 24 && shape.kv_heads == 2 && shape.head_width == 256,
+                "flash_verify_per_row_qsa_mode requires 24x2x256 Flash-Next QSA geometry");
+            if (requested->string() == "per_row_splits1") diag = FlashVerifyPerRowQsaDiag::splits1;
+            else if (requested->string() == "per_row_splits8") diag = FlashVerifyPerRowQsaDiag::splits8;
+            else require(requested->string() == "g12", "unknown flash_verify_per_row_qsa_mode");
+        }
+        set_flash_verify_per_row_qsa_diag(diag);
+    }
+    ~S0WidthQsa() { set_flash_verify_per_row_qsa_diag(FlashVerifyPerRowQsaDiag::off); }
+    Json flash_mode(const Json& base_route) const {
+        return shape.query_heads == 24 && !field(base_route, "splits").is_null() ? field(base_route, "mode") : Json();
+    }
+    Json route(uint32_t base, uint32_t rows, bool nax_supported) const {
+        // Without canonical verification, a single row takes the ordinary verifier even under a forced multi-row mode.
+        const bool nax = rows >= (canonical ? 1u : 2u) && nax_supported;
+        const bool g12 = nax && !canonical && shape.query_heads == 12u * shape.kv_heads && flash_verify_per_row_qsa_diag() == FlashVerifyPerRowQsaDiag::off;
+        const auto splits = !nax ? 0u : g12 ? qsa_g12_tile_splits(rows, shape) : qsa_verify_attention_splits(base, shape, canonical);
+        const char* mode = !nax ? "non_nax" : g12 ? "g12" : splits == 8 ? "per_row_splits8" : "per_row_splits1";
+        require(!requested || rows == 1 || requested->string() == mode, "requested Flash QSA mode unavailable for this prefix or verifier");
+        return Json(Json::Object{
+            {"mode", Json(mode)}, {"splits", nax ? Json::integer(splits) : Json()}, {"gate_fused", Json(!g12 && splits > 1u)},
+        });
+    }
+};
+template<class Restore, class Stage>
+void s0_prepare_bench_sample(uint32_t iteration, Restore restore, Stage stage) {
+    require(restore(), "s0_width_audit bench restore failed");
+    // PLE lookups depend on the frozen n-gram history. The staged rows can be reused for this width.
+    if (!iteration) stage();
+}
+// END S0 width audit helpers.
+#endif
 #ifdef TOKSPUR_PRIVATE_Q8_THREE_ROWS
 Json q8_three_routes_json(const MetalGraph::Q8ThreeRoutes& routes) {
     static constexpr std::array names{"raw", "packed", "hc_raw", "wide_qkv_raw", "wide_output_raw"};
@@ -2935,6 +3102,9 @@ int target_cli(int argc, char** argv) {
     std::optional<bool> native_verify_nax_m8;
     std::optional<std::filesystem::path> target_m8_splits_path;
     std::optional<bool> native_verify_hc_gdn_fused;
+    std::optional<bool> native_verify_canonical;
+    std::optional<bool> native_verify_flash_fused_mix_hc;
+    std::optional<bool> native_verify_flash_native_m16;
 #endif
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
     std::optional<bool> native_prefill_router_fast;
@@ -2947,8 +3117,7 @@ int target_cli(int argc, char** argv) {
     std::optional<DFlash2ProposalSchedule> dflash2_proposal_schedule;
     std::optional<DFlash2AneMode> dflash2_ane;
     bool dflash2_defer_context = false;
-    bool dflash2_adaptive_budget = false;
-    bool dflash2_anchor_gate = false;
+    DFlash2VerifyRows dflash2_rows;
     std::optional<std::filesystem::path> verify_cost_profile_path;
     std::optional<MeasuredCostProfile> verify_cost_profile;
     std::unique_ptr<MeasuredController> measured_controller;
@@ -3091,9 +3260,7 @@ int target_cli(int argc, char** argv) {
         }
 #endif
         else if (option == "--dflash2-verify-rows" || option == "--native-dflash2-verify-rows") {
-            require(value == "all" || value == "auto" || value == "budget", "native DFlash2 verify rows must be all, auto or budget");
-            dflash2_adaptive_budget = (value == "auto" || value == "budget");
-            dflash2_anchor_gate = value == "auto";
+            dflash2_rows = parse_dflash2_verify_rows(value);
         }
         else if (option == "--dflash2-max-drafts" || option == "--native-dflash2-max-drafts") {
             dflash2_max_drafts = parse_dflash2_max_drafts(value);
@@ -3196,6 +3363,18 @@ int target_cli(int argc, char** argv) {
         else if (option == "--verify-hc-gdn-fused" || option == "--native-verify-hc-gdn-fused") {
             require(value == "on" || value == "off", "native verify HC+GDN fused requires on/off");
             native_verify_hc_gdn_fused = value == "on";
+        }
+        else if (option == "--verify-canonical" || option == "--native-verify-canonical") {
+            require(value == "on" || value == "off", "native verify canonical requires on/off");
+            native_verify_canonical = value == "on";
+        }
+        else if (option == "--verify-flash-fused-mix-hc" || option == "--native-verify-flash-fused-mix-hc") {
+            require(value == "on" || value == "off", "native verify Flash fused mixture+HC requires on/off");
+            native_verify_flash_fused_mix_hc = value == "on";
+        }
+        else if (option == "--verify-flash-native-m16" || option == "--native-verify-flash-native-m16") {
+            require(value == "on" || value == "off", "native verify Flash native m16 requires on/off");
+            native_verify_flash_native_m16 = value == "on";
         }
 #endif
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
@@ -3764,7 +3943,8 @@ int target_cli(int argc, char** argv) {
     require(!native_ple_ram_resident.value_or(false) || has_speculative, "native PLE RAM residency requires a sampled speculative verifier");
     require(!native_mtp_fast_round.value_or(false) || mtp_sidecar.has_value(), "native MTP fast round requires the native MTP sidecar");
     require(!dflash2_defer_context || dflash2_dir.has_value(), "native DFlash2 deferred context requires DFlash2");
-    require(!dflash2_adaptive_budget || dflash2_dir.has_value(), "native DFlash2 verify rows auto requires DFlash2");
+    require(!dflash2_rows.adaptive || dflash2_dir.has_value(), "adaptive verification requires DFlash2");
+    dflash2_rows.validate(dflash2_max_drafts.value_or(dflash2_default_max_drafts), verify_cost_profile_path.has_value());
     require(!dflash2_max_drafts.has_value() || dflash2_dir.has_value(), "native DFlash2 max drafts requires DFlash2");
     require(!dflash2_vocab_slice.has_value() || dflash2_dir.has_value(), "native DFlash2 vocab slice requires DFlash2");
     require(!dflash2_vocab_gather.has_value() || (dflash2_dir.has_value() && !dflash2_vocab_slice.has_value()),
@@ -3785,6 +3965,23 @@ int target_cli(int argc, char** argv) {
         "native verify NAX m8 requires verify NAX on");
     require(!native_verify_hc_gdn_fused.value_or(false) || native_verify_nax.value_or(false),
         "native verify HC+GDN fused requires --verify-nax on");
+    if (!native_verify_canonical.has_value()) {
+        if (const char* vc_env = std::getenv("TOKSPUR_VERIFY_CANONICAL")) {
+            const std::string_view sv(vc_env);
+            require(sv == "0" || sv == "1" || sv == "off" || sv == "on",
+                "TOKSPUR_VERIFY_CANONICAL requires 0, 1, off or on");
+            native_verify_canonical = (sv == "1" || sv == "on");
+        }
+    }
+    apply_verify_flash_env_overrides(
+        native_verify_flash_fused_mix_hc,
+        native_verify_flash_native_m16,
+        std::getenv("TOKSPUR_VERIFY_FLASH_FUSED_MIX_HC"),
+        std::getenv("TOKSPUR_VERIFY_FLASH_NATIVE_M16"));
+    require(!native_verify_canonical.value_or(false) ||
+        (native_verify_nax.value_or(false) && native_verify_nax_m8.value_or(false) &&
+         native_verify_hc_gdn_fused.value_or(false) && !target_m8_splits_path.has_value()),
+        "native verify canonical requires --verify-nax on --verify-nax-m8 on --verify-hc-gdn-fused on without M8 split overrides");
 #endif
     const bool scoped_spec_ok = ((mtp_depth == 1 || mtp_depth == 2 || mtp_depth == 3) && mtp_request_carry && mtp_draft_attention == MtpDraftAttention::tiled128) ||
         (mtp_depth == 7 && mtp_request_carry && mtp_draft_attention == MtpDraftAttention::split16);
@@ -3795,6 +3992,10 @@ int target_cli(int argc, char** argv) {
 #else
     require(!checkpoint_ssd, "SSD checkpoints require the native MTP target build");
     (void)checkpoint_ssd_budget; (void)checkpoint_ssd_floor; (void)checkpoint_ssd_dir; (void)checkpoint_policy;
+#endif
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+    const bool s0_allow_layer_mask = s0_layer_mask_control(checkpoint_ssd,
+        std::getenv("TOKSPUR_QWEN4_FP32_LAYER_MASK"), std::getenv("TOKSPUR_ALLOW_S0_LAYER_MASK"));
 #endif
 #ifndef TOKSPUR_PRIVATE_PREFILL_CHUNK
     require(!overlap_prefill, "overlap prefill requires known-chunk prefill support");
@@ -4264,14 +4465,14 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST
     require(mtp_depth == 1 || !sampled_cost_manifest, "depth-two MTP does not admit the target-only COST probe");
 #endif
-    require(!dflash2_auto_draft || (verify_cost_profile_path && dflash2_dir && dflash2_adaptive_budget && dflash2_anchor_gate),
+    require(!dflash2_auto_draft || (verify_cost_profile_path && dflash2_dir && dflash2_rows.anchor_gate),
         "automatic DFlash2 drafting requires a compatible profile and automatic row selection");
     if (verify_cost_profile_path) {
         require(mtp_request_carry && (mtp_depth == 2 || mtp_depth == 3 || mtp_depth == 7) &&
             !native_verify_nax.value_or(false) && !native_verify_nax_m8.value_or(false) &&
             !native_verify_hc_gdn_fused.value_or(false) && !native_mtp_fast_round.value_or(false) &&
             mtp_lookup_mode == MtpLookupMode::off && dflash2_lookup_mode == MtpLookupMode::off &&
-            !dflash2_lookup_match.has_value() && (!dflash2_dir || (dflash2_adaptive_budget && dflash2_anchor_gate)),
+            !dflash2_lookup_match.has_value() && (!dflash2_dir || dflash2_rows.anchor_gate),
             "measured controllers require exact target verification, scoped v2 carry, fast round off and no lookup");
         MappedFile profile_file(*verify_cost_profile_path);
         require(profile_file.size() <= 1024 * 1024, "measured profile exceeds its byte bound");
@@ -4455,6 +4656,7 @@ int target_cli(int argc, char** argv) {
         if (!block_formats_explicit) block_gemv_formats = 3;
     }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+    require(!geometry.fused_projections || !dflash2_rows.capped, "DFlash2 auto8 and budget8 require Flash-Next");
     require(!geometry.fused_projections || !dflash2_dir || (known_token_capacity >= 8 &&
         dflash2_tap_dtype.value_or(DFlash2TapDtype::fp32) == DFlash2TapDtype::fp32),
         "Qwen4 DFlash2 uses eight-row verification and FP32 mixed attention taps");
@@ -5054,6 +5256,17 @@ int target_cli(int argc, char** argv) {
         file.assert_unchanged();
     }
     if (native_verify_hc_gdn_fused.has_value()) gpu.configure_verify_hc_gdn_fused(*native_verify_hc_gdn_fused);
+    const bool enable_verify_canonical = native_verify_canonical.value_or(
+        dflash2_dir.has_value() && execution == StackExecution::direct && !target_m8_splits_path.has_value());
+    require(!native_verify_canonical.value_or(false) ||
+        (gpu.supports_metal4() && gpu.verify_nax() && gpu.verify_nax_m8() && gpu.verify_hc_gdn_fused_enabled()),
+        "native verify canonical requires Metal 4 fused m8 verification");
+    gpu.configure_verify_canonical(enable_verify_canonical && gpu.supports_metal4() &&
+        gpu.verify_nax() && gpu.verify_nax_m8() && gpu.verify_hc_gdn_fused_enabled());
+    gpu.configure_verify_flash_fused_mix_hc(native_verify_flash_fused_mix_hc.value_or(true) &&
+        gpu.verify_canonical() && !geometry.fused_projections);
+    gpu.configure_verify_flash_native_m16(native_verify_flash_native_m16.value_or(true) &&
+        gpu.verify_canonical() && !geometry.fused_projections);
 #endif
     TextStack stack(gpu, std::move(weights), shape, effective_policy, spec, execution, stack_known_cap, reuse_residual); files.assert_unchanged(); own_memory_guard();
     if (native_verify_early_commit.has_value()) stack.configure_verify_early_commit(*native_verify_early_commit);
@@ -5269,7 +5482,7 @@ int target_cli(int argc, char** argv) {
             dflash2_tap_dtype.value_or(DFlash2TapDtype::fp32),
             dflash2_proposal_schedule.value_or(DFlash2ProposalSchedule::stock),
             dflash2_ane.value_or(DFlash2AneMode::off));
-        dflash2->set_adaptive_budget(dflash2_adaptive_budget);
+        dflash2->set_verify_rows(dflash2_rows);
         if (dflash2_max_drafts.has_value()) dflash2->set_max_drafts(*dflash2_max_drafts);
         if (dflash2_vocab_slice.has_value()) dflash2->configure_draft_vocab_slice(*dflash2_vocab_slice);
         if (dflash2_vocab_gather.has_value()) {
@@ -5468,7 +5681,7 @@ int target_cli(int argc, char** argv) {
         }
         for (int i = 1; i + 1 < argc; ++i) {
             const std::string_view flag(argv[i]);
-            if (flag.starts_with("--native-prefill-") || flag == "--prefill-router-fast" || flag == "--native-verify-nax" || flag == "--native-verify-nax-m8" || flag == "--native-verify-hc-gdn-fused") {
+            if (flag.starts_with("--native-prefill-") || flag == "--prefill-router-fast" || flag == "--native-verify-nax" || flag == "--native-verify-nax-m8" || flag == "--native-verify-hc-gdn-fused" || flag == "--native-verify-canonical" || flag == "--verify-canonical" || flag == "--verify-flash-fused-mix-hc" || flag == "--native-verify-flash-fused-mix-hc" || flag == "--verify-flash-native-m16" || flag == "--native-verify-flash-native-m16") {
                 feed_str(flag); feed_str(argv[i + 1]);
             }
         }
@@ -5785,8 +5998,9 @@ int target_cli(int argc, char** argv) {
         feed_pod(mtp_depth);
         feed_pod(host_logit_views);
         feed_pod(dflash2_defer_context);
-        if (dflash2_adaptive_budget) feed_pod(dflash2_adaptive_budget);
-        if (dflash2_adaptive_budget && !dflash2_anchor_gate) {
+        if (dflash2_rows.adaptive) feed_pod(dflash2_rows.adaptive);
+        if (dflash2_rows.capped) feed_str(dflash2_rows.name);
+        if (dflash2_rows.adaptive && !dflash2_rows.anchor_gate) {
             const bool budget_without_anchor_gate = true;
             feed_pod(budget_without_anchor_gate);
         }
@@ -5797,6 +6011,8 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         if (native_verify_nax_m8.has_value()) feed_opt_bool(native_verify_nax_m8);
         if (native_verify_hc_gdn_fused.has_value()) feed_opt_bool(native_verify_hc_gdn_fused);
+        if (native_verify_canonical.has_value()) feed_opt_bool(native_verify_canonical);
+        append_verify_flash_ssd_identity(feed_bytes, native_verify_flash_fused_mix_hc, native_verify_flash_native_m16);
 #endif
         if (dflash2_max_drafts.has_value()) feed_pod(*dflash2_max_drafts);
         if (dflash2_vocab_slice.has_value()) feed_pod(*dflash2_vocab_slice);
@@ -5949,7 +6165,24 @@ int target_cli(int argc, char** argv) {
     // Whole conversations parked in host RAM when another conversation takes the single live lane. Exact token keys; the Rust
     // session names the whole new prompt on its first fresh packet so a lane longer than one input packet can be matched.
     ParkedLanes<SharedPrefixAnchor> parked;
-    if (parked_lane_budget_bytes) reclaim_parked = [&]() { return parked.reclaim(); };
+    struct PrestagedPark {
+        bool valid = false;
+        uint32_t pfx = 0;
+        uint32_t borrowed = 0;
+        uint64_t resident_epoch = 0;
+        uint64_t stack_bytes = 0;
+        uint64_t mtp_bytes = 0;
+        uint32_t mtp_first = 1;
+        uint32_t mtp_rows = 0;
+        CheckpointBytes payload;
+    } prestaged_park;
+    const auto parked_usage = [&] { return ParkedUsage{parked.bytes, prestaged_park.payload.size()}; };
+    ParkedUsage parked_on_entry;
+    if (parked_lane_budget_bytes) reclaim_parked = [&]() {
+        const auto extra = uint64_t(prestaged_park.payload.size());
+        prestaged_park = {};
+        return checked_add(parked.reclaim(), extra);
+    };
     const auto has_active_mtp = [&]() -> bool {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         return bool(mtp) || bool(dflash2);
@@ -5971,14 +6204,23 @@ int target_cli(int argc, char** argv) {
 #endif
         );
     bool transient_lane = false;
-    const bool share_rows = kv_mode == "share" && transient_enabled && shared_prefix_cache_enabled
+    const bool explicit_share_rows = kv_mode == "share" && transient_enabled && shared_prefix_cache_enabled
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         && dflash2 && !ssd_manager
 #else
         && false
 #endif
         ;
-    require(kv_mode != "share" || share_rows,
+    const bool share_rows = (explicit_share_rows ||
+        (kv_mode == "auto" && !worker_broker && !checkpoint_slots && !prompt_lookup)) &&
+        transient_enabled && shared_prefix_cache_enabled
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        && dflash2 && !ssd_manager
+#else
+        && false
+#endif
+        ;
+    require(kv_mode != "share" || explicit_share_rows,
         "shared KV requires DFlash2 with RAM parking and shared prefixes, without SSD checkpoints");
     require(kv_mode != "verify" || transient_enabled, "transient verification requires parked Qwen4 or DFlash2 conversations");
     // One physical QSA prefix per worker. Resets leave those bytes in
@@ -6006,7 +6248,7 @@ int target_cli(int argc, char** argv) {
         agent_lookup = batch_mode == "lookup";
         agent_batch = agent_lookup || batch_mode == "1" || batch_mode == "on";
     }
-    require(!agent_batch || (share_rows && native_prefill_chunks == GdnChunkMode::fused &&
+    require(!agent_batch || (explicit_share_rows && native_prefill_chunks == GdnChunkMode::fused &&
             known_token_capacity >= 512), "batched agents require shared KV and fused chunked prefill");
 #else
     if (const char* batch_env = read_env_with_alias("TOKSPUR_AGENT_BATCH", "TOKSPUR_PERF_BATCH")) {
@@ -6089,7 +6331,7 @@ int target_cli(int argc, char** argv) {
     const bool use_reference = reference_env && std::string_view(reference_env) == "1";
     require(!reference_env || use_reference || std::string_view(reference_env) == "0",
             "TOKSPUR_PERF_FLASH_REFERENCE must be 0 or 1");
-    require(!use_reference || (compact_flash && share_rows),
+    require(!use_reference || (compact_flash && explicit_share_rows),
             "Flash-Next reference gain requires compact 1M shared KV");
     std::optional<FlashReference> references;
     {
@@ -6231,7 +6473,9 @@ int target_cli(int argc, char** argv) {
                 {"imported_weight_backing_bytes", Json::integer(gpu.memory().imported_backing_bytes)},
                 {"row_cache_charged_bytes", Json::integer(cache.charged_bytes())},
                 {"shared_prefix_anchor_bytes", Json::integer(shared_prefix_cache.occupied_bytes)},
-                {"parked_lane_bytes", Json::integer(parked.bytes)},
+                {"parked_lane_bytes", Json::integer(parked_usage().total())},
+                {"parked_lane_bytes_on_entry", Json::integer(parked_on_entry.total())},
+                {"staged_lane_bytes_on_entry", Json::integer(parked_on_entry.staged)},
                 {"ssd_staging_bytes", Json::integer(staging)}, {"reserve_bytes", Json::integer(memory_plan_reserve_bytes)},
                 {"room_bytes", Json::integer(plan.room)}, {"rule", Json(std::string("half_of_room"))},
                 {"would_allow_cache_bytes", Json::integer(plan.would_allow_cache_bytes)},
@@ -6480,6 +6724,8 @@ int target_cli(int argc, char** argv) {
                 if (native_mtp_fast_round.has_value()) fields.emplace_back("native_mtp_fast_round", Json(mtp && mtp->fast_round()));
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
                 if (native_verify_hc_gdn_fused.has_value()) fields.emplace_back("native_verify_hc_gdn_fused", Json(gpu.verify_hc_gdn_fused_enabled()));
+                if (gpu.verify_canonical() || native_verify_canonical.has_value())
+                    fields.emplace_back("native_verify_canonical", Json(gpu.verify_canonical()));
 #endif
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
                 if (native_prefill_router_fast.has_value()) fields.emplace_back("native_prefill_router_fast", Json(gpu.prefill_router_fast()));
@@ -6487,9 +6733,15 @@ int target_cli(int argc, char** argv) {
                 fields.emplace_back("native_dflash2_defer_context", Json(dflash2 && dflash2->deferred_context()));
                 if (dflash2) {
                     fields.emplace_back("native_dflash2_precision", Json(dflash2->precision() == DFlash2Precision::bf16 ? "bf16" : "q8_0"));
-                    fields.emplace_back("native_dflash2_verify_rows", Json(!dflash2->adaptive_budget() ? "all" : (dflash2_anchor_gate ? "auto" : "budget")));
-                    if (dflash2_max_drafts.has_value()) fields.emplace_back("native_dflash2_max_drafts", Json::integer(dflash2->max_drafts()));
-                    if (!verify_cost_profile && dflash2->burst_max_drafts() > 7u) {
+                    fields.emplace_back("native_dflash2_verify_rows", Json(dflash2_rows.name));
+                    if (dflash2_rows.capped) {
+                        // The proposal cap stays at seven even when the stack prepared a wider verifier.
+                        fields.emplace_back("native_dflash2_prepared_rows", Json::integer(dflash2_verify16 ? 16u : 8u));
+                        fields.emplace_back("native_verify_nax", Json(gpu.verify_nax()));
+                        fields.emplace_back("native_verify_nax_m8", Json(gpu.verify_nax_m8()));
+                    }
+                    if (dflash2_max_drafts.has_value() || dflash2_rows.capped) fields.emplace_back("native_dflash2_max_drafts", Json::integer(dflash2->max_drafts()));
+                    if (!dflash2_rows.capped && !verify_cost_profile && dflash2->burst_max_drafts() > 7u) {
                         fields.emplace_back("native_dflash2_burst_max_drafts", Json::integer(dflash2->burst_max_drafts()));
                     }
                     if (dflash2_vocab_slice.has_value()) fields.emplace_back("native_dflash2_vocab_slice", Json::integer(dflash2->draft_vocab_slice()));
@@ -6641,9 +6893,19 @@ int target_cli(int argc, char** argv) {
         // Report optional execution diagnostics on the terminal reply.
         if (live_round) {
 #if defined(TOKSPUR_PRIVATE_PREFILL_CHUNK) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            const bool has_verify_nax = value.find("native_verify_nax") != nullptr;
+            const bool has_verify_nax_m8 = value.find("native_verify_nax_m8") != nullptr;
+#endif
             auto fields = std::move(value).take_object();
             report_dense_identity(fields);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            if (native_verify_nax.has_value() && !has_verify_nax) {
+                fields.emplace_back("native_verify_nax", Json(gpu.verify_nax()));
+            }
+            if (native_verify_nax_m8.has_value() && !has_verify_nax_m8) {
+                fields.emplace_back("native_verify_nax_m8", Json(gpu.verify_nax_m8()));
+            }
             report_grouped_identity(fields);
 #endif
             return Json(std::move(fields));
@@ -6942,10 +7204,10 @@ int target_cli(int argc, char** argv) {
             fields.emplace_back("perflevel0_physical_cpus", Json::integer(perflevel0_physical_cpus()));
             fields.emplace_back("perflevel1_physical_cpus", Json::integer(perflevel1_physical_cpus()));
             fields.emplace_back("ple_async_workers", Json::integer(PleAsyncGatherer::default_worker_count()));
-            if (native_verify_nax.has_value()) {
+            if (native_verify_nax.has_value() && !value.find("native_verify_nax")) {
                 fields.emplace_back("native_verify_nax", Json(gpu.verify_nax()));
             }
-            if (native_verify_nax_m8.has_value()) {
+            if (native_verify_nax_m8.has_value() && !value.find("native_verify_nax_m8")) {
                 fields.emplace_back("native_verify_nax_m8", Json(gpu.verify_nax_m8()));
             }
             report_grouped_identity(fields);
@@ -7216,7 +7478,7 @@ int target_cli(int argc, char** argv) {
         {"resident_rows_v1", Json(share_rows)},
         {"agent_batch_v2", Json(agent_batch)},
         {"agent_lookup_v1", Json(agent_lookup)},
-        {"agent_plain_start_v1", Json(share_rows)},
+        {"agent_plain_start_v1", Json(explicit_share_rows)},
         {"prompt_retry_v1", Json(parked_lane_budget_bytes > 0 && has_active_mtp())},
         {"host_row_cache_charged_bytes", Json::integer(cache.charged_bytes())}, {"native_limit_bytes", Json::integer(native_limit)},
         {"ple_cache", Json(Json::Object{{"hits", Json::integer(cache.stats().hits)}, {"misses", Json::integer(cache.stats().misses)}, {"evictions", Json::integer(cache.stats().evictions)}, {"failures", Json::integer(cache.stats().failures)}})},
@@ -7281,6 +7543,7 @@ int target_cli(int argc, char** argv) {
             bool active;
             StepVerifyScope(MetalGraph& g_in, bool on) : g(g_in), active(on) {
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+                active = active && !g.verify_canonical();
                 if (active) g.set_verify_nax_scope(true);
 #else
                 (void)g; (void)active;
@@ -7315,7 +7578,7 @@ int target_cli(int argc, char** argv) {
 #endif
             const auto started = Clock::now();
             if (dflash2->deferred_context() && dflash2_ordinary_step) {
-                mtp_prime_gpu_ms += dflash2->flush_context().gpu_ms;
+                if (dflash2->deferred_context_rows()) mtp_prime_gpu_ms += dflash2->flush_context().gpu_ms;
                 dflash2->stage_context_commit(cap.rows, 1, base_before);
             } else {
                 const auto batch = dflash2->commit_context(cap.rows, 1, base_before);
@@ -8344,7 +8607,12 @@ int target_cli(int argc, char** argv) {
     bool save_retry_boundary = false;
     const auto park_live_lane = [&](const Request* incoming_reset_job = nullptr,
                                     uint32_t min_tokens = parked_lane_min_tokens,
-                                    bool is_prompt_boundary = false) {
+                                    ParkedLaneOptions options = {}) {
+        struct ClearPrestagedOnExit {
+            PrestagedPark& slot;
+            ~ClearPrestagedOnExit() { slot = {}; }
+        } clear_prestaged_guard{prestaged_park};
+        const bool is_prompt_boundary = options.is_prompt_boundary;
         if (live_gpu_lanes) return;
         if (!parked_lane_budget_bytes) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -8398,10 +8666,11 @@ int target_cli(int argc, char** argv) {
         const uint64_t needed = checked_add(checked_add(stack_bytes, mtp_bytes),
             (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t));
         auto plan = plan_parked_lane_admission(parked.lanes, parked.bytes, parked_lane_budget_bytes,
-            lane_tokens, has_logits, sampler.options(), needed, incoming_reset_job, is_prompt_boundary);
+            lane_tokens, has_logits, sampler.options(), needed, incoming_reset_job, options);
         if (incoming_reset_job && std::any_of(plan.pre_copy_evictions.begin(), plan.pre_copy_evictions.end(),
             [&](size_t i) { return incoming_reset_job->exact_retry_match(parked.lanes[i]); })) return;
         if (plan.refresh_exact_index) {
+            prestaged_park = {};
             auto& existing = parked.lanes[*plan.refresh_exact_index];
             if (!borrowed && existing.resident) {
                 const uint64_t required = checked_add(stack_bytes, existing.mtp_bytes);
@@ -8428,9 +8697,41 @@ int target_cli(int argc, char** argv) {
             return;
         }
         if (plan.skip_without_penalty) return;
-        if (plan.budget_exceeded) { fallback_spill_ssd(); ++parked.skips; return; }
+        if (plan.budget_exceeded) {
+            fallback_spill_ssd();
+            ++parked.skips;
+            // Planner refusals only: a park the host memory check skips
+            // after the guard kept a lane is an ordinary skip.
+            if (plan.refused_for_resume) ++parked.resume_skips;
+            return;
+        }
+        const uint32_t cur_mtp_first =
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            checkpoint_owner ? checkpoint_owner->first_absolute_position() : 1u;
+#else
+            1u;
+#endif
+        const uint32_t cur_mtp_rows =
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            checkpoint_owner ? checkpoint_owner->cache_rows() : 0u;
+#else
+            0u;
+#endif
+        const uint64_t payload_bytes = checked_add(stack_bytes, mtp_bytes);
+        const bool use_prestaged = prestaged_park.valid &&
+            prestaged_park.pfx == pfx &&
+            prestaged_park.borrowed == borrowed &&
+            prestaged_park.resident_epoch == resident.epoch &&
+            prestaged_park.stack_bytes == stack_bytes &&
+            prestaged_park.mtp_bytes == mtp_bytes &&
+            prestaged_park.mtp_first == cur_mtp_first &&
+            prestaged_park.mtp_rows == cur_mtp_rows &&
+            prestaged_park.payload.size() == payload_bytes;
+        if (!use_prestaged) prestaged_park = {};
+        const uint64_t extra_needed = use_prestaged ? (needed - payload_bytes) : needed;
         const auto pre_m = memory();
-        const uint64_t net_needed = needed > plan.pre_copy_reclaimed_bytes ? needed - plan.pre_copy_reclaimed_bytes : 0;
+        const uint64_t net_needed = extra_needed > plan.pre_copy_reclaimed_bytes
+            ? extra_needed - plan.pre_copy_reclaimed_bytes : 0;
         if (!cache_allocation_admitted(pre_m, net_needed) || pre_m.free_file < checked_add(net_needed, park_file_reserve)) {
             fallback_spill_ssd();
             ++parked.skips;
@@ -8445,7 +8746,7 @@ int target_cli(int argc, char** argv) {
             }
         }
         const auto m = memory();
-        if (!cache_allocation_admitted(m, needed) || m.free_file < checked_add(needed, park_file_reserve)) {
+        if (!cache_allocation_admitted(m, extra_needed) || m.free_file < checked_add(extra_needed, park_file_reserve)) {
             fallback_spill_ssd();
             ++parked.skips;
             return;
@@ -8482,12 +8783,17 @@ int target_cli(int argc, char** argv) {
         lane.controller_state = has_speculative ? mtp_generation.controller_state() : StageAControllerState{};
 #endif
         if (has_logits) lane.logits = retained.get(pfx).logits;
-        lane.payload.allocate(size_t(stack_bytes + mtp_bytes));
-        if (!stack.read_ssd_checkpoint_span(0, lane.payload.view().first(size_t(stack_bytes)), borrowed)) { ++parked.skips; return; }
+        if (use_prestaged) {
+            lane.payload = std::move(prestaged_park.payload);
+            prestaged_park = {};
+        } else {
+            lane.payload.allocate(size_t(stack_bytes + mtp_bytes));
+            if (!stack.read_ssd_checkpoint_span(0, lane.payload.view().first(size_t(stack_bytes)), borrowed)) { ++parked.skips; return; }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-        if (mtp_bytes > 0 && (!checkpoint_owner || !checkpoint_owner->read_ssd_cache_span(0,
-                lane.payload.view().subspan(size_t(stack_bytes), size_t(mtp_bytes))))) { ++parked.skips; return; }
+            if (mtp_bytes > 0 && (!checkpoint_owner || !checkpoint_owner->read_ssd_cache_span(0,
+                    lane.payload.view().subspan(size_t(stack_bytes), size_t(mtp_bytes))))) { ++parked.skips; return; }
 #endif
+        }
         lane.last_access_tick = ++shared_prefix_cache.tick;
         parked.lanes.push_back(std::move(lane));
         parked.bytes += parked.lanes.back().ram_bytes();
@@ -8502,8 +8808,95 @@ int target_cli(int argc, char** argv) {
         ++parked.parks;
         prefilled_prompt_tokens_this_turn = 0;
     };
+    const bool s0_timing = std::getenv("TOKSPUR_S0_TURN_TIMING") || std::getenv("TOKSPUR_DUMP_VERIFY_PROFILE");
+    struct S0TurnTiming {
+        uint32_t packets = 0, in_place_prefix_rows = 0, boundary_park_calls = 0;
+        double prefill_ms = 0, reset_park_ms = 0, boundary_park_ms = 0, restore_ms = 0, capture_ms = 0;
+        S0GroupDecodeTiming group{};
+    } s0_turn;
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+    struct AuthoritativePrefillAnchor {
+        bool valid = false;
+        uint32_t prefix = 0;
+        uint64_t lane_epoch = 0;
+        uint64_t sampler_seed = 0;
+        uint64_t entropy_words = 0;
+        uint8_t utf8_state = 0;
+        uint32_t token_id = 0;
+        float source_logit = 0.0f;
+        AnchorEntropyMetrics metrics{};
+    } prefill_anchor;
+#endif
+    const auto attach_s0 = [&](Json v) {
+        if (!s0_timing) return v;
+        auto f = std::move(v).take_object();
+        f.emplace_back("s0_turn_prefill", Json(Json::Object{
+            {"packets", Json::integer(s0_turn.packets)},
+            {"total_prefill_wall_ms", number(s0_turn.prefill_ms)},
+            {"park_wall_ms", number(s0_turn.reset_park_ms)},
+            {"prompt_boundary_park_calls", Json::integer(s0_turn.boundary_park_calls)},
+            {"prompt_boundary_park_wall_ms", number(s0_turn.boundary_park_ms)},
+            {"restore_wall_ms", number(s0_turn.restore_ms)},
+            {"capture_wall_ms", number(s0_turn.capture_ms)},
+            {"in_place_prefix_rows_before_park", Json::integer(s0_turn.in_place_prefix_rows)},
+            {"stack_known_cap", Json::integer(stack_known_cap)},
+            {"use_prefill_nax_4k", Json(use_prefill_nax_4k)},
+        }));
+        const auto& gd = s0_turn.group;
+        if (gd.lane_group_rounds > 0 || gd.leader_commands > 0) {
+            require(gd.balanced(), "grouped decode timings disagree with verification histograms");
+            Json::Array lw_hist, wide_hist, pr_hist, sp_hist, call_w_arr;
+            for (size_t i = 1; i < gd.lane_logical_width_hist.size(); ++i)
+                (i <= 8 ? lw_hist : wide_hist).push_back(Json::integer(gd.lane_logical_width_hist[i]));
+            for (size_t i = 1; i < gd.leader_packed_total_rows_hist.size(); ++i)
+                pr_hist.push_back(Json::integer(gd.leader_packed_total_rows_hist[i]));
+            for (size_t i = 1; i < gd.leader_subpasses_per_call_hist.size(); ++i)
+                sp_hist.push_back(Json::integer(gd.leader_subpasses_per_call_hist[i]));
+            for (const auto& tup : gd.leader_call_widths) {
+                Json::Array row;
+                for (uint8_t wv : tup) row.push_back(Json::integer(wv));
+                call_w_arr.push_back(Json(std::move(row)));
+            }
+            f.emplace_back("s0_group_decode", Json(Json::Object{
+                {"lane_group_rounds", Json::integer(gd.lane_group_rounds)},
+                {"lane_packed_rounds", Json::integer(gd.lane_packed_rounds)},
+                {"lane_packed_2lane_rounds", Json::integer(gd.lane_packed_2lane_rounds)},
+                {"lane_packed_3lane_rounds", Json::integer(gd.lane_packed_3lane_rounds)},
+                {"lane_packed_4lane_rounds", Json::integer(gd.lane_packed_4lane_rounds)},
+                {"lane_multi_subpass_rounds", Json::integer(gd.lane_multi_subpass_rounds)},
+                {"lane_solo_overflow_rounds", Json::integer(gd.lane_solo_overflow_rounds)},
+                {"lane_unpaired_solo_rounds", Json::integer(gd.lane_unpaired_solo_rounds)},
+                {"lane_single_token_rounds", Json::integer(gd.lane_single_token_rounds)},
+                {"lane_logical_width_hist_1_to_8", Json(std::move(lw_hist))},
+                {"lane_logical_width_hist_9_to_16", Json(std::move(wide_hist))},
+                {"leader_commands", Json::integer(gd.leader_commands)},
+                {"leader_drain_only_commands", Json::integer(gd.leader_drain_only_commands)},
+                {"leader_calls", Json::integer(gd.leader_calls)},
+                {"leader_wall_ms", number(gd.leader_wall_ms)},
+                {"leader_draft_prep_wall_ms", number(gd.leader_draft_prep_wall_ms)},
+                {"leader_packed_subpasses", Json::integer(gd.leader_packed_subpasses)},
+                {"leader_packed_subpass_wall_ms", number(gd.leader_packed_subpass_wall_ms)},
+                {"leader_packed_subpass_gpu_ms", number(gd.leader_packed_subpass_gpu_ms)},
+                {"leader_packed_total_rows_hist_1_to_8", Json(std::move(pr_hist))},
+                {"leader_subpasses_per_call_hist_1_to_4", Json(std::move(sp_hist))},
+                {"leader_solo_overflow_subpasses", Json::integer(gd.leader_solo_overflow_subpasses)},
+                {"leader_solo_overflow_wall_ms", number(gd.leader_solo_overflow_wall_ms)},
+                {"leader_solo_overflow_gpu_ms", number(gd.leader_solo_overflow_gpu_ms)},
+                {"leader_unpaired_solo_subpasses", Json::integer(gd.leader_unpaired_solo_subpasses)},
+                {"leader_unpaired_solo_wall_ms", number(gd.leader_unpaired_solo_wall_ms)},
+                {"leader_unpaired_solo_gpu_ms", number(gd.leader_unpaired_solo_gpu_ms)},
+                {"leader_single_subpasses", Json::integer(gd.leader_single_subpasses)},
+                {"leader_single_wall_ms", number(gd.leader_single_wall_ms)},
+                {"leader_target_switches", Json::integer(gd.leader_target_switches)},
+                {"leader_target_switch_wall_ms", number(gd.leader_target_switch_wall_ms)},
+                {"leader_target_switch_copied_bytes", Json::integer(gd.leader_target_switch_copied_bytes)},
+                {"leader_call_widths", Json(std::move(call_w_arr))},
+            }));
+        }
+        return Json(std::move(f));
+    };
     const auto maybe_park_prompt_boundary = [&]() {
-        if (!parked_lane_budget_bytes || !lane_tokens_valid || broker) return;
+        if (live_gpu_lanes || !parked_lane_budget_bytes || !lane_tokens_valid || broker) return;
 #ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
         if (fixed_operator_screen) return;
 #endif
@@ -8519,7 +8912,13 @@ int target_cli(int argc, char** argv) {
         if (lane_tokens.size() != stack.position()) return;
         const uint32_t gap = save_retry_boundary ? 1 : 512;
         if (should_park_prompt_boundary(parked.lanes, lane_tokens, sampler.options(), prefilled_prompt_tokens_this_turn, gap)) {
-            park_live_lane(nullptr, gap, true);
+            // Prompt boundary parking runs outside the packet prefill timer.
+            const auto started = s0_timing ? Clock::now() : Clock::time_point{};
+            park_live_lane(nullptr, gap, {.is_prompt_boundary = true});
+            if (s0_timing) {
+                s0_turn.boundary_park_ms += milliseconds(started);
+                ++s0_turn.boundary_park_calls;
+            }
         }
     };
     [[maybe_unused]] bool session_generated_since_reset = false;
@@ -8533,6 +8932,19 @@ int target_cli(int argc, char** argv) {
     PrefillTop10MixtureTelemetry last_prefill_top10_mixture_stats{};
     SavedPrefillTiming last_prefill_timing{};
 #endif
+    const auto s0_note_reset_park = [&](const Request& req, const auto& do_park) {
+        if (!s0_timing || live_gpu_lanes) return do_park();
+        uint32_t same_rows = 0;
+        if (lane_tokens_valid && !lane_tokens.empty()) {
+            const auto& incoming = !req.lane_prompt.empty() ? req.lane_prompt : req.tokens;
+            const size_t lim = std::min(lane_tokens.size(), incoming.size());
+            while (same_rows < lim && lane_tokens[same_rows] == incoming[same_rows]) ++same_rows;
+        }
+        const auto park_started = Clock::now();
+        do_park();
+        s0_turn.reset_park_ms = milliseconds(park_started);
+        s0_turn.in_place_prefix_rows = same_rows;
+    };
     const size_t prefill_slice_cap =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         (native_prefill_dense_nax && native_prefill_grouped_nax) ? size_t(stack_known_cap) : std::min<size_t>(known_token_capacity, 512u);
@@ -8594,13 +9006,18 @@ int target_cli(int argc, char** argv) {
     const size_t max_wire_nodes = target_context_length > 131072 ? target_context_length + 65536 : target_context_length > 65536 ? 600000 : 300000;
     std::string line;
     while (true) {
+        TargetReply reply;
+        bool s0_mutating = false;
         try {
             if (!read_line(std::cin, line, max_wire_bytes)) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                reply.closed = true; // EOF leaves no outstanding command.
                 if (std::cin.eof() && !std::cin.bad()) spill_turn_tail(true);
 #endif
                 break;
             }
+            // The incoming command may consume or drop the snapshot prepared after the last reply.
+            parked_on_entry = parked_usage();
             const auto position = stack.position();
             const auto wire = parse_json(line, {max_wire_bytes, max_wire_nodes, 8});
             std::optional<BrokerCommand> ticket;
@@ -8617,9 +9034,9 @@ int target_cli(int argc, char** argv) {
                 // Never use the ordinary command recovery path after a
                 // partially completed bank exchange. Invalidate this epoch.
                 try {
-                    std::cout << live_command(body).dump() << std::endl;
+                    reply.finish(std::cout, live_command(body).dump());
                 } catch (const std::exception& e) {
-                    emit_error(e, true);
+                    if (!reply.closed) emit_error(e, true);
                     return 1;
                 }
                 continue;
@@ -8678,7 +9095,7 @@ int target_cli(int argc, char** argv) {
                     const auto draft_first = checkpoint_owner->first_absolute_position(), draft_rows = checkpoint_owner->cache_rows();
                     const auto row_cache_bytes = cache.charged_bytes();
                     const auto anchor_count = shared_prefix_cache.anchors.size();
-                    const uint64_t parked_count = parked.lanes.size(), parked_bytes = parked.bytes, evictions = parked.evictions;
+                    const uint64_t parked_count = parked.lanes.size(), parked_bytes = parked_usage().total(), evictions = parked.evictions;
                     const auto attempts = cache_reclamations, released = cache_reclaimed_bytes, allocator = cache_allocator_released_bytes;
                     require(row_cache_bytes > 0, "reclamation diagnostic requires a populated row cache");
                     unsigned readings = 0; Memory after{};
@@ -8689,7 +9106,7 @@ int target_cli(int argc, char** argv) {
                     }, reclaim_own_caches);
                     require(readings == 2 && cache_reclamations == attempts + 1 && cache_reclaimed_bytes > released &&
                         cache.charged_bytes() < row_cache_bytes && shared_prefix_cache.anchors.empty() && shared_prefix_cache.recent_prefixes.empty() &&
-                        shared_prefix_cache.active_tokens.empty() && !shared_prefix_cache.active_valid && parked.lanes.empty() && parked.bytes == 0 &&
+                        shared_prefix_cache.active_tokens.empty() && !shared_prefix_cache.active_valid && parked.lanes.empty() && parked_usage().total() == 0 &&
                         parked.evictions == evictions + parked_count && cache_reclaimed_bytes - released >= parked_bytes,
                         "reclamation diagnostic did not release the host caches exactly once");
                     require(stack.position() == position && stack.ssd_checkpoint_payload_bytes() == stack_bytes &&
@@ -8701,7 +9118,7 @@ int target_cli(int argc, char** argv) {
                         sampling_json(sampler, position).dump() == sampling && mtp_generation.controller_state() == controller &&
                         !mtp_generation.active() && !mtp_generation.pending_overflow() && !mtp_generation.carry().peek(position),
                         "reclamation changed accepted model, sampling or controller state");
-                    std::cout << decorate(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(Json::Array{})},
+                    reply.finish(std::cout, decorate(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(Json::Array{})},
                         {"committed_prefix", Json::integer(position)}, {"carrier_cache_reclaim", Json(Json::Object{
                             {"injected_guard_readings", Json(true)}, {"persistent_warning", Json(persistent)}, {"admitted", Json(admitted)},
                             {"guard_readings", Json::integer(readings)}, {"reclamation_attempts", Json::integer(cache_reclamations - attempts)},
@@ -8712,7 +9129,7 @@ int target_cli(int argc, char** argv) {
                             {"stack_bytes", Json::integer(stack_bytes)}, {"drafter_bytes", Json::integer(draft_bytes)},
                             {"stack_sha256", Json(stack_hash)}, {"drafter_sha256", Json(draft_hash)}, {"complete_logits_sha256", Json(logits_hash)},
                             {"full_rng_unchanged", Json(true)}, {"controller_unchanged", Json(true)}, {"accepted_state_unchanged", Json(true)}})},
-                        {"timings_qualified", Json(false)}})).dump() << std::endl;
+                        {"timings_qualified", Json(false)}})).dump());
                     continue;
                 }
 #endif
@@ -8733,7 +9150,7 @@ int target_cli(int argc, char** argv) {
                         require(spill_to_ssd(ssd_token_history, false), "warm checkpoint capture failed");
                 }
                 own_memory_guard();
-                std::cout << decorate(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(Json::Array{})},
+                reply.finish(std::cout, decorate(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(Json::Array{})},
                     {"committed_prefix", Json::integer(position)}, {"carrier_warm_state", Json(Json::Object{
                         {"execution_digest", Json(hex(ssd_execution_digest_for(uint32_t(stack.execution()), stack.known_residual_reuse(), gpu.kernel_policy())))},
                         {"stack_sha256", Json(stack_hash)}, {"drafter_sha256", Json(draft_hash)},
@@ -8744,7 +9161,7 @@ int target_cli(int argc, char** argv) {
                         {"primed_mapped_regions", Json::integer(primed_regions)},
                         {"drafter_first", Json::integer(checkpoint_owner->first_absolute_position())}, {"drafter_rows", Json::integer(checkpoint_owner->cache_rows())},
                         {"generation_active", Json(false)}, {"pending", Json::integer(0)}, {"carried", Json(false)},
-                        {"fresh_rng", Json(fresh_rng)}, {"sampling", sampling_json(sampler, position)}})}, {"timings_qualified", Json(false)}})).dump() << std::endl;
+                        {"fresh_rng", Json(fresh_rng)}, {"sampling", sampling_json(sampler, position)}})}, {"timings_qualified", Json(false)}})).dump());
                 continue;
             }
 #endif
@@ -8755,6 +9172,7 @@ int target_cli(int argc, char** argv) {
                 files.assert_unchanged(); own_memory_guard();
                 const auto started = Clock::now(); uint32_t common = position; std::string outcome;
                 if (ticket->begin) {
+                    if (s0_timing) s0_turn = {};
                     std::vector<uint32_t> future; future.reserve(field(body, "prompt_ids").array().size());
                     for (const auto& id : field(body, "prompt_ids").array()) future.push_back(uint32_t(id.unsigned_integer()));
                     const bool reuse = field(body, "allow_restore").boolean();
@@ -8877,7 +9295,7 @@ int target_cli(int argc, char** argv) {
                     broker->published(*ticket); broker->captured(); outcome = "captured";
                 }
                 const auto stop = retained.stop_id();
-                std::cout << decorate(Json(Json::Object{{"event", Json("control_done")}, {"op", Json(ticket->begin ? "branch_begin" : "branch_capture")},
+                reply.finish(std::cout, decorate(Json(Json::Object{{"event", Json("control_done")}, {"op", Json(ticket->begin ? "branch_begin" : "branch_capture")},
                     {"outcome", Json(outcome)}, {"model_steps", Json::integer(0)}, {"generated_ids", Json(Json::Array{})},
                     {"common_prefix", Json::integer(common)}, {"committed_prefix", Json::integer(stack.position())},
                     {"sampling", sampling_json(sampler, stack.position())}, {"stop_id", stop ? Json::integer(*stop) : Json()},
@@ -8885,9 +9303,1268 @@ int target_cli(int argc, char** argv) {
                     {"checkpoint_slots", Json::integer(checkpoint_slots)}, {"checkpoint_combined_budget_bytes", Json::integer(checkpoint_budget)},
                     {"checkpoint_host_bytes", Json::integer(branches->charged_bytes())}, {"checkpoint_store_host_bytes", Json::integer(stack.checkpoint_memory().host_metadata_bytes)},
                     {"checkpoint_gpu_bytes", Json::integer(stack.checkpoint_memory().gpu_charged_bytes)}, {"checkpoint_retained", Json::integer(branches->retained_count())},
-                    {"control_wall_ms", number(milliseconds(started))}, {"timings_qualified", Json(false)}})).dump() << std::endl;
+                    {"control_wall_ms", number(milliseconds(started))}, {"timings_qualified", Json(false)}})).dump());
                 continue;
             }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+            if (const auto* mask_cmd = body.find("s0_set_qwen4_fp32_layer_mask")) {
+                require(s0_allow_layer_mask, "TOKSPUR_ALLOW_S0_LAYER_MASK not enabled");
+                require(geometry.fused_projections && !checkpoint_slots && !worker_broker && !prompt_lookup && !live_gpu_lanes && !transient_lane,
+                    "S0 layer mask changes require an isolated Qwen4 target");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                require(!mtp && !mtp_generation.active() && !mtp_generation.pending_overflow(), "S0 layer mask changes require an idle target or DFlash2 worker");
+#endif
+                const uint64_t mval = mask_cmd->unsigned_integer();
+                require(mval <= 0xffull, "S0 Qwen4 layer mask out of 8-bit range");
+                s0_mutating = true;
+                set_qwen4_fp32_layer_mask(uint32_t(mval));
+                prestaged_park = {};
+                cross_packet_ple_prefetch.clear();
+                ordinary_multi_packet_prompt.clear();
+                shared_prefix_cache.anchors.clear();
+                shared_prefix_cache.recent_prefixes.clear();
+                shared_prefix_cache.active_tokens.clear();
+                shared_prefix_cache.active_valid = false;
+                shared_prefix_cache.occupied_bytes = 0;
+                parked.lanes.clear();
+                parked.bytes = 0;
+                resident.rewind(0);
+                lane_tokens.clear();
+                lane_tokens_valid = false;
+                stack.reset();
+                retained.clear();
+                sampler.invalidate();
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                prefill_anchor = {};
+                static_cast<void>(mtp_generation.clear());
+                if (dflash2) dflash2->reset();
+                if (mtp_lookup) { static_cast<void>(mtp_lookup->reset()); mtp_lookup_valid = true; }
+#endif
+                reply.finish(std::cout, Json(Json::Object{
+                    {"event", Json("s0_layer_mask_done")},
+                    {"qwen4_fp32_layer_mask", Json::integer(qwen4_fp32_layer_mask())},
+                }).dump());
+                continue;
+            }
+#endif
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+            if (body.find("s0_width_audit")) {
+                require(std::getenv("TOKSPUR_S0_WIDTH_AUDIT") != nullptr, "TOKSPUR_S0_WIDTH_AUDIT not enabled");
+                require(position > 0 && retained.matches(position) && sampler.matches(position) && dflash2, "s0_width_audit requires a prefilled DFlash2 target prefix");
+                require(!pressure_reset_required && resident.rows <= position, "s0_width_audit needs a complete prefix covering the resident rows");
+                require(!live_gpu_lanes && !broker && !mtp_generation.active() && !mtp_generation.pending_overflow(),
+                    "s0_width_audit requires an idle worker without live lanes or broker");
+                const auto [slot_prompts, reference_steps, run_packet_boundary_2033_2052, only_packet_boundary] =
+                    s0_width_plan(body, position, target_context_length, stack_known_cap, shape.vocabulary, dflash2_verify16);
+                const bool bench_solo_widths = body.find("bench_solo_widths") && body.find("bench_solo_widths")->boolean();
+                const bool only_bench_solo_widths = bench_solo_widths && body.find("only_bench_solo_widths") && body.find("only_bench_solo_widths")->boolean();
+                const bool skip_solo_audit = only_packet_boundary || only_bench_solo_widths || slot_prompts.has_value();
+                const S0WidthQsa qsa_diag(shape.attention, body.find("flash_verify_per_row_qsa_mode"), gpu.verify_canonical());
+                const auto qsa_route = [&](uint32_t base, uint32_t rows) {
+                    bool supported = false;
+#if defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_QSA_PREFILL)
+                    supported = stack.verification_qsa_rows_memory().config.mode == QsaVerifyRowsMode::core_and_q8 &&
+                        verify_nax_qsa_batch_supported(shape.attention) && gpu.verify_nax_qsa_attention_supported(shape.attention, base);
+#endif
+                    return qsa_diag.route(base, rows, supported);
+                };
+                // Reject an unavailable requested mode before mutating the prefix or preparing any live lanes.
+                const auto base_route = qsa_route(position, dflash2_verify16 ? 16u : 8u);
+                if (slot_prompts) for (const auto& slot : *slot_prompts) static_cast<void>(qsa_route(uint32_t(slot.size()), 4u));
+                s0_mutating = true;
+                if (dflash2->deferred_context()) static_cast<void>(dflash2->flush_context());
+
+                const auto hex_digest = [](const std::array<uint8_t, 32>& d) {
+                    std::string out;
+                    constexpr char digits[] = "0123456789abcdef";
+                    out.reserve(64);
+                    for (uint8_t b : d) {
+                        out.push_back(digits[b >> 4]);
+                        out.push_back(digits[b & 15]);
+                    }
+                    return out;
+                };
+                const auto hash_stack_now = [&]() {
+                    const uint64_t sz = stack.ssd_checkpoint_payload_bytes();
+                    std::vector<std::byte> slab(4ull << 20);
+                    CC_SHA256_CTX ctx;
+                    CC_SHA256_Init(&ctx);
+                    for (uint64_t off = 0; off < sz; off += slab.size()) {
+                        auto part = std::span(slab).first(size_t(std::min<uint64_t>(slab.size(), sz - off)));
+                        require(stack.read_ssd_checkpoint_span(off, part), "s0_width_audit state read failed");
+                        CC_SHA256_Update(&ctx, part.data(), CC_LONG(part.size()));
+                    }
+                    std::array<uint8_t, 32> dig{};
+                    CC_SHA256_Final(dig.data(), &ctx);
+                    return hex_digest(dig);
+                };
+                const auto argmax_id = [&](std::span<const float> v) -> uint32_t {
+                    require(v.size() == shape.vocabulary, "unexpected logit vector size");
+                    uint32_t best = 0;
+                    float best_val = v[0];
+                    for (uint32_t c = 1; c < shape.vocabulary; ++c) {
+                        if (v[c] > best_val) {
+                            best_val = v[c];
+                            best = c;
+                        }
+                    }
+                    return best;
+                };
+                struct LogitDiff {
+                    uint64_t bit_mismatches = 0;
+                    uint32_t max_ulp = 0;
+                    double max_abs = 0.0;
+                    uint32_t ref_top1 = 0;
+                    uint32_t cand_top1 = 0;
+                    bool top1_equal = true;
+                };
+                const auto diff_logits = [&](std::span<const float> ref, std::span<const float> cand) -> LogitDiff {
+                    require(ref.size() == shape.vocabulary && cand.size() == shape.vocabulary, "diff_logits vocabulary mismatch");
+                    LogitDiff d{};
+                    d.ref_top1 = argmax_id(ref);
+                    d.cand_top1 = argmax_id(cand);
+                    d.top1_equal = (d.ref_top1 == d.cand_top1);
+                    auto ordered_u32 = [](uint32_t u) -> uint32_t {
+                        return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+                    };
+                    for (size_t c = 0; c < ref.size(); ++c) {
+                        uint32_t ur = 0, uc = 0;
+                        std::memcpy(&ur, &ref[c], 4);
+                        std::memcpy(&uc, &cand[c], 4);
+                        if (ur != uc) ++d.bit_mismatches;
+                        const double ad = std::abs(double(ref[c]) - double(cand[c]));
+                        if (ad > d.max_abs) d.max_abs = ad;
+                        if (!(ref[c] == 0.0f && cand[c] == 0.0f)) {
+                            const uint32_t or_u = ordered_u32(ur);
+                            const uint32_t oc_u = ordered_u32(uc);
+                            const uint32_t ulp = or_u > oc_u ? (or_u - oc_u) : (oc_u - or_u);
+                            if (ulp > d.max_ulp) d.max_ulp = ulp;
+                        }
+                    }
+                    return d;
+                };
+                const auto diff_to_json = [](const LogitDiff& d) {
+                    return Json(Json::Object{
+                        {"bit_mismatches", Json::integer(d.bit_mismatches)},
+                        {"max_ulp", Json::integer(d.max_ulp)},
+                        {"max_abs", number(d.max_abs)},
+                        {"ref_top1", Json::integer(d.ref_top1)},
+                        {"cand_top1", Json::integer(d.cand_top1)},
+                        {"top1_equal", Json(d.top1_equal)},
+                    });
+                };
+
+                const uint32_t base_pos = stack.position();
+                const uint32_t max_w = dflash2_verify16 ? 16u : 8u;
+                const uint64_t snap_bytes = stack.ssd_checkpoint_payload_bytes(base_pos);
+                std::vector<std::byte> frozen_snap(snap_bytes);
+                require(stack.read_ssd_checkpoint_span(0, frozen_snap), "s0_width_audit snapshot capture failed");
+                const std::vector<float> frozen_logits = retained.get(base_pos).logits;
+
+                std::vector<float> audit_rows(16ull * channels), audit_mem(16ull * channels);
+                const auto stage_one = [&](uint32_t tok, float* r_dst, float* m_dst) {
+                    dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(tok) * row_bytes, row_bytes),
+                               std::span<float>(r_dst, channels));
+                    const auto st = stack.lookup(tok);
+                    cache.gather(st.rows, std::span<float>(m_dst, channels));
+                };
+                const auto stage_many = [&](std::span<const uint32_t> toks) {
+                    std::array<uint64_t, 256> ple_rows{};
+                    if (dflash2_verify16) {
+                        const auto st = stack.sampled_verification16_lookups(toks);
+                        for (size_t t = 0; t < toks.size(); ++t) {
+                            dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(toks[t]) * row_bytes, row_bytes),
+                                       std::span(audit_rows).subspan(t * channels, channels));
+                            std::copy(st[t].rows.begin(), st[t].rows.end(), ple_rows.begin() + ptrdiff_t(t * 16));
+                        }
+                    } else {
+                        const auto st = stack.sampled_verification8_lookups(toks);
+                        for (size_t t = 0; t < toks.size(); ++t) {
+                            dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(toks[t]) * row_bytes, row_bytes),
+                                       std::span(audit_rows).subspan(t * channels, channels));
+                            std::copy(st[t].rows.begin(), st[t].rows.end(), ple_rows.begin() + ptrdiff_t(t * 16));
+                        }
+                    }
+                    cache.gather(std::span<const uint64_t>(ple_rows).first(toks.size() * 16),
+                                 std::span(audit_mem).first(toks.size() * channels));
+                };
+
+                // 1. Reference trajectory via serial m=1 stack.step including the post-commit probe.
+                std::vector<uint32_t> traj(reference_steps);
+                std::vector<std::vector<float>> ref_logits(reference_steps);
+                std::vector<std::string> ref_state_sha(reference_steps);
+                traj[0] = argmax_id(frozen_logits);
+                for (uint32_t s = 0; s < reference_steps; ++s) {
+                    stage_one(traj[s], audit_rows.data(), audit_mem.data());
+                    auto res = stack.step(traj[s], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                    ref_logits[s] = std::move(res.logits);
+                    ref_state_sha[s] = hash_stack_now();
+                    if (s + 1u < reference_steps) traj[s + 1u] = argmax_id(ref_logits[s]);
+                }
+
+                // 2. Compare step_masked_pair (live singleton m=1 path) against step (ordinary m=1).
+                require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore failed");
+                stage_one(traj[0], audit_rows.data(), audit_mem.data());
+                const auto masked_res = stack.step_masked_pair(
+                    traj[0], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels),
+                    std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                const auto masked_diff = diff_logits(ref_logits[0], masked_res.logits);
+                const std::string masked_sha = hash_stack_now();
+
+                // 3. Test every supported solo verification width W = 1 .. max_w.
+                struct AuditCapture {
+                    uint32_t commit = 1;
+                    std::vector<std::vector<float>> row_logits;
+                    static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
+                        auto& self = *static_cast<AuditCapture*>(raw);
+                        self.row_logits.resize(rows.count);
+                        for (uint32_t r = 0; r < rows.count; ++r) {
+                            self.row_logits[r].assign(rows.logits[r].begin(), rows.logits[r].end());
+                        }
+                        return self.commit;
+                    }
+                };
+                struct AuditTopkCapture {
+                    uint32_t commit = 1;
+                    std::vector<uint32_t> top1_ids;
+                    static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
+                        auto& self = *static_cast<AuditTopkCapture*>(raw);
+                        self.top1_ids.resize(rows.count);
+                        for (uint32_t r = 0; r < rows.count; ++r) {
+                            if (rows.has_topk && rows.topk[r].count > 0u) {
+                                self.top1_ids[r] = rows.topk[r].ids[0];
+                            } else {
+                                self.top1_ids[r] = UINT32_MAX;
+                            }
+                        }
+                        return self.commit;
+                    }
+                };
+
+                Json::Array solo_widths_json;
+                std::vector<std::string> full_accept_commit_sha(max_w + 1);
+                std::vector<std::vector<std::vector<float>>> full_accept_row_logits(max_w + 1);
+                std::vector<std::string> full_accept_after_probe_sha(max_w + 1);
+                std::vector<std::vector<float>> full_accept_probe_logits(max_w + 1);
+
+                for (uint32_t w = 1; w <= max_w && !skip_solo_audit; ++w) {
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore before solo width failed");
+                    const auto cands = std::span<const uint32_t>(traj).first(w);
+                    stage_many(cands);
+                    AuditCapture cap{w, {}};
+                    const auto vres = dflash2_verify16
+                        ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(w) * channels),
+                                                 std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditCapture::choose, &cap, false})
+                        : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(w) * channels),
+                                                std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditCapture::choose, &cap, false});
+                    require(vres.committed == w && stack.position() == base_pos + w, "s0_width_audit solo commit mismatch");
+                    const std::string state_sha_at_w = hash_stack_now();
+                    full_accept_commit_sha[w] = state_sha_at_w;
+
+                    // Probe the same next token after full and partial acceptance.
+                    stage_one(traj[w], audit_rows.data(), audit_mem.data());
+                    auto pr = stack.step(traj[w], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                    full_accept_probe_logits[w] = std::move(pr.logits);
+                    full_accept_after_probe_sha[w] = hash_stack_now();
+
+                    // Also check native GPU logit_topk top-1 agreement at width w.
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore before topk check failed");
+                    stage_many(cands);
+                    AuditTopkCapture tk_cap{w, {}};
+                    static_cast<void>(dflash2_verify16
+                        ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(w) * channels),
+                                                 std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditTopkCapture::choose, &tk_cap, true})
+                        : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(w) * channels),
+                                                std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditTopkCapture::choose, &tk_cap, true}));
+
+                    uint64_t total_bit_mismatches = 0;
+                    uint32_t worst_ulp = 0;
+                    double worst_abs = 0.0;
+                    uint32_t top1_matches_m1 = 0;
+                    uint32_t topk_kernel_matches = 0;
+                    Json::Array per_row;
+                    for (uint32_t r = 0; r < w; ++r) {
+                        const auto df = diff_logits(ref_logits[r], cap.row_logits[r]);
+                        total_bit_mismatches += df.bit_mismatches;
+                        worst_ulp = std::max(worst_ulp, df.max_ulp);
+                        worst_abs = std::max(worst_abs, df.max_abs);
+                        if (df.top1_equal) ++top1_matches_m1;
+                        if (tk_cap.top1_ids[r] == df.cand_top1) ++topk_kernel_matches;
+                        per_row.push_back(diff_to_json(df));
+                    }
+                    full_accept_row_logits[w] = std::move(cap.row_logits);
+                    solo_widths_json.push_back(Json(Json::Object{
+                        {"width", Json::integer(w)},
+                        {"qsa_route", qsa_route(base_pos, w)},
+                        {"total_bit_mismatches_vs_m1", Json::integer(total_bit_mismatches)},
+                        {"max_ulp_vs_m1", Json::integer(worst_ulp)},
+                        {"max_abs_vs_m1", number(worst_abs)},
+                        {"top1_matches_vs_m1", Json::integer(top1_matches_m1)},
+                        {"gpu_topk_matches_full_argmax", Json::integer(topk_kernel_matches)},
+                        {"state_sha256_equals_m1", Json(state_sha_at_w == ref_state_sha[w - 1u])},
+                        {"state_sha256", Json(state_sha_at_w)},
+                        {"m1_state_sha256", Json(ref_state_sha[w - 1u])},
+                        {"rows", Json(std::move(per_row))},
+                    }));
+                }
+
+                // 3b. Layer tracer width coverage across singleton (w=1), m=8, and 9..16 (w=12, 16 on Flash-Next).
+                Json::Array tracer_checks_json;
+                if (!skip_solo_audit) {
+                    const std::array<uint32_t, 5> trace_ws{1u, 4u, 8u, 12u, 16u};
+                    for (uint32_t tw : trace_ws) {
+                        if (tw > max_w) continue;
+                        require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore before tracer check failed");
+                        const auto cands = std::span<const uint32_t>(traj).first(tw);
+                        stage_many(cands);
+                        const auto tr = stack.debug_trace_verify8_layers(
+                            cands, std::span(audit_rows).first(uint64_t(tw) * channels),
+                            std::span(audit_mem).first(uint64_t(tw) * channels), base_pos);
+                        uint64_t tr_bits_vs_single_submit = 0, tr_bits_vs_m1 = 0;
+                        uint32_t tr_ulp_vs_m1 = 0;
+                        for (uint32_t r = 0; r < tw; ++r) {
+                            tr_bits_vs_single_submit += diff_logits(full_accept_row_logits[tw][r], tr.row_logits[r]).bit_mismatches;
+                            const auto dm1 = diff_logits(ref_logits[r], tr.row_logits[r]);
+                            tr_bits_vs_m1 += dm1.bit_mismatches;
+                            tr_ulp_vs_m1 = std::max(tr_ulp_vs_m1, dm1.max_ulp);
+                        }
+                        tracer_checks_json.push_back(Json(Json::Object{
+                            {"width", Json::integer(tw)},
+                            {"layers_traced", Json::integer(tr.layers.size())},
+                            {"bit_mismatches_vs_single_submit", Json::integer(tr_bits_vs_single_submit)},
+                            {"bit_mismatches_vs_m1", Json::integer(tr_bits_vs_m1)},
+                            {"max_ulp_vs_m1", Json::integer(tr_ulp_vs_m1)},
+                        }));
+                    }
+                }
+
+                // Check the accepted logits and state before and after the probe for every width and commit count.
+                struct PartialCase { uint32_t w; uint32_t k; };
+                std::vector<PartialCase> partial_cases;
+                if (!skip_solo_audit) {
+                    for (uint32_t w = 1; w <= max_w; ++w) {
+                        for (uint32_t k = 1; k <= w; ++k) {
+                            partial_cases.push_back({w, k});
+                        }
+                    }
+                }
+                Json::Array partial_json;
+                for (const auto& pc : partial_cases) {
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore before partial failed");
+                    auto pert = traj;
+                    for (uint32_t t = pc.k; t < pc.w; ++t) pert[t] = (pert[t] + 19u + t * 7u) % shape.vocabulary;
+                    const auto cands = std::span<const uint32_t>(pert).first(pc.w);
+                    stage_many(cands);
+                    AuditCapture cap{pc.k, {}};
+                    const auto vres = dflash2_verify16
+                        ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(pc.w) * channels),
+                                                 std::span(audit_mem).first(uint64_t(pc.w) * channels), base_pos, {AuditCapture::choose, &cap, false})
+                        : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(pc.w) * channels),
+                                                std::span(audit_mem).first(uint64_t(pc.w) * channels), base_pos, {AuditCapture::choose, &cap, false});
+                    require(vres.committed == pc.k && stack.position() == base_pos + pc.k, "s0_width_audit partial commit mismatch");
+                    const std::string pre_probe_sha = hash_stack_now();
+
+                    uint64_t acc_bits_vs_wk = 0, acc_bits_vs_m1 = 0;
+                    uint32_t acc_ulp_vs_wk = 0, acc_ulp_vs_m1 = 0;
+                    double acc_abs_vs_wk = 0.0, acc_abs_vs_m1 = 0.0;
+                    uint32_t acc_top1_vs_m1 = 0;
+                    for (uint32_t r = 0; r < pc.k; ++r) {
+                        const auto dwk = diff_logits(full_accept_row_logits[pc.k][r], cap.row_logits[r]);
+                        acc_bits_vs_wk += dwk.bit_mismatches;
+                        acc_ulp_vs_wk = std::max(acc_ulp_vs_wk, dwk.max_ulp);
+                        acc_abs_vs_wk = std::max(acc_abs_vs_wk, dwk.max_abs);
+
+                        const auto dm1 = diff_logits(ref_logits[r], cap.row_logits[r]);
+                        acc_bits_vs_m1 += dm1.bit_mismatches;
+                        acc_ulp_vs_m1 = std::max(acc_ulp_vs_m1, dm1.max_ulp);
+                        acc_abs_vs_m1 = std::max(acc_abs_vs_m1, dm1.max_abs);
+                        if (dm1.top1_equal) ++acc_top1_vs_m1;
+                    }
+
+                    Json::Object pobj{
+                        {"proposed_width", Json::integer(pc.w)},
+                        {"qsa_route", qsa_route(base_pos, pc.w)},
+                        {"committed_k", Json::integer(pc.k)},
+                        {"accepted_logits_vs_width_k_bit_mismatches", Json::integer(acc_bits_vs_wk)},
+                        {"accepted_logits_vs_width_k_max_ulp", Json::integer(acc_ulp_vs_wk)},
+                        {"accepted_logits_vs_width_k_max_abs", number(acc_abs_vs_wk)},
+                        {"accepted_logits_vs_m1_bit_mismatches", Json::integer(acc_bits_vs_m1)},
+                        {"accepted_logits_vs_m1_max_ulp", Json::integer(acc_ulp_vs_m1)},
+                        {"accepted_logits_vs_m1_max_abs", number(acc_abs_vs_m1)},
+                        {"accepted_logits_top1_matches_m1", Json::integer(acc_top1_vs_m1)},
+                        {"pre_probe_state_equals_width_k", Json(pre_probe_sha == full_accept_commit_sha[pc.k])},
+                        {"pre_probe_state_equals_m1", Json(pre_probe_sha == ref_state_sha[pc.k - 1u])},
+                    };
+                    stage_one(traj[pc.k], audit_rows.data(), audit_mem.data());
+                    const auto post_step = stack.step(traj[pc.k], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                    const std::string post_sha = hash_stack_now();
+                    const auto vs_full_k = diff_logits(full_accept_probe_logits[pc.k], post_step.logits);
+                    const auto vs_m1 = diff_logits(ref_logits[pc.k], post_step.logits);
+                    pobj.emplace_back("post_rollback_vs_width_k_logits", diff_to_json(vs_full_k));
+                    pobj.emplace_back("post_rollback_state_equals_width_k", Json(post_sha == full_accept_after_probe_sha[pc.k]));
+                    pobj.emplace_back("post_rollback_vs_m1_logits", diff_to_json(vs_m1));
+                    pobj.emplace_back("post_rollback_state_equals_m1", Json(post_sha == ref_state_sha[pc.k]));
+                    partial_json.push_back(Json(std::move(pobj)));
+                }
+
+                // 4b. Optional packet-start boundary sweep across 2,033..2,052 (requires base_pos == 2032).
+                Json::Array boundary_json;
+                if (run_packet_boundary_2033_2052) {
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap),
+                        "packet_boundary_2033_2052 initial restore failed");
+                    constexpr uint32_t kBndSteps = 36u;
+                    std::array<uint32_t, kBndSteps> bnd_traj{};
+                    std::vector<std::vector<float>> bnd_ref_logits(kBndSteps);
+                    std::array<std::string, kBndSteps> bnd_ref_sha{};
+                    bnd_traj[0] = argmax_id(frozen_logits);
+                    for (uint32_t s = 0; s < kBndSteps; ++s) {
+                        stage_one(bnd_traj[s], audit_rows.data(), audit_mem.data());
+                        auto sr = stack.step(bnd_traj[s], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                        bnd_ref_logits[s] = std::move(sr.logits);
+                        bnd_ref_sha[s] = hash_stack_now();
+                        if (s + 1u < kBndSteps) bnd_traj[s + 1u] = argmax_id(bnd_ref_logits[s]);
+                    }
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap),
+                        "packet_boundary_2033_2052 restore to 2032 failed");
+                    stage_one(bnd_traj[0], audit_rows.data(), audit_mem.data());
+                    static_cast<void>(stack.step(bnd_traj[0], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels)));
+                    for (uint32_t b = 2033u; b <= 2052u; ++b) {
+                        require(stack.position() == b, "packet_boundary_2033_2052 base position mismatch");
+                        const uint32_t off = b - 2032u;
+                        std::vector<std::byte> b_snap(stack.ssd_checkpoint_payload_bytes(b));
+                        require(stack.read_ssd_checkpoint_span(0, b_snap), "packet_boundary_2033_2052 snapshot read failed");
+
+                        const std::array<uint32_t, 9> test_ws{1u, 2u, 3u, 4u, 5u, 8u, 9u, 12u, 16u};
+                        Json::Array b_widths;
+                        S0LogitTotals boundary;
+                        bool b_all_states_eq = true;
+                        for (uint32_t bw : test_ws) {
+                            if (bw > max_w) continue;
+                            require(stack.write_ssd_checkpoint_span(b, 0, b_snap), "packet_boundary_2033_2052 width restore failed");
+                            const auto cands = std::span<const uint32_t>(bnd_traj).subspan(off, bw);
+                            stage_many(cands);
+                            AuditCapture cap{bw, {}};
+                            const auto vr = dflash2_verify16
+                                ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
+                                                         std::span(audit_mem).first(uint64_t(bw) * channels), b, {AuditCapture::choose, &cap, false})
+                                : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
+                                                        std::span(audit_mem).first(uint64_t(bw) * channels), b, {AuditCapture::choose, &cap, false});
+                            require(vr.committed == bw && stack.position() == b + bw, "packet_boundary_2033_2052 commit mismatch");
+                            const std::string pre_sha = hash_stack_now();
+                            const bool sha_eq = (pre_sha == bnd_ref_sha[off + bw - 1u]);
+                            b_all_states_eq = b_all_states_eq && sha_eq;
+                            S0LogitTotals width;
+                            for (uint32_t r = 0; r < bw; ++r) {
+                                const auto df = diff_logits(bnd_ref_logits[off + r], cap.row_logits[r]);
+                                width.add(df.bit_mismatches, df.max_ulp);
+                            }
+                            boundary.add(width.bit_mismatches, width.max_ulp);
+                            b_widths.push_back(Json(Json::Object{
+                                {"width", Json::integer(bw)},
+                                {"qsa_route", qsa_route(b, bw)},
+                                {"bit_mismatches_vs_m1", Json::integer(width.bit_mismatches)},
+                                {"max_ulp_vs_m1", Json::integer(width.max_ulp)},
+                                {"pre_probe_state_equals_m1", Json(sha_eq)},
+                            }));
+                        }
+
+                        // Partial rollback (w=4, k=2) across packet boundary b:
+                        require(stack.write_ssd_checkpoint_span(b, 0, b_snap), "packet_boundary_2033_2052 partial restore failed");
+                        const std::array<uint32_t, 4> pert4{
+                            bnd_traj[off], bnd_traj[off + 1u],
+                            (bnd_traj[off + 2u] + 37u) % shape.vocabulary,
+                            (bnd_traj[off + 3u] + 73u) % shape.vocabulary
+                        };
+                        stage_many(pert4);
+                        AuditCapture pcap{2u, {}};
+                        const auto pvr = dflash2_verify16
+                            ? stack.verify_sampled16(pert4, std::span(audit_rows).first(4ull * channels),
+                                                     std::span(audit_mem).first(4ull * channels), b, {AuditCapture::choose, &pcap, false})
+                            : stack.verify_sampled8(pert4, std::span(audit_rows).first(4ull * channels),
+                                                    std::span(audit_mem).first(4ull * channels), b, {AuditCapture::choose, &pcap, false});
+                        require(pvr.committed == 2u && stack.position() == b + 2u, "packet_boundary_2033_2052 partial commit mismatch");
+                        const std::string p_sha = hash_stack_now();
+                        const bool p_sha_eq = (p_sha == bnd_ref_sha[off + 1u]);
+                        S0LogitTotals rollback;
+                        for (uint32_t r = 0; r < pvr.committed; ++r) {
+                            const auto df = diff_logits(bnd_ref_logits[off + r], pcap.row_logits[r]);
+                            rollback.add(df.bit_mismatches, df.max_ulp);
+                        }
+                        boundary.add(rollback.bit_mismatches, rollback.max_ulp);
+                        b_all_states_eq = b_all_states_eq && p_sha_eq;
+
+                        boundary_json.push_back(Json(Json::Object{
+                            {"base", Json::integer(b)},
+                            {"total_bit_mismatches_vs_m1", Json::integer(boundary.bit_mismatches)},
+                            {"max_ulp_vs_m1", Json::integer(boundary.max_ulp)},
+                            {"all_pre_probe_states_equal_m1", Json(b_all_states_eq)},
+                            {"partial_w4_k2_bit_mismatches_vs_m1", Json::integer(rollback.bit_mismatches)},
+                            {"partial_w4_k2_pre_probe_state_equals_m1", Json(p_sha_eq)},
+                            {"widths", Json(std::move(b_widths))},
+                        }));
+
+                        if (b < 2052u) {
+                            require(stack.write_ssd_checkpoint_span(b, 0, b_snap), "packet_boundary_2033_2052 advance restore failed");
+                            stage_one(bnd_traj[off], audit_rows.data(), audit_mem.data());
+                            static_cast<void>(stack.step(bnd_traj[off], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels)));
+                        }
+                    }
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap),
+                        "packet_boundary_2033_2052 final restore failed");
+                }
+
+                // 5. Optional 4-lane grouped verification (verify_sampled8_live_group) across lane permutations & irregular widths.
+                Json::Array grouped_json;
+                if (slot_prompts) {
+                    stack.reset();
+                    retained.clear();
+                    static_cast<void>(stack.prepare_live_lanes(4, 6ull << 30));
+
+                    std::array<uint32_t, 4> slot_base{};
+                    std::array<std::array<uint32_t, 8>, 4> slot_traj{};
+                    std::array<std::vector<std::vector<float>>, 4> slot_m1_logits;
+                    std::array<std::array<std::string, 8>, 4> slot_m1_sha;
+                    // Solo reference per slot and per width w in 1..5: [slot][w] -> row logits + pre-probe state sha + post-probe logits + post-probe state sha.
+                    std::array<std::array<std::vector<std::vector<float>>, 6>, 4> slot_solo_w_logits;
+                    std::array<std::array<std::string, 6>, 4> slot_solo_w_commit_sha;
+                    std::array<std::array<std::vector<float>, 6>, 4> slot_solo_w_probe_logits;
+                    std::array<std::array<std::string, 6>, 4> slot_solo_w_probe_sha;
+
+                    for (uint32_t sl = 0; sl < 4u; ++sl) {
+                        static_cast<void>(stack.select_live_lane(sl));
+                        stack.reset();
+                        const auto& prm = (*slot_prompts)[sl];
+                        StackResult last_res{};
+                        for (size_t off = 0; off < prm.size(); off += stack_known_cap) {
+                            const size_t cnt = std::min<size_t>(stack_known_cap, prm.size() - off);
+                            const auto sub = std::span<const uint32_t>(prm).subspan(off, cnt);
+                            const auto steps_lkp = stack.lookups(sub);
+                            for (size_t t = 0; t < cnt; ++t) {
+                                dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(sub[t]) * row_bytes, row_bytes),
+                                           std::span(known_rows).subspan(t * channels, channels));
+                                cache.gather(steps_lkp[t].rows, std::span(known_embeddings).subspan(t * channels, channels));
+                            }
+                            const bool emit = (off + cnt == prm.size());
+                            last_res = stack.step_known(sub, std::span(known_rows).first(cnt * channels),
+                                                        std::span(known_embeddings).first(cnt * channels), emit);
+                        }
+                        slot_base[sl] = stack.position();
+                        stack.capture_live_repeat_point();
+                        slot_traj[sl][0] = argmax_id(last_res.logits);
+                        slot_m1_logits[sl].resize(8);
+                        for (uint32_t s = 0; s < 8u; ++s) {
+                            stage_one(slot_traj[sl][s], audit_rows.data(), audit_mem.data());
+                            auto sr = stack.step(slot_traj[sl][s], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                            slot_m1_logits[sl][s] = std::move(sr.logits);
+                            slot_m1_sha[sl][s] = hash_stack_now();
+                            if (s + 1u < 8u) slot_traj[sl][s + 1u] = argmax_id(slot_m1_logits[sl][s]);
+                        }
+                        for (uint32_t w = 1u; w <= 5u; ++w) {
+                            if (w == 1u && !gpu.verify_canonical()) continue;
+                            require(stack.restore_live_repeat_point() == slot_base[sl], "slot live_repeat_point restore failed");
+                            const auto cands = std::span<const uint32_t>(slot_traj[sl]).first(w);
+                            stage_many(cands);
+                            AuditCapture cap{w, {}};
+                            const auto vr = stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(w) * channels),
+                                                                  std::span(audit_mem).first(uint64_t(w) * channels), slot_base[sl],
+                                                                  {AuditCapture::choose, &cap, false});
+                            require(vr.committed == w, "slot solo verify_sampled8 commit mismatch");
+                            slot_solo_w_logits[sl][w] = std::move(cap.row_logits);
+                            slot_solo_w_commit_sha[sl][w] = hash_stack_now();
+                            stage_one(slot_traj[sl][w], audit_rows.data(), audit_mem.data());
+                            auto pr = stack.step(slot_traj[sl][w], std::span(audit_rows).first(channels), std::span(audit_mem).first(channels));
+                            slot_solo_w_probe_logits[sl][w] = std::move(pr.logits);
+                            slot_solo_w_probe_sha[sl][w] = hash_stack_now();
+                        }
+                    }
+
+                    struct GroupLaneSpec { uint32_t slot; uint32_t steps; uint32_t commit; };
+                    struct GroupSpec { const char* label; std::vector<GroupLaneSpec> lanes; };
+                    std::vector<GroupSpec> specs{
+                        {"4+4_slots_0_1", {{0, 4, 4}, {1, 4, 4}}},
+                        {"4+4_slots_1_0_permuted", {{1, 4, 4}, {0, 4, 4}}},
+                        {"4+3_slots_0_1", {{0, 4, 4}, {1, 3, 3}}},
+                        {"4+3_slots_1_0_permuted", {{1, 4, 4}, {0, 3, 3}}},
+                        {"5+2_slots_0_1", {{0, 5, 5}, {1, 2, 2}}},
+                        {"5+2_slots_1_0_permuted", {{1, 5, 5}, {0, 2, 2}}},
+                        {"2+4+2_slots_0_1_2", {{0, 2, 2}, {1, 4, 4}, {2, 2, 2}}},
+                        {"2+4+2_slots_2_0_1_permuted", {{2, 2, 2}, {0, 4, 4}, {1, 2, 2}}},
+                        {"3+2+2_slots_0_1_2", {{0, 3, 3}, {1, 2, 2}, {2, 2, 2}}},
+                        {"2+2+2+2_slots_0_1_2_3", {{0, 2, 2}, {1, 2, 2}, {2, 2, 2}, {3, 2, 2}}},
+                        {"2+2+2+2_slots_3_2_1_0_permuted", {{3, 2, 2}, {2, 2, 2}, {1, 2, 2}, {0, 2, 2}}},
+                        {"4+4_partial_2_and_4", {{0, 4, 2}, {1, 4, 4}}},
+                        {"4+4_partial_4_and_2_permuted", {{1, 4, 4}, {0, 4, 2}}},
+                    };
+                    if (gpu.verify_canonical()) {
+                        specs.push_back({"2+4_partial_1_and_4", {{0, 2, 1}, {1, 4, 4}}});
+                        specs.push_back({"4+2_partial_4_and_1_permuted", {{1, 4, 4}, {0, 2, 1}}});
+                        specs.push_back({"4+4_partial_1_and_3", {{0, 4, 1}, {1, 4, 3}}});
+                        specs.push_back({"2+2+2+2_partial_1_1_1_1", {{0, 2, 1}, {1, 2, 1}, {2, 2, 1}, {3, 2, 1}}});
+                    }
+                    if (dflash2_verify16) {
+                        specs.push_back({"3+5_slots_0_1_cap16", {{0, 3, 3}, {1, 5, 5}}});
+                    }
+
+                    for (const auto& sp : specs) {
+                        std::array<std::vector<uint32_t>, 4> l_toks;
+                        std::array<std::vector<float>, 4> l_rows, l_mem;
+                        std::array<AuditCapture, 4> l_caps;
+                        std::array<StackLiveGroupedVerifyInput, 4> gin{};
+
+                        for (size_t i = 0; i < sp.lanes.size(); ++i) {
+                            const auto& ls = sp.lanes[i];
+                            static_cast<void>(stack.select_live_lane(ls.slot));
+                            require(stack.restore_live_repeat_point() == slot_base[ls.slot], "grouped pre-restore failed");
+                            l_toks[i].assign(slot_traj[ls.slot].begin(), slot_traj[ls.slot].begin() + ls.steps);
+                            for (uint32_t t = ls.commit; t < ls.steps; ++t) {
+                                l_toks[i][t] = (l_toks[i][t] + 23u + t * 5u) % shape.vocabulary;
+                            }
+                            l_rows[i].resize(uint64_t(ls.steps) * channels);
+                            l_mem[i].resize(uint64_t(ls.steps) * channels);
+                            const auto st = stack.sampled_verification8_live_lookups(ls.slot, l_toks[i]);
+                            std::array<uint64_t, 128> ple_r{};
+                            for (uint32_t t = 0; t < ls.steps; ++t) {
+                                dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(l_toks[i][t]) * row_bytes, row_bytes),
+                                           std::span(l_rows[i]).subspan(uint64_t(t) * channels, channels));
+                                std::copy(st[t].rows.begin(), st[t].rows.end(), ple_r.begin() + ptrdiff_t(t * 16));
+                            }
+                            cache.gather(std::span<const uint64_t>(ple_r).first(size_t(ls.steps) * 16), l_mem[i]);
+                            l_caps[i].commit = ls.commit;
+                            gin[i] = {
+                                ls.slot,
+                                l_toks[i],
+                                l_rows[i],
+                                l_mem[i],
+                                slot_base[ls.slot],
+                                {AuditCapture::choose, &l_caps[i], false},
+                            };
+                        }
+                        static_cast<void>(stack.select_live_lane(sp.lanes[0].slot));
+                        const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(sp.lanes.size()));
+                        require(gres.lane_count == sp.lanes.size(), "grouped verify lane count mismatch");
+
+                        Json::Array lanes_out;
+                        for (size_t i = 0; i < sp.lanes.size(); ++i) {
+                            const auto& ls = sp.lanes[i];
+                            static_cast<void>(stack.select_live_lane(ls.slot));
+                            require(stack.position() == slot_base[ls.slot] + ls.commit, "grouped lane position mismatch");
+                            const std::string grp_pre_probe_sha = hash_stack_now();
+                            stage_one(slot_traj[ls.slot][ls.commit], audit_rows.data(), audit_mem.data());
+                            const auto probe_res = stack.step(slot_traj[ls.slot][ls.commit],
+                                                              std::span(audit_rows).first(channels),
+                                                              std::span(audit_mem).first(channels));
+                            const std::string grp_probe_sha = hash_stack_now();
+
+                            uint64_t bits_vs_solo_same_w = 0, bits_vs_m1 = 0;
+                            uint32_t ulp_vs_solo_same_w = 0, ulp_vs_m1 = 0;
+                            double abs_vs_solo_same_w = 0.0, abs_vs_m1 = 0.0;
+                            uint32_t top1_eq_solo_same_w = 0, top1_eq_m1 = 0;
+                            for (uint32_t r = 0; r < ls.commit; ++r) {
+                                const auto d_sw = diff_logits(slot_solo_w_logits[ls.slot][ls.steps][r], l_caps[i].row_logits[r]);
+                                bits_vs_solo_same_w += d_sw.bit_mismatches;
+                                ulp_vs_solo_same_w = std::max(ulp_vs_solo_same_w, d_sw.max_ulp);
+                                abs_vs_solo_same_w = std::max(abs_vs_solo_same_w, d_sw.max_abs);
+                                if (d_sw.top1_equal) ++top1_eq_solo_same_w;
+
+                                const auto d_m1 = diff_logits(slot_m1_logits[ls.slot][r], l_caps[i].row_logits[r]);
+                                bits_vs_m1 += d_m1.bit_mismatches;
+                                ulp_vs_m1 = std::max(ulp_vs_m1, d_m1.max_ulp);
+                                abs_vs_m1 = std::max(abs_vs_m1, d_m1.max_abs);
+                                if (d_m1.top1_equal) ++top1_eq_m1;
+                            }
+                            const bool pre_probe_eq_solo_commit = !slot_solo_w_commit_sha[ls.slot][ls.commit].empty()
+                                ? (grp_pre_probe_sha == slot_solo_w_commit_sha[ls.slot][ls.commit])
+                                : (grp_pre_probe_sha == slot_m1_sha[ls.slot][ls.commit - 1u]);
+                            const bool pre_probe_eq_m1 = (grp_pre_probe_sha == slot_m1_sha[ls.slot][ls.commit - 1u]);
+                            const auto& ref_probe_vec = !slot_solo_w_probe_logits[ls.slot][ls.commit].empty()
+                                ? slot_solo_w_probe_logits[ls.slot][ls.commit]
+                                : slot_m1_logits[ls.slot][ls.commit];
+                            const auto& ref_probe_sha = !slot_solo_w_probe_sha[ls.slot][ls.commit].empty()
+                                ? slot_solo_w_probe_sha[ls.slot][ls.commit]
+                                : slot_m1_sha[ls.slot][ls.commit];
+                            const auto probe_vs_solo_commit = diff_logits(ref_probe_vec, probe_res.logits);
+                            const bool state_eq_solo_commit = (grp_probe_sha == ref_probe_sha);
+
+                            lanes_out.push_back(Json(Json::Object{
+                                {"slot", Json::integer(ls.slot)},
+                                {"steps", Json::integer(ls.steps)},
+                                {"qsa_route", qsa_route(slot_base[ls.slot], ls.steps)},
+                                {"committed", Json::integer(ls.commit)},
+                                {"vs_solo_same_width_bit_mismatches", Json::integer(bits_vs_solo_same_w)},
+                                {"vs_solo_same_width_max_ulp", Json::integer(ulp_vs_solo_same_w)},
+                                {"vs_solo_same_width_max_abs", number(abs_vs_solo_same_w)},
+                                {"vs_solo_same_width_top1_matches", Json::integer(top1_eq_solo_same_w)},
+                                {"vs_m1_bit_mismatches", Json::integer(bits_vs_m1)},
+                                {"vs_m1_max_ulp", Json::integer(ulp_vs_m1)},
+                                {"vs_m1_max_abs", number(abs_vs_m1)},
+                                {"vs_m1_top1_matches", Json::integer(top1_eq_m1)},
+                                {"pre_probe_state_equals_solo_commit_w", Json(pre_probe_eq_solo_commit)},
+                                {"pre_probe_state_equals_m1", Json(pre_probe_eq_m1)},
+                                {"post_commit_probe_vs_solo_commit_w", diff_to_json(probe_vs_solo_commit)},
+                                {"post_commit_state_equals_solo_commit_w", Json(state_eq_solo_commit)},
+                            }));
+                        }
+                        grouped_json.push_back(Json(Json::Object{
+                            {"pack", Json(sp.label)},
+                            {"total_steps", Json::integer(gres.total_steps)},
+                            {"lanes", Json(std::move(lanes_out))},
+                        }));
+                    }
+
+                    // Mandatory P2 opening 4-way isolation test on frozen slot 0 (w=4, k=2) vs slot 1 (w=4, k=4):
+                    // (1) Solo w=4, k=2 vs Grouped 4+4 (s0: w=4, k=2; s1: w=4, k=4) with IDENTICAL perturbed-A candidates.
+                    // (2) Solo w=4, k=2 across different rejected suffixes (unperturbed vs pertA vs pertB) + per-layer trace.
+                    // (3) Both against Solo w=2, k=2.
+                    // (4) Forced overlapping vs disjoint Layer-0 expert sets on rejected suffix rows [2, 3].
+                    {
+                        const uint32_t b0 = slot_base[0], b1 = slot_base[1];
+                        const std::array<uint32_t, 4> cands_unpert{
+                            slot_traj[0][0], slot_traj[0][1], slot_traj[0][2], slot_traj[0][3]
+                        };
+                        const std::array<uint32_t, 4> cands_pertA{
+                            slot_traj[0][0], slot_traj[0][1],
+                            (slot_traj[0][2] + 23u + 2u * 5u) % shape.vocabulary,
+                            (slot_traj[0][3] + 23u + 3u * 5u) % shape.vocabulary
+                        };
+                        const std::array<uint32_t, 4> cands_pertB{
+                            slot_traj[0][0], slot_traj[0][1],
+                            (slot_traj[0][2] + 997u) % shape.vocabulary,
+                            (slot_traj[0][3] + 1999u) % shape.vocabulary
+                        };
+
+                        auto stage_slot = [&](uint32_t sl, std::span<const uint32_t> toks,
+                                              std::vector<float>& out_r, std::vector<float>& out_m) {
+                            out_r.resize(toks.size() * channels);
+                            out_m.resize(toks.size() * channels);
+                            const auto st = stack.sampled_verification8_live_lookups(sl, toks);
+                            std::array<uint64_t, 128> ple_r{};
+                            for (size_t t = 0; t < toks.size(); ++t) {
+                                dequantize(token_table.type,
+                                           files.tensor_bytes(token_table.name).subspan(uint64_t(toks[t]) * row_bytes, row_bytes),
+                                           std::span(out_r).subspan(t * channels, channels));
+                                std::copy(st[t].rows.begin(), st[t].rows.end(), ple_r.begin() + ptrdiff_t(t * 16));
+                            }
+                            cache.gather(std::span<const uint64_t>(ple_r).first(toks.size() * 16), out_m);
+                        };
+
+                        struct SoloRunOut {
+                            std::vector<std::vector<float>> row_logits;
+                            std::string commit_state_sha;
+                            std::vector<float> probe_logits;
+                            std::string probe_state_sha;
+                        };
+                        auto run_solo_slot0 = [&](std::span<const uint32_t> toks, uint32_t commit_k) -> SoloRunOut {
+                            static_cast<void>(stack.select_live_lane(0));
+                            require(stack.restore_live_repeat_point() == b0, "4-way solo restore failed");
+                            std::vector<float> r_buf, m_buf;
+                            stage_slot(0, toks, r_buf, m_buf);
+                            AuditCapture cap{commit_k, {}};
+                            const auto vr = stack.verify_sampled8(toks, r_buf, m_buf, b0, {AuditCapture::choose, &cap, false});
+                            require(vr.committed == commit_k && stack.position() == b0 + commit_k, "4-way solo commit mismatch");
+                            SoloRunOut out{};
+                            out.row_logits = std::move(cap.row_logits);
+                            out.commit_state_sha = hash_stack_now();
+                            stage_one(slot_traj[0][commit_k], audit_rows.data(), audit_mem.data());
+                            auto pr = stack.step(slot_traj[0][commit_k],
+                                                 std::span(audit_rows).first(channels),
+                                                 std::span(audit_mem).first(channels));
+                            out.probe_logits = std::move(pr.logits);
+                            out.probe_state_sha = hash_stack_now();
+                            return out;
+                        };
+
+                        const auto solo_unpert_k2 = run_solo_slot0(cands_unpert, 2u);
+                        const auto solo_pertA_k2 = run_solo_slot0(cands_pertA, 2u);
+                        const auto solo_pertB_k2 = run_solo_slot0(cands_pertB, 2u);
+                        const auto solo_w2_k2 = run_solo_slot0(std::span<const uint32_t>(cands_unpert).first(2u), 2u);
+
+                        // Grouped 4+4 with IDENTICAL cands_pertA on slot 0 (commit 2) and unperturbed slot 1 (commit 4).
+                        std::vector<uint32_t> g_t0(cands_pertA.begin(), cands_pertA.end());
+                        std::vector<uint32_t> g_t1(slot_traj[1].begin(), slot_traj[1].begin() + 4);
+                        std::vector<float> g_r0, g_m0, g_r1, g_m1;
+                        static_cast<void>(stack.select_live_lane(0));
+                        require(stack.restore_live_repeat_point() == b0, "4-way group s0 restore failed");
+                        stage_slot(0, g_t0, g_r0, g_m0);
+                        static_cast<void>(stack.select_live_lane(1));
+                        require(stack.restore_live_repeat_point() == b1, "4-way group s1 restore failed");
+                        stage_slot(1, g_t1, g_r1, g_m1);
+                        static_cast<void>(stack.select_live_lane(0));
+                        AuditCapture g_cap0{2u, {}}, g_cap1{4u, {}};
+                        std::array<StackLiveGroupedVerifyInput, 2> gin2{{
+                            {0u, g_t0, g_r0, g_m0, b0, {AuditCapture::choose, &g_cap0, false}},
+                            {1u, g_t1, g_r1, g_m1, b1, {AuditCapture::choose, &g_cap1, false}},
+                        }};
+                        static_cast<void>(stack.verify_sampled8_live_group(gin2));
+                        static_cast<void>(stack.select_live_lane(0));
+                        const std::string grp_pertA_commit_sha = hash_stack_now();
+                        stage_one(slot_traj[0][2], audit_rows.data(), audit_mem.data());
+                        const auto grp_pertA_probe = stack.step(slot_traj[0][2],
+                                                                std::span(audit_rows).first(channels),
+                                                                std::span(audit_mem).first(channels));
+                        const std::string grp_pertA_probe_sha = hash_stack_now();
+
+                        // Per-layer trace comparison between solo_unpert and solo_pertA at w=4:
+                        auto trace_slot0 = [&](std::span<const uint32_t> toks) -> TextStack::DebugVerifyLayerTrace {
+                            static_cast<void>(stack.select_live_lane(0));
+                            require(stack.restore_live_repeat_point() == b0, "4-way trace restore failed");
+                            std::vector<float> r_buf, m_buf;
+                            stage_slot(0, toks, r_buf, m_buf);
+                            auto tr = stack.debug_trace_verify8_layers(toks, r_buf, m_buf, b0);
+                            require(stack.restore_live_repeat_point() == b0, "4-way post-trace restore failed");
+                            return tr;
+                        };
+                        const auto tr_unpert = trace_slot0(cands_unpert);
+                        const auto tr_pertA = trace_slot0(cands_pertA);
+                        const auto tr_pertB = trace_slot0(cands_pertB);
+                        // Confirm debug_trace_verify8_layers matches single-submit solo_pertA_k2 to 0 ULP:
+                        require(diff_logits(solo_pertA_k2.row_logits[0], tr_pertA.row_logits[0]).bit_mismatches == 0u &&
+                                diff_logits(solo_pertA_k2.row_logits[1], tr_pertA.row_logits[1]).bit_mismatches == 0u,
+                                "debug_trace_verify8_layers logit mismatch against verify_sampled8");
+
+                        int32_t first_div_layer = -1;
+                        int32_t first_div_row = -1;
+                        std::string first_div_stage = "none";
+                        uint32_t first_div_multiplicity_flips = 0;
+                        const uint32_t sel = tr_unpert.selected;
+
+                        auto count_hit_flips = [&](const std::vector<uint32_t>& idx_a, const std::vector<uint32_t>& idx_b, uint32_t row_r) -> uint32_t {
+                            uint32_t flips = 0;
+                            for (uint32_t j = 0; j < sel; ++j) {
+                                const uint32_t exp_id = idx_a[row_r * sel + j];
+                                uint32_t hits_a = 0, hits_b = 0;
+                                for (uint32_t q = 0; q < 4u * sel; ++q) {
+                                    if (idx_a[q] == exp_id) ++hits_a;
+                                    if (idx_b[q] == exp_id) ++hits_b;
+                                }
+                                if ((hits_a > 1u) != (hits_b > 1u)) ++flips;
+                            }
+                            return flips;
+                        };
+
+                        for (size_t li = 0; li < tr_unpert.layers.size(); ++li) {
+                            const auto& la = tr_unpert.layers[li];
+                            const auto& lb = tr_pertA.layers[li];
+                            for (uint32_t r = 0; r < 2u; ++r) {
+                                if (la.is_qsa_layer) {
+                                    if (la.qsa_pre_gate_valid && la.row_qsa_pre_gate_sha[r] != lb.row_qsa_pre_gate_sha[r]) {
+                                        first_div_layer = int32_t(li);
+                                        first_div_row = int32_t(r);
+                                        first_div_stage = "qsa_pre_gate_attention";
+                                        break;
+                                    }
+                                    if (la.row_qsa_post_gate_sha[r] != lb.row_qsa_post_gate_sha[r]) {
+                                        first_div_layer = int32_t(li);
+                                        first_div_row = int32_t(r);
+                                        first_div_stage = "qsa_post_gate_attention";
+                                        break;
+                                    }
+                                    if (la.row_attn_out_sha[r] != lb.row_attn_out_sha[r]) {
+                                        first_div_layer = int32_t(li);
+                                        first_div_row = int32_t(r);
+                                        first_div_stage = "qsa_output_projection";
+                                        break;
+                                    }
+                                } else if (la.row_attn_out_sha[r] != lb.row_attn_out_sha[r]) {
+                                    first_div_layer = int32_t(li);
+                                    first_div_row = int32_t(r);
+                                    first_div_stage = "attention_or_gdn";
+                                    break;
+                                }
+                                if (la.row_ffn_out_sha[r] != lb.row_ffn_out_sha[r]) {
+                                    first_div_layer = int32_t(li);
+                                    first_div_row = int32_t(r);
+                                    first_div_stage = "moe_ffn";
+                                    first_div_multiplicity_flips = count_hit_flips(la.router_indices, lb.router_indices, r);
+                                    break;
+                                }
+                                if (la.row_stream_out_sha[r] != lb.row_stream_out_sha[r]) {
+                                    first_div_layer = int32_t(li);
+                                    first_div_row = int32_t(r);
+                                    first_div_stage = "hc_residual_write";
+                                    break;
+                                }
+                            }
+                            if (first_div_layer >= 0) break;
+                        }
+
+                        // Detailed first-QSA-layer (Layer 3 on Flash-Next) selected-ID, G12 union, split/MMA-step, and pre/post-gate inspection:
+                        Json first_qsa_inspection;
+                        for (size_t li = 0; li < tr_unpert.layers.size(); ++li) {
+                            const auto& q_u = tr_unpert.layers[li];
+                            if (!q_u.is_qsa_layer) continue;
+                            const auto& q_a = tr_pertA.layers[li];
+                            const auto& q_b = tr_pertB.layers[li];
+                            const uint32_t budget = q_u.qsa_block_budget;
+                            const uint32_t qw = q_u.qsa_q_width;
+
+                            auto diff_vec = [](std::span<const float> ref_v, std::span<const float> cand_v) -> Json {
+                                uint64_t bits = 0;
+                                uint32_t max_u = 0;
+                                double max_a = 0.0;
+                                auto ord32 = [](uint32_t u) -> uint32_t {
+                                    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+                                };
+                                for (size_t c = 0; c < ref_v.size() && c < cand_v.size(); ++c) {
+                                    uint32_t ur = 0, uc = 0;
+                                    std::memcpy(&ur, &ref_v[c], 4);
+                                    std::memcpy(&uc, &cand_v[c], 4);
+                                    if (ur != uc) ++bits;
+                                    const double ad = std::abs(double(ref_v[c]) - double(cand_v[c]));
+                                    if (ad > max_a) max_a = ad;
+                                    if (!(ref_v[c] == 0.0f && cand_v[c] == 0.0f)) {
+                                        const uint32_t ou = ord32(ur), oc = ord32(uc);
+                                        const uint32_t ulp = ou > oc ? (ou - oc) : (oc - ou);
+                                        if (ulp > max_u) max_u = ulp;
+                                    }
+                                }
+                                return Json(Json::Object{
+                                    {"bit_mismatches", Json::integer(bits)},
+                                    {"max_ulp", Json::integer(max_u)},
+                                    {"max_abs", number(max_a)},
+                                });
+                            };
+
+                            struct G12UnionModel {
+                                std::vector<std::pair<uint32_t, uint8_t>> entries;
+                                uint32_t union_count = 0;
+                                uint32_t per_split = 0;
+                                uint32_t written_splits = 0;
+                            };
+                            auto build_g12_union = [&](const TextStack::DebugVerifyLayerTrace::LayerSnap& sn) -> G12UnionModel {
+                                std::vector<std::pair<uint32_t, uint8_t>> merged;
+                                for (uint32_t r = 0; r < 4u; ++r) {
+                                    const uint32_t pfx = b0 + r + 1u;
+                                    const uint32_t blks = pfx >> 2u;
+                                    const uint32_t rem = pfx & 3u;
+                                    const uint8_t bit = uint8_t(1u << r);
+                                    if (blks <= budget) {
+                                        for (uint32_t blk = 0; blk < blks; ++blk) merged.emplace_back(blk, bit);
+                                    } else if (sn.qsa_sparse_selected) {
+                                        for (uint32_t s = 0; s < budget; ++s) {
+                                            merged.emplace_back(sn.qsa_selected_ids[size_t(r) * budget + s], bit);
+                                        }
+                                    }
+                                    if (rem != 0u) merged.emplace_back(blks, bit);
+                                }
+                                std::sort(merged.begin(), merged.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+                                G12UnionModel m{};
+                                for (const auto& kv : merged) {
+                                    if (!m.entries.empty() && m.entries.back().first == kv.first) {
+                                        m.entries.back().second |= kv.second;
+                                    } else {
+                                        m.entries.push_back(kv);
+                                    }
+                                }
+                                m.union_count = uint32_t(m.entries.size());
+                                const uint32_t units = (m.union_count + 7u) / 8u;
+                                const uint32_t used = std::clamp(std::max((m.union_count + 31u) / 32u, std::min(8u, units)), 1u, 16u);
+                                const uint32_t share = (m.union_count + used - 1u) / used;
+                                m.per_split = ((share + 7u) / 8u) * 8u;
+                                m.written_splits = m.per_split ? (m.union_count + m.per_split - 1u) / m.per_split : 0u;
+                                return m;
+                            };
+
+                            const auto u_mod = build_g12_union(q_u);
+                            const auto a_mod = build_g12_union(q_a);
+                            const auto b_mod = build_g12_union(q_b);
+
+                            auto compare_row_union = [&](const G12UnionModel& ref_m, const G12UnionModel& alt_m, uint32_t row_r) -> Json {
+                                const uint8_t bit = uint8_t(1u << row_r);
+                                uint32_t row_blocks = 0;
+                                uint32_t shifted_union_pos = 0;
+                                uint32_t shifted_split = 0;
+                                uint32_t shifted_mma4_step = 0;
+                                uint32_t shifted_intra_mma4 = 0;
+                                size_t j = 0;
+                                for (size_t i = 0; i < ref_m.entries.size(); ++i) {
+                                    if ((ref_m.entries[i].second & bit) == 0u) continue;
+                                    ++row_blocks;
+                                    const uint32_t blk_id = ref_m.entries[i].first;
+                                    while (j < alt_m.entries.size() && alt_m.entries[j].first < blk_id) ++j;
+                                    if (j < alt_m.entries.size() && alt_m.entries[j].first == blk_id) {
+                                        if (i != j) ++shifted_union_pos;
+                                        const uint32_t sp_r = ref_m.per_split ? uint32_t(i) / ref_m.per_split : 0u;
+                                        const uint32_t sp_a = alt_m.per_split ? uint32_t(j) / alt_m.per_split : 0u;
+                                        if (sp_r != sp_a) ++shifted_split;
+                                        const uint32_t in_r = ref_m.per_split ? uint32_t(i) % ref_m.per_split : uint32_t(i);
+                                        const uint32_t in_a = alt_m.per_split ? uint32_t(j) % alt_m.per_split : uint32_t(j);
+                                        if ((in_r / 4u) != (in_a / 4u)) ++shifted_mma4_step;
+                                        if ((in_r % 4u) != (in_a % 4u)) ++shifted_intra_mma4;
+                                    }
+                                }
+                                return Json(Json::Object{
+                                    {"row_block_count", Json::integer(row_blocks)},
+                                    {"shifted_union_position", Json::integer(shifted_union_pos)},
+                                    {"shifted_16way_split", Json::integer(shifted_split)},
+                                    {"shifted_mma4_tile_step", Json::integer(shifted_mma4_step)},
+                                    {"shifted_intra_mma4_slot", Json::integer(shifted_intra_mma4)},
+                                });
+                            };
+
+                            auto row_ids_equal = [&](const TextStack::DebugVerifyLayerTrace::LayerSnap& x,
+                                                     const TextStack::DebugVerifyLayerTrace::LayerSnap& y,
+                                                     uint32_t r) -> bool {
+                                if (!x.qsa_sparse_selected || !y.qsa_sparse_selected) return x.qsa_sparse_selected == y.qsa_sparse_selected;
+                                return std::equal(
+                                    x.qsa_selected_ids.begin() + ptrdiff_t(r * budget),
+                                    x.qsa_selected_ids.begin() + ptrdiff_t((r + 1u) * budget),
+                                    y.qsa_selected_ids.begin() + ptrdiff_t(r * budget));
+                            };
+
+                            Json::Array row0_sample_ids, row1_sample_ids;
+                            if (q_u.qsa_sparse_selected && budget >= 8u) {
+                                for (uint32_t s = 0; s < 4u; ++s) row0_sample_ids.push_back(Json::integer(q_u.qsa_selected_ids[s]));
+                                for (uint32_t s = budget - 4u; s < budget; ++s) row0_sample_ids.push_back(Json::integer(q_u.qsa_selected_ids[s]));
+                                for (uint32_t s = 0; s < 4u; ++s) row1_sample_ids.push_back(Json::integer(q_u.qsa_selected_ids[budget + s]));
+                                for (uint32_t s = budget - 4u; s < budget; ++s) row1_sample_ids.push_back(Json::integer(q_u.qsa_selected_ids[budget + s]));
+                            }
+
+                            const auto inspected_route = qsa_route(b0, 4u);
+                            require(field(inspected_route, "gate_fused").boolean() == !q_u.qsa_pre_gate_valid, "QSA gate fusion disagrees with verifier trace");
+                            Json::Object qsa_obj{
+                                {"layer", Json::integer(li)},
+                                {"base_prefix", Json::integer(b0)},
+                                {"qsa_route", inspected_route},
+                                {"sparse_selected", Json(q_u.qsa_sparse_selected)},
+                                {"block_budget", Json::integer(budget)},
+                                {"pre_gate_valid", Json(q_u.qsa_pre_gate_valid)},
+                                {"row0_selected_ids_equal_unpert_pertA", Json(row_ids_equal(q_u, q_a, 0u))},
+                                {"row1_selected_ids_equal_unpert_pertA", Json(row_ids_equal(q_u, q_a, 1u))},
+                                {"row0_selected_ids_equal_unpert_pertB", Json(row_ids_equal(q_u, q_b, 0u))},
+                                {"row1_selected_ids_equal_unpert_pertB", Json(row_ids_equal(q_u, q_b, 1u))},
+                                {"row2_selected_ids_equal_unpert_pertA", Json(row_ids_equal(q_u, q_a, 2u))},
+                                {"row3_selected_ids_equal_unpert_pertA", Json(row_ids_equal(q_u, q_a, 3u))},
+                                {"row0_selected_id_endpoints", Json(std::move(row0_sample_ids))},
+                                {"row1_selected_id_endpoints", Json(std::move(row1_sample_ids))},
+                                {"g12_union_unpert", Json(Json::Object{
+                                    {"union_count", Json::integer(u_mod.union_count)},
+                                    {"entries_per_split", Json::integer(u_mod.per_split)},
+                                    {"written_splits", Json::integer(u_mod.written_splits)},
+                                })},
+                                {"g12_union_pertA", Json(Json::Object{
+                                    {"union_count", Json::integer(a_mod.union_count)},
+                                    {"entries_per_split", Json::integer(a_mod.per_split)},
+                                    {"written_splits", Json::integer(a_mod.written_splits)},
+                                    {"row0_shifts_vs_unpert", compare_row_union(u_mod, a_mod, 0u)},
+                                    {"row1_shifts_vs_unpert", compare_row_union(u_mod, a_mod, 1u)},
+                                })},
+                                {"g12_union_pertB", Json(Json::Object{
+                                    {"union_count", Json::integer(b_mod.union_count)},
+                                    {"entries_per_split", Json::integer(b_mod.per_split)},
+                                    {"written_splits", Json::integer(b_mod.written_splits)},
+                                    {"row0_shifts_vs_unpert", compare_row_union(u_mod, b_mod, 0u)},
+                                    {"row1_shifts_vs_unpert", compare_row_union(u_mod, b_mod, 1u)},
+                                })},
+                                {"unpert_row0_post_gate_sha256", Json(q_u.row_qsa_post_gate_sha[0])},
+                                {"unpert_row1_post_gate_sha256", Json(q_u.row_qsa_post_gate_sha[1])},
+                                {"post_gate_unpert_vs_pertA_row0", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_post_gate).first(qw),
+                                    std::span<const float>(q_a.row01_qsa_post_gate).first(qw))},
+                                {"post_gate_unpert_vs_pertA_row1", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_post_gate).subspan(qw, qw),
+                                    std::span<const float>(q_a.row01_qsa_post_gate).subspan(qw, qw))},
+                                {"post_gate_unpert_vs_pertB_row0", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_post_gate).first(qw),
+                                    std::span<const float>(q_b.row01_qsa_post_gate).first(qw))},
+                                {"post_gate_unpert_vs_pertB_row1", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_post_gate).subspan(qw, qw),
+                                    std::span<const float>(q_b.row01_qsa_post_gate).subspan(qw, qw))},
+                            };
+                            if (q_u.qsa_pre_gate_valid && q_a.qsa_pre_gate_valid && q_b.qsa_pre_gate_valid) {
+                                qsa_obj.emplace_back("unpert_row0_pre_gate_sha256", Json(q_u.row_qsa_pre_gate_sha[0]));
+                                qsa_obj.emplace_back("unpert_row1_pre_gate_sha256", Json(q_u.row_qsa_pre_gate_sha[1]));
+                                qsa_obj.emplace_back("pre_gate_unpert_vs_pertA_row0", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_pre_gate).first(qw),
+                                    std::span<const float>(q_a.row01_qsa_pre_gate).first(qw)));
+                                qsa_obj.emplace_back("pre_gate_unpert_vs_pertA_row1", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_pre_gate).subspan(qw, qw),
+                                    std::span<const float>(q_a.row01_qsa_pre_gate).subspan(qw, qw)));
+                                qsa_obj.emplace_back("pre_gate_unpert_vs_pertB_row0", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_pre_gate).first(qw),
+                                    std::span<const float>(q_b.row01_qsa_pre_gate).first(qw)));
+                                qsa_obj.emplace_back("pre_gate_unpert_vs_pertB_row1", diff_vec(
+                                    std::span<const float>(q_u.row01_qsa_pre_gate).subspan(qw, qw),
+                                    std::span<const float>(q_b.row01_qsa_pre_gate).subspan(qw, qw)));
+                            }
+                            first_qsa_inspection = Json(std::move(qsa_obj));
+                            break;
+                        }
+
+                        // Step (4): Forced overlapping vs disjoint Layer-0 expert sets on rejected suffix rows [2, 3].
+                        // Collect accepted rows [0, 1] Layer-0 expert set:
+                        std::vector<uint32_t> acc_l0_experts(tr_unpert.layers[0].router_indices.begin(),
+                                                             tr_unpert.layers[0].router_indices.begin() + 2u * sel);
+                        auto has_acc_l0 = [&](uint32_t e) {
+                            return std::find(acc_l0_experts.begin(), acc_l0_experts.end(), e) != acc_l0_experts.end();
+                        };
+                        // Duplicate [t0, t1, t0, t1] forces dense overlap with rows [0, 1] at Layer 0; also scan tokens for 0-overlap disjoint pairs.
+                        const std::array<uint32_t, 4> cands_overlap{
+                            slot_traj[0][0], slot_traj[0][1], slot_traj[0][0], slot_traj[0][1]
+                        };
+                        const auto tr_overlap = trace_slot0(cands_overlap);
+                        uint32_t overlap_l0_shared = 0;
+                        for (uint32_t q = 2u * sel; q < 4u * sel; ++q) {
+                            if (has_acc_l0(tr_overlap.layers[0].router_indices[q])) ++overlap_l0_shared;
+                        }
+
+                        std::vector<uint32_t> disjoint_tokens;
+                        for (uint32_t probe_id = 50u; probe_id < 5000u && disjoint_tokens.size() < 4u; probe_id += 37u) {
+                            const uint32_t tid_c = probe_id % shape.vocabulary;
+                            const std::array<uint32_t, 4> test_c{slot_traj[0][0], slot_traj[0][1], tid_c, tid_c};
+                            static_cast<void>(stack.select_live_lane(0));
+                            require(stack.restore_live_repeat_point() == b0, "disjoint scan restore failed");
+                            std::vector<float> r_buf, m_buf;
+                            stage_slot(0, test_c, r_buf, m_buf);
+                            // Check Layer-0 router indices for row 2:
+                            auto tr_c = stack.debug_trace_verify8_layers(test_c, r_buf, m_buf, b0);
+                            require(stack.restore_live_repeat_point() == b0, "disjoint scan post-restore failed");
+                            bool any_hit = false;
+                            for (uint32_t j = 0; j < sel; ++j) {
+                                if (has_acc_l0(tr_c.layers[0].router_indices[2u * sel + j])) { any_hit = true; break; }
+                            }
+                            if (!any_hit) disjoint_tokens.push_back(tid_c);
+                        }
+
+                        Json expert_isolation_json(Json::Object{
+                            {"found_disjoint_token_count", Json::integer(disjoint_tokens.size())},
+                            {"overlap_candidate_l0_shared_hits", Json::integer(overlap_l0_shared)},
+                        });
+                        if (disjoint_tokens.size() >= 4u) {
+                            const std::array<uint32_t, 4> cands_djA{
+                                slot_traj[0][0], slot_traj[0][1], disjoint_tokens[0], disjoint_tokens[1]
+                            };
+                            const std::array<uint32_t, 4> cands_djB{
+                                slot_traj[0][0], slot_traj[0][1], disjoint_tokens[2], disjoint_tokens[3]
+                            };
+                            const auto tr_djA = trace_slot0(cands_djA);
+                            const auto tr_djB = trace_slot0(cands_djB);
+                            uint32_t djA_hits = 0, djB_hits = 0;
+                            for (uint32_t q = 2u * sel; q < 4u * sel; ++q) {
+                                if (has_acc_l0(tr_djA.layers[0].router_indices[q])) ++djA_hits;
+                                if (has_acc_l0(tr_djB.layers[0].router_indices[q])) ++djB_hits;
+                            }
+                            expert_isolation_json = Json(Json::Object{
+                                {"found_disjoint_token_count", Json::integer(disjoint_tokens.size())},
+                                {"disjoint_A_l0_shared_hits_with_accepted", Json::integer(djA_hits)},
+                                {"disjoint_B_l0_shared_hits_with_accepted", Json::integer(djB_hits)},
+                                {"overlap_l0_shared_hits_with_accepted", Json::integer(overlap_l0_shared)},
+                                {"l0_row0_attn_equal_djA_vs_djB", Json(tr_djA.layers[0].row_attn_out_sha[0] == tr_djB.layers[0].row_attn_out_sha[0])},
+                                {"l0_row1_attn_equal_djA_vs_djB", Json(tr_djA.layers[0].row_attn_out_sha[1] == tr_djB.layers[0].row_attn_out_sha[1])},
+                                {"l0_row0_ffn_equal_djA_vs_djB", Json(tr_djA.layers[0].row_ffn_out_sha[0] == tr_djB.layers[0].row_ffn_out_sha[0])},
+                                {"l0_row1_ffn_equal_djA_vs_djB", Json(tr_djA.layers[0].row_ffn_out_sha[1] == tr_djB.layers[0].row_ffn_out_sha[1])},
+                                {"l0_row0_ffn_equal_djA_vs_overlap", Json(tr_djA.layers[0].row_ffn_out_sha[0] == tr_overlap.layers[0].row_ffn_out_sha[0])},
+                                {"l0_row1_ffn_equal_djA_vs_overlap", Json(tr_djA.layers[0].row_ffn_out_sha[1] == tr_overlap.layers[0].row_ffn_out_sha[1])},
+                            });
+                        }
+
+                        grouped_json.push_back(Json(Json::Object{
+                            {"pack", Json("p2_mandatory_4way_isolation_w4_k2")},
+                            {"1_grouped_vs_solo_identical_pertA_candidates", Json(Json::Object{
+                                {"row0_logits", diff_to_json(diff_logits(solo_pertA_k2.row_logits[0], g_cap0.row_logits[0]))},
+                                {"row1_logits", diff_to_json(diff_logits(solo_pertA_k2.row_logits[1], g_cap0.row_logits[1]))},
+                                {"post_rollback_state_sha_equal", Json(solo_pertA_k2.commit_state_sha == grp_pertA_commit_sha)},
+                                {"post_rollback_probe_logits", diff_to_json(diff_logits(solo_pertA_k2.probe_logits, grp_pertA_probe.logits))},
+                                {"post_rollback_probe_state_sha_equal", Json(solo_pertA_k2.probe_state_sha == grp_pertA_probe_sha)},
+                            })},
+                            {"2_solo_w4_k2_different_rejected_suffixes", Json(Json::Object{
+                                {"unpert_vs_pertA_row0_logits", diff_to_json(diff_logits(solo_unpert_k2.row_logits[0], solo_pertA_k2.row_logits[0]))},
+                                {"unpert_vs_pertA_row1_logits", diff_to_json(diff_logits(solo_unpert_k2.row_logits[1], solo_pertA_k2.row_logits[1]))},
+                                {"unpert_vs_pertA_post_rollback_state_equal", Json(solo_unpert_k2.commit_state_sha == solo_pertA_k2.commit_state_sha)},
+                                {"unpert_vs_pertA_probe_logits", diff_to_json(diff_logits(solo_unpert_k2.probe_logits, solo_pertA_k2.probe_logits))},
+                                {"pertA_vs_pertB_row0_logits", diff_to_json(diff_logits(solo_pertA_k2.row_logits[0], solo_pertB_k2.row_logits[0]))},
+                                {"pertA_vs_pertB_row1_logits", diff_to_json(diff_logits(solo_pertA_k2.row_logits[1], solo_pertB_k2.row_logits[1]))},
+                                {"pertA_vs_pertB_post_rollback_state_equal", Json(solo_pertA_k2.commit_state_sha == solo_pertB_k2.commit_state_sha)},
+                                {"first_divergent_layer", first_div_layer >= 0 ? Json::integer(uint32_t(first_div_layer)) : Json()},
+                                {"first_divergent_row", first_div_row >= 0 ? Json::integer(uint32_t(first_div_row)) : Json()},
+                                {"first_divergent_stage", Json(first_div_stage)},
+                                {"first_divergent_moe_multiplicity_flips", Json::integer(first_div_multiplicity_flips)},
+                            })},
+                            {"3_vs_solo_w2_k2", Json(Json::Object{
+                                {"unpert_w4_k2_vs_w2_k2_row0_logits", diff_to_json(diff_logits(solo_w2_k2.row_logits[0], solo_unpert_k2.row_logits[0]))},
+                                {"unpert_w4_k2_vs_w2_k2_row1_logits", diff_to_json(diff_logits(solo_w2_k2.row_logits[1], solo_unpert_k2.row_logits[1]))},
+                                {"unpert_w4_k2_vs_w2_k2_state_equal", Json(solo_w2_k2.commit_state_sha == solo_unpert_k2.commit_state_sha)},
+                                {"unpert_w4_k2_vs_w2_k2_probe_logits", diff_to_json(diff_logits(solo_w2_k2.probe_logits, solo_unpert_k2.probe_logits))},
+                                {"pertA_w4_k2_vs_w2_k2_state_equal", Json(solo_w2_k2.commit_state_sha == solo_pertA_k2.commit_state_sha)},
+                                {"pertA_w4_k2_vs_w2_k2_probe_logits", diff_to_json(diff_logits(solo_w2_k2.probe_logits, solo_pertA_k2.probe_logits))},
+                            })},
+                            {"4_layer0_expert_overlap_vs_disjoint", std::move(expert_isolation_json)},
+                            {"5_first_qsa_layer_perturbation_inspection", std::move(first_qsa_inspection)},
+                        }));
+                    }
+                    static_cast<void>(stack.select_live_lane(0));
+                    stack.reset();
+                } else {
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit final restore failed");
+                }
+
+                Json::Array solo_bench_json;
+                if (bench_solo_widths && !slot_prompts) {
+                    const std::array<uint32_t, 8> bw_list{1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u};
+                    for (uint32_t bw : bw_list) {
+                        if (bw > max_w) continue;
+                        const auto cands = std::span<const uint32_t>(traj).first(bw);
+                        std::vector<double> gpu_samples, wall_samples;
+                        uint64_t disp_count = 0;
+                        constexpr uint32_t warmup_n = 3u, timed_n = 15u;
+                        for (uint32_t it = 0; it < warmup_n + timed_n; ++it) {
+                            s0_prepare_bench_sample(it, [&] { return stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap); }, [&] { stage_many(cands); });
+                            AuditTopkCapture tk_cap{bw, {}};
+                            const auto vr = dflash2_verify16
+                                ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
+                                                         std::span(audit_mem).first(uint64_t(bw) * channels), base_pos,
+                                                         {AuditTopkCapture::choose, &tk_cap, true})
+                                : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
+                                                        std::span(audit_mem).first(uint64_t(bw) * channels), base_pos,
+                                                        {AuditTopkCapture::choose, &tk_cap, true});
+                            disp_count = vr.verification.dispatches;
+                            if (it >= warmup_n) {
+                                gpu_samples.push_back(vr.verification.gpu_ms);
+                                wall_samples.push_back(vr.verification.wall_ms);
+                            }
+                        }
+                        std::sort(gpu_samples.begin(), gpu_samples.end());
+                        std::sort(wall_samples.begin(), wall_samples.end());
+                        double gpu_sum = 0.0, wall_sum = 0.0;
+                        for (size_t k = 0; k < gpu_samples.size(); ++k) {
+                            gpu_sum += gpu_samples[k];
+                            wall_sum += wall_samples[k];
+                        }
+                        solo_bench_json.push_back(Json(Json::Object{
+                            {"width", Json::integer(bw)},
+                            {"qsa_route", qsa_route(base_pos, bw)},
+                            {"dispatches", Json::integer(disp_count)},
+                            {"median_verify_gpu_ms", number(gpu_samples[gpu_samples.size() / 2])},
+                            {"mean_verify_gpu_ms", number(gpu_sum / double(gpu_samples.size()))},
+                            {"median_verify_wall_ms", number(wall_samples[wall_samples.size() / 2])},
+                            {"mean_verify_wall_ms", number(wall_sum / double(wall_samples.size()))},
+                        }));
+                    }
+                    require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit post-bench restore failed");
+                }
+
+                reply.finish(std::cout, Json(Json::Object{
+                    {"event", Json("s0_width_audit_done")},
+                    {"native_verify_canonical", Json(gpu.verify_canonical())},
+                    {"flash_verify_per_row_qsa_mode", qsa_diag.flash_mode(base_route)},
+                    {"base_prefix", Json::integer(base_pos)},
+                    {"max_solo_width", Json::integer(max_w)},
+                    {"serial_reference_steps", Json::integer(reference_steps)},
+                    {"use_prefill_nax_4k", Json(use_prefill_nax_4k)},
+                    {"stack_known_cap", Json::integer(stack_known_cap)},
+                    {"masked_pair_vs_step_m1", diff_to_json(masked_diff)},
+                    {"masked_pair_state_equals_step_m1", Json(masked_sha == ref_state_sha[0])},
+                    {"solo_widths", Json(std::move(solo_widths_json))},
+                    {"layer_tracer_width_checks", Json(std::move(tracer_checks_json))},
+                    {"solo_width_benchmarks", Json(std::move(solo_bench_json))},
+                    {"partial_rollbacks", Json(std::move(partial_json))},
+                    {"packet_boundary_2033_2052", Json(std::move(boundary_json))},
+                    {"grouped_live_lanes", Json(std::move(grouped_json))},
+                }).dump());
+                // The grouped run overwrites resident rows in slot zero. Exit before a restore or an EOF checkpoint spill.
+                if (slot_prompts) break;
+                continue;
+            }
+#endif
             const Json* request_body = &body;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             const auto* carrier_component = body.find("carrier_component");
@@ -9098,6 +10775,7 @@ int target_cli(int argc, char** argv) {
                 if (live_cut) restore_ceiling = live_cut;
             }
             if (job.reset) {
+                if (s0_timing) s0_turn = {};
                 if (!live_gpu_lanes) {
                     cross_packet_ple_prefetch.clear();
                     ordinary_multi_packet_prompt.clear();
@@ -9167,9 +10845,9 @@ int target_cli(int argc, char** argv) {
                 for (const auto token : job.tokens) advance(token);
                 if (!carrier_capture_path.empty()) carrier_state_record(stack, "carrier_diagnostic_preparation_state", 0);
                 carrier_preparation_sealed = true;
-                std::cout << cache_memory_metadata(Json(Json::Object{{"event", Json("done")}, {"carrier_preparation", Json(true)}, {"component_kind", Json("ordinary-history")},
+                reply.finish(std::cout, cache_memory_metadata(Json(Json::Object{{"event", Json("done")}, {"carrier_preparation", Json(true)}, {"component_kind", Json("ordinary-history")},
                     {"base", Json::integer(position)}, {"steps", Json::integer(steps)}, {"committed_prefix", Json::integer(stack.position())},
-                    {"continuation_allowed", Json(true)}, {"timings_qualified", Json(false)}}), gpu).dump() << std::endl;
+                    {"continuation_allowed", Json(true)}, {"timings_qualified", Json(false)}}), gpu).dump());
                 continue;
             }
             const auto carrier_prefix = carrier_component ? carrier_component_prefix(*carrier_component, uint32_t(job.tokens.size())) : 0u;
@@ -9206,10 +10884,10 @@ int target_cli(int argc, char** argv) {
                     sampler.invalidate(); retained.clear(); carrier_component_needs_reset = true;
                 }
                 { TOKSPUR_CARRIER_PHASE(publication);
-                std::cout << cache_memory_metadata(Json(Json::Object{{"event", Json("done")}, {"carrier_component", Json(true)}, {"component_kind", Json("target-rows")},
+                reply.finish(std::cout, cache_memory_metadata(Json(Json::Object{{"event", Json("done")}, {"carrier_component", Json(true)}, {"component_kind", Json("target-rows")},
                     {"base", Json::integer(position)}, {"rows", Json::integer(count)}, {"accepted_prefix", Json::integer(carrier_prefix)},
                     {"committed_prefix", Json::integer(stack.position())}, {"continuation_allowed", Json(count == 1)},
-                    {"wall_ms", number(milliseconds(component_started))}, {"timings_qualified", Json(false)}}), gpu).dump() << std::endl; }
+                    {"wall_ms", number(milliseconds(component_started))}, {"timings_qualified", Json(false)}}), gpu).dump()); }
                 continue;
             }
 #endif
@@ -9262,7 +10940,7 @@ int target_cli(int argc, char** argv) {
             require(!mtp_output_packet_limit || job.generate <= *mtp_output_packet_limit, "native MTP output command exceeds startup packet bound");
 #endif
             if (plain_start) {
-                require(share_rows && generation_command && generation_command->begin &&
+                require(explicit_share_rows && generation_command && generation_command->begin &&
                         !generation_command->abort && job.generate && !job.reset &&
                         job.tokens.empty() && sampler.options().policy.temperature == 0 &&
                         plain_start->array().size() == start_frames.size(),
@@ -9279,12 +10957,14 @@ int target_cli(int argc, char** argv) {
             if (mtp_request_carry) {
                 if (!job.tokens.empty() || job.reset || repeat_batch) {
                     require(!generation_command && !job.generate, "MTP scoped known input cannot carry output or a generation command");
+                    prefill_anchor = {};
                     if (mtp_generation.pending_overflow()) invalidate_ssd_history();
                     if (mtp_generation.clear()) ++mtp_discarded_anchors;
                 } else {
                     require(generation_command.has_value(), "MTP output/control requires an explicit generation lifetime");
                     if (generation_command->abort) {
                         require(!job.generate && job.stops.empty(), "MTP abort cannot execute model work");
+                        prefill_anchor = {};
                         const auto discarded = mtp_generation.pending_overflow();
                         if (mtp_generation.abort(*generation_command)) ++mtp_discarded_anchors;
 #ifdef TOKSPUR_LIVE_LANE_WORKER
@@ -9295,6 +10975,28 @@ int target_cli(int argc, char** argv) {
 #endif
                         if (discarded) invalidate_ssd_history();
                     } else {
+                        if (generation_command->authoritative_anchor.has_value()) {
+                            const uint64_t expected_epoch =
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                                (live_index && live_images[*live_index]->binding)
+                                    ? live_images[*live_index]->binding->epoch
+                                    : resident.epoch;
+#else
+                                resident.epoch;
+#endif
+                            require(generation_command->begin && !plain_start &&
+                                    mtp_generation.pending_overflow() == 0 &&
+                                    !mtp_generation.carry().peek(position) &&
+                                    sampler.options().policy.temperature == 0.0 &&
+                                    prefill_anchor.valid &&
+                                    prefill_anchor.prefix == position &&
+                                    prefill_anchor.lane_epoch == expected_epoch &&
+                                    prefill_anchor.sampler_seed == sampler.options().seed &&
+                                    prefill_anchor.entropy_words == sampler.random().words_consumed() &&
+                                    prefill_anchor.utf8_state == sampler.utf8_state() &&
+                                    prefill_anchor.token_id == *generation_command->authoritative_anchor,
+                                    "authoritative first-token anchor invalidated or mismatched on Packet 0");
+                        }
                         if (generation_command->begin && !job.branch) {
                             maybe_park_prompt_boundary();
                             save_retry_boundary = false;
@@ -9508,7 +11210,7 @@ int target_cli(int argc, char** argv) {
                 }
 #endif
                 if (!ssd_restored_this_request && job.reset) {
-                    park_live_lane(&job);
+                    s0_note_reset_park(job, [&] { park_live_lane(&job); });
                     prefilled_prompt_tokens_this_turn = 0;
                     lane_tokens.clear(); lane_tokens_valid = track_lane;
                     if (!live_gpu_lanes) commit_recent_shared_prefix();
@@ -9531,6 +11233,7 @@ int target_cli(int argc, char** argv) {
                 }
 #ifdef TOKSPUR_LIVE_LANE_WORKER
             } else if (live_repeat || live_page_restore || live_edit_restore) {
+                if (s0_timing) s0_turn.in_place_prefix_rows = uint32_t(job.tokens.size());
                 const auto restore_started = Clock::now();
                 auto& image = *live_images[*live_index];
                 const auto length = uint32_t(job.tokens.size());
@@ -9610,7 +11313,7 @@ int target_cli(int argc, char** argv) {
                 restore_ms = milliseconds(restore_started);
 #endif
             } else if (job.reset) {
-                park_live_lane(&job);
+                s0_note_reset_park(job, [&] { park_live_lane(&job, parked_lane_min_tokens, {.restore_ceiling = restore_ceiling}); });
                 prefilled_prompt_tokens_this_turn = 0;
                 lane_tokens.clear(); lane_tokens_valid = track_lane;
                 if (!live_gpu_lanes) commit_recent_shared_prefix();
@@ -9653,9 +11356,11 @@ int target_cli(int argc, char** argv) {
                     if (mtp_lookup) mtp_lookup->append(mtp_lookup->epoch(), 0, ids);
                     image.attached = true;
                     restore_ms = milliseconds(started_inherit);
+                    if (s0_timing && finish_suffix) s0_turn.restore_ms += live_suffix.inherit_ms;
                 }
 #endif
             }
+            prestaged_park = {};
             // Only switch after parking the outgoing lane. An inline check
             // may have interrupted an expensive, resumable draft.
             if (!job.tokens.empty()) transient_lane = job.transient_verifier;
@@ -9930,12 +11635,18 @@ int target_cli(int argc, char** argv) {
                 prune_rows(root_restored ? resident.rows : 0u);
                 detached_tombstones = false;
                 if (job.reset && !transient_lane) {
+                    const size_t restored_prompt_cut = first_prompt_at;
                     if (first_prompt_at && stack.position() >= first_prompt_at) first_prompt_at = 0;
                     if (predecessor_at && stack.position() >= predecessor_at) predecessor_at = 0;
                     if (fork_at && stack.position() >= fork_at) fork_at = 0;
                     if (freeze_at && stack.position() >= freeze_at) {
                         if (!resident.rows) resident.begin(freeze_at);
                         freeze_at = predecessor_at = 0;
+                    }
+                    if (restored_prompt_cut && stack.position() >= restored_prompt_cut &&
+                        uint32_t(restored_prompt_cut) > resident.rows &&
+                        restored_prompt_cut < target_context_length) {
+                        resident.extend(uint32_t(restored_prompt_cut));
                     }
                 }
             }
@@ -10321,6 +12032,13 @@ int target_cli(int argc, char** argv) {
                             }
                             const bool early = pfx == first_prompt_at && pfx > prefill_shared_lcp;
                             if (pfx >= first_prompt_at) first_prompt_at = 0;
+                            if (early && share_rows && !live_gpu_lanes && !transient_lane &&
+                                pfx > resident.rows && pfx < target_context_length) {
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                                if (dflash2 && dflash2->deferred_context()) dflash2->flush_context();
+#endif
+                                resident.extend(pfx);
+                            }
                             if (aligned_boundary || exact_packet_end || short_boundary || begin_root || early) {
                                 const auto cap_started = Clock::now();
                                 if (capture_shared_prefix(shared_prefix_cache.active_tokens, exact_packet_end || short_boundary || begin_root || early, early)) {
@@ -10555,6 +12273,12 @@ int target_cli(int argc, char** argv) {
             const auto staged_ms = staged_setup_ms + staged_advance_ms;
             const auto prefill_ms = staged_ms + milliseconds_between(started, prefill_finished); Json::Array generated; double batch_wall = 0, batch_gpu = 0;
             prefill_timing.finish(prefill_ms, started, prefill_loop_started, prefill_loop_finished, prefill_finished);
+            if (s0_timing && !job.tokens.empty()) {
+                ++s0_turn.packets;
+                s0_turn.prefill_ms += prefill_ms;
+                s0_turn.restore_ms += restore_ms;
+                s0_turn.capture_ms += capture_ms;
+            }
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
             const uint64_t prefill_dispatches = staged_dispatches + (gpu.lifetime_dispatches() - dispatches_before_prefill);
             if (!job.tokens.empty()) {
@@ -10571,6 +12295,7 @@ int target_cli(int argc, char** argv) {
             const auto prefill_top10_mixture_stats = !job.tokens.empty() ? gpu.prefill_top10_mixture_telemetry() : last_prefill_top10_mixture_stats;
             const uint64_t effective_prefill_dispatches = !job.tokens.empty() ? prefill_dispatches : last_prefill_dispatches;
 #endif
+            bool deferred_post_flush_prompt_park = false;
             if (track_lane) {
                 sync_parked_lane_tokens(lane_tokens, lane_tokens_valid, job.tokens, {},
                     lane_restored, ssd_restored_prefix, stack.position());
@@ -10592,7 +12317,20 @@ int target_cli(int argc, char** argv) {
                         live_test_prompt = lane_tokens;
                     }
 #endif
-                    maybe_park_prompt_boundary();
+                    const bool defer_for_first_token_flush =
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                        !job.generate && !generation_command.has_value() && job.prefill_final &&
+                        !live_gpu_lanes && parked_lane_budget_bytes && !broker &&
+                        !save_retry_boundary && dflash2 && mtp_depth == 7 && mtp_request_carry &&
+                        sampler.options().policy.temperature == 0.0;
+#else
+                        false;
+#endif
+                    if (defer_for_first_token_flush) {
+                        deferred_post_flush_prompt_park = true;
+                    } else {
+                        maybe_park_prompt_boundary();
+                    }
                 }
             }
 #ifdef TOKSPUR_PRIVATE_VERIFICATION_COST
@@ -11177,19 +12915,81 @@ int target_cli(int argc, char** argv) {
                     {"gpu_ms", number(result.gpu_ms)}, {"prefill_ms", number(result.prefill_ms)}, {"decode_ms", number(result.decode_ms)}});
             }
 #endif
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            const auto current_prefill_anchor_epoch = [&]() noexcept -> uint64_t {
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                if (live_index && live_images[*live_index]->binding) {
+                    return live_images[*live_index]->binding->epoch;
+                }
+#endif
+                return resident.epoch;
+            };
+#endif
+            const auto attach_prefill_preview = [&](Json value) {
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                const auto pos_now = stack.position();
+                const bool completed_prefill_tx =
+                    !job.generate && !generation_command.has_value() &&
+                    !job.tokens.empty() && job.prefill_final &&
+                    !batch_spec && !repeat_batch &&
+                    !job.transient_verifier && !job.branch && !job.lookup;
+                if (completed_prefill_tx && dflash2 && mtp_depth == 7 && mtp_request_carry &&
+                    pos_now > 0 && dflash2->context_len() == pos_now &&
+                    retained.matches(pos_now) && retained.continuable(pos_now) &&
+                    sampler.matches(pos_now) && sampler.options().policy.temperature == 0.0 &&
+                    !mtp_anchor.peek(pos_now) &&
+                    retained.get(pos_now).logits.size() == shape.vocabulary) {
+                    const auto& logits = retained.get(pos_now).logits;
+                    auto preview_rng = sampler.random();
+                    const uint32_t preview_id = sample(
+                        sampling_distribution(logits, sampler.options().policy, sampler.utf8_mask_view()),
+                        preview_rng);
+                    require(preview_rng.words_consumed() == sampler.random().words_consumed(),
+                            "greedy authoritative prefill anchor consumed RNG entropy");
+                    prefill_anchor = AuthoritativePrefillAnchor{
+                        .valid = true,
+                        .prefix = pos_now,
+                        .lane_epoch = current_prefill_anchor_epoch(),
+                        .sampler_seed = sampler.options().seed,
+                        .entropy_words = sampler.random().words_consumed(),
+                        .utf8_state = sampler.utf8_state(),
+                        .token_id = preview_id,
+                        .source_logit = logits[preview_id],
+                        .metrics = compute_anchor_entropy_metrics(logits, sampler.options().policy),
+                    };
+                    auto fields = std::move(value).take_object();
+                    fields.emplace_back("prefill_first_token", Json::integer(preview_id));
+                    fields.emplace_back("prefill_first_prefix", Json::integer(pos_now));
+                    return Json(std::move(fields));
+                }
+                if (!job.generate || (generation_command && generation_command->abort)) {
+                    prefill_anchor = {};
+                }
+#endif
+                return value;
+            };
             const auto lane_report = [&](Json value) {
                 if (!parked_lane_budget_bytes) {
                     if (lane_restored > job.tokens.size()) {
                         auto fields = std::move(value).take_object();
                         fields.emplace_back("lane_restored_prefix", Json::integer(lane_restored));
-                        return Json(std::move(fields));
+                        return attach_prefill_preview(attach_s0(Json(std::move(fields))));
                     }
-                    return value;
+                    return attach_prefill_preview(attach_s0(std::move(value)));
                 }
                 auto fields = std::move(value).take_object();
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
                 if (batch_result) fields.emplace_back("agent_batch", std::move(*batch_result));
 #ifdef TOKSPUR_LIVE_LANE_WORKER
+                if (live_chunk && job.prefill_final && live_page.published) {
+                    // A reservation may have kept an earlier document in the shared bank.
+                    const auto& image = *live_images[*live_index];
+                    if (image.page_cut && image.page_cut == live_page.ids.size() && image.page_widths == live_page.widths &&
+                        live_page.matches(gpu.kernel_policy(), uint32_t(stack.execution()), stack.known_residual_reuse(), live_reference) &&
+                        shared_prefix_cache.active_valid && shared_prefix_cache.active_tokens.size() >= image.page_cut &&
+                        std::equal(live_page.ids.begin(), live_page.ids.end(), shared_prefix_cache.active_tokens.begin()))
+                        fields.emplace_back("live_page_tokens", Json::integer(image.page_cut));
+                }
                 if (inherited_history) {
                     fields.emplace_back("live_inherited", Json::integer(live_images[*live_index]->prefill.inherited()));
                     fields.emplace_back("live_target_copy_bytes", Json::integer(live_target_copy));
@@ -11221,11 +13021,12 @@ int target_cli(int argc, char** argv) {
                 }
                 append_weight_lease_telemetry(fields);
                 fields.emplace_back("parked_lanes", Json(Json::Object{{"count", Json::integer(parked.lanes.size())},
-                    {"bytes", Json::integer(parked.bytes)}, {"budget_bytes", Json::integer(parked_lane_budget_bytes)},
+                    {"bytes", Json::integer(parked_usage().total())}, {"budget_bytes", Json::integer(parked_lane_budget_bytes)},
+                    {"bytes_on_entry", Json::integer(parked_on_entry.total())}, {"staged_bytes_on_entry", Json::integer(parked_on_entry.staged)},
                     {"parks", Json::integer(parked.parks)}, {"restores", Json::integer(parked.restores)},
                     {"restored_tokens", Json::integer(parked.restored_tokens)}, {"evictions", Json::integer(parked.evictions)},
-                    {"skips", Json::integer(parked.skips)}}));
-                return Json(std::move(fields));
+                    {"skips", Json::integer(parked.skips)}, {"resume_skips", Json::integer(parked.resume_skips)}}));
+                return attach_prefill_preview(attach_s0(Json(std::move(fields))));
             };
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
             if (ssd_manager && ssd_manager->enabled() && ssd_history_valid && !generated.empty()) {
@@ -11268,12 +13069,12 @@ int target_cli(int argc, char** argv) {
                     {"replay_prepared", Json(stack.replay_prepared())},
                     {"request_wall_ms", number(milliseconds(started))},
                     {"generation_batch_wall_ms", number(batch_wall)}, {"generation_batch_gpu_ms", number(batch_gpu)}};
-                std::cout << math_envelope(Json(std::move(fields)), true).dump() << std::endl;
+                reply.finish(std::cout, math_envelope(Json(std::move(fields)), true).dump());
                 pressure_reset_required = false;
                 continue;
             }
 #endif
-            std::cout << decorate(lane_report(lookup_report(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(std::move(generated))}, {"committed_prefix", Json::integer(stack.position())},
+            reply.finish(std::cout, decorate(lane_report(lookup_report(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(std::move(generated))}, {"committed_prefix", Json::integer(stack.position())},
                 {"status", Json(stop_id ? "stopped" : job.generate ? "length" : "prefilled")}, {"finish_reason", stop_id ? Json("stop") : job.generate ? Json("length") : Json()},
                 {"stop_id", stop_id ? Json::integer(*stop_id) : Json()}, {"continuation_allowed", Json(retained.continuable(stack.position()))},
                 {"prefill_wall_ms", number(prefill_ms)},
@@ -11379,7 +13180,147 @@ int target_cli(int argc, char** argv) {
                 {"thermal_state", Json::integer(host_thermal_state())},
                 {"ple_cache", Json(Json::Object{{"hits", Json::integer(cache.stats().hits)}, {"misses", Json::integer(cache.stats().misses)}, {"evictions", Json::integer(cache.stats().evictions)}, {"failures", Json::integer(cache.stats().failures)}})},
                 {"stateless_prefill_ple_rows", Json::integer(stateless_prefill_ple_rows)},
-                {"memory", describe(memory())}, {"gpu_profile", (job.tokens.empty() || ((job.branch || ssd_restored_this_request || shared_prefix_restored_this_request) && input_at == job.tokens.size())) && !job.generate ? Json() : profile_json(gpu.last_profile())}, {"timings_qualified", Json(false)}})))).dump() << std::endl;
+                {"memory", describe(memory())}, {"gpu_profile", (job.tokens.empty() || ((job.branch || ssd_restored_this_request || shared_prefix_restored_this_request) && input_at == job.tokens.size())) && !job.generate ? Json() : profile_json(gpu.last_profile())}, {"timings_qualified", Json(false)}})))).dump());
+            if (deferred_post_flush_prompt_park) {
+                maybe_park_prompt_boundary();
+            }
+            if (!live_gpu_lanes && job.reset && !job.prefill_final && !job.generate &&
+                input_at == job.tokens.size() && ple_overlap && !ordinary_multi_packet_prompt.empty()) {
+                const size_t cur_pos = stack.position();
+                if (cur_pos < ordinary_multi_packet_prompt.size()) {
+                    const size_t next_pkt_cap =
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+                        mtp_input_packet_max;
+#else
+                        known_token_capacity;
+#endif
+                    const size_t next_pkt_len = std::min<size_t>(
+                        next_pkt_cap, ordinary_multi_packet_prompt.size() - cur_pos);
+                    const bool next_split_16 = overlap_prefill
+#ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
+                        && !operator_checkpoints.has_value()
+#endif
+#ifdef TOKSPUR_PRIVATE_KERNEL_SEARCH_CAPTURE
+                        && !kernel_search_capture_path
+#endif
+                        && (next_pkt_len > 16);
+                    size_t next_lcp = 0;
+                    if (shared_prefix_cache_enabled && !job.branch && !broker &&
+                        shared_prefix_cache.active_valid &&
+                        cur_pos < shared_prefix_cache.max_prefix_tokens) {
+                        next_lcp = shared_prefix_best_lcp(
+                            shared_prefix_cache.recent_prefixes,
+                            std::span<const uint32_t>(ordinary_multi_packet_prompt).first(cur_pos),
+                            SharedPrefixCacheState::boundary_tokens,
+                            shared_prefix_cache.max_prefix_tokens,
+                            std::span<const uint32_t>(ordinary_multi_packet_prompt).subspan(cur_pos, next_pkt_len));
+                    }
+                    size_t pred_n = prefill_partition.rows(
+                        cur_pos, next_pkt_len, first_prompt_at, next_lcp, 0, next_split_16,
+                        [&](size_t rows) {
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                            if (ssd_manager && ssd_manager->enabled() && ssd_history_valid && !job.branch && !broker)
+                                return clamp_chunk_to_ssd_milestone(cur_pos, rows, next_pkt_len);
+#endif
+                            return rows;
+                        });
+                    if (predecessor_at && !resident.rows && cur_pos < predecessor_at) {
+                        pred_n = std::min<size_t>(pred_n, predecessor_at - cur_pos);
+                    }
+                    if (freeze_at && cur_pos < freeze_at) {
+                        pred_n = std::min<size_t>(pred_n, freeze_at - cur_pos);
+                    }
+                    pred_n = ResidentRows::limit(cur_pos, pred_n, fork_at);
+                    if (pred_n > 1 && pred_n <= next_pkt_len && ple_host_cap >= pred_n) {
+                        cross_packet_ple_prefetch.clear();
+                        const auto next_toks = std::span<const uint32_t>(ordinary_multi_packet_prompt).subspan(cur_pos, pred_n);
+                        const auto entry_hist = stack.committed_history();
+                        uint64_t next_ro_hits = 0;
+                        cross_packet_ple_prefetch.valid = optional_cache_copy([&] {
+                            const auto next_exit = prefetch_known_readonly(
+                                next_toks, entry_hist, ple_prefetch_ids, ple_prefetch_scratch,
+                                ple_prefetch_rows, ple_prefetch_embeddings, next_ro_hits);
+                            cross_packet_ple_prefetch.is_live = false;
+                            cross_packet_ple_prefetch.slot = 0u;
+                            cross_packet_ple_prefetch.position = uint32_t(cur_pos);
+                            cross_packet_ple_prefetch.cache_hits = next_ro_hits;
+                            cross_packet_ple_prefetch.tokens.assign(next_toks.begin(), next_toks.end());
+                            cross_packet_ple_prefetch.entry_history = entry_hist;
+                            cross_packet_ple_prefetch.exit_history = next_exit;
+                            return true;
+                        });
+                    }
+                }
+            }
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            if (!live_gpu_lanes && parked_lane_budget_bytes && !broker && mtp_request_carry &&
+                job.generate > 0 && !mtp_generation.active() && !mtp_generation.pending_overflow() &&
+                lane_tokens_valid && !transient_lane
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                && !carrier_forced_input && carrier_mode == CarrierDiagnosticMode::off && !carrier_cost_replay.enabled()
+#endif
+#ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
+                && !fixed_operator_screen && !operator_checkpoints.has_value()
+#endif
+#ifdef TOKSPUR_PRIVATE_KERNEL_SEARCH_CAPTURE
+                && !kernel_search_capture_path
+#endif
+#ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
+                && !task4_profile.has_value()
+#endif
+#ifdef TOKSPUR_PRIVATE_VERIFICATION_COST
+                && !verification_cost_manifest
+#endif
+#ifdef TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST
+                && !sampled_cost_manifest
+#endif
+            ) {
+                const uint32_t pfx_end = stack.position();
+                if (pfx_end >= parked_lane_min_tokens && lane_tokens.size() == pfx_end && sampler.matches(pfx_end)) {
+                    if (mtp && mtp->deferred_prime_rows()) flush_mtp_deferred();
+                    if (dflash2 && dflash2->deferred_context()) {
+                        const auto flush_started = Clock::now();
+                        const auto flush = dflash2->flush_context();
+                        if (flush.dispatches > 0) {
+                            mtp_prime_gpu_ms += flush.gpu_ms;
+                            mtp_prime_wall_ms += milliseconds(flush_started);
+                        }
+                    }
+                    const bool mtp_clean = (!mtp || (!mtp->deferred_prime_rows() && mtp->next_absolute_position() == pfx_end)) &&
+                        (!dflash2 || (dflash2->context_len() == pfx_end && dflash2->ring_window_clean()));
+                    if (mtp_clean) {
+                        const uint32_t pre_borrowed = resident.rows;
+                        const uint64_t pre_stack_b = stack.ssd_checkpoint_payload_bytes(pfx_end, pre_borrowed);
+                        const uint64_t pre_mtp_b = checkpoint_owner ? checkpoint_owner->ssd_cache_bytes() : 0;
+                        const uint64_t pre_total_b = checked_add(pre_stack_b, pre_mtp_b);
+                        const auto m_now = memory();
+                        if (parked_usage().can_stage(parked_lane_budget_bytes, pre_total_b) &&
+                            cache_allocation_admitted(m_now, pre_total_b) &&
+                            m_now.free_file >= checked_add(pre_total_b, park_file_reserve)) {
+                            CheckpointBytes pre_buf;
+                            if (optional_cache_copy([&] {
+                                pre_buf.allocate(size_t(pre_total_b));
+                                return stack.read_ssd_checkpoint_span(0, pre_buf.view().first(size_t(pre_stack_b)), pre_borrowed) &&
+                                    (!pre_mtp_b || (checkpoint_owner && checkpoint_owner->read_ssd_cache_span(0,
+                                        pre_buf.view().subspan(size_t(pre_stack_b), size_t(pre_mtp_b)))));
+                            })) {
+                                prestaged_park = PrestagedPark{
+                                    .valid = true,
+                                    .pfx = pfx_end,
+                                    .borrowed = pre_borrowed,
+                                    .resident_epoch = resident.epoch,
+                                    .stack_bytes = pre_stack_b,
+                                    .mtp_bytes = pre_mtp_b,
+                                    .mtp_first = checkpoint_owner ? checkpoint_owner->first_absolute_position() : 1u,
+                                    .mtp_rows = checkpoint_owner ? checkpoint_owner->cache_rows() : 0u,
+                                    .payload = std::move(pre_buf),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+#endif
 #ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
             if (fixed_operator_screen && operator_requests == 3) break;
 #endif
@@ -11388,8 +13329,11 @@ int target_cli(int argc, char** argv) {
 #endif
             pressure_reset_required = false;
         } catch (const FormatError& e) {
-            emit_error(e, live_gpu_lanes != 0);
-            if (live_gpu_lanes) return 1;
+            if (reply.closed) return 1;
+            prestaged_park = {};
+            const bool fatal = live_gpu_lanes != 0 || s0_mutating;
+            emit_error(e, fatal);
+            if (fatal) return 1;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             if (carrier_mode != CarrierDiagnosticMode::off || carrier_cost_replay.enabled()) return 1;
 #endif
@@ -11410,9 +13354,8 @@ int target_cli(int argc, char** argv) {
 #endif
             if (!std::cin) break;
         } catch (const std::exception& e) {
-            // Preserve the previous fatal-exit policy for driver/system errors,
-            // but report an explicit failed termination before releasing state.
-            emit_error(e, true); return 1;
+            if (!reply.closed) emit_error(e, true);
+            return 1;
         }
     }
 #ifdef TOKSPUR_PRIVATE_VERIFICATION_COST

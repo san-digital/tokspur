@@ -254,6 +254,7 @@ pub struct MtpGenerationCommand {
     pub remaining_compute: u32,
     pub total_budget: u32,
     pub stage_a_controller: Option<StageAControllerState>,
+    pub authoritative_anchor: Option<u32>,
     pub v2: bool,
 }
 
@@ -285,8 +286,18 @@ pub fn mtp_generation_command(value: &Json) -> Result<MtpGenerationCommand> {
         out.remaining = n as u32;
         out.total_budget = out.remaining;
         out.remaining_compute = out.remaining;
-        if value.object()?.len() == 3 {
-            // v1 packet
+        if let Some(auth) = value.find("authoritative_anchor")? {
+            need(out.begin, "authoritative_anchor requires begin")?;
+            let raw = auth.unsigned_integer()?;
+            need(
+                raw < 1_048_576,
+                "MTP generation authoritative_anchor bound exceeded",
+            )?;
+            out.authoritative_anchor = Some(raw as u32);
+        }
+        let v1_fields = 3 + usize::from(out.authoritative_anchor.is_some());
+        if value.object()?.len() == v1_fields && value.find("committed")?.is_none() {
+            keys(value, &["id", "begin", "remaining", "authoritative_anchor"])?;
         } else {
             let committed = get(value, "committed")?.unsigned_integer()?;
             let emitted = get(value, "emitted")?.unsigned_integer()?;
@@ -303,6 +314,7 @@ pub fn mtp_generation_command(value: &Json) -> Result<MtpGenerationCommand> {
                     "remaining_compute",
                     "total_budget",
                     "stage_a_controller",
+                    "authoritative_anchor",
                 ],
             )?;
             out.v2 = true;
@@ -540,6 +552,12 @@ fn validate_runtime_policy_identity(ready: &Json, done: &Json) -> Result<()> {
         "native_measured_controller",
         "native_measured_timing_schema",
         "native_dflash2_draft_policy",
+        "native_dflash2_verify_rows",
+        "native_dflash2_prepared_rows",
+        "native_dflash2_ane",
+        "native_verify_nax",
+        "native_verify_nax_m8",
+        "native_dflash2_max_drafts",
         "native_dflash2_burst_max_drafts",
         "native_target_m8_split_digest",
         "native_verify_narrow_rows",
@@ -740,8 +758,8 @@ pub fn live_edits_enabled(ready: &Json) -> Result<bool> {
     Ok(true)
 }
 
-// This trial admits a single boundary, even if the preceding page fits.
-pub(crate) fn live_edit_cut(length: usize) -> Option<usize> {
+/// The candidate boundary for live edits. The native plan still checks whether the slot can restore it.
+pub fn live_edit_cut(length: usize) -> Option<usize> {
     let cut = length.saturating_sub(64) / 512 * 512;
     (length <= 32_766 && cut >= 2048).then_some(cut)
 }
@@ -932,6 +950,51 @@ pub fn validate_mtp_ready(
         mtp_depth(ready)? == expected_depth,
         "MTP depth startup selection differs",
     )?;
+    let capped = match ready
+        .find("native_dflash2_verify_rows")?
+        .map(Json::string)
+        .transpose()?
+    {
+        None | Some(b"all" | b"auto" | b"budget") => false,
+        Some(b"auto8" | b"budget8") => true,
+        Some(_) => return Err(MtpWireError::Refused("unknown DFlash2 verification mode")),
+    };
+    need(
+        capped == ready.find("native_dflash2_prepared_rows")?.is_some(),
+        "DFlash2 verifier capacity does not match row policy",
+    )?;
+    if capped {
+        need(
+            expected_depth == 7
+                && integer(ready, "native_dflash2_max_drafts")? == 7
+                && integer(ready, "verification_max_tokens")? == 8
+                && ready.find("native_dflash2_burst_max_drafts")?.is_none()
+                && ready.find("native_measured_controller")?.is_none()
+                && ready.find("native_measured_timing_schema")?.is_none(),
+            "inconsistent eight-row DFlash2 readiness",
+        )?;
+        let nax = get(ready, "native_verify_nax")?.boolean()?;
+        let m8 = get(ready, "native_verify_nax_m8")?.boolean()?;
+        let full_ane = match get(ready, "native_dflash2_ane")?.string()? {
+            b"off" | b"prime-only" => false,
+            b"full" => true,
+            _ => return Err(MtpWireError::Refused("unknown DFlash2 ANE mode")),
+        };
+        let prepared = integer(ready, "native_dflash2_prepared_rows")?;
+        need(!m8 || nax, "DFlash2 M8 verification requires NAX")?;
+        need(
+            prepared == 8 || (prepared == 16 && m8 && !full_ane),
+            "inconsistent DFlash2 verifier capacity",
+        )?;
+        let cap = if prepared == 16 { 256 << 20 } else { 128 << 20 };
+        let host = integer(ready, "verification_host_bytes")?;
+        let gpu = integer(ready, "verification_gpu_bytes")?;
+        let tape = integer(ready, "verification_tape_payload_bytes")?;
+        need(
+            host > 0 && host <= cap && gpu <= cap - host && tape > 0 && tape <= gpu,
+            "MTP verifier workspace/tape budget",
+        )?;
+    }
     if expected_depth == 7 {
         let _ = dflash2_max_proposals(ready)?;
     }
@@ -1261,6 +1324,26 @@ impl<'a> MtpWireReply<'a> {
         let tokens = get(job, "tokens")?.array()?;
         let inputs = tokens.len() as u32;
         let outputs = integer(job, "generate")?;
+        if let Some(anchor) = generation.authoritative_anchor {
+            need(
+                depth == 7
+                    && generation.begin
+                    && !abort
+                    && !reset
+                    && inputs == 0
+                    && outputs > 0
+                    && job.find("plain_start_frames")?.is_none()
+                    && real(get(previous, "sampling")?, "temperature")? == 0.0,
+                "authoritative first-token anchor requires a greedy depth-7 generation start",
+            )?;
+            need(
+                anchor < 248320
+                    && integer(previous, "prefill_first_token")? == u64::from(anchor)
+                    && integer(previous, "prefill_first_prefix")?
+                        == integer(previous, "committed_prefix")?,
+                "authoritative first-token anchor differs from the prefill preview",
+            )?;
+        }
         if let Some(ids) = job.find("plain_start_frames")? {
             need(
                 depth == 7
@@ -1764,12 +1847,21 @@ impl<'a> MtpWireReply<'a> {
             self.pending_tokens = tokens_in_packet;
             self.round_end = self.position + count;
         } else if type_val == b"token" {
-            let id = integer(value, "id")? as u32;
+            let id = integer(value, "id")?;
             let words = integer(value, "entropy_words")?;
             need(
                 (self.ids.len() as u32) < self.maximum && id < 248320 && words >= self.last_words,
                 "MTP token/entropy bound",
             )?;
+            let id = id as u32;
+            if self.ids.is_empty()
+                && let Some(anchor) = self.generation.authoritative_anchor
+            {
+                need(
+                    id == anchor,
+                    "MTP first token differs from the authoritative anchor",
+                )?;
+            }
             if self.pending_tokens > 0 {
                 need(
                     integer(value, "committed_prefix")? == u64::from(self.round_end)
@@ -2288,6 +2380,124 @@ mod tests {
     }
 
     #[test]
+    fn validate_reported_verification_mode_even_without_a_requested_mode() {
+        let base = prefill_ready(512, 7, "nax", "f32");
+        for mode in ["all", "auto", "budget", "auto88", ""] {
+            let ready = with(&base, "native_dflash2_verify_rows", Json::from(mode));
+            assert_eq!(
+                validate_mtp_ready(&ready, "split16", true, 7).is_ok(),
+                matches!(mode, "all" | "auto" | "budget"),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn capped_rows_refuse_wider_worker_limits() {
+        for mode in ["auto8", "budget8"] {
+            let base = prefill_ready(512, 7, "nax", "f32");
+            let base = with(&base, "native_dflash2_verify_rows", Json::from(mode));
+            let mut ready = with(&base, "native_dflash2_max_drafts", Json::integer(7));
+            for (key, value) in [
+                ("verification_max_tokens", 8),
+                ("verification_gpu_bytes", 160 << 20),
+                ("verification_host_bytes", 1 << 20),
+                ("verification_tape_payload_bytes", 4096),
+            ] {
+                ready = with(&ready, key, Json::integer(value));
+            }
+            let ready = with(&ready, "native_verify_nax", Json::Bool(true));
+            let ready = with(&ready, "native_verify_nax_m8", Json::Bool(true));
+            let ready = with(&ready, "native_dflash2_ane", Json::from("off"));
+            let ready = with(&ready, "native_dflash2_prepared_rows", Json::integer(16));
+            let validate = |value: &Json| validate_mtp_ready(value, "split16", true, 7);
+            validate(&ready).unwrap();
+            for key in [
+                "native_dflash2_verify_rows",
+                "native_dflash2_prepared_rows",
+                "native_dflash2_ane",
+                "native_verify_nax",
+                "native_verify_nax_m8",
+            ] {
+                assert!(validate(&without(&ready, key)).is_err(), "{key}");
+            }
+            for (key, value) in [
+                ("native_measured_controller", Json::Bool(true)),
+                ("native_measured_timing_schema", Json::integer(1)),
+                ("native_verify_nax_m8", Json::Bool(false)),
+                ("native_verify_nax", Json::Bool(false)),
+                ("native_dflash2_ane", Json::from("full")),
+                ("native_dflash2_ane", Json::from("unknown")),
+                ("native_dflash2_prepared_rows", Json::integer(8)),
+                ("native_dflash2_prepared_rows", Json::integer(32)),
+                ("verification_max_tokens", Json::integer(16)),
+                ("verification_gpu_bytes", Json::integer(256 << 20)),
+                ("verification_host_bytes", Json::integer(0)),
+                ("verification_host_bytes", Json::integer(u64::MAX)),
+                ("verification_tape_payload_bytes", Json::integer(0)),
+                (
+                    "verification_tape_payload_bytes",
+                    Json::integer((160 << 20) + 1),
+                ),
+            ] {
+                assert!(validate(&with(&ready, key, value)).is_err(), "{key}");
+            }
+            for (m8, ane, rows, cap) in [
+                (false, "off", 8, 128),
+                (true, "full", 8, 128),
+                (true, "off", 8, 128),
+                (true, "prime-only", 16, 256),
+                (true, "off", 16, 256),
+            ] {
+                let ready = with(&ready, "native_verify_nax_m8", Json::Bool(m8));
+                let ready = with(&ready, "native_dflash2_ane", Json::from(ane));
+                let ready = with(&ready, "native_dflash2_prepared_rows", Json::integer(rows));
+                let gpu = (cap - 1) << 20;
+                let at_limit = with(&ready, "verification_gpu_bytes", Json::integer(gpu));
+                validate(&at_limit).unwrap();
+                assert_eq!(
+                    validate(&with(&at_limit, "native_verify_nax", Json::Bool(false))).is_ok(),
+                    !m8
+                );
+                assert!(
+                    validate(&with(
+                        &ready,
+                        "verification_gpu_bytes",
+                        Json::integer(gpu + 1)
+                    ))
+                    .is_err()
+                );
+            }
+            for key in [
+                "native_dflash2_max_drafts",
+                "native_dflash2_burst_max_drafts",
+            ] {
+                let bad = with(&ready, key, Json::integer(15));
+                assert!(validate_mtp_ready(&bad, "split16", true, 7).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn capped_dflash2_rejects_policy_drift() {
+        let ready = parse(
+            r#"{"native_dflash2_verify_rows":"auto8","native_dflash2_max_drafts":7,"native_dflash2_prepared_rows":16,"native_verify_nax":true,"native_verify_nax_m8":true,"native_dflash2_ane":"off"}"#,
+        );
+        validate_runtime_policy_identity(&ready, &ready).unwrap();
+        for changed in [
+            with(&ready, "native_dflash2_verify_rows", Json::from("auto")),
+            with(&ready, "native_dflash2_prepared_rows", Json::integer(8)),
+            with(&ready, "native_dflash2_ane", Json::from("full")),
+            with(&ready, "native_verify_nax", Json::Bool(false)),
+            with(&ready, "native_verify_nax_m8", Json::Bool(false)),
+            with(&ready, "native_dflash2_max_drafts", Json::integer(15)),
+            with(&ready, "native_dflash2_burst_max_drafts", Json::integer(15)),
+        ] {
+            assert!(validate_runtime_policy_identity(&ready, &changed).is_err());
+        }
+    }
+
+    #[test]
     fn live_round_validates_generation_and_overflow_before_publication() {
         let ready = parse(
             r#"{"event":"ready","live_gpu_lanes_v1":true,"mapped_weight_region_limit_bytes":0,"native_mtp_depth":7,"native_mtp_carry_scope":"http-generation-v2","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false}}"#,
@@ -2538,14 +2748,59 @@ mod tests {
         assert!(mtp_input_packet(&parse(r#"{"native_mtp_priming_batch_capacity":512}"#)).is_err());
     }
 
-    #[test]
-    fn plain_start_requires_a_fresh_greedy_target_and_four_distinct_frames() {
+    fn greedy_start() -> (Json, Json) {
         let gen_ready = parse(
             r#"{"event":"ready","mapped_weight_region_limit_bytes":0,"agent_plain_start_v1":true,"native_mtp_depth":7,"native_mtp_carry_scope":"http-generation-v1","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false}}"#,
         );
         let gen_prior = parse(
             r#"{"event":"done","mapped_weight_region_limit_bytes":0,"committed_prefix":4,"continuation_allowed":true,"sampling":{"temperature":0,"valid":true,"entropy_prefix":4,"entropy_words":0},"native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false},"native_mtp_head_calls":0,"native_mtp_prime_calls":4,"native_mtp_rounds":0,"native_mtp_proposed":0,"native_mtp_accepted":0,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0}"#,
         );
+        (gen_ready, gen_prior)
+    }
+
+    #[test]
+    fn authoritative_anchor_binds_the_preview_and_first_token() {
+        let (ready, before) = greedy_start();
+        let preview = with(&before, "prefill_first_token", Json::integer(42));
+        let prior = with(&preview, "prefill_first_prefix", Json::integer(4));
+        let job = parse(
+            r#"{"tokens":[],"generate":2,"reset":false,"mtp_generation":{"id":1,"begin":true,"remaining":2,"authoritative_anchor":42}}"#,
+        );
+        let wrong_depth = with(&ready, "native_mtp_depth", Json::integer(2));
+        assert!(MtpWireReply::new(&wrong_depth, &prior, &job, false).is_err());
+        let sampling = get(&prior, "sampling").unwrap();
+        for bad in [
+            before,
+            preview,
+            with(&prior, "prefill_first_token", Json::integer(43)),
+            with(&prior, "prefill_first_prefix", Json::integer(3)),
+            with(
+                &prior,
+                "sampling",
+                with(sampling, "temperature", parse("0.2")),
+            ),
+        ] {
+            assert!(MtpWireReply::new(&ready, &bad, &job, false).is_err());
+        }
+        let plain = with(&job, "plain_start_frames", parse("[6,7,8,9]"));
+        assert!(MtpWireReply::new(&ready, &prior, &plain, false).is_err());
+        let token = parse(r#"{"event":"token","id":42,"entropy_words":0,"committed_prefix":5}"#);
+        for id in [43, (1 << 32) + 42] {
+            let mut reply = MtpWireReply::new(&ready, &prior, &job, false).unwrap();
+            assert!(reply.event(&with(&token, "id", Json::integer(id))).is_err());
+            assert!(reply.events().is_empty());
+        }
+        let mut reply = MtpWireReply::new(&ready, &prior, &job, false).unwrap();
+        reply.event(&token).unwrap();
+        let second = with(&token, "committed_prefix", Json::integer(6));
+        reply
+            .event(&with(&second, "id", Json::integer(43)))
+            .unwrap();
+    }
+
+    #[test]
+    fn plain_start_requires_a_fresh_greedy_target_and_four_distinct_frames() {
+        let (gen_ready, gen_prior) = greedy_start();
         let gen_job = parse(
             r#"{"tokens":[],"generate":4,"stop_ids":[11,12],"plain_start_frames":[6,7,8,9],"reset":false,"mtp_generation":{"id":1,"begin":true,"remaining":4}}"#,
         );

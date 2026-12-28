@@ -167,6 +167,8 @@ pub struct ServeOptions {
     pub checkpoint_policy: Option<String>,
     pub overlap_prefill: bool,
     pub agents: Option<u32>,
+    /// Requests the ordinary server holds behind the running one; `None` takes `DEFAULT_WAITING_REQUESTS`.
+    pub waiting_requests: Option<u32>,
     pub agent_batch: Option<String>,
     pub kv_mode: Option<String>,
     pub timeouts: DrainTimeouts,
@@ -256,6 +258,7 @@ impl Default for ServeOptions {
             checkpoint_policy: None,
             overlap_prefill: false,
             agents: None,
+            waiting_requests: None,
             agent_batch: None,
             kv_mode: None,
             timeouts: DrainTimeouts::default(),
@@ -365,6 +368,7 @@ impl fmt::Debug for ServeOptions {
             .field("checkpoint_policy", &self.checkpoint_policy)
             .field("overlap_prefill", &self.overlap_prefill)
             .field("agents", &self.agents)
+            .field("waiting_requests", &self.waiting_requests)
             .field("agent_batch", &self.agent_batch)
             .field("kv_mode", &self.kv_mode)
             .field("timeouts", &self.timeouts)
@@ -468,10 +472,14 @@ fn model_cli_prefix(model: crate::layout::ModelProfile) -> &'static str {
     }
 }
 
+/// One request runs and this many wait their turn; a further one is refused with a 429.
+pub const DEFAULT_WAITING_REQUESTS: u32 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPerfEnv {
     pub agents: u32,
     pub agents_to_set: Option<&'static str>,
+    pub waiting_to_set: Option<&'static str>,
     pub kv_mode: &'static str,
     pub kv_mode_to_set: Option<&'static str>,
     pub agent_batch: &'static str,
@@ -666,6 +674,49 @@ where
         None
     };
 
+    // The ordinary server queues a few requests behind the running one, so
+    // a third agent client waits its turn. Cooperative agents size their own queue.
+    const WAITING: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
+    let waiting_range = "requires 1 to 8";
+    if opts.waiting_requests.is_some_and(|n| !(1..=8).contains(&n)) {
+        return Err(CliError::Validation(format!(
+            "--waiting-requests {waiting_range}"
+        )));
+    }
+    let env_waiting = match lookup("TOKSPUR_WAITING_REQUESTS") {
+        None => None,
+        Some(value) => Some(
+            value
+                .to_str()
+                .and_then(|text| WAITING.iter().position(|known| *known == text))
+                .map(|index| index as u32 + 1)
+                .ok_or_else(|| {
+                    CliError::Validation(format!("TOKSPUR_WAITING_REQUESTS {waiting_range}"))
+                })?,
+        ),
+    };
+    if let (Some(c), Some(e)) = (opts.waiting_requests, env_waiting)
+        && c != e
+    {
+        return Err(CliError::Validation(
+            "conflicting --waiting-requests and TOKSPUR_WAITING_REQUESTS".to_owned(),
+        ));
+    }
+    let waiting = opts.waiting_requests.or(env_waiting);
+    if waiting.is_some() && agents > 1 {
+        // Name what the user actually set: the flag, or a variable left in the shell.
+        let source = if opts.waiting_requests.is_some() {
+            "--waiting-requests"
+        } else {
+            "TOKSPUR_WAITING_REQUESTS"
+        };
+        return Err(CliError::Validation(format!(
+            "{source} applies without cooperative agents; the agent count sizes that queue"
+        )));
+    }
+    let waiting_to_set =
+        (agents == 1).then(|| WAITING[waiting.unwrap_or(DEFAULT_WAITING_REQUESTS) as usize - 1]);
+
     if let (Some(c), Some(e)) = (cli_kv, env_kv)
         && c != e
     {
@@ -751,6 +802,7 @@ where
     Ok(ResolvedPerfEnv {
         agents,
         agents_to_set,
+        waiting_to_set,
         kv_mode,
         kv_mode_to_set,
         agent_batch,
@@ -765,6 +817,10 @@ pub(crate) fn apply_perf_env(perf: &ResolvedPerfEnv, env: &mut BTreeMap<String, 
         env.remove("TOKSPUR_PERF_AGENTS");
         env.insert("TOKSPUR_AGENTS".to_owned(), v.to_owned());
     }
+    match perf.waiting_to_set {
+        Some(v) => env.insert("TOKSPUR_WAITING_REQUESTS".to_owned(), v.to_owned()),
+        None => env.remove("TOKSPUR_WAITING_REQUESTS"),
+    };
     if let Some(v) = perf.kv_mode_to_set {
         env.remove("TOKSPUR_PERF_KV");
         env.insert("TOKSPUR_KV_MODE".to_owned(), v.to_owned());
@@ -1240,7 +1296,10 @@ where
         ));
     }
     if let Some(ref rows_mode) = opts.dflash2_verify_rows {
-        if !matches!(rows_mode.as_str(), "all" | "auto" | "budget") {
+        if !matches!(
+            rows_mode.as_str(),
+            "all" | "auto" | "budget" | "auto8" | "budget8"
+        ) {
             return Err(CliError::Validation(format!(
                 "Unsupported dflash2_verify_rows mode: {rows_mode}"
             )));
@@ -1248,6 +1307,15 @@ where
         if opts.drafter != "dflash2" {
             return Err(CliError::Validation(
                 "--native-dflash2-verify-rows requires --drafter dflash2".to_owned(),
+            ));
+        }
+        if matches!(rows_mode.as_str(), "auto8" | "budget8")
+            && (model != crate::layout::ModelProfile::FlashNext
+                || opts.dflash2_max_drafts.unwrap_or(7) != 7
+                || opts.verify_cost_profile.is_some())
+        {
+            return Err(CliError::Validation(
+                "auto8 and budget8 require Flash-Next with seven drafts and no measured cost profile".to_owned(),
             ));
         }
     }

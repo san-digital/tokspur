@@ -150,7 +150,7 @@ fn every_split_withholds_calls_until_finish_and_keeps_thinking_inert() {
             "thinking contents changed or tool bytes executed",
         );
         checks.require(
-            text(&parser, ResponseKind::Text) == "\n\nEditing 日本🙂\n".as_bytes(),
+            text(&parser, ResponseKind::Text) == "Editing 日本🙂\n".as_bytes(),
             "visible text changed",
         );
         checks.require(callable(&parser) == 2, "multiple call count");

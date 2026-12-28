@@ -127,6 +127,7 @@ Json parse_native_response_with_controls(const Json& data, ResponseAdmission adm
         require(parser.feed(bytes) != ResponseStatus::error, "invalid response bytes or frames");
     }
     if (finish == "stop") require(parser.finish() == ResponseStatus::complete, "incomplete or invalid stopped response");
+    else require(parser.flush_separator() != ResponseStatus::error, "invalid response bytes or frames");
     std::string content, thinking; Json::Array calls;
     for (const auto& record : parser.records()) {
         if (record.kind == ResponseKind::text) content += record.text;

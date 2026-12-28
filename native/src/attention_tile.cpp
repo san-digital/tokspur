@@ -321,7 +321,8 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
         g.validate_disjoint(protected_reads, writes); // Every late capability/alias checked before encoding.
         bool use_verify_nax = false;
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        use_verify_nax = g.verify_nax_active() && verify_nax_moe && mode == AttentionTileMode::core_and_q8 && steps >= 2 && steps <= tile_capacity;
+        const uint32_t min_verify_steps = g.verify_canonical() ? 1u : 2u;
+        use_verify_nax = g.verify_nax_active() && verify_nax_moe && mode == AttentionTileMode::core_and_q8 && steps >= min_verify_steps && steps <= tile_capacity;
         if (use_verify_nax) {
             if (next_rms_gains.owner != 0) g.validate_disjoint(std::array{next_rms_gains}, writes);
             std::vector<GpuView> all_protected(protected_reads.begin(), protected_reads.end());
@@ -377,7 +378,7 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
             const uint32_t eps_bits = std::bit_cast<uint32_t>(policy.rms_epsilon);
             const auto& ar = s.rows.attention;
             const bool fuse_qsa_prep = g.verify_m8_fused() && g.verify_hc_gdn_fused_enabled() &&
-                steps >= 2u && steps <= 16u && a.compression == 4u && ik >= 32u && ik <= 128u &&
+                steps >= (g.verify_canonical() ? 1u : 2u) && steps <= 16u && a.compression == 4u && ik >= 32u && ik <= 128u &&
                 w.attention.query_gains.bytes == uint64_t(a.head_width) * 4ull &&
                 w.attention.key_gains.bytes == uint64_t(a.head_width) * 4ull &&
                 w.attention.index_query_gains.bytes == uint64_t(ik) * 4ull &&
@@ -511,7 +512,7 @@ void encode_attention_layer_tile(MetalGraph& g, const AttentionLayerWeights& w, 
         if (use_verify_nax && verify_nax_qsa_batch_supported(a) && g.verify_nax_qsa_attention_supported(a, base)) {
             const uint32_t budget = qsa_block_budget(a);
             const uint64_t active_q_bytes = uint64_t(steps) * q * 4;
-            qsa_gate_fused = qsa_verify_attention_splits(base, a) > 1u;
+            qsa_gate_fused = qsa_verify_attention_splits(base, a, g.verify_canonical()) > 1u;
             g.nax_qsa_attention(
                 g.slice(s.rows.attention.rotary_query, 0, active_q_bytes),
                 cache.keys,

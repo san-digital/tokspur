@@ -541,6 +541,36 @@ public:
     // Correctness-only streaming digest of the accepted_snapshot layout. No aggregate snapshot allocation and no change to its existing size ceiling.
     [[nodiscard]] std::string accepted_state_sha256() const;
 #endif
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+    struct DebugVerifyLayerTrace {
+        struct LayerSnap {
+            std::array<std::string, 16> row_attn_out_sha{};
+            std::array<std::string, 16> row_ffn_out_sha{};
+            std::array<std::string, 16> row_stream_out_sha{};
+            std::vector<uint32_t> router_indices; // steps * selected
+            bool is_qsa_layer = false;
+            bool qsa_pre_gate_valid = false;
+            bool qsa_sparse_selected = false;
+            uint32_t qsa_block_budget = 0;
+            uint32_t qsa_q_width = 0;
+            std::array<std::string, 16> row_qsa_pre_gate_sha{};
+            std::array<std::string, 16> row_qsa_post_gate_sha{};
+            std::vector<uint32_t> qsa_selected_ids; // steps * qsa_block_budget when qsa_sparse_selected
+            std::vector<float> row01_qsa_pre_gate;  // min(steps, 2) * qsa_q_width on first QSA layer
+            std::vector<float> row01_qsa_post_gate; // min(steps, 2) * qsa_q_width on first QSA layer
+        };
+        uint32_t steps = 0;
+        uint32_t selected = 0;
+        std::vector<LayerSnap> layers;
+        std::vector<std::vector<float>> row_logits;
+    };
+    // Diagnostic-only layer-by-layer verification trace without state publication.
+    [[nodiscard]] DebugVerifyLayerTrace debug_trace_verify8_layers(
+        std::span<const uint32_t> tokens,
+        std::span<const float> token_rows,
+        std::span<const float> memory_rows,
+        uint32_t committed_prefix);
+#endif
 #if defined(TOKSPUR_PRIVATE_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST) || defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH)
     struct AcceptedFingerprint {
         uint64_t bytes = 0;

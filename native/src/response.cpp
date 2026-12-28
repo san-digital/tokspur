@@ -181,6 +181,17 @@ void ResponseParser::utf8(std::string_view bytes) {
     }
 }
 
+bool ResponseParser::consume_separator(bool final) {
+    std::string_view rest(pending_);
+    while (rest.starts_with('\n') || rest.starts_with("\r\n")) {
+        rest.remove_prefix(rest.front() == '\n' ? 1 : 2);
+    }
+    // Keep a trailing CR until the next byte or end of input distinguishes it from CRLF.
+    separator_ = rest.empty() || (!final && rest == "\r");
+    pending_.erase(0, pending_.size() - rest.size());
+    return !separator_;
+}
+
 void ResponseParser::emit(ResponseKind kind, std::string_view value) {
     if (value.empty()) return;
     if (kind == ResponseKind::text && !trim(value).empty()) visible_ = true;
@@ -283,6 +294,12 @@ void ResponseParser::parse_call(std::string_view body) {
                 } catch (const FormatError&) {}
                 if (!parsed_ok) value = Json(std::string(raw));
             }
+            // History writes string parameters verbatim. JSON escapes can hide a closing delimiter until decoding.
+            if (value.kind() == Json::Kind::string) {
+                const auto text = value.string();
+                require(!text.starts_with("</parameter>") && text.find("\n</parameter>") == std::string_view::npos,
+                        "reserved response marker inside parameter");
+            }
             arguments.emplace_back(std::string(key), std::move(value));
             body = next_body;
         }
@@ -378,6 +395,7 @@ size_t ResponseParser::token_framed_call_end() {
 
 void ResponseParser::process_token_framed(bool final) {
     while (!pending_.empty() || mode_ == Mode::possible_call) {
+        if (separator_ && !consume_separator(final)) break;
         if (mode_ == Mode::possible_call) {
             while (call_search_ < pending_.size() && (pending_[call_search_] == ' ' || pending_[call_search_] == '\t' || pending_[call_search_] == '\r' || pending_[call_search_] == '\n')) ++call_search_;
             // Bound only the undecided whitespace. The pending tail may already hold later calls when a whole response is fed at once; the call frame has its own bound.
@@ -427,7 +445,7 @@ void ResponseParser::process_token_framed(bool final) {
         pending_.erase(0, safe);
         if (token.empty() || held || safe != position) break;
         pending_.erase(0, token.size()); literal_ = {};
-        if (token == "</think>") mode_ = Mode::text;
+        if (token == "</think>") { mode_ = Mode::text; separator_ = true; }
         else if (token == "<think>") { mode_ = Mode::thinking; thought_ = true; }
         else { mode_ = Mode::possible_call; call_search_ = 0; }
     }
@@ -438,6 +456,7 @@ void ResponseParser::process_token_framed(bool final) {
 void ResponseParser::process(bool final) {
     if (token_framing_) { process_token_framed(final); return; }
     while (!pending_.empty()) {
+        if (separator_ && !consume_separator(final)) break;
         if (mode_ == Mode::ended) { require(trim(pending_).empty(), "data after response terminal marker"); pending_.clear(); return; }
         if (mode_ == Mode::call) {
             const auto end = pending_.find("</tool_call>", call_search_);
@@ -469,7 +488,7 @@ void ResponseParser::process(bool final) {
             return;
         }
         pending_.erase(0, token.size());
-        if (token == "</think>") { require(mode_ == Mode::thinking, "unexpected response thinking close"); mode_ = Mode::text; }
+        if (token == "</think>") { require(mode_ == Mode::thinking, "unexpected response thinking close"); mode_ = Mode::text; separator_ = true; }
         else if (token == "<think>") {
             require(mode_ == Mode::text && !thought_ && !visible_ && !had_calls_, "unexpected response thinking open");
             thought_ = true; mode_ = Mode::thinking;
@@ -519,6 +538,15 @@ bool ResponseParser::thinking_ends_with_newline() const noexcept {
         if (it->kind == ResponseKind::thinking) return !it->text.empty() && it->text.back() == '\n';
     }
     return false;
+}
+
+ResponseStatus ResponseParser::flush_separator() {
+    // A token limit can leave a lone CR without a terminal token authorising finish().
+    if (status_ == ResponseStatus::incomplete && separator_) {
+        try { process(true); }
+        catch (const FormatError& error) { fail(error.what()); }
+    }
+    return status_;
 }
 
 ResponseStatus ResponseParser::finish() {

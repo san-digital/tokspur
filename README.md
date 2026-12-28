@@ -80,6 +80,8 @@ On M5 with Metal 4, Qwen4 and DFlash2 share a 50 MiB workspace. In our [long-pro
 
 When several agents use the same files, add `--agents 4` or `--agents 8` to the Qwen4 serve command above. The server stores the shared start of their prompts once. [Memory limits](https://tokspur.com/get-started/#requirements) | [Batching](https://tokspur.com/docs/configuration/#agents)
 
+Without `--agents`, tokspur accepts four requests at once by default. One runs and three wait. A fifth gets a `429`. Set how many wait, from 1 to 8, with `--waiting-requests`. With `--waiting-requests 1`, the first request must start before the server accepts a second.
+
 To pick up a long conversation after a restart, give tokspur space on your SSD. On a 128 GB M5 Max, we restored 72,035 tokens in **1.81 seconds**.
 
 ```sh
@@ -173,6 +175,10 @@ The server supports OpenAI Chat Completions and Responses, plus Anthropic Messag
 | Codex CLI | `http://127.0.0.1:18081/v1` | `/v1/responses` |
 | Claude Desktop and other MCP hosts | `tokspur mcp` | Local `stdio` MCP tools |
 | Claude Code | `http://127.0.0.1:18081` | `/v1/messages` |
+
+When thinking is on, Responses and Messages use a default reasoning budget of 1,024 tokens for low effort, 2,048 for medium, 4,096 for high and 8,192 for extra high. The server reduces this budget to at most half the output limit or half the space left in the context window, whichever is smaller.
+
+At that limit, the server closes the reasoning only if the full closing sequence fits and leaves at least one token for the answer. Otherwise the model continues within the remaining output allowance. An explicit `thinking.budget_tokens` in Messages replaces the default. These rules also apply with `--agents 4` or `--agents 8`.
 
 With Claude Code 2.1.346 on tokspur 0.10.1, a text request with tools off worked and a full session returned an unsupported message role.
 

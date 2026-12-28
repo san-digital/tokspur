@@ -91,7 +91,7 @@ void encode_gdn_core_tile(MetalGraph& g, const GdnWeights& w, const GdnScratch& 
 #endif
         [[maybe_unused]] bool qwen4_known_gdn_batch = false;
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-        const bool use_verify_nax = g.verify_nax_active() && tile.steps >= 2 && tile.steps <= 16;
+        const bool use_verify_nax = g.verify_nax_active() && tile.steps >= (g.verify_canonical() ? 1u : 2u) && tile.steps <= 16;
         qwen4_known_gdn_batch = !use_verify_nax && g.qwen4_known_batch_ready() &&
             tile.capacity <= 16u && tile.steps >= 2u && tile.steps <= 8u &&
             !(g.q8_three_rows_enabled() && tile.steps == 3u) && !ported_flag;

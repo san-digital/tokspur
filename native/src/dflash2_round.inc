@@ -16,26 +16,59 @@ if (dflash2 && mtp_depth == 7) {
 #endif
     auto random = sampler.random();
     const auto& current = retained.get(base);
-    auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy, sampler.utf8_mask_view()), random);
-    if (plain_start && generated.empty()) {
-        ++agent_plain_starts;
-        require(!pending && current.logits.size()==shape.vocabulary, "plain start requires target logits");
-        if (std::find(start_frames.begin(),start_frames.end(),anchor)!=start_frames.end()) {
-            // Choose before drafting. Removing the marker from the text later
-            // would waste a position and leave a different committed history.
-            anchor = agent_plain_token(current.logits, start_frames);
-            ++agent_start_reselections;
+    uint32_t anchor = 0;
+    float anchor_score = 0.0f;
+    AnchorEntropyMetrics anchor_metrics{};
+    bool used_authoritative_anchor = false;
+    if (i == 0 && generation_command && generation_command->begin &&
+        generation_command->authoritative_anchor.has_value()) {
+        const uint64_t expected_epoch =
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            (live_index && live_images[*live_index]->binding)
+                ? live_images[*live_index]->binding->epoch
+                : resident.epoch;
+#else
+            resident.epoch;
+#endif
+        require(!plain_start && !pending &&
+                sampler.options().policy.temperature == 0.0 &&
+                prefill_anchor.valid &&
+                prefill_anchor.prefix == base &&
+                prefill_anchor.lane_epoch == expected_epoch &&
+                prefill_anchor.sampler_seed == sampler.options().seed &&
+                prefill_anchor.entropy_words == sampler.random().words_consumed() &&
+                prefill_anchor.utf8_state == sampler.utf8_state() &&
+                prefill_anchor.token_id == *generation_command->authoritative_anchor,
+                "authoritative first-token anchor invalidated or mismatched on Packet 0");
+        anchor = prefill_anchor.token_id;
+        anchor_score = prefill_anchor.source_logit;
+        anchor_metrics = prefill_anchor.metrics;
+        used_authoritative_anchor = true;
+        prefill_anchor = {};
+    } else {
+        prefill_anchor = {};
+        anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy, sampler.utf8_mask_view()), random);
+        if (plain_start && generated.empty()) {
+            ++agent_plain_starts;
+            require(!pending && current.logits.size()==shape.vocabulary, "plain start requires target logits");
+            if (std::find(start_frames.begin(),start_frames.end(),anchor)!=start_frames.end()) {
+                // Choose before drafting. Removing the marker from the text later
+                // would waste a position and leave a different committed history.
+                anchor = agent_plain_token(current.logits, start_frames);
+                ++agent_start_reselections;
+            }
         }
+        anchor_score = pending ? pending->source_logit : current.logits[anchor];
+        const auto* carried_metrics = pending ? mtp_anchor.peek_metrics(base) : nullptr;
+        anchor_metrics = carried_metrics
+            ? *carried_metrics
+            : ((!pending && !current.logits.empty())
+                ? compute_anchor_entropy_metrics(current.logits, sampler.options().policy)
+                : AnchorEntropyMetrics{});
     }
+    (void)used_authoritative_anchor;
     const uint8_t utf8_after_anchor = utf8_mask.advance_committed(sampler.utf8_state(), anchor);
-    const auto anchor_score = pending ? pending->source_logit : current.logits[anchor];
     const bool anchor_stop = std::find(job.stops.begin(), job.stops.end(), anchor) != job.stops.end();
-    const auto* carried_metrics = pending ? mtp_anchor.peek_metrics(base) : nullptr;
-    const AnchorEntropyMetrics anchor_metrics = carried_metrics
-        ? *carried_metrics
-        : ((!pending && !current.logits.empty())
-            ? compute_anchor_entropy_metrics(current.logits, sampler.options().policy)
-            : AnchorEntropyMetrics{});
     const uint32_t burst_cap_k = measured_controller ? std::min(7u, dflash2->max_drafts()) : dflash2->effective_max_drafts();
     const uint32_t max_overflow_cap = dflash2_verify16 ? 15u : 7u;
     const AnchorWidthGate width_gate = decide_anchor_width_gate(
@@ -89,7 +122,7 @@ if (dflash2 && mtp_depth == 7) {
         continue;
     }
 
-    const bool apply_anchor_gate = dflash2_anchor_gate && dflash2->adaptive_budget();
+    const bool apply_anchor_gate = dflash2_rows.anchor_gate;
     const uint32_t gated_cap_k = ((apply_anchor_gate && width_gate.max_dflash2_verify_rows <= 8u) || !dflash2_verify16)
         ? std::min(7u, burst_cap_k)
         : std::min(15u, burst_cap_k);
@@ -186,7 +219,7 @@ if (dflash2 && mtp_depth == 7) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         if (carrier_cost_replay.enabled()) return carrier_cost_replay.observation(mtp_generation.id(), base, wall);
 #endif
-        return dflash2_observation_ms(wall, sampler.options().policy.temperature == 0.0);
+        return dflash2_observation_ms(wall, sampler.options().policy);
     };
     const uint32_t k = draft.count;
     if (!lookup_round) {
@@ -196,11 +229,24 @@ if (dflash2 && mtp_depth == 7) {
     }
     mtp_proposed += k;
 
+    const uint32_t cap_verify_rows_round = apply_anchor_gate ? width_gate.max_dflash2_verify_rows : (1u + max_k);
     // The HTTP worker does not forward this flag. Both replay paths need the proposals even when the controller keeps only the anchor.
     const auto append_draft_trace = [&](Json::Object& round_obj) {
-        Json::Array confs;
+        Json::Array confs, prop_ids, costs_arr;
+        prop_ids.push_back(Json::integer(anchor));
+        for (uint32_t t = 0; t < k; ++t)
+            prop_ids.push_back(Json::integer(lookup_round ? lookup_proposed[t] : draft.proposals[t].selected));
         for (uint32_t t = 0; t < draft.evaluated_proposals; ++t)
             confs.push_back(number(draft.confidences[t]));
+        for (const double c_val : dflash2->verify_budget().costs())
+            costs_arr.push_back(number(c_val));
+        round_obj.emplace_back("proposed_ids", Json(std::move(prop_ids)));
+        round_obj.emplace_back("logical_width", Json::integer(1u + k));
+        round_obj.emplace_back("max_k", Json::integer(max_k));
+        round_obj.emplace_back("cap_verify_rows", Json::integer(cap_verify_rows_round));
+        round_obj.emplace_back("controller_costs", Json(std::move(costs_arr)));
+        round_obj.emplace_back("post_optimistic_burst", Json(dflash2->optimistic_burst()));
+        round_obj.emplace_back("post_consecutive_full_accepts", Json::integer(dflash2->consecutive_full_accepts()));
         round_obj.emplace_back("lookup_round", Json(lookup_round));
         round_obj.emplace_back("evaluated_proposals", Json::integer(draft.evaluated_proposals));
         round_obj.emplace_back("explores", Json(draft.explores));

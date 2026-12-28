@@ -1,4 +1,8 @@
-//! The opt-in per-request phase record (`request_timing`), printed under `--telemetry-stdout` for every request that reached the generation thread, failures included.
+//! The opt-in per-request phase record (`request_timing`), printed under `--telemetry-stdout` for every request that reached the generation thread, failures included, and for one that ended before that: a bad body, a full queue, a busy server, a failed worker, a refused fork or a deadline that passed first.
+//!
+//! A slow stdout reader can fill the queue of 128 records or its 16 MiB byte allowance. The writer reports the number of discarded records in a `telemetry_dropped` event once stdout drains.
+//!
+//! A peer that never sent a whole request gets no record, and neither does a request turned away for its key, path or content type, or one still queued when the server stops. `stream` reads false when the request ended before its body was parsed.
 //!
 //! Every time is integer microseconds. Fields ending `_at_us` are offsets from the request's arrival (the accept instant). The others are durations. A field whose phase never happened is left out and named in `unavailable`. No token IDs and no prompt or generated text are recorded. A request that did not end `ok` also carries `error_type` and `error_message` from its error reply. The message keeps up to 512 bytes, ending at a complete UTF-8 character, so a failure can be read from the server's own output.
 //!
@@ -8,18 +12,20 @@ use std::time::{Duration, Instant};
 
 use tokspur_json::Json;
 
+use crate::admission::AdmissionNotes;
+
 /// The record's schema number.
 pub const REQUEST_TIMING_SCHEMA: u64 = 1;
 
 /// The maximum error message size in bytes, truncated at a complete UTF-8 character.
 const ERROR_MESSAGE_BYTES: usize = 512;
 
-/// How a request that reached the generation thread ended.
+/// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The reply was fully written.
     Ok,
-    /// Refused before any worker command started.
+    /// Refused before any worker command started, by the generation thread or before it.
     Refused,
     /// The client disconnected, or the server is stopping.
     Cancelled,
@@ -62,7 +68,7 @@ impl Outcome {
     }
 }
 
-/// Whether a request with this outcome gets a record. Every request that reached the generation thread does, so a reader can use the records as a denominator.
+/// Whether a request with this outcome gets a record. Every request that reached the generation thread does, and so does one that ended while being admitted, so a reader can use the records as a denominator.
 pub fn emits_record(telemetry_stdout: bool, _outcome: Outcome) -> bool {
     telemetry_stdout
 }
@@ -85,9 +91,13 @@ pub struct PhaseStamps {
     pub max_packet_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
+    /// The thinking budget or ceiling ran out and the reasoning was closed for the model.
+    pub thinking_closed: bool,
     pub error_subcode: Option<&'static str>,
     pub error_phase: Option<&'static str>,
     pub circuit_breaker: Option<&'static str>,
+    /// What admission ignored or left out of the request.
+    pub admission: AdmissionNotes,
 }
 
 /// Which kinds of output one streamed chunk carries.
@@ -391,8 +401,58 @@ impl RequestTiming {
             "reasoning_tokens",
             Some(Json::integer(phases.reasoning_tokens)),
         );
+        if phases.thinking_closed {
+            put("thinking_closed", Some(Json::Bool(true)));
+        }
         if let Some(breaker) = phases.circuit_breaker {
             put("circuit_breaker", Some(Json::from(breaker)));
+        }
+        if phases.admission.any() {
+            let notes = phases.admission;
+            put(
+                "admission",
+                Some(Json::new_object([
+                    (
+                        "client_metadata_ignored",
+                        Json::Bool(notes.client_metadata_ignored),
+                    ),
+                    (
+                        "context_management_ignored",
+                        Json::Bool(notes.context_management_ignored),
+                    ),
+                    (
+                        "thinking_display_ignored",
+                        Json::Bool(notes.thinking_display_ignored),
+                    ),
+                    ("thinking_cap", Json::integer(u64::from(notes.thinking_cap))),
+                    (
+                        "tools_deferred",
+                        Json::integer(u64::from(notes.tools_deferred)),
+                    ),
+                    ("tools_loaded", Json::integer(u64::from(notes.tools_loaded))),
+                    (
+                        "namespace_members_declared",
+                        Json::integer(u64::from(notes.namespace_members_declared)),
+                    ),
+                    (
+                        "namespace_members_unnameable",
+                        Json::integer(u64::from(notes.namespace_members_unnameable)),
+                    ),
+                    (
+                        "unlisted_tool_calls",
+                        Json::integer(u64::from(notes.unlisted_tool_calls)),
+                    ),
+                    (
+                        "tool_references_ignored",
+                        Json::integer(u64::from(notes.tool_references_ignored)),
+                    ),
+                    (
+                        "late_system_messages",
+                        Json::integer(u64::from(notes.late_system_messages)),
+                    ),
+                    ("late_system_hoisted", Json::Bool(notes.late_system_hoisted)),
+                ])),
+            );
         }
         if self.stream {
             put("first_sse_write_at_us", at(self.first_sse_write));

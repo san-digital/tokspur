@@ -296,7 +296,7 @@
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "786eb7ae8c01ec3c5ae39af7fbaee8b47e187d00e66086705b6e6387c9a9e999",
+      "sha256": "c92231cb8615cf3af9f5956c67e2d302f8367534b0ddbcffe55871051152b064",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -307,11 +307,11 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 12376
+      "lines": 12564
     },
     {
       "path": "native/kernels/verify_hc_gdn_fused.metal",
-      "sha256": "fa72906ed24adf7133ec79ea2b8029f319d7435ccd5687f4315f532e0e79eb47",
+      "sha256": "2aa375208c2c20a8ec0a760338b3b2036453ffd6274f297c491bf3c97005528e",
       "sources": [
         "Splash"
       ],
@@ -319,7 +319,7 @@
         "common/split_reduce.h arrival and reduction"
       ],
       "status": "recorded-adaptation",
-      "lines": 2002
+      "lines": 2364
     },
     {
       "path": "native/kernels/raw_decode.metal",
@@ -408,7 +408,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "02d6259cf520911b33ea4104f1b8de8d7ddb6b9ad7157b4e31a5f9cdf4f6d9a4",
+      "sha256": "55645fff27c47e07c9f5bc346b1174db6e9659c4e8cbde716839346a0918c1f8",
       "sources": [
         "Splash"
       ],
@@ -416,11 +416,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 3140
+      "lines": 3135
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "baeaf71296067f004fddbcc5a8c352ca8d6af88189cd8a7afdcd94d0a08edecd",
+      "sha256": "2022154985bbf7e09f2ed709970a5b9cb6bb55f298984a2fbf6976fdd053f3aa",
       "sources": [
         "Splash"
       ],

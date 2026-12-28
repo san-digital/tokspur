@@ -2,11 +2,19 @@
 #include "tokspur/qsa_prefill_plan.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 namespace tokspur {
 namespace {
 void need(bool okay, const char* why) { if (!okay) throw FormatError(why); }
+std::atomic<uint8_t> g_flash_verify_per_row_qsa_diag{uint8_t(FlashVerifyPerRowQsaDiag::off)};
+}
+void set_flash_verify_per_row_qsa_diag(FlashVerifyPerRowQsaDiag mode) noexcept {
+    g_flash_verify_per_row_qsa_diag.store(uint8_t(mode), std::memory_order_relaxed);
+}
+FlashVerifyPerRowQsaDiag flash_verify_per_row_qsa_diag() noexcept {
+    return FlashVerifyPerRowQsaDiag(g_flash_verify_per_row_qsa_diag.load(std::memory_order_relaxed));
 }
 QsaPrefillPlan qsa_prefill_plan(uint32_t base, uint32_t rows, uint32_t capacity, QsaShape s, bool allow_nax_2k) {
     need(s.channels && s.channels <= 2560 && s.query_heads && s.query_heads <= 24 && s.kv_heads &&
@@ -96,19 +104,38 @@ bool qsa_nax_r1_fuses_gate_bf16(uint32_t base, uint32_t rows, QsaShape shape, ui
         (base + rows) / 4u > block_budget && rows >= 32u && (rows % 32u == 0u) &&
         scratch_bytes >= bf16_out_bytes + r1_q_bf16_bytes;
 }
-uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape) {
-    // Split the 2K-token scan across more workgroups when only a few query rows are active.
-    return shape.query_heads == 16 && shape.kv_heads == 2 && shape.head_width == 256 &&
-        shape.token_budget == 2048 && base >= shape.token_budget ? 8u : 1u;
+uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape, bool canonical) {
+    // Split the 2K-token scan across eight workgroups per row. Under canonical verification,
+    // keep the split count invariant to the packet's starting prefix across the 2,048 boundary.
+    const bool flash_shape = shape.query_heads == shape.kv_heads * 12u && shape.kv_heads <= 2u &&
+        shape.head_width == 256u && shape.token_budget == 2048u;
+    const bool qwen4_shape = shape.query_heads == 16u && shape.kv_heads == 2u &&
+        shape.head_width == 256u && shape.token_budget == 2048u;
+    if (canonical && (flash_shape || qwen4_shape)) {
+        return 8u;
+    }
+    if (flash_verify_per_row_qsa_diag() == FlashVerifyPerRowQsaDiag::splits8 &&
+        flash_shape && base >= shape.token_budget) {
+        return 8u;
+    }
+    return qwen4_shape && base >= shape.token_budget ? 8u : 1u;
 }
-uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying) {
-    if (verifying && qsa_verify_attention_splits(base, shape) > 1u) return 2u;
+uint32_t qsa_g12_tile_splits(uint32_t rows, QsaShape shape) {
+    const uint32_t tiles = ((rows + 7u) / 8u) * shape.kv_heads;
+    need(tiles != 0, "G12 attention requires a non-empty tile grid");
+    return tiles >= 32u ? 1u : std::min(16u, std::max(1u, 32u / tiles));
+}
+uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying, bool canonical) {
+    if (verifying && qsa_verify_attention_splits(base, shape, canonical) > 1u) return 2u;
+    if (verifying && (canonical || flash_verify_per_row_qsa_diag() != FlashVerifyPerRowQsaDiag::off) &&
+        shape.query_heads == shape.kv_heads * 12u && shape.kv_heads <= 2u) {
+        return 1ull;
+    }
     if (shape.query_heads != shape.kv_heads * 12u || shape.kv_heads > 2u) return 1ull;
     const uint32_t block_budget = shape.token_budget / 4u;
     const bool sparse_mode = (base + rows) / 4u > block_budget;
     if (!verifying && sparse_mode && rows >= 32u) return 2ull;
-    const uint32_t num_tiles = (rows + 7u) / 8u;
-    const uint32_t splits = (num_tiles * shape.kv_heads >= 32u) ? 1u : std::min(16u, std::max(1u, 32u / (num_tiles * shape.kv_heads)));
+    const uint32_t splits = qsa_g12_tile_splits(rows, shape);
     return 2ull + (sparse_mode ? 1ull : 0ull) + (splits > 1u ? 1ull : 0ull);
 }
 uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k, bool nax_qsa, bool fused_prep, uint64_t nax_scratch_bytes) {

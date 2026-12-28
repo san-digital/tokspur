@@ -11,7 +11,9 @@ use tokspur_json::{
 };
 
 use crate::pattern::compile;
-use tokspur_text::response::{ParameterSpec, ParameterType, ResponseError, ToolSpec};
+use tokspur_text::response::{
+    ParameterSpec, ParameterType, ResponseError, ResponseLimits, ToolSpec,
+};
 use tokspur_wire::mtp_wire::MtpWireError;
 
 /// Policy governing whether tool parameter `enum` membership is enforced at the server or deferred to the agent executor.
@@ -546,11 +548,330 @@ pub(crate) fn safe_name(name: &[u8], function: bool) -> Result<()> {
     Ok(())
 }
 
+/// The kind [`schema_type`] reports for a schema node with neither `type` nor `anyOf`. JSON Schema reads such a node as "any value", and so does every route here and the C++ oracle.
+pub(crate) const UNTYPED: &[u8] = b"untyped";
+
+/// Schema members [`schema_admit`] admits. The C++ oracle admits the same set.
+const SCHEMA_KEYS: [&str; 26] = [
+    "type",
+    "anyOf",
+    "allOf",
+    "title",
+    "default",
+    "examples",
+    "format",
+    "$schema",
+    "description",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "enum",
+    "const",
+    "minimum",
+    "exclusiveMinimum",
+    "maximum",
+    "exclusiveMaximum",
+    "multipleOf",
+];
+
+/// One `allOf` branch as a schema of its own: the branch's constraints on the parent's type. A branch may restate that type but not change it, and may not nest another union or intersection.
+fn all_of_branch(kind: &[u8], branch: &Json) -> Result<Json> {
+    let mut merged = vec![(b"type".to_vec(), Json::from(kind))];
+    for (key, value) in branch.object()? {
+        match key.as_slice() {
+            b"type" => require(value.string()? == kind, "allOf branch changes the type")?,
+            b"anyOf" | b"allOf" => {
+                return Err(AdmissionError::Refused(
+                    "nested schema combination in allOf",
+                ));
+            }
+            _ => merged.push((key.clone(), value.clone())),
+        }
+    }
+    Ok(Json::Object(merged))
+}
+
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// Round towards the interval. The decimal has no trailing zeros, so a negative exponent means there is a fractional part.
+fn integer_endpoint(value: &Decimal, exclusive: bool, lower: bool) -> i64 {
+    let places = value.digits.len() as i64 + value.exponent;
+    // More than 16 whole digits is outside the safe range, regardless of the remaining digits.
+    if places > 16 {
+        return if value.negative {
+            -MAX_SAFE_INTEGER - 1
+        } else {
+            MAX_SAFE_INTEGER + 1
+        };
+    }
+    let mut whole = 0i64;
+    for i in 0..places {
+        let digit = value.digits.get(i as usize).copied().unwrap_or(b'0');
+        whole = whole * 10 + i64::from(digit - b'0');
+    }
+    let signed = if value.negative { -whole } else { whole };
+    let adjust = if value.exponent < 0 {
+        lower != value.negative
+    } else {
+        exclusive
+    };
+    if adjust {
+        signed + if lower { 1 } else { -1 }
+    } else {
+        signed
+    }
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn reduced_numerator(digits: u64, exponent: i64) -> i64 {
+    let mut numerator = digits as i64;
+    for _ in exponent..0 {
+        let factor = gcd(numerator, 10);
+        if factor == 1 {
+            break;
+        }
+        numerator /= factor;
+    }
+    numerator
+}
+
+/// An integer must be divisible by the numerator of each reduced decimal fraction. Their least common multiple sets the step. Above the safe range only zero can match.
+fn integer_step(current: i64, (digits, exponent): (u64, i64)) -> i64 {
+    let mut numerator = reduced_numerator(digits, exponent);
+    for _ in 0..exponent {
+        if numerator > MAX_SAFE_INTEGER / 10 {
+            return MAX_SAFE_INTEGER + 1;
+        }
+        numerator *= 10;
+    }
+    let factor = current / gcd(current, numerator);
+    if factor > MAX_SAFE_INTEGER / numerator {
+        MAX_SAFE_INTEGER + 1
+    } else {
+        factor * numerator
+    }
+}
+
+/// Divide a magnitude by the common step, returning the whole digits and whether the division was exact. The caller clips each endpoint to the coefficient budget before division.
+fn step_index(value: &Decimal, unit: i64, factors: &[i64]) -> (Vec<u8>, bool) {
+    let places = (value.digits.len() as i64 + value.exponent - unit).max(0) as usize;
+    let mut digits = value.digits.clone();
+    digits.resize(places, b'0');
+    let mut exact = value.exponent >= unit || value.digits == b"0";
+    for &factor in factors {
+        let mut remainder = 0;
+        for digit in &mut digits {
+            let n = remainder * 10 + u64::from(*digit - b'0');
+            *digit = b'0' + (n / factor as u64) as u8;
+            remainder = n % factor as u64;
+        }
+        exact &= remainder == 0;
+    }
+    let zeros = digits.iter().take_while(|&&c| c == b'0').count();
+    digits.drain(..zeros);
+    (digits, exact)
+}
+
+type Bound = (Decimal, bool);
+
+/// Maximum digits of an integer coefficient times 10^scale. The sign has already been charged.
+fn coefficient_budget(scale: i64, bytes: i64) -> i64 {
+    if scale > 1 {
+        bytes - 2 - i64::from(scale.ilog10()) // The exponent marker and its digits.
+    } else if scale >= 0 {
+        bytes - scale // A single trailing zero is shorter than an exponent.
+    } else if -scale <= bytes - 2 {
+        bytes - 1 // A decimal point suffices, including the leading zero for a fraction.
+    } else if -scale <= bytes + 4 {
+        // With bytes - 4 digits, moving the point after the first digit leaves at most e-9.
+        bytes - 4
+    } else {
+        bytes - 5 // The integer coefficient and a three-digit negative exponent.
+    }
+}
+
+fn number_has_multiple(lower: &Bound, upper: &Bound, steps: &[(u64, i64)]) -> bool {
+    let (low, high) = if lower.0.negative {
+        if !upper.0.negative && upper.0.digits != b"0" {
+            return true;
+        }
+        // Reflect a non-positive interval about zero, keeping each boundary's open flag.
+        (upper, lower)
+    } else {
+        (lower, upper)
+    };
+    if low.0.digits == b"0" && !low.1 {
+        return true;
+    }
+    // Exclude numbers that round to zero. The first 128 digits of the binary64 midpoint 2^-1075 suffice for every allowed spelling.
+    let floor;
+    let low = if low.0.digits == b"0" {
+        floor = (Decimal {
+            negative: false,
+            digits: b"24703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835".to_vec(),
+            exponent: -451,
+        }, true);
+        &floor
+    } else {
+        low
+    };
+    let bytes = 128 - i64::from(lower.0.negative);
+    let low_places = low.0.digits.len() as i64 + low.0.exponent;
+    let high_places = high.0.digits.len() as i64 + high.0.exponent;
+    // Every common multiple has a decimal scale at least as large as each normalised divisor's. Skip finer scales that could never reach the lower endpoint.
+    let start = steps
+        .iter()
+        .fold(low_places - bytes, |start, &(_, e)| start.max(e));
+    let mut min_digits = 1;
+    for scale in start..high_places {
+        let budget = coefficient_budget(scale, bytes);
+        if budget < min_digits || low_places > scale + budget {
+            continue;
+        }
+        // In units of 10^scale the coefficient must be divisible by each reduced numerator. Keep the factors of their least common multiple separate to avoid overflow.
+        let mut factors = Vec::new();
+        for &(digits, exponent) in steps {
+            let mut factor = reduced_numerator(digits, exponent - scale);
+            for &previous in &factors {
+                factor /= gcd(factor, previous);
+            }
+            if factor > 1 {
+                factors.push(factor);
+            }
+        }
+        let (mut first, exact) = step_index(&low.0, scale, &factors);
+        if exact && !low.1 {
+            return true;
+        }
+        // The first possible index is one past the whole part of the lower endpoint.
+        if let Some(at) = first.iter().rposition(|&digit| digit != b'9') {
+            first[at] += 1;
+            first[at + 1..].fill(b'0');
+        } else {
+            first.fill(b'0');
+            first.insert(0, b'1');
+        }
+        let clipped = high_places > scale + budget;
+        let (last, exact) = if clipped {
+            let cap = Decimal {
+                negative: false,
+                digits: vec![b'9'; budget as usize],
+                exponent: scale,
+            };
+            step_index(&cap, scale, &factors)
+        } else {
+            step_index(&high.0, scale, &factors)
+        };
+        if (first.len(), &first) < (last.len(), &last)
+            || (first == last && (clipped || !exact || !high.1))
+        {
+            return true;
+        }
+        // Coarser scales can only help if the spelling budget limited this one.
+        if !clipped {
+            break;
+        }
+        // Once coprime to ten, the least common multiple cannot shrink at a coarser scale.
+        if last.is_empty() && factors.iter().all(|&f| gcd(f, 10) == 1) {
+            min_digits = budget + 1;
+        }
+    }
+    false
+}
+
+/// Each branch has passed admission for the same scalar type. Intersect their numeric or length bounds with the parent's, keeping an exclusive endpoint on ties.
+fn check_bounds(kind: &[u8], schema: &Json, branches: &[Json]) -> Result<()> {
+    let mut lower: Option<Bound> = None;
+    let mut upper: Option<Bound> = None;
+    let mut step = 1;
+    let mut decimal_steps = Vec::new();
+    for part in std::iter::once(schema).chain(branches) {
+        for (key, value) in part.object()? {
+            let (bound, direction, exclusive) = match key.as_slice() {
+                b"minimum" | b"minLength" => (&mut lower, 1, false),
+                b"exclusiveMinimum" => (&mut lower, 1, true),
+                b"maximum" | b"maxLength" => (&mut upper, -1, false),
+                b"exclusiveMaximum" => (&mut upper, -1, true),
+                b"multipleOf" if kind == b"number" => {
+                    decimal_steps.push(divisor(value)?);
+                    continue;
+                }
+                b"multipleOf" if kind == b"integer" => {
+                    step = integer_step(step, divisor(value)?);
+                    continue;
+                }
+                _ => continue,
+            };
+            let next = decimal(value)?;
+            if bound.as_ref().is_none_or(|(current, _)| {
+                let order = compare(&next, current);
+                order == direction || (order == 0 && exclusive)
+            }) {
+                *bound = Some((next, exclusive));
+            }
+        }
+    }
+    if kind == b"integer" {
+        let first = lower.map_or(-MAX_SAFE_INTEGER, |(value, open)| {
+            integer_endpoint(&value, open, true)
+        });
+        let last = upper.map_or(MAX_SAFE_INTEGER, |(value, open)| {
+            integer_endpoint(&value, open, false)
+        });
+        // Round the upper bound down to a common multiple, including for negative intervals.
+        let last = last.min(MAX_SAFE_INTEGER);
+        return require(
+            first.max(-MAX_SAFE_INTEGER) <= last - last.rem_euclid(step),
+            "inverted schema bounds",
+        );
+    }
+    if kind == b"number" && (!decimal_steps.is_empty() || lower.is_some() || upper.is_some()) {
+        // Admission compares the rounded double with 1e300. The midpoint between that double and its successor rounds down. Keep its first 128 digits because a numeric lexeme has at most 128 bytes.
+        let limit = |negative| {
+            (
+                Decimal {
+                    negative,
+                    digits: b"10000000000000001268556056790935733886075934886031871614788641984815254107775011615834042331006665413021201686407014076668787127".to_vec(),
+                    exponent: 173,
+                },
+                false,
+            )
+        };
+        lower.get_or_insert_with(|| limit(true));
+        upper.get_or_insert_with(|| limit(false));
+    }
+    if let (Some(low), Some(high)) = (lower, upper) {
+        let order = compare(&low.0, &high.0);
+        require(
+            (order < 0 || (order == 0 && !low.1 && !high.1))
+                && (kind != b"number" || number_has_multiple(&low, &high, &decimal_steps)),
+            "inverted schema bounds",
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn schema_type(schema: &Json) -> Result<&[u8]> {
     if schema.find("anyOf")?.is_some() {
         return Ok(b"any");
     }
-    let value = field(schema, "type")?.string()?;
+    let Some(value) = schema.find("type")? else {
+        return Ok(UNTYPED);
+    };
+    let value = value.string()?;
     require(
         matches!(
             value,
@@ -569,36 +890,7 @@ pub(crate) fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Re
         },
         "tool schema complexity bound",
     )?;
-    keys(
-        schema,
-        &[
-            "type",
-            "anyOf",
-            "title",
-            "default",
-            "examples",
-            "format",
-            "$schema",
-            "description",
-            "properties",
-            "required",
-            "additionalProperties",
-            "items",
-            "minItems",
-            "maxItems",
-            "uniqueItems",
-            "minLength",
-            "maxLength",
-            "pattern",
-            "enum",
-            "const",
-            "minimum",
-            "exclusiveMinimum",
-            "maximum",
-            "exclusiveMaximum",
-            "multipleOf",
-        ],
-    )?;
+    keys(schema, &SCHEMA_KEYS)?;
     let kind = schema_type(schema)?;
     if let Some(dialect) = schema.find("$schema")? {
         require(
@@ -643,6 +935,20 @@ pub(crate) fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Re
                 .map_err(|e| e.in_scope(&format!("anyOf[{idx}]")))?;
         }
         return Ok(());
+    }
+    if kind == UNTYPED {
+        // Annotations only. A constraint keyword without a type (`enum`, `minimum`, `properties`) stays refused: nothing here would enforce it.
+        return keys(
+            schema,
+            &[
+                "$schema",
+                "title",
+                "description",
+                "default",
+                "examples",
+                "format",
+            ],
+        );
     }
     if kind == b"object" {
         let properties = schema.find("properties")?;
@@ -828,6 +1134,40 @@ pub(crate) fn schema_admit(schema: &Json, depth: usize, nodes: &mut usize) -> Re
             divisor(step)?;
         }
     }
+    if let Some(all) = schema.find("allOf")? {
+        // Each branch narrows the same scalar, as Claude Code does with two `pattern`s on one string. An object or array would need its branches merged, which nothing here does.
+        require(
+            matches!(kind, b"string" | b"number" | b"integer" | b"boolean"),
+            "allOf is supported on scalar schemas only",
+        )?;
+        let branches = all.array()?;
+        require(
+            !branches.is_empty() && branches.len() <= 8,
+            "schema intersection bound",
+        )?;
+        for (idx, branch) in branches.iter().enumerate() {
+            all_of_branch(kind, branch)
+                .and_then(|merged| schema_admit(&merged, depth + 1, nodes))
+                .map_err(|e| e.in_scope(&format!("allOf[{idx}]")))?;
+        }
+        check_bounds(kind, schema, branches)?;
+        // An enum or constant must satisfy the whole intersection wherever it appears. Check branch values once every branch has passed admission.
+        for (idx, branch) in branches.iter().enumerate() {
+            let check = |value| {
+                validate_tool_value(schema, value).map_err(|e| e.in_scope(&format!("allOf[{idx}]")))
+            };
+            if let Some(values) = branch.find("enum")? {
+                for value in values.array()? {
+                    check(value)?;
+                }
+            }
+            if let Some(value) = branch.find("const")? {
+                check(value)?;
+            }
+        }
+    } else if kind == b"integer" || kind == b"number" {
+        check_bounds(kind, schema, &[])?;
+    }
     Ok(())
 }
 
@@ -838,7 +1178,8 @@ pub(crate) fn parameter_type(kind: &[u8]) -> ParameterType {
         b"number" | b"integer" => ParameterType::Number,
         b"object" => ParameterType::Object,
         b"array" => ParameterType::Array,
-        b"any" => ParameterType::JsonValue,
+        // An untyped parameter parses like a union: JSON when the value is JSON, the raw string otherwise.
+        b"any" | UNTYPED => ParameterType::JsonValue,
         _ => ParameterType::NullValue,
     }
 }
@@ -847,27 +1188,55 @@ fn validate_executor_string(raw: &[u8]) -> Result<()> {
     require(!raw.contains(&0), "NUL byte inside tool parameter")
 }
 
-fn validate_executor_node(value: &Json, depth: usize, nodes: &mut usize) -> Result<()> {
+const HISTORY_ARGUMENTS: JsonLimits = JsonLimits::new(6 * 65536, 65536, 33);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentUse {
+    Executor,
+    /// A past call to a tool the request no longer lists. Takes whatever a reply can carry, NUL included: JSON may escape one, and nothing here reaches an executor.
+    Replay,
+}
+
+fn validate_argument_node(
+    value: &Json,
+    depth: usize,
+    nodes: &mut usize,
+    usage: ArgumentUse,
+) -> Result<()> {
     *nodes += 1;
-    require(
-        depth <= 32 && *nodes <= 16384,
-        "executor tool argument complexity bound",
-    )?;
+    let replay = usage == ArgumentUse::Replay;
+    if replay {
+        require(
+            depth <= HISTORY_ARGUMENTS.depth && *nodes <= HISTORY_ARGUMENTS.nodes,
+            "historical tool argument complexity bound",
+        )?;
+    } else {
+        require(
+            depth <= 32 && *nodes <= 16384,
+            "executor tool argument complexity bound",
+        )?;
+    }
     match value.kind() {
+        Kind::String if replay => Ok(()),
         Kind::String => validate_executor_string(value.string()?),
         Kind::Number => {
-            number(value, -1e300, 1e300)?;
+            let limit = if replay { f64::MAX } else { 1e300 };
+            number(value, -limit, limit)?;
             Ok(())
         }
         Kind::Array => {
-            require(value.array()?.len() <= 4096, "tool array bound")?;
+            if !replay {
+                require(value.array()?.len() <= 4096, "tool array bound")?;
+            }
             for item in value.array()? {
-                validate_executor_node(item, depth + 1, nodes)?;
+                validate_argument_node(item, depth + 1, nodes, usage)?;
             }
             Ok(())
         }
         Kind::Object => {
-            require(value.object()?.len() <= 256, "too many tool parameters")?;
+            if depth == 0 || !replay {
+                require(value.object()?.len() <= 256, "too many tool parameters")?;
+            }
             let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
             for (key, item) in value.object()? {
                 if depth == 0 {
@@ -877,8 +1246,18 @@ fn validate_executor_node(value: &Json, depth: usize, nodes: &mut usize) -> Resu
                     seen.insert(key.as_slice()),
                     "duplicate executor tool property",
                 )?;
-                validate_executor_string(key)?;
-                validate_executor_node(item, depth + 1, nodes)?;
+                if !replay {
+                    validate_executor_string(key)?;
+                }
+                let before = *nodes;
+                validate_argument_node(item, depth + 1, nodes, usage)?;
+                // Generation parses each parameter separately. Only the outer keys name parameters.
+                if replay && depth == 0 {
+                    require(
+                        *nodes - before <= ResponseLimits::default().json_nodes,
+                        "historical tool parameter complexity bound",
+                    )?;
+                }
             }
             Ok(())
         }
@@ -886,14 +1265,18 @@ fn validate_executor_node(value: &Json, depth: usize, nodes: &mut usize) -> Resu
     }
 }
 
-/// Validates executor-deferred tool arguments with bounded depth/size, finite numbers and representable strings.
-pub fn validate_executor_tool_arguments(value: &Json) -> Result<()> {
+fn validate_arguments(value: &Json, usage: ArgumentUse) -> Result<()> {
     require(
         value.kind() == Kind::Object,
         "executor tool arguments must be a JSON object",
     )?;
     let mut nodes = 0;
-    validate_executor_node(value, 0, &mut nodes)
+    validate_argument_node(value, 0, &mut nodes, usage)
+}
+
+/// Validates executor-deferred tool arguments with bounded depth/size, finite numbers and representable strings.
+pub fn validate_executor_tool_arguments(value: &Json) -> Result<()> {
+    validate_arguments(value, ArgumentUse::Executor)
 }
 
 fn thinking_history(message: &Json, role: &[u8], max_request_bytes: usize) -> Result<()> {
@@ -935,6 +1318,7 @@ fn thinking_history(message: &Json, role: &[u8], max_request_bytes: usize) -> Re
     )
 }
 
+/// Checks the conversation so far. Returns how many of its calls name a tool the request does not list.
 pub(crate) fn history(
     messages: &Json,
     tools: &[Vec<u8>],
@@ -942,7 +1326,7 @@ pub(crate) fn history(
     tool_enums: ToolEnumValidation,
     tool_args: ToolArgValidation,
     max_request_bytes: usize,
-) -> Result<()> {
+) -> Result<u32> {
     let items = messages
         .array()
         .map_err(|e| AdmissionError::from(e).in_scope("messages"))?;
@@ -953,6 +1337,7 @@ pub(crate) fn history(
     .map_err(|e| e.in_scope("messages"))?;
     let mut pending: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut used: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut unlisted: u32 = 0;
     for (msg_idx, message) in items.iter().enumerate() {
         (|| -> Result<()> {
             keys(
@@ -1081,12 +1466,11 @@ pub(crate) fn history(
                                 .map_err(|e| e.in_scope("function"))?
                                 .string()?;
                             let found = tools.iter().position(|tool| tool.as_slice() == name);
-                            let Some(index) = found else {
-                                return Err(AdmissionError::Refused(
-                                    "historical function absent from admitted tools",
-                                )
-                                .in_scope("function.name"));
-                            };
+                            if found.is_none() {
+                                // A client can stop listing a tool it has already called: Codex sends no tools when it compacts, and an MCP server can disconnect. There is no schema to check the call against, so only bound what the prompt will carry.
+                                safe_name(name, true).map_err(|e| e.in_scope("function.name"))?;
+                                unlisted += 1;
+                            }
                             let arguments =
                                 field(function, "arguments").map_err(|e| e.in_scope("function"))?;
                             require(
@@ -1098,24 +1482,26 @@ pub(crate) fn history(
                             let parsed;
                             let value = if arguments.kind() == Kind::String {
                                 // The server emits `arguments` from a call of at most 64 KiB, and escaping can grow each byte to six (`\u000a`). Accept everything this server can emit, so a client that echoes it verbatim is not refused on its next turn.
-                                parsed = parse_json_limited(
-                                    arguments.string()?,
-                                    JsonLimits::new(6 * 65536, 65536, 33),
-                                )
-                                .map_err(|e| {
-                                    AdmissionError::from(e).in_scope("function.arguments")
-                                })?;
+                                parsed = parse_json_limited(arguments.string()?, HISTORY_ARGUMENTS)
+                                    .map_err(|e| {
+                                        AdmissionError::from(e).in_scope("function.arguments")
+                                    })?;
                                 &parsed
                             } else {
                                 arguments
                             };
-                            if tool_args == ToolArgValidation::Executor {
-                                validate_executor_tool_arguments(value)
-                                    .map_err(|e| e.in_scope("function.arguments"))?;
-                            } else {
-                                validate_tool_value_with_policy(&schemas[index], value, tool_enums)
-                                    .map_err(|e| e.in_scope("function.arguments"))?;
+                            match found {
+                                Some(index) if tool_args == ToolArgValidation::Strict => {
+                                    validate_tool_value_with_policy(
+                                        &schemas[index],
+                                        value,
+                                        tool_enums,
+                                    )
+                                }
+                                Some(_) => validate_executor_tool_arguments(value),
+                                None => validate_arguments(value, ArgumentUse::Replay),
                             }
+                            .map_err(|e| e.in_scope("function.arguments"))?;
                             pending.entry(id).or_insert_with(|| name.to_vec());
                             Ok(())
                         })()
@@ -1131,7 +1517,8 @@ pub(crate) fn history(
         pending.is_empty(),
         "request ends with unanswered tool calls",
     )
-    .map_err(|e| e.in_scope("messages"))
+    .map_err(|e| e.in_scope("messages"))?;
+    Ok(unlisted)
 }
 
 /// The response parser's tool manifest, as JSON (`parser_manifest`).
@@ -1291,6 +1678,14 @@ pub fn validate_tool_value_with_policy(
             "tool value matches no schema alternative",
         );
     }
+    if kind == UNTYPED {
+        // Any JSON value satisfies an untyped schema. The executor policy still bounds what it forwards.
+        if tool_enums == ToolEnumValidation::Executor {
+            let mut nodes = 0;
+            validate_argument_node(value, 1, &mut nodes, ArgumentUse::Executor)?;
+        }
+        return Ok(());
+    }
     match kind {
         b"string" => {
             require(value.kind() == Kind::String, "tool value is not string")?;
@@ -1336,7 +1731,7 @@ pub fn validate_tool_value_with_policy(
         b"number" | b"integer" => {
             number(value, -1e300, 1e300)?;
             let n = decimal(value)?;
-            let safe = decimal(&parse_json(b"9007199254740991")?)?;
+            let safe = decimal(&Json::integer(MAX_SAFE_INTEGER as u64))?;
             let mut magnitude = n.clone();
             magnitude.negative = false;
             require(
@@ -1429,6 +1824,11 @@ pub fn validate_tool_value_with_policy(
             }
         }
     }
+    if let Some(all) = schema.find("allOf")? {
+        for branch in all.array()? {
+            validate_tool_value_with_policy(&all_of_branch(kind, branch)?, value, tool_enums)?;
+        }
+    }
     if tool_enums == ToolEnumValidation::Strict
         && let Some(values) = schema.find("enum")?
     {
@@ -1496,6 +1896,51 @@ pub fn validate_calibrated_sampling(sampling: &Json, ready: &Json) -> Result<()>
     )
 }
 
+/// What admission ignored, left out of or set on a request, for the request's timing record. Counts and flags only: field and tool names stay out of telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmissionNotes {
+    /// Codex's `client_metadata` was present and ignored.
+    pub client_metadata_ignored: bool,
+    /// Claude Code's `context_management` asked for all thinking to be kept, which needs nothing done.
+    pub context_management_ignored: bool,
+    /// The client requested a thinking display mode that this server does not implement.
+    pub thinking_display_ignored: bool,
+    /// The reasoning ceiling set because the request turned thinking on and named no budget. Zero when none was set.
+    pub thinking_cap: u32,
+    /// `defer_loading` tools left out because nothing in the conversation has loaded them.
+    pub tools_deferred: u32,
+    /// Deferred tools that remain callable after applying `tool_choice`.
+    pub tools_loaded: u32,
+    /// Namespace members declared under a qualified name.
+    pub namespace_members_declared: u32,
+    /// Namespace members left out because their qualified name is not a valid function name.
+    pub namespace_members_unnameable: u32,
+    /// Earlier calls to tools the request does not list.
+    pub unlisted_tool_calls: u32,
+    /// Tool references left out because they name no deferred tool in the request.
+    pub tool_references_ignored: u32,
+    /// `system` messages that follow a user or assistant turn.
+    pub late_system_messages: u32,
+    /// Whether those were hoisted to the start of the prompt, as the Flash-Next template needs.
+    pub late_system_hoisted: bool,
+}
+
+impl AdmissionNotes {
+    /// Whether there is anything to record.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// A declared tool that is a member of a Responses `namespace` tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespacedTool {
+    /// The name the model sees and calls: `<namespace>__<member>`.
+    pub qualified: Vec<u8>,
+    pub namespace: Vec<u8>,
+    pub member: Vec<u8>,
+}
+
 /// `AdmittedChat`.
 #[derive(Clone)]
 pub struct AdmittedChat {
@@ -1511,9 +1956,35 @@ pub struct AdmittedChat {
     pub stream: bool,
     pub include_usage: bool,
     pub thinking: bool,
+    /// Keep Messages thinking blocks and signatures but hide the reasoning text.
+    pub omit_thinking: bool,
     pub thinking_budget: Option<u32>,
+    /// The ceiling `/v1/messages` and `/v1/responses` put on reasoning when thinking is on and the
+    /// client named no budget. It closes the reasoning like a budget does, but it is not the
+    /// client's own first attempt, so it does not ask the worker to keep a retry point.
+    pub thinking_cap: Option<u32>,
     pub maximum_tokens: u32,
     pub stop_sequences: Vec<Vec<u8>>,
+    /// Members of Responses `namespace` tools among `names`. Empty on the other routes.
+    pub namespaced: Vec<NamespacedTool>,
+    /// What admission ignored or left out.
+    pub notes: AdmissionNotes,
+}
+
+impl AdmittedChat {
+    /// Only a server-selected ceiling shrinks when the prompt leaves less room for the answer.
+    pub fn thinking_limit(&self, available: u32) -> Option<u32> {
+        self.thinking_budget.or_else(|| {
+            self.thinking_cap
+                .map(|cap| cap.min(available / 2))
+                .filter(|&cap| cap != 0)
+        })
+    }
+
+    /// Whether this is a client's own budgeted attempt, the only kind the worker keeps a retry point for.
+    pub fn budgeted_attempt(&self) -> bool {
+        self.thinking && self.thinking_budget.is_some()
+    }
 }
 
 impl fmt::Debug for AdmittedChat {
@@ -1526,6 +1997,73 @@ impl fmt::Debug for AdmittedChat {
             .field("thinking", &self.thinking)
             .field("maximum_tokens", &self.maximum_tokens)
             .finish_non_exhaustive()
+    }
+}
+
+impl AdmittedChat {
+    // A raw string slot renders "true" and true identically. Executors may accept a non-string here, but a session cannot safely infer its type from the prompt.
+    pub(crate) fn executor_history_replayable(&self) -> Result<bool> {
+        if self.manifest.is_empty() {
+            return Ok(true);
+        }
+        for message in field(&self.render, "messages")?.array()? {
+            let Some(Json::Array(calls)) = message.find("tool_calls")? else {
+                continue;
+            };
+            for call in calls {
+                let function = field(call, "function")?;
+                let name = field(function, "name")?.string()?;
+                let Some(tool) = self.manifest.iter().find(|tool| tool.name == name) else {
+                    continue;
+                };
+                let arguments = field(function, "arguments")?;
+                let parsed;
+                let values = if let Json::String(encoded) = arguments {
+                    parsed = parse_json(encoded)?;
+                    &parsed
+                } else {
+                    arguments
+                };
+                for parameter in &tool.parameters {
+                    if parameter.r#type == ParameterType::RawString
+                        && values
+                            .find(&parameter.name)?
+                            .is_some_and(|value| value.kind() != Kind::String)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    // A tool can appear in history even when its declaration is absent from the header. Keep the declared string parameters so they still render as raw text.
+    pub(crate) fn history_properties(&self, declared: usize) -> tokspur_json::Object {
+        let mut hidden = Vec::new();
+        for (index, tool) in self.manifest.iter().enumerate() {
+            let visible = if self.named_tool_choice {
+                tool.name == self.tool_choice
+            } else {
+                self.tool_choice != b"none" && index < declared
+            };
+            if visible {
+                continue;
+            }
+            let mut properties = Vec::new();
+            for param in &tool.parameters {
+                if param.r#type == ParameterType::RawString {
+                    properties.push((
+                        param.name.clone(),
+                        Json::new_object([("type", Json::from("string"))]),
+                    ));
+                }
+            }
+            if !properties.is_empty() {
+                hidden.push((tool.name.clone(), Json::Object(properties)));
+            }
+        }
+        hidden
     }
 }
 
@@ -1683,9 +2221,13 @@ pub(crate) fn admit_chat_with_defaults(
         stream: false,
         include_usage: false,
         thinking: default_thinking,
+        omit_thinking: false,
         thinking_budget: None,
+        thinking_cap: None,
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
+        namespaced: Vec::new(),
+        notes: AdmissionNotes::default(),
     };
     if let Some(stop) = request.find("stop")? {
         out.stop_sequences = admit_stop_sequences(stop, true).map_err(|e| e.in_scope("stop"))?;
@@ -1995,7 +2537,7 @@ pub(crate) fn admit_chat_with_defaults(
         "tool choice requires tools",
     )?;
     let messages = field(request, "messages")?;
-    history(
+    out.notes.unlisted_tool_calls = history(
         messages,
         &out.names,
         &out.schemas,
@@ -2021,6 +2563,7 @@ pub(crate) fn admit_chat_with_defaults(
             ]),
         );
     }
+    let hidden = out.history_properties(declarations.len());
     if !out.named_tool_choice && choice == b"none" {
         declarations.clear();
         out.manifest.clear();
@@ -2061,6 +2604,9 @@ pub(crate) fn admit_chat_with_defaults(
             };
             render.push((name.as_bytes().to_vec(), value));
         }
+    }
+    if !hidden.is_empty() {
+        render.push((b"history_properties".to_vec(), Json::Object(hidden)));
     }
     out.render = Json::Object(render);
     Ok(out)

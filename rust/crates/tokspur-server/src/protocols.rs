@@ -1,14 +1,15 @@
 //! Native Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) and OpenAI Responses (`/v1/responses`) admission, canonical lowering, and buffered/SSE response formatting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tokspur_json::{Json, Kind, parse_json};
+use tokspur_text::chat::tool_declaration_json;
 use tokspur_text::response::{ParameterSpec, ToolSpec};
 
 use crate::admission::{
-    AdmissionError, AdmittedChat, DUMP_GROWTH, ToolArgValidation, ToolEnumValidation,
-    admit_stop_sequences, context_request_limits, field, history, keys, number, parameter_type,
-    real, require, safe_name, schema_admit, schema_type, short_escape_savings,
+    AdmissionError, AdmissionNotes, AdmittedChat, DUMP_GROWTH, NamespacedTool, ToolArgValidation,
+    ToolEnumValidation, admit_stop_sequences, context_request_limits, field, history, keys, number,
+    parameter_type, real, require, safe_name, schema_admit, schema_type, short_escape_savings,
 };
 
 type Result<T> = std::result::Result<T, AdmissionError>;
@@ -97,6 +98,8 @@ pub fn anthropic_error_json(message: &[u8], kind: &str) -> Json {
 pub struct CompletedToolCall {
     pub id: Vec<u8>,
     pub name: Vec<u8>,
+    /// Set for a call to a Responses `namespace` member; `name` is then the member's own name.
+    pub namespace: Option<Vec<u8>>,
     pub arguments_object: Json,
     pub arguments_json: Vec<u8>,
 }
@@ -142,6 +145,241 @@ fn collapse_text_parts(parts: Vec<Json>) -> Json {
     }
 }
 
+/// Lowers Anthropic system text, a string or an array of text blocks, to canonical message content. A string and a single text block with the same text lower to the same value, so a client that alternates between the two forms keeps its prompt prefix. An empty array lowers to nothing.
+fn lower_system_content(system: &Json) -> Result<Option<Json>> {
+    match system {
+        Json::String(s) => Ok(Some(Json::String(s.clone()))),
+        Json::Array(blocks) => {
+            require(blocks.len() <= 4096, "text content part bound")?;
+            let mut parts = Vec::with_capacity(blocks.len());
+            for (b_idx, block) in blocks.iter().enumerate() {
+                (|| -> Result<()> {
+                    keys(block, &["type", "text", "cache_control"])?;
+                    require(
+                        field(block, "type")?.string()? == b"text",
+                        "only text content parts supported",
+                    )?;
+                    admit_cache_control(block.find("cache_control")?)?;
+                    let txt = field(block, "text")?.string()?;
+                    parts.push(Json::new_object([
+                        ("type", Json::from("text")),
+                        ("text", Json::String(txt.to_vec())),
+                    ]));
+                    Ok(())
+                })()
+                .map_err(|e| e.in_scope(&format!("[{b_idx}]")))?;
+            }
+            Ok((!parts.is_empty()).then(|| collapse_text_parts(parts)))
+        }
+        _ => Err(AdmissionError::Refused("unsupported system prompt format")),
+    }
+}
+
+/// Keep the first surviving source of each definition. A search supplies it directly (`None`). If a call comes first after compaction, its result keeps the definition even when a later search finds the tool again.
+fn loaded_tool_names(request: &Json) -> BTreeMap<&[u8], Option<&[u8]>> {
+    let mut names = BTreeMap::new();
+    let Ok(Some(Json::Array(messages))) = request.find("messages") else {
+        return names;
+    };
+    for message in messages {
+        let Ok(Some(Json::Array(blocks))) = message.find("content") else {
+            continue;
+        };
+        for block in blocks {
+            if let Ok(Some(Json::String(kind))) = block.find("type")
+                && kind.as_slice() == b"tool_use"
+                && let Ok(Some(Json::String(name))) = block.find("name")
+                && let Ok(Some(Json::String(id))) = block.find("id")
+            {
+                names.entry(name.as_slice()).or_insert(Some(id.as_slice()));
+            }
+            let Ok(Some(Json::Array(parts))) = block.find("content") else {
+                continue;
+            };
+            for part in parts {
+                if let Ok(Some(Json::String(kind))) = part.find("type")
+                    && kind.as_slice() == b"tool_reference"
+                    && let Ok(Some(Json::String(name))) = part.find("tool_name")
+                {
+                    names.entry(name.as_slice()).or_insert(None);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The text a `tool_reference` lowers to: the tool's definition on one line, in the encoding the tool list at the top of the prompt uses.
+fn tool_reference_line(declaration: &Json) -> Result<Vec<u8>> {
+    let mut line = b"<function>".to_vec();
+    line.extend_from_slice(
+        &tool_declaration_json(declaration)
+            .map_err(|_| AdmissionError::Refused("tool definition cannot be rendered"))?,
+    );
+    line.extend_from_slice(b"</function>");
+    Ok(line)
+}
+
+fn append_tool_references(
+    joined: &mut Vec<u8>,
+    references: &[&[u8]],
+    remaining: &mut usize,
+) -> Result<()> {
+    if references.is_empty() {
+        return Ok(());
+    }
+    let open: &[u8] = if joined.is_empty() {
+        b"<functions>"
+    } else {
+        b"\n<functions>"
+    };
+    let close = b"\n</functions>";
+    let bytes = references
+        .iter()
+        .fold(open.len() + close.len(), |size, line| {
+            size.saturating_add(1 + line.len())
+        });
+    require(bytes <= *remaining, "tool reference expansion bound")?;
+    *remaining -= bytes;
+    joined.extend_from_slice(open);
+    for line in references {
+        joined.push(b'\n');
+        joined.extend_from_slice(line);
+    }
+    joined.extend_from_slice(close);
+    Ok(())
+}
+
+/// The name a namespace member is declared to the model under: `<namespace>__<member>`, the flat spelling Codex itself used for MCP tools.
+fn qualified_tool_name(namespace: &[u8], member: &[u8]) -> Vec<u8> {
+    let mut qualified = namespace.to_vec();
+    qualified.extend_from_slice(b"__");
+    qualified.extend_from_slice(member);
+    qualified
+}
+
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 16_384;
+
+fn tool_description(value: Option<&Json>) -> Result<Option<&[u8]>> {
+    let Some(description) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = description
+        .string()
+        .map_err(|e| AdmissionError::from(e).in_scope("description"))?;
+    require(
+        text.len() <= MAX_TOOL_DESCRIPTION_BYTES,
+        "tool description bound",
+    )
+    .map_err(|e| e.in_scope("description"))?;
+    Ok(Some(text))
+}
+
+fn with_response_function(decl: &Json, admit: impl FnOnce(&Json) -> Result<()>) -> Result<()> {
+    require(
+        field(decl, "type")?.string()? == b"function",
+        "unsupported tool type",
+    )?;
+    if let Some(function) = decl.find("function")? {
+        keys(decl, &["type", "function"])?;
+        keys(function, &["name", "description", "parameters", "strict"])
+            .and_then(|()| admit(function))
+            .map_err(|e| e.in_scope("function"))
+    } else {
+        keys(
+            decl,
+            &["type", "name", "description", "parameters", "strict"],
+        )?;
+        admit(decl)
+    }
+}
+
+/// Declares namespace members under qualified names, keeping the original names for returned calls. Members with invalid qualified names are left out.
+fn admit_namespace_tool(
+    decl: &Json,
+    names: &mut BTreeSet<Vec<u8>>,
+    out: &mut AdmittedChat,
+    declarations: &mut Vec<Json>,
+) -> Result<()> {
+    keys(decl, &["type", "name", "description", "tools"])?;
+    let namespace = field(decl, "name")?.string()?;
+    require(
+        !namespace.is_empty() && namespace.len() <= 128,
+        "tool namespace name bound",
+    )
+    .map_err(|e| e.in_scope("name"))?;
+    let mut namespace_description =
+        tool_description(decl.find("description")?)?.unwrap_or_default();
+    let members = field(decl, "tools")?
+        .array()
+        .map_err(|e| AdmissionError::from(e).in_scope("tools"))?;
+    require(members.len() <= 64, "API tool limit").map_err(|e| e.in_scope("tools"))?;
+    for (idx, member) in members.iter().enumerate() {
+        with_response_function(member, |member| {
+            let name = field(member, "name")?.string()?;
+            require(!name.is_empty(), "tool name bound").map_err(|e| e.in_scope("name"))?;
+            let qualified = qualified_tool_name(namespace, name);
+            if safe_name(&qualified, true).is_err() {
+                out.notes.namespace_members_unnameable += 1;
+                return Ok(());
+            }
+            // Include the namespace once, on the first visible member with room for it.
+            let mut description = tool_description(member.find("description")?)?
+                .unwrap_or_default()
+                .to_vec();
+            let separator: &[u8] = if description.is_empty() { b"" } else { b"\n\n" };
+            if !namespace_description.is_empty()
+                && (!out.named_tool_choice || out.tool_choice == qualified)
+                && description.len() + separator.len() + namespace_description.len()
+                    <= MAX_TOOL_DESCRIPTION_BYTES
+            {
+                description.extend_from_slice(separator);
+                description.extend_from_slice(namespace_description);
+                namespace_description = b"";
+            }
+            let description = (!description.is_empty()).then_some(Json::String(description));
+            admit_single_tool_schema(
+                qualified.clone(),
+                description.as_ref(),
+                member.find("strict")?,
+                member.find("parameters")?,
+                names,
+                out,
+                declarations,
+            )?;
+            out.namespaced.push(NamespacedTool {
+                qualified,
+                namespace: namespace.to_vec(),
+                member: name.to_vec(),
+            });
+            Ok(())
+        })
+        .map_err(|e| e.in_scope(&format!("tools[{idx}]")))?;
+    }
+    Ok(())
+}
+
+/// One Responses `function_call` output item.
+fn function_call_item(
+    item_id: &[u8],
+    status: &str,
+    call: &CompletedToolCall,
+    arguments: &[u8],
+) -> Json {
+    let mut fields = vec![
+        (b"id".to_vec(), Json::from(item_id)),
+        (b"type".to_vec(), Json::from("function_call")),
+        (b"status".to_vec(), Json::from(status)),
+        (b"call_id".to_vec(), Json::from(call.id.as_slice())),
+        (b"name".to_vec(), Json::from(call.name.as_slice())),
+    ];
+    if let Some(namespace) = &call.namespace {
+        fields.push((b"namespace".to_vec(), Json::from(namespace.as_slice())));
+    }
+    fields.push((b"arguments".to_vec(), Json::from(arguments)));
+    Json::Object(fields)
+}
+
 fn admit_single_tool_schema(
     name: Vec<u8>,
     description: Option<&Json>,
@@ -153,15 +391,10 @@ fn admit_single_tool_schema(
 ) -> Result<()> {
     safe_name(&name, true).map_err(|e| e.in_scope("name"))?;
     require(names.insert(name.clone()), "duplicate tool name").map_err(|e| e.in_scope("name"))?;
+    // Namespaces can declare more tools than the request lists.
+    require(names.len() <= 64, "API tool limit")?;
     let mut fn_fields = vec![(b"name".to_vec(), Json::String(name.clone()))];
-    if let Some(desc) = description
-        && !desc.is_null()
-    {
-        let text = desc
-            .string()
-            .map_err(|e| AdmissionError::from(e).in_scope("description"))?;
-        require(text.len() <= 16384, "tool description bound")
-            .map_err(|e| e.in_scope("description"))?;
+    if let Some(text) = tool_description(description)? {
         fn_fields.push((b"description".to_vec(), Json::String(text.to_vec())));
     }
     if let Some(strict_val) = strict
@@ -213,6 +446,23 @@ fn admit_single_tool_schema(
     Ok(())
 }
 
+/// The reasoning ceiling for a request that turned thinking on and named no budget.
+///
+/// Nothing else stops the model thinking: with effort set and no budget, about one reply in fifteen
+/// from Claude Code spent its whole output limit on reasoning and called no tool. The ceiling
+/// follows the effort the client asked for, where `high` also stands for thinking that names no
+/// effort, and never takes more than half the output limit, so the reply keeps room to act.
+pub(crate) fn default_thinking_cap(effort: Option<&[u8]>, maximum_tokens: u32) -> Option<u32> {
+    let by_effort: u32 = match effort {
+        Some(b"low") => 1024,
+        Some(b"medium") => 2048,
+        Some(b"xhigh") => 8192,
+        _ => 4096,
+    };
+    let cap = by_effort.min(maximum_tokens / 2);
+    (cap != 0).then_some(cap)
+}
+
 fn finalize_tool_choice_and_render(
     mut out: AdmittedChat,
     mut rendered_messages: Vec<Json>,
@@ -222,7 +472,7 @@ fn finalize_tool_choice_and_render(
 ) -> Result<AdmittedChat> {
     let choice = out.tool_choice.clone();
     require(
-        choice == b"auto" || choice == b"none" || !declarations.is_empty(),
+        choice == b"auto" || choice == b"none" || !out.manifest.is_empty(),
         "tool choice requires tools",
     )
     .map_err(|e| e.in_scope("tool_choice"))?;
@@ -243,11 +493,13 @@ fn finalize_tool_choice_and_render(
             ]),
         );
     }
+    let hidden = out.history_properties(declarations.len());
     if !out.named_tool_choice && choice == b"none" {
         declarations.clear();
         out.manifest.clear();
         out.schemas.clear();
         out.names.clear();
+        out.namespaced.clear();
     } else if out.named_tool_choice {
         let index = out
             .names
@@ -268,7 +520,13 @@ fn finalize_tool_choice_and_render(
         out.manifest = vec![manifest];
         out.schemas = vec![schema];
         out.names = vec![name];
+        out.namespaced.retain(|tool| tool.qualified == choice);
     }
+    if out.thinking && out.thinking_budget.is_none() {
+        out.thinking_cap = default_thinking_cap(reasoning_effort, out.maximum_tokens);
+        out.notes.thinking_cap = out.thinking_cap.unwrap_or(0);
+    }
+    out.notes.namespace_members_declared = out.namespaced.len() as u32;
     let mut render = vec![
         (b"messages".to_vec(), Json::Array(rendered_messages)),
         (b"tools".to_vec(), Json::Array(declarations)),
@@ -281,6 +539,9 @@ fn finalize_tool_choice_and_render(
             Json::from(effort)
         };
         render.push((b"reasoning_effort".to_vec(), normalized));
+    }
+    if !hidden.is_empty() {
+        render.push((b"history_properties".to_vec(), Json::Object(hidden)));
     }
     out.render = Json::Object(render);
     Ok(out)
@@ -341,6 +602,7 @@ pub fn admit_messages_for_model(
             "stream",
             "metadata",
             "service_tier",
+            "context_management",
         ],
     )?;
     require(
@@ -363,9 +625,13 @@ pub fn admit_messages_for_model(
         include_usage: false,
         // Extended thinking on `/v1/messages` is opt-in via `thinking` or `output_config.effort`.
         thinking: false,
+        omit_thinking: false,
         thinking_budget: None,
+        thinking_cap: None,
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
+        namespaced: Vec::new(),
+        notes: AdmissionNotes::default(),
     };
 
     if count_tokens_only {
@@ -431,15 +697,55 @@ pub fn admit_messages_for_model(
         .map_err(|e| e.in_scope("service_tier"))?;
     }
 
+    // Claude Code asks for every thinking block to be kept (`clear_thinking` with `keep: "all"`). Nothing is cleared from a prompt here, so that edit is already met and is ignored. An edit that asks for context to be removed is refused, because ignoring it would leave the prompt longer than the client expects.
+    if let Some(management) = request.find("context_management")?
+        && !management.is_null()
+    {
+        (|| -> Result<()> {
+            keys(management, &["edits"])?;
+            if let Some(edits) = management.find("edits")?
+                && !edits.is_null()
+            {
+                let edits = edits.array()?;
+                require(edits.len() <= 8, "context edit count bound")?;
+                for edit in edits {
+                    keys(edit, &["type", "keep"])?;
+                    let keeps_all = field(edit, "type")?.string()? == b"clear_thinking_20251015"
+                        && edit
+                            .find("keep")?
+                            .is_some_and(|keep| keep.string().is_ok_and(|keep| keep == b"all"));
+                    require(keeps_all, "unsupported context edit")?;
+                }
+            }
+            Ok(())
+        })()
+        .map_err(|e| e.in_scope("context_management"))?;
+        out.notes.context_management_ignored = true;
+    }
+
     let mut explicit_thinking_disabled = false;
     if let Some(th) = request.find("thinking")?
         && !th.is_null()
     {
         (|| -> Result<()> {
             let kind = field(th, "type")?.string()?;
+            if let Some(display) = th.find("display")?
+                && !display.is_null()
+            {
+                require(kind != b"disabled", "thinking display needs thinking on")
+                    .map_err(|e| e.in_scope("display"))?;
+                let display = display.string()?;
+                require(
+                    matches!(display, b"summarized" | b"omitted" | b"updates" | b"titles"),
+                    "unsupported thinking display",
+                )
+                .map_err(|e| e.in_scope("display"))?;
+                out.omit_thinking = display == b"omitted";
+                out.notes.thinking_display_ignored = !out.omit_thinking;
+            }
             match kind {
                 b"enabled" => {
-                    keys(th, &["type", "budget_tokens"])?;
+                    keys(th, &["type", "budget_tokens", "display"])?;
                     let budget = field(th, "budget_tokens")?.unsigned_integer()?;
                     require(
                         budget != 0 && budget <= 32768,
@@ -456,7 +762,7 @@ pub fn admit_messages_for_model(
                     explicit_thinking_disabled = true;
                 }
                 b"adaptive" => {
-                    keys(th, &["type", "budget_tokens"])?;
+                    keys(th, &["type", "budget_tokens", "display"])?;
                     out.thinking = true;
                     if let Some(b) = th.find("budget_tokens")?
                         && !b.is_null()
@@ -533,6 +839,10 @@ pub fn admit_messages_for_model(
 
     let mut declarations: Vec<Json> = Vec::new();
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let loaded = loaded_tool_names(request);
+    // Loaded deferred tools, each with the text its `tool_reference` lowers to.
+    let mut loaded_definitions: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut eager_count = 0;
     if let Some(tools) = request.find("tools")?
         && !tools.is_null()
     {
@@ -540,6 +850,8 @@ pub fn admit_messages_for_model(
             .array()
             .map_err(|e| AdmissionError::from(e).in_scope("tools"))?;
         require(items.len() <= 64, "API tool limit").map_err(|e| e.in_scope("tools"))?;
+        let mut submitted = BTreeSet::new();
+        let mut deferred_loaded = Vec::new();
         for (idx, tool) in items.iter().enumerate() {
             (|| -> Result<()> {
                 keys(
@@ -550,6 +862,7 @@ pub fn admit_messages_for_model(
                         "input_schema",
                         "type",
                         "cache_control",
+                        "defer_loading",
                     ],
                 )?;
                 if let Some(kind) = tool.find("type")?
@@ -559,10 +872,28 @@ pub fn admit_messages_for_model(
                         .map_err(|e| e.in_scope("type"))?;
                 }
                 admit_cache_control(tool.find("cache_control")?)?;
-                let name = field(tool, "name")?.string()?.to_vec();
+                let name = field(tool, "name")?.string()?;
+                require(submitted.insert(name), "duplicate tool name")
+                    .map_err(|e| e.in_scope("name"))?;
+                if let Some(deferred) = tool.find("defer_loading")?
+                    && !deferred.is_null()
+                    && deferred
+                        .boolean()
+                        .map_err(|e| AdmissionError::from(e).in_scope("defer_loading"))?
+                {
+                    // A deferred tool is one the client keeps out of the model's context until a tool search loads it. Until then it is bounded and left out, and its schema is not admitted because nothing renders it. Once loaded it is admitted after the declared tools, below.
+                    require(!name.is_empty() && name.len() <= 128, "tool name bound")
+                        .map_err(|e| e.in_scope("name"))?;
+                    if loaded.contains_key(name) {
+                        deferred_loaded.push(idx);
+                    } else {
+                        out.notes.tools_deferred += 1;
+                    }
+                    return Ok(());
+                }
                 let schema = field(tool, "input_schema")?;
                 admit_single_tool_schema(
-                    name,
+                    name.to_vec(),
                     tool.find("description")?,
                     None,
                     Some(schema),
@@ -571,6 +902,29 @@ pub fn admit_messages_for_model(
                     &mut declarations,
                 )
                 .map_err(|e| e.in_scope("input_schema"))
+            })()
+            .map_err(|e| e.in_scope(&format!("tools[{idx}]")))?;
+        }
+        // Keep declarations in manifest order until a named choice has been resolved.
+        eager_count = declarations.len();
+        for idx in deferred_loaded {
+            let tool = &items[idx];
+            (|| -> Result<()> {
+                let name = field(tool, "name")?.string()?.to_vec();
+                admit_single_tool_schema(
+                    name.clone(),
+                    tool.find("description")?,
+                    None,
+                    Some(field(tool, "input_schema")?),
+                    &mut names,
+                    &mut out,
+                    &mut declarations,
+                )
+                .map_err(|e| e.in_scope("input_schema"))?;
+                if let Some(declaration) = declarations.last() {
+                    loaded_definitions.push((name, tool_reference_line(declaration)?));
+                }
+                Ok(())
             })()
             .map_err(|e| e.in_scope(&format!("tools[{idx}]")))?;
         }
@@ -625,51 +979,32 @@ pub fn admit_messages_for_model(
         .map_err(|e| e.in_scope("tool_choice"))?;
     }
 
+    // Auto and any expand definitions at the search result to keep the prompt prefix reusable. A named choice declares its one tool at the start. None suppresses all definitions.
+    let expand_references = !out.named_tool_choice && out.tool_choice != b"none";
+    if !out.named_tool_choice {
+        declarations.truncate(eager_count);
+    }
+    let mut compacted = BTreeMap::new();
+    if expand_references {
+        for (name, line) in &loaded_definitions {
+            if let Some(Some(id)) = loaded.get(name.as_slice()) {
+                compacted.insert(*id, line.as_slice());
+            }
+        }
+    }
+    let mut remaining_definition_bytes = max_request_bytes;
     let mut canonical_messages: Vec<Json> = Vec::new();
     if let Some(system) = request.find("system")?
         && !system.is_null()
+        && let Some(content) = lower_system_content(system).map_err(|e| e.in_scope("system"))?
     {
-        (|| -> Result<()> {
-            match system {
-                Json::String(s) => {
-                    canonical_messages.push(Json::new_object([
-                        ("role", Json::from("system")),
-                        ("content", Json::String(s.clone())),
-                    ]));
-                }
-                Json::Array(blocks) => {
-                    require(blocks.len() <= 4096, "text content part bound")?;
-                    let mut parts = Vec::with_capacity(blocks.len());
-                    for (b_idx, block) in blocks.iter().enumerate() {
-                        (|| -> Result<()> {
-                            keys(block, &["type", "text", "cache_control"])?;
-                            require(
-                                field(block, "type")?.string()? == b"text",
-                                "only text content parts supported",
-                            )?;
-                            admit_cache_control(block.find("cache_control")?)?;
-                            let txt = field(block, "text")?.string()?;
-                            parts.push(Json::new_object([
-                                ("type", Json::from("text")),
-                                ("text", Json::String(txt.to_vec())),
-                            ]));
-                            Ok(())
-                        })()
-                        .map_err(|e| e.in_scope(&format!("[{b_idx}]")))?;
-                    }
-                    if !parts.is_empty() {
-                        canonical_messages.push(Json::new_object([
-                            ("role", Json::from("system")),
-                            ("content", collapse_text_parts(parts)),
-                        ]));
-                    }
-                }
-                _ => return Err(AdmissionError::Refused("unsupported system prompt format")),
-            }
-            Ok(())
-        })()
-        .map_err(|e| e.in_scope("system"))?;
+        canonical_messages.push(Json::new_object([
+            ("role", Json::from("system")),
+            ("content", content),
+        ]));
     }
+    // `system` messages that follow a user or assistant turn.
+    let mut late_system_messages: u32 = 0;
 
     let raw_messages = field(request, "messages")?;
     let msg_items = raw_messages
@@ -732,7 +1067,7 @@ pub fn admit_messages_for_model(
                                             Some(v) if !v.is_null() => v.boolean()?,
                                             _ => false,
                                         };
-                                        let out_bytes = match block.find("content")? {
+                                        let mut out_bytes = match block.find("content")? {
                                             None | Some(Json::Null) => {
                                                 if is_error {
                                                     b"Error".to_vec()
@@ -747,8 +1082,44 @@ pub fn admit_messages_for_model(
                                                     "text content part bound",
                                                 )?;
                                                 let mut joined = Vec::new();
+                                                let mut seen_text = false;
+                                                // Definitions that tool references lower to.
+                                                let mut references: Vec<&[u8]> = Vec::new();
                                                 for (s_idx, part) in sub.iter().enumerate() {
                                                     (|| -> Result<()> {
+                                                        if field(part, "type")?.string()?
+                                                            == b"tool_reference"
+                                                        {
+                                                            // What a tool search returns: the name of a deferred tool, which the Anthropic API expands into that tool's definition at this point.
+                                                            keys(
+                                                                part,
+                                                                &[
+                                                                    "type",
+                                                                    "tool_name",
+                                                                    "cache_control",
+                                                                ],
+                                                            )?;
+                                                            admit_cache_control(
+                                                                part.find("cache_control")?,
+                                                            )?;
+                                                            let tool =
+                                                                field(part, "tool_name")?.string()?;
+                                                            match loaded_definitions
+                                                                .iter()
+                                                                .find(|(name, _)| name == tool)
+                                                            {
+                                                                Some((_, line)) => {
+                                                                    references.push(line)
+                                                                }
+                                                                // The tool has gone since the search, or is now declared at the start of the prompt. Either way there is no definition to add here.
+                                                                None => {
+                                                                    out.notes
+                                                                        .tool_references_ignored +=
+                                                                        1
+                                                                }
+                                                            }
+                                                            return Ok(());
+                                                        }
                                                         keys(
                                                             part,
                                                             &["type", "text", "cache_control"],
@@ -762,9 +1133,10 @@ pub fn admit_messages_for_model(
                                                             part.find("cache_control")?,
                                                         )?;
                                                         let t = field(part, "text")?.string()?;
-                                                        if s_idx > 0 {
+                                                        if seen_text {
                                                             joined.push(b'\n');
                                                         }
+                                                        seen_text = true;
                                                         joined.extend_from_slice(t);
                                                         Ok(())
                                                     })(
@@ -772,6 +1144,13 @@ pub fn admit_messages_for_model(
                                                     .map_err(|e| {
                                                         e.in_scope(&format!("content[{s_idx}]"))
                                                     })?;
+                                                }
+                                                if expand_references {
+                                                    append_tool_references(
+                                                        &mut joined,
+                                                        &references,
+                                                        &mut remaining_definition_bytes,
+                                                    )?;
                                                 }
                                                 joined
                                             }
@@ -781,6 +1160,13 @@ pub fn admit_messages_for_model(
                                                 ));
                                             }
                                         };
+                                        if let Some(line) = compacted.remove(id.as_slice()) {
+                                            append_tool_references(
+                                                &mut out_bytes,
+                                                &[line],
+                                                &mut remaining_definition_bytes,
+                                            )?;
+                                        }
                                         tool_results.push(Json::new_object([
                                             ("role", Json::from("tool")),
                                             ("tool_call_id", Json::String(id)),
@@ -928,6 +1314,23 @@ pub fn admit_messages_for_model(
                             .in_scope("content"));
                     }
                 },
+                // Claude Code sends its environment block as a `system` message after the first user turn. It is lowered where it stands, in the same form as top-level system text.
+                b"system" => {
+                    if let Some(content) =
+                        lower_system_content(content).map_err(|e| e.in_scope("content"))?
+                    {
+                        let late = canonical_messages.iter().any(|message| {
+                            !matches!(message.find("role"), Ok(Some(Json::String(role))) if role.as_slice() == b"system")
+                        });
+                        if late {
+                            late_system_messages += 1;
+                        }
+                        canonical_messages.push(Json::new_object([
+                            ("role", Json::from("system")),
+                            ("content", content),
+                        ]));
+                    }
+                }
                 _ => {
                     return Err(
                         AdmissionError::Refused("unsupported API message role").in_scope("role")
@@ -940,7 +1343,7 @@ pub fn admit_messages_for_model(
     }
 
     let lowered_array = Json::Array(canonical_messages.clone());
-    history(
+    out.notes.unlisted_tool_calls = history(
         &lowered_array,
         &out.names,
         &out.schemas,
@@ -949,7 +1352,27 @@ pub fn admit_messages_for_model(
         max_request_bytes,
     )?;
 
-    finalize_tool_choice_and_render(out, canonical_messages, declarations, mapped_effort, qwen4)
+    let mut out = finalize_tool_choice_and_render(
+        out,
+        canonical_messages,
+        declarations,
+        mapped_effort,
+        qwen4,
+    )?;
+    out.notes.tools_loaded = loaded_definitions
+        .iter()
+        .filter(|(name, _)| out.names.contains(name))
+        .count() as u32;
+    out.notes.late_system_messages = late_system_messages;
+    if late_system_messages > 0
+        && !qwen4
+        && let Json::Object(fields) = &mut out.render
+    {
+        // The Qwen4 template renders a system message where it stands. The Flash-Next template takes system text only at the start, and its renderer refuses a later one unless asked to move it there.
+        fields.push((b"late_system_policy".to_vec(), Json::from("hoist")));
+        out.notes.late_system_hoisted = true;
+    }
+    Ok(out)
 }
 
 /// Validates one OpenAI `/v1/responses` request under default policies.
@@ -1043,6 +1466,7 @@ pub fn admit_responses_for_model(
             "prompt_cache_key",
             "service_tier",
             "metadata",
+            "client_metadata",
             "text",
             "truncation",
             "user",
@@ -1067,9 +1491,13 @@ pub fn admit_responses_for_model(
         stream: false,
         include_usage: false,
         thinking: true,
+        omit_thinking: false,
         thinking_budget: None,
+        thinking_cap: None,
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
+        namespaced: Vec::new(),
+        notes: AdmissionNotes::default(),
     };
 
     if let Some(parallel) = request.find("parallel_tool_calls")?
@@ -1146,6 +1574,29 @@ pub fn admit_responses_for_model(
             if !v.is_null() {
                 require(v.string()?.len() <= 512, "metadata value bound")
                     .map_err(|e| e.in_scope("metadata"))?;
+            }
+        }
+    }
+
+    // Codex sends `client_metadata` on every request: session, thread and turn identifiers plus a JSON string of turn details. It names no model input, so it is bounded and then ignored, as `metadata` is.
+    if let Some(meta) = request.find("client_metadata")?
+        && !meta.is_null()
+    {
+        let obj = meta
+            .object()
+            .map_err(|e| AdmissionError::from(e).in_scope("client_metadata"))?;
+        out.notes.client_metadata_ignored = true;
+        require(obj.len() <= 64, "metadata field count bound")
+            .map_err(|e| e.in_scope("client_metadata"))?;
+        for (k, v) in obj {
+            require(k.len() <= 128, "metadata key bound")
+                .map_err(|e| e.in_scope("client_metadata"))?;
+            if !v.is_null() {
+                let text = v
+                    .string()
+                    .map_err(|e| AdmissionError::from(e).in_scope("client_metadata"))?;
+                require(text.len() <= 4096, "metadata value bound")
+                    .map_err(|e| e.in_scope("client_metadata"))?;
             }
         }
     }
@@ -1293,60 +1744,6 @@ pub fn admit_responses_for_model(
         );
     }
 
-    let mut declarations: Vec<Json> = Vec::new();
-    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
-    if let Some(tools) = request.find("tools")?
-        && !tools.is_null()
-    {
-        let items = tools
-            .array()
-            .map_err(|e| AdmissionError::from(e).in_scope("tools"))?;
-        require(items.len() <= 64, "API tool limit").map_err(|e| e.in_scope("tools"))?;
-        for (idx, decl) in items.iter().enumerate() {
-            (|| -> Result<()> {
-                require(
-                    field(decl, "type")?.string()? == b"function",
-                    "unsupported tool type",
-                )?;
-                if let Some(function) = decl.find("function")? {
-                    keys(decl, &["type", "function"])?;
-                    keys(function, &["name", "description", "parameters", "strict"])
-                        .map_err(|e| e.in_scope("function"))?;
-                    let name = field(function, "name")
-                        .map_err(|e| e.in_scope("function"))?
-                        .string()?
-                        .to_vec();
-                    admit_single_tool_schema(
-                        name,
-                        function.find("description")?,
-                        function.find("strict")?,
-                        function.find("parameters")?,
-                        &mut names,
-                        &mut out,
-                        &mut declarations,
-                    )
-                    .map_err(|e| e.in_scope("function"))
-                } else {
-                    keys(
-                        decl,
-                        &["type", "name", "description", "parameters", "strict"],
-                    )?;
-                    let name = field(decl, "name")?.string()?.to_vec();
-                    admit_single_tool_schema(
-                        name,
-                        decl.find("description")?,
-                        decl.find("strict")?,
-                        decl.find("parameters")?,
-                        &mut names,
-                        &mut out,
-                        &mut declarations,
-                    )
-                }
-            })()
-            .map_err(|e| e.in_scope(&format!("tools[{idx}]")))?;
-        }
-    }
-
     if let Some(choice) = request.find("tool_choice")?
         && !choice.is_null()
     {
@@ -1374,11 +1771,48 @@ pub fn admit_responses_for_model(
                     keys(choice, &["type", "name"])?;
                     field(choice, "name")?.string()?.to_vec()
                 };
-                require(names.contains(&chosen), "unknown named tool_choice")?;
                 out.tool_choice = chosen;
             }
             Ok(())
         })()
+        .map_err(|e| e.in_scope("tool_choice"))?;
+    }
+
+    let mut declarations: Vec<Json> = Vec::new();
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    if let Some(tools) = request.find("tools")?
+        && !tools.is_null()
+    {
+        let items = tools
+            .array()
+            .map_err(|e| AdmissionError::from(e).in_scope("tools"))?;
+        require(items.len() <= 64, "API tool limit").map_err(|e| e.in_scope("tools"))?;
+        for (idx, decl) in items.iter().enumerate() {
+            (|| -> Result<()> {
+                if field(decl, "type")?.string()? == b"namespace" {
+                    return admit_namespace_tool(decl, &mut names, &mut out, &mut declarations);
+                }
+                with_response_function(decl, |function| {
+                    admit_single_tool_schema(
+                        field(function, "name")?.string()?.to_vec(),
+                        function.find("description")?,
+                        function.find("strict")?,
+                        function.find("parameters")?,
+                        &mut names,
+                        &mut out,
+                        &mut declarations,
+                    )
+                })
+            })()
+            .map_err(|e| e.in_scope(&format!("tools[{idx}]")))?;
+        }
+    }
+
+    if out.named_tool_choice {
+        require(
+            names.contains(&out.tool_choice),
+            "unknown named tool_choice",
+        )
         .map_err(|e| e.in_scope("tool_choice"))?;
     }
 
@@ -1567,13 +2001,46 @@ pub fn admit_responses_for_model(
                         Some(b"function_call") => {
                             keys(
                                 item,
-                                &["type", "id", "call_id", "name", "arguments", "status"],
+                                &[
+                                    "type",
+                                    "id",
+                                    "call_id",
+                                    "name",
+                                    "namespace",
+                                    "arguments",
+                                    "status",
+                                ],
                             )?;
                             let call_id = match item.find("call_id")? {
                                 Some(cid) => cid.string()?.to_vec(),
                                 None => field(item, "id")?.string()?.to_vec(),
                             };
-                            let name = field(item, "name")?.string()?.to_vec();
+                            let mut name = field(item, "name")?.string()?;
+                            let unlisted;
+                            if let Some(namespace) = item.find("namespace")?
+                                && !namespace.is_null()
+                            {
+                                let namespace = namespace.string()?;
+                                require(!namespace.is_empty(), "tool namespace name bound")
+                                    .map_err(|e| e.in_scope("namespace"))?;
+                                require(!name.is_empty(), "tool name bound")
+                                    .map_err(|e| e.in_scope("name"))?;
+                                name =
+                                    if let Some(tool) = out.namespaced.iter().find(|tool| {
+                                        tool.namespace == namespace && tool.member == name
+                                    }) {
+                                        &tool.qualified
+                                    } else {
+                                        // The client no longer lists this member. Keep the name the model called it by, unless that now belongs to a different tool.
+                                        unlisted = qualified_tool_name(namespace, name);
+                                        require(
+                                            !out.names.contains(&unlisted),
+                                            "unknown namespace member",
+                                        )
+                                        .map_err(|e| e.in_scope("namespace"))?;
+                                        &unlisted
+                                    };
+                            }
                             let args = field(item, "arguments")?;
                             let args_str = match args {
                                 Json::String(s) => s.clone(),
@@ -1592,7 +2059,7 @@ pub fn admit_responses_for_model(
                                 (
                                     "function",
                                     Json::new_object([
-                                        ("name", Json::String(name)),
+                                        ("name", Json::from(name)),
                                         ("arguments", Json::String(args_str)),
                                     ]),
                                 ),
@@ -1656,7 +2123,7 @@ pub fn admit_responses_for_model(
     }
 
     let lowered_array = Json::Array(canonical_messages.clone());
-    history(
+    out.notes.unlisted_tool_calls = history(
         &lowered_array,
         &out.names,
         &out.schemas,
@@ -1668,12 +2135,26 @@ pub fn admit_responses_for_model(
     finalize_tool_choice_and_render(out, canonical_messages, declarations, mapped_effort, qwen4)
 }
 
+// Messages reports cache reads separately from uncached input. The worker counts both in the prompt.
+fn messages_usage(prompt_tokens: u64, cached_tokens: u64, output_tokens: u64) -> Json {
+    Json::new_object([
+        (
+            "input_tokens",
+            Json::integer(prompt_tokens.saturating_sub(cached_tokens)),
+        ),
+        ("cache_creation_input_tokens", Json::integer(0)),
+        ("cache_read_input_tokens", Json::integer(cached_tokens)),
+        ("output_tokens", Json::integer(output_tokens)),
+    ])
+}
+
 /// Builds the buffered Anthropic `/v1/messages` JSON response.
 #[allow(clippy::too_many_arguments)]
 pub fn build_messages_response(
     response_id: &[u8],
     model: &[u8],
     thinking: &[u8],
+    omit_thinking: bool,
     content: &[u8],
     calls: &[CompletedToolCall],
     stopped_on_eos: bool,
@@ -1686,7 +2167,10 @@ pub fn build_messages_response(
     if !thinking.is_empty() {
         blocks.push(Json::new_object([
             ("type", Json::from("thinking")),
-            ("thinking", Json::from(thinking)),
+            (
+                "thinking",
+                Json::from(if omit_thinking { &[] } else { thinking }),
+            ),
             ("signature", Json::from("tokspur")),
         ]));
     }
@@ -1723,12 +2207,7 @@ pub fn build_messages_response(
         ("stop_sequence", stop_sequence),
         (
             "usage",
-            Json::new_object([
-                ("input_tokens", Json::integer(prompt_tokens)),
-                ("cache_creation_input_tokens", Json::integer(0)),
-                ("cache_read_input_tokens", Json::integer(cached_tokens)),
-                ("output_tokens", Json::integer(completion_tokens)),
-            ]),
+            messages_usage(prompt_tokens, cached_tokens, completion_tokens),
         ),
     ])
 }
@@ -1797,14 +2276,12 @@ pub fn build_responses_response(
         let mut fc_id = b"fc_".to_vec();
         fc_id.extend_from_slice(suffix);
         fc_id.extend_from_slice(format!("_{idx}").as_bytes());
-        output.push(Json::new_object([
-            ("id", Json::String(fc_id)),
-            ("type", Json::from("function_call")),
-            ("status", Json::from("completed")),
-            ("call_id", Json::from(call.id.as_slice())),
-            ("name", Json::from(call.name.as_slice())),
-            ("arguments", Json::from(call.arguments_json.as_slice())),
-        ]));
+        output.push(function_call_item(
+            &fc_id,
+            "completed",
+            call,
+            &call.arguments_json,
+        ));
     }
     Json::new_object([
         ("id", Json::from(response_id)),
@@ -1891,15 +2368,7 @@ impl AnthropicStreamEmitter {
                     ("content", Json::Array(Vec::new())),
                     ("stop_reason", Json::Null),
                     ("stop_sequence", Json::Null),
-                    (
-                        "usage",
-                        Json::new_object([
-                            ("input_tokens", Json::integer(prompt_tokens)),
-                            ("cache_creation_input_tokens", Json::integer(0)),
-                            ("cache_read_input_tokens", Json::integer(cached_tokens)),
-                            ("output_tokens", Json::integer(0)),
-                        ]),
-                    ),
+                    ("usage", messages_usage(prompt_tokens, cached_tokens, 0)),
                 ]),
             ),
         ]);
@@ -1943,6 +2412,7 @@ impl AnthropicStreamEmitter {
     pub fn emit_thinking<E>(
         &mut self,
         delta: &[u8],
+        omit_thinking: bool,
         send: NamedEventSend<'_, E>,
     ) -> std::result::Result<(), E> {
         if delta.is_empty() {
@@ -1970,6 +2440,9 @@ impl AnthropicStreamEmitter {
                 idx
             }
         };
+        if omit_thinking {
+            return Ok(());
+        }
         let ev = Json::new_object([
             ("type", Json::from("content_block_delta")),
             ("index", Json::integer(idx as u64)),
@@ -2520,17 +2993,7 @@ impl ResponsesStreamEmitter {
                 ("type", Json::from("response.output_item.added")),
                 ("sequence_number", Json::integer(s0)),
                 ("output_index", Json::integer(out_idx as u64)),
-                (
-                    "item",
-                    Json::new_object([
-                        ("id", Json::from(fc_id.as_slice())),
-                        ("type", Json::from("function_call")),
-                        ("status", Json::from("in_progress")),
-                        ("call_id", Json::from(call.id.as_slice())),
-                        ("name", Json::from(call.name.as_slice())),
-                        ("arguments", Json::from("")),
-                    ]),
-                ),
+                ("item", function_call_item(&fc_id, "in_progress", call, b"")),
             ]);
             send(b"response.output_item.added", &added)?;
 
@@ -2561,14 +3024,7 @@ impl ResponsesStreamEmitter {
                 ("output_index", Json::integer(out_idx as u64)),
                 (
                     "item",
-                    Json::new_object([
-                        ("id", Json::from(fc_id.as_slice())),
-                        ("type", Json::from("function_call")),
-                        ("status", Json::from("completed")),
-                        ("call_id", Json::from(call.id.as_slice())),
-                        ("name", Json::from(call.name.as_slice())),
-                        ("arguments", Json::from(call.arguments_json.as_slice())),
-                    ]),
+                    function_call_item(&fc_id, "completed", call, &call.arguments_json),
                 ),
             ]);
             send(b"response.output_item.done", &item_done)?;

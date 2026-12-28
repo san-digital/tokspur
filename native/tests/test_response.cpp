@@ -66,7 +66,7 @@ int main() {
             require(callable(parser) == 0, "unfinalized response published callable record");
             require(parser.finish() == ResponseStatus::complete, "valid split response failed");
             require(text(parser, ResponseKind::thinking) == inert, "thinking contents changed or tool bytes executed");
-            require(text(parser, ResponseKind::text) == "\n\nEditing 日本🙂\n", "visible text changed");
+            require(text(parser, ResponseKind::text) == "Editing 日本🙂\n", "visible text changed");
             require(callable(parser) == 2, "multiple call count");
             const auto records = parser.records();
             const auto& first = records[records.size() - 2];

@@ -347,6 +347,48 @@ fn assert_usage(response: &Json, traces: &[Json], chunks: &[Json], expected: u64
 }
 
 #[test]
+fn s0_prefill_counts_only_the_current_request_across_appends_and_resets() {
+    let mut session = session();
+    let mut worker = Worker::new([]);
+    let cancelled = Cell::new(false);
+    let append = format!("firsta{}", "x".repeat(600));
+    for (prompt, cumulative, packets) in [
+        ("first", 1, 1),
+        (append.as_str(), 3, 2),
+        (&format!("{append}amore"), 4, 1),
+        (&format!("{append}amorea"), 4, 0),
+        ("fresh", 1, 1),
+    ] {
+        let reset = cumulative == 1;
+        let timing = |n, fresh| {
+            let initial = if fresh { 5 } else { 0 };
+            Json::new_object([
+                ("packets", Json::integer(n)),
+                ("total_prefill_wall_ms", Json::integer(3 * n + initial)),
+                ("park_wall_ms", Json::integer(initial)),
+                ("prompt_boundary_park_calls", Json::integer(n)),
+                ("prompt_boundary_park_wall_ms", Json::integer(n * 2)),
+                ("restore_wall_ms", Json::integer(initial)),
+                ("capture_wall_ms", Json::integer(n + initial)),
+                ("in_place_prefix_rows_before_park", Json::integer(initial)),
+                ("stack_known_cap", Json::integer(512)),
+                ("use_prefill_nax_4k", Json::Bool(true)),
+            ])
+        };
+        let raw = timing(cumulative, true);
+        put(&mut worker.ready, "s0_turn_prefill", raw.clone());
+        complete(&mut session, &mut worker, prompt, false, &cancelled)
+            .0
+            .unwrap();
+        let record = session.apply_request_telemetry(&session.mtp_previous);
+        assert_eq!(get(&record, "s0_turn_prefill"), &timing(packets, reset));
+        assert_eq!(get(&session.mtp_previous, "s0_turn_prefill"), &raw);
+        session.clear_request_telemetry();
+    }
+    assert_eq!((worker.resets, worker.input_packets), (2, 5));
+}
+
+#[test]
 fn accumulates_packets_once_and_preserves_active_prefix_then_resets_request_usage() {
     let mut session = session();
     let mut worker = Worker::new([
@@ -1251,7 +1293,7 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
             bytes(b"ok"),
             4usize,
             &b"hi\n"[..],
-            &b"\n\nok"[..],
+            &b"ok"[..],
         ),
         (
             8,
@@ -1259,7 +1301,7 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
             bytes(b"d"),
             3,
             &b"hi"[..],
-            &b"\n\nabcd"[..],
+            &b"abcd"[..],
         ),
     ] {
         let mut session = ServeSession::new(
@@ -1293,6 +1335,7 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
         let mut seen_jobs = Vec::new();
         let mut phase1_tokens = VecDeque::from(first);
         let mut phase2_tokens: VecDeque<u32> = second.into_iter().chain([1000u32]).collect();
+        let mut input_packets = 0;
 
         let mut target = |job: &Json, event: TokenCallback<'_>| -> Result<Json, ServeError> {
             seen_jobs.push(job.clone());
@@ -1309,6 +1352,7 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
             let mut cont_allowed = true;
             let gen_state = if inputs > 0 {
                 assert!(job.find("mtp_generation").unwrap().is_none());
+                input_packets += 1;
                 position += inputs;
                 primes += inputs - u64::from(reset);
                 make_v2_gen(
@@ -1392,6 +1436,10 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
                 ("continuation_allowed", Json::Bool(cont_allowed)),
                 ("native_mtp_prime_calls", Json::integer(primes)),
                 ("native_mtp_generation", gen_state),
+                (
+                    "s0_turn_prefill",
+                    Json::new_object([("packets", Json::integer(input_packets))]),
+                ),
             ] {
                 put(&mut done, name, value);
             }
@@ -1417,6 +1465,11 @@ fn thinking_budget_mtp_v2_forced_close_and_natural_exit_within_one_generation() 
             .filter(|job| !get(job, "tokens").array().unwrap().is_empty())
             .count();
         assert_eq!(known_inputs, jobs - 2);
+        let record = session.apply_request_telemetry(&session.mtp_previous);
+        assert_eq!(
+            number(get(&record, "s0_turn_prefill"), "packets"),
+            known_inputs as u64
+        );
         let generation_ids: Vec<u64> = seen_jobs
             .iter()
             .filter_map(|job| job.find("mtp_generation").unwrap())
