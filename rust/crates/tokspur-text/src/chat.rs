@@ -189,7 +189,8 @@ fn role(message: &Json) -> Result<&[u8], ChatError> {
     Ok(name)
 }
 
-fn content(value: Option<&Json>) -> Result<Cow<'_, [u8]>, ChatError> {
+/// Read text as the chat templates do, joining adjacent text parts without adding a separator.
+pub fn content(value: Option<&Json>) -> Result<Cow<'_, [u8]>, ChatError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(Cow::Borrowed(b""));
     };

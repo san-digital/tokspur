@@ -28,7 +28,7 @@ struct S0GroupDecodeTiming {
     uint64_t leader_packed_subpasses = 0;
     double leader_packed_subpass_wall_ms = 0.0;
     double leader_packed_subpass_gpu_ms = 0.0;
-    std::array<uint64_t, 9> leader_packed_total_rows_hist{};
+    std::array<uint64_t, 17> leader_packed_total_rows_hist{};
     std::array<uint64_t, 5> leader_subpasses_per_call_hist{};
     uint64_t leader_solo_overflow_subpasses = 0;
     double leader_solo_overflow_wall_ms = 0.0;

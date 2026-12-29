@@ -8,7 +8,7 @@ mod telemetry;
 
 use telemetry::{Output, Telemetry};
 
-use crate::agent_queue::{AgentQueue, LIVE_SLOTS, LiveRoute, Priority};
+use crate::agent_queue::{AgentQueue, LIVE_SLOTS, LiveRoute, Priority, STREAM_LANES};
 use crate::session::{AgentTurn, WaveFailure};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -655,6 +655,7 @@ fn format_endpoint_error(is_anthropic: bool, message: &[u8], kind: &str) -> Json
 struct Options {
     worker: WorkerOptions,
     live_forks: bool,
+    streamed_tool_arrivals: bool,
     tokenizer: PathBuf,
     model_template: PathBuf,
     state: PathBuf,
@@ -669,6 +670,7 @@ struct Options {
     tool_args: ToolArgValidation,
     mtp_first_output_packet: Option<u32>,
     repetition_guard: bool,
+    codex_tool_discovery: bool,
     diagnostic_errors: bool,
 }
 
@@ -683,6 +685,7 @@ fn options(args: &[OsString]) -> Result<Options> {
     let mut out = Options {
         worker: WorkerOptions::default(),
         live_forks: false,
+        streamed_tool_arrivals: false,
         tokenizer: PathBuf::new(),
         model_template: PathBuf::new(),
         state: PathBuf::new(),
@@ -697,9 +700,11 @@ fn options(args: &[OsString]) -> Result<Options> {
         tool_args: ToolArgValidation::Strict,
         mtp_first_output_packet: None,
         repetition_guard: false,
+        codex_tool_discovery: false,
         diagnostic_errors: false,
     };
     let mut seen = BTreeSet::new();
+    let mut tool_mode = None;
     let mut allow = false;
     let mut i = 1;
     while i < args.len() {
@@ -718,6 +723,17 @@ fn options(args: &[OsString]) -> Result<Options> {
         let option = std::str::from_utf8(raw).unwrap_or("");
         let path = PathBuf::from(&args[i]);
         let value = args[i].to_str().unwrap_or("\u{fffd}");
+        if value == "on"
+            && matches!(
+                option,
+                "--live-forks" | "--streamed-tool-arrivals" | "--codex-tool-discovery"
+            )
+        {
+            require(
+                tool_mode.replace(option).is_none(),
+                "live forks, streamed arrivals and tool discovery are mutually exclusive",
+            )?;
+        }
         match option {
             "--worker" => out.worker.executable = path.clone(),
             "--worker-burst-pacing" => {
@@ -1163,6 +1179,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                 )?;
                 allow = true;
             }
+            "--streamed-tool-arrivals" => {
+                require(
+                    value == "on",
+                    "streamed tool arrivals require an explicit on value",
+                )?;
+                out.streamed_tool_arrivals = true;
+            }
             "--live-forks" => {
                 require(value == "on", "live forks require an explicit on value")?;
                 out.live_forks = true;
@@ -1381,6 +1404,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                     "invalid worker memory budget",
                 )?;
                 out.worker.native_memory_gib = Some(gib);
+            }
+            "--codex-tool-discovery" => {
+                require(
+                    matches!(value, "off" | "on"),
+                    "codex-tool-discovery must be off or on",
+                )?;
+                out.codex_tool_discovery = value == "on";
             }
             "--repetition-guard" => {
                 require(
@@ -1623,6 +1653,15 @@ fn options(args: &[OsString]) -> Result<Options> {
             "auto8 and budget8 require DFlash2 with seven drafts and no measured cost profile",
         )?;
     }
+    require(
+        !(out.live_forks || out.streamed_tool_arrivals)
+            || w.dflash2_vocab_gather.as_deref() != Some("fr48k-prompt"),
+        "live lanes cannot use the prompt-dependent draft vocabulary",
+    )?;
+    require(
+        !out.streamed_tool_arrivals || matches!(w.dflash2_ane.as_deref(), None | Some("off")),
+        "streamed tool arrivals require --native-dflash2-ane off",
+    )?;
     require(
         w.dflash2_max_drafts.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 max drafts requires --dflash2-dir",
@@ -1954,6 +1993,7 @@ struct Serving<'a> {
     authorization: &'a str,
     raw_api_key: &'a str,
     live_forks: bool,
+    streamed_tool_arrivals: bool,
     diagnostic_errors: bool,
     count_prompt_tokens: Option<CountPromptFn<'a>>,
     admission: ResponseAdmission,
@@ -1962,6 +2002,7 @@ struct Serving<'a> {
     request_seconds: u32,
     occupied: std::sync::atomic::AtomicU64,
     repetition_guard: bool,
+    codex_tool_discovery: bool,
     available: &'a AtomicBool,
     pending: &'a Mutex<AgentQueue<Job>>,
     condition: &'a Condvar,
@@ -1969,6 +2010,15 @@ struct Serving<'a> {
 
 // Only reject unsupported shapes here. Malformed fields are handled by normal admission.
 fn live_shape(input: &Json) -> bool {
+    stream_shape(input)
+        && !input
+            .find("tools")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.array().is_ok_and(|a| !a.is_empty()))
+}
+
+fn stream_shape(input: &Json) -> bool {
     let get = |key: &str| input.find(key).ok().flatten();
     let thinking = |v: &Json| {
         matches!(v.find("enable_thinking"), Ok(Some(Json::Bool(true))))
@@ -1977,17 +2027,11 @@ fn live_shape(input: &Json) -> bool {
                 .flatten()
                 .and_then(|x| x.string().ok())
                 .is_some_and(|x| matches!(x, b"low" | b"medium" | b"high" | b"xhigh"))
-            || v.find("thinking_budget")
-                .ok()
-                .flatten()
-                .and_then(|x| x.unsigned_integer().ok())
-                .is_some_and(|n| n > 0)
     };
     !thinking(input)
         && !get("chat_template_kwargs").is_some_and(thinking)
         && !get("temperature")
             .is_some_and(|v| crate::admission::number(v, 0.0, 100.0).is_ok_and(|t| t > 0.0))
-        && !get("tools").is_some_and(|v| v.array().is_ok_and(|a| !a.is_empty()))
         && !matches!(get("stop"), Some(Json::String(_)))
         && !get("stop").is_some_and(|v| v.array().is_ok_and(|a| !a.is_empty()))
 }
@@ -2413,9 +2457,30 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         !config.sampled_prompt_retry || (is_qwen4 && lane_parking),
         "sampled prompt retry requires Qwen4 with parked lanes",
     )?;
+    require(
+        !config.codex_tool_discovery || (is_qwen4 && !config.live_forks),
+        "Codex tool discovery requires Qwen4 without live forks",
+    )?;
     let perf_env = validate_perf_env_with(&config.worker, is_qwen4, |name| std::env::var_os(name))?;
+    let live_lanes = config.live_forks || config.streamed_tool_arrivals;
     if config.live_forks {
         validate_live_forks(&config.worker, perf_env)?;
+    }
+    if config.streamed_tool_arrivals {
+        require(
+            is_qwen4
+                && !config.live_forks
+                && context_length == 131_072
+                && perf_env.agents == 8
+                && perf_env.kv_mode == KvMode::Share
+                && !config.worker.checkpoint_ssd
+                && !overlap_prefill
+                && config.worker.verify_cost_profile.is_none()
+                && perf_env.agent_batch == AgentBatchMode::Off,
+            "streamed tool arrivals require Qwen4, 128K context and eight agents without live forks, overlap prefill, batching or a measured controller",
+        )?;
+    }
+    if live_lanes {
         config.worker.live_prompt_marker = Some(admission.im_start);
     }
     let requested_pack = config.worker.derived_pack.is_some();
@@ -2514,12 +2579,18 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         context_length,
         repetition_guard: config.repetition_guard,
     };
-    let count = if config.live_forks { LIVE_SLOTS } else { 1 };
+    let count = if config.streamed_tool_arrivals {
+        STREAM_LANES
+    } else if config.live_forks {
+        LIVE_SLOTS
+    } else {
+        1
+    };
     let mut sessions = Vec::with_capacity(count);
     for _ in 0..count {
         let mut session = ServeSession::new(make_codec(), session_options.clone())?;
-        session.set_live_forks(config.live_forks);
-        if config.live_forks {
+        session.set_live_forks(live_lanes);
+        if live_lanes {
             session.set_live_preemption(true);
         }
         session.sampled_prompt_retry = config.sampled_prompt_retry;
@@ -2529,17 +2600,24 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let available = AtomicBool::new(true);
     validate_perf_ready(&perf_env, &ready_value)?;
     let registry = Arc::new(Mutex::new(forks::Registry::new()));
-    if config.live_forks {
+    if live_lanes {
+        let capability = if config.streamed_tool_arrivals {
+            "live_stream_arrivals_v1"
+        } else {
+            "live_prompt_forks_v1"
+        };
         require(
-            ready_value.find("live_prompt_forks_v1")? == Some(&Json::Bool(true)),
-            "live fork worker does not support prompt inheritance",
+            ready_value.find(capability)? == Some(&Json::Bool(true)),
+            "worker does not support the requested live scheduling mode",
         )?;
-        worker.prepare_live_lanes(LIVE_SLOTS, Instant::now() + Duration::from_secs(60))?;
+        worker.prepare_live_lanes(count, Instant::now() + Duration::from_secs(60))?;
     }
     // GPU banks debit the same allowance that ordinary serving uses for
     // parked lanes. The switch handshake checks this sum before publication.
     let (target_bytes, draft_bytes) = worker.live_bank_bytes();
-    let pending = Mutex::new(if config.live_forks {
+    let pending = Mutex::new(if config.streamed_tool_arrivals {
+        AgentQueue::streamed_arrivals()
+    } else if config.live_forks {
         AgentQueue::with_routes(perf_env.agents, |job: &Job| job.route.as_ref())
     } else {
         AgentQueue::new(perf_env.agents).with_waiting(perf_env.waiting)
@@ -2587,6 +2665,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         authorization: &authorization,
         raw_api_key: &raw_api_key,
         live_forks: config.live_forks,
+        streamed_tool_arrivals: config.streamed_tool_arrivals,
         diagnostic_errors,
         count_prompt_tokens: Some(&count_prompt),
         admission,
@@ -2597,6 +2676,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         request_seconds: config.request_seconds,
         occupied: std::sync::atomic::AtomicU64::new(target_bytes + draft_bytes),
         repetition_guard: config.repetition_guard,
+        codex_tool_discovery: config.codex_tool_discovery,
         available: &available,
         pending: &pending,
         condition: &condition,
@@ -2607,7 +2687,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let prefix_trace = config.prefix_trace;
     let failure = std::thread::scope(|scope| {
         let generation = scope.spawn(|| {
-            if config.live_forks {
+            if live_lanes {
                 return live::generation_loop(
                     worker_ref,
                     &mut sessions,
@@ -3469,6 +3549,14 @@ fn anthropic_path(path: &str) -> bool {
 
 impl Serving<'_> {
     fn ready_line(&self) -> Result<Json> {
+        let (agents, active, waiting) = {
+            let queue = self
+                .pending
+                .lock()
+                .map_err(|_| ServerError::Refused("queue unavailable"))?;
+            let (active, waiting) = queue.capacity(self.live_forks || self.streamed_tool_arrivals);
+            (queue.agents(), active, waiting)
+        };
         let mut ready = vec![
             (b"event".to_vec(), Json::from("ready")),
             (
@@ -3476,16 +3564,8 @@ impl Serving<'_> {
                 Json::from(format!("http://127.0.0.1:{}/v1", self.listener.port())),
             ),
             (b"model".to_vec(), Json::from(self.alias)),
-            (b"one_active_generation".to_vec(), Json::Bool(true)),
-            (
-                b"waiting_requests".to_vec(),
-                Json::integer(
-                    self.pending
-                        .lock()
-                        .map_err(|_| ServerError::Refused("queue unavailable"))?
-                        .waiting() as u64,
-                ),
-            ),
+            (b"one_active_generation".to_vec(), Json::Bool(active == 1)),
+            (b"waiting_requests".to_vec(), Json::integer(waiting as u64)),
             (
                 b"stack_execution".to_vec(),
                 Json::from(self.stack_execution),
@@ -3510,8 +3590,18 @@ impl Serving<'_> {
             (b"tools_executed".to_vec(), Json::Bool(false)),
             (b"performance_qualified".to_vec(), Json::Bool(false)),
         ];
+        if agents > 1 {
+            ready.push((b"cooperative_agents".to_vec(), Json::integer(agents as u64)));
+            ready.push((
+                b"model_profile".to_vec(),
+                Json::from(if self.qwen4 { "qwen4" } else { "flash-next" }),
+            ));
+        }
         if let Some(pid) = self.worker_pid {
             ready.push((b"worker_pid".to_vec(), Json::integer(u64::from(pid))));
+        }
+        if self.codex_tool_discovery {
+            ready.push((b"codex_tool_discovery".to_vec(), Json::Bool(true)));
         }
         if let Some(pid) = self.guardian_pid {
             ready.push((b"guardian_pid".to_vec(), Json::integer(u64::from(pid))));
@@ -3666,6 +3756,14 @@ impl Serving<'_> {
             ready.push((
                 b"tool_arg_validation_policy".to_vec(),
                 Json::from(tool_arg_validation_policy(self.tool_args)),
+            ));
+        }
+        if self.live_forks {
+            ready.push((b"live_fork_slots".to_vec(), Json::integer(active as u64)));
+        } else if self.streamed_tool_arrivals {
+            ready.push((
+                b"streamed_tool_lanes".to_vec(),
+                Json::integer(active as u64),
             ));
         }
         if self.context_length != 65_536 {
@@ -4085,7 +4183,7 @@ impl Serving<'_> {
         // A slow live render must not evict a retained parent on behalf of
         // an expired or disconnected client. Recheck before each eviction.
         let mut abandoned = || {
-            self.live_forks
+            (self.live_forks || self.streamed_tool_arrivals)
                 && (Instant::now() >= deadline
                     || tokspur_sys::stop_requested()
                     || connection.disconnected())
@@ -4114,7 +4212,7 @@ impl Serving<'_> {
             } else {
                 Duration::from_millis(25)
             };
-            let end = if self.live_forks {
+            let end = if self.live_forks || self.streamed_tool_arrivals {
                 (start + allowance)
                     .min(deadline)
                     .min(now + Duration::from_millis(25))
@@ -4129,7 +4227,8 @@ impl Serving<'_> {
             };
             slot = after;
         }
-        let unavailable = self.forks.is_some() && !self.available.load(Ordering::SeqCst);
+        let unavailable = (self.forks.is_some() || self.streamed_tool_arrivals)
+            && !self.available.load(Ordering::SeqCst);
         let expired = abandoned();
         if unavailable || expired || slot.is_full_for(live.priority) {
             if let (Some(registry), Some((user, _))) = (&self.forks, child) {
@@ -4448,18 +4547,43 @@ impl Serving<'_> {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v, Json::Bool(true)));
+                let unsupported = || {
+                    if self.streamed_tool_arrivals {
+                        Failure::Unsupported {
+                            is_anthropic,
+                            stream: stream_flag,
+                            kind: "unsupported_stream_request",
+                            message: b"streamed tool arrivals require greedy streaming chat with thinking off, no custom stops and no fork headers",
+                        }
+                    } else {
+                        Failure::Unsupported {
+                            is_anthropic,
+                            stream: stream_flag,
+                            kind: "unsupported_live_request",
+                            message: b"live forks require greedy text chat with thinking off, no tools and no custom stops",
+                        }
+                    }
+                };
+                if self.streamed_tool_arrivals
+                    && (protocol != ApiProtocol::ChatCompletions
+                        || !stream_flag
+                        || !stream_shape(&input)
+                        || request.headers.iter().any(|(name, _)| {
+                            name.eq_ignore_ascii_case("x-tokspur-forkable")
+                                || name.eq_ignore_ascii_case("x-tokspur-priority")
+                        }))
+                {
+                    return Err(unsupported());
+                }
                 if self.live_forks
                     && (protocol != ApiProtocol::ChatCompletions || !live_shape(&input))
                 {
-                    return Err(Failure::Unsupported {
-                        is_anthropic,
-                        stream: stream_flag,
-                        kind: "unsupported_live_request",
-                        message: b"live forks require greedy text chat with thinking off, no tools and no custom stops",
-                    });
+                    return Err(unsupported());
                 }
                 let admitted = match protocol {
-                    ApiProtocol::ChatCompletions if self.live_forks => {
+                    ApiProtocol::ChatCompletions
+                        if self.live_forks || self.streamed_tool_arrivals =>
+                    {
                         crate::admission::admit_chat_with_defaults(
                             &input,
                             self.alias.as_bytes(),
@@ -4495,12 +4619,17 @@ impl Serving<'_> {
                         self.context_length,
                         self.qwen4,
                     ),
-                }
-                .map_err(|err| Failure::BadRequest {
+                };
+                let mut admitted = admitted.map_err(|err| Failure::BadRequest {
                     protocol,
                     diag_msg: err.diagnostic_message(),
                     stream: stream_flag,
                 })?;
+                if self.codex_tool_discovery
+                    && let Some(turn) = &mut admitted.codex
+                {
+                    turn.observe_discovery(&input, admitted.names.len());
+                }
                 // Only authenticated live chat requests can select scheduling
                 // priority or prompt retention. Both headers are singletons.
                 let live = if self.live_forks {
@@ -4543,6 +4672,12 @@ impl Serving<'_> {
                 } else {
                     LiveHeaders::default()
                 };
+                // Admission removes a positive budget when the client explicitly disables thinking.
+                if (self.live_forks || self.streamed_tool_arrivals)
+                    && (admitted.thinking || admitted.thinking_budget.is_some())
+                {
+                    return Err(unsupported());
+                }
                 Ok(Some((protocol, admitted, live)))
             }
         }
@@ -4843,6 +4978,24 @@ mod tests {
             with_ane.push(OsString::from(mode));
             let parsed = options(&with_ane).unwrap();
             assert_eq!(parsed.worker.dflash2_ane.as_deref(), Some(mode));
+            with_ane.extend(["--streamed-tool-arrivals".into(), "on".into()]);
+            assert_eq!(options(&with_ane).is_ok(), mode == "off", "{mode}");
+        }
+        for flag in ["--live-forks", "--streamed-tool-arrivals"] {
+            for gather in ["fr48k", "fr48k-prompt"] {
+                let mut launch = args.clone();
+                launch.extend([
+                    flag.into(),
+                    "on".into(),
+                    "--native-dflash2-vocab-gather".into(),
+                    gather.into(),
+                ]);
+                assert_eq!(
+                    options(&launch).is_ok(),
+                    gather == "fr48k",
+                    "{flag} {gather}"
+                );
+            }
         }
         let mut bad_ane = args.clone();
         bad_ane.push(OsString::from("--dflash2-ane"));
@@ -5132,6 +5285,7 @@ mod tests {
                 authorization: "Bearer test",
                 raw_api_key: "test",
                 live_forks: false,
+                streamed_tool_arrivals: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 admission: ResponseAdmission {
@@ -5145,6 +5299,7 @@ mod tests {
                 request_seconds: 600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,
+                codex_tool_discovery: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,
@@ -5225,6 +5380,7 @@ mod tests {
                 authorization: "Bearer test",
                 raw_api_key: "test",
                 live_forks: false,
+                streamed_tool_arrivals: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 admission: ResponseAdmission {
@@ -5238,6 +5394,7 @@ mod tests {
                 request_seconds: 600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,
+                codex_tool_discovery: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,
@@ -5619,8 +5776,26 @@ mod tests {
 
         let defaults = options(&base(&[])).unwrap();
         assert!(!defaults.repetition_guard);
+        assert!(!defaults.codex_tool_discovery);
+        assert!(
+            options(&base(&["--codex-tool-discovery", "on"]))
+                .unwrap()
+                .codex_tool_discovery
+        );
+        assert!(options(&base(&["--codex-tool-discovery", "yes"])).is_err());
         assert!(!defaults.diagnostic_errors);
-        assert!(!defaults.live_forks);
+        assert!(!defaults.live_forks && !defaults.streamed_tool_arrivals);
+        assert!(options(&base(&["--streamed-tool-arrivals", "off"])).is_err());
+        let streamed = options(&base(&["--streamed-tool-arrivals", "on"])).unwrap();
+        for mode in ["--live-forks", "--codex-tool-discovery"] {
+            for pair in [
+                [mode, "on", "--streamed-tool-arrivals", "on"],
+                ["--streamed-tool-arrivals", "on", mode, "on"],
+            ] {
+                assert!(options(&base(&pair)).is_err());
+            }
+        }
+        assert!(streamed.streamed_tool_arrivals && !streamed.live_forks);
         assert_eq!(defaults.worker.live_prompt_marker, None);
         assert!(options(&base(&["--live-forks", "qualify"])).is_err());
         assert!(options(&base(&["--live-forks", "on", "--live-forks", "on"])).is_err());
@@ -5758,6 +5933,7 @@ mod tests {
             authorization: "Bearer secret-token",
             raw_api_key: "secret-token",
             live_forks: false,
+            streamed_tool_arrivals: false,
             diagnostic_errors,
             count_prompt_tokens: Some(&counter),
             admission: ResponseAdmission {
@@ -5771,6 +5947,7 @@ mod tests {
             request_seconds: 600,
             occupied: std::sync::atomic::AtomicU64::new(0),
             repetition_guard: false,
+            codex_tool_discovery: false,
             available: &available,
             pending: &pending,
             condition: &condition,
@@ -6287,6 +6464,24 @@ mod tests {
                 assert!(ordinary.contains(r#""background":false"#), "{ordinary}");
             }
             serving.live_forks = true;
+            let ready = serving.ready_line().unwrap();
+            assert_eq!(
+                ready.find("cooperative_agents").unwrap(),
+                Some(&Json::integer(4))
+            );
+            assert_eq!(
+                ready.find("one_active_generation").unwrap(),
+                Some(&Json::Bool(false))
+            );
+            assert_eq!(
+                ready.find("waiting_requests").unwrap(),
+                Some(&Json::integer(0))
+            );
+            assert_eq!(
+                ready.find("live_fork_slots").unwrap(),
+                Some(&Json::integer(4))
+            );
+            assert_eq!(ready.find("streamed_tool_lanes").unwrap(), None);
             let retained = send_raw(&serving, &with_header("1"));
             assert!(retained.contains(r#""retain":true"#), "{retained}");
             assert!(retained.contains(r#""background":false"#), "{retained}");
@@ -6316,6 +6511,7 @@ mod tests {
                 r#","enable_thinking":false,"temperature":0,"stream":true"#,
                 r#","chat_template_kwargs":{"enable_thinking":false}"#,
                 r#","thinking_budget":0"#,
+                r#","thinking_budget":96,"chat_template_kwargs":{"enable_thinking":false}"#,
                 r#","reasoning_effort":"none""#,
             ] {
                 let reply = send_raw(&serving, &chat(extra));
@@ -6357,6 +6553,88 @@ mod tests {
             let invalid = send_raw(&serving, &chat(r#","temperature":"bad""#));
             assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
         }
+        let mut streamed = make_serving(false);
+        streamed.qwen4 = true;
+        *pending.lock().unwrap() = AgentQueue::new(8);
+        let control = streamed.ready_line().unwrap();
+        assert_eq!(
+            control.find("cooperative_agents").unwrap(),
+            Some(&Json::integer(8))
+        );
+        assert_eq!(
+            control.find("model_profile").unwrap(),
+            Some(&Json::from("qwen4"))
+        );
+        assert_eq!(
+            control.find("waiting_requests").unwrap(),
+            Some(&Json::integer(7))
+        );
+        assert_eq!(
+            control.find("one_active_generation").unwrap(),
+            Some(&Json::Bool(true))
+        );
+        streamed.streamed_tool_arrivals = true;
+        streamed.context_length = 131_072;
+        *pending.lock().unwrap() = AgentQueue::streamed_arrivals();
+        let ready = streamed.ready_line().unwrap();
+        assert_eq!(
+            ready.find("cooperative_agents").unwrap(),
+            Some(&Json::integer(8))
+        );
+        assert_eq!(
+            ready.find("one_active_generation").unwrap(),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(
+            ready.find("streamed_tool_lanes").unwrap(),
+            Some(&Json::integer(2))
+        );
+        assert_eq!(
+            ready.find("waiting_requests").unwrap(),
+            Some(&Json::integer(6))
+        );
+        let tools = r#","stream":true,"tools":[{"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{}}}}]"#;
+        for request in [
+            chat(tools),
+            chat(r#","stream":true"#),
+            chat(&format!(
+                r#"{tools},"temperature":0,"enable_thinking":false,"thinking_budget":96"#
+            )),
+            chat(&format!(
+                r#"{tools},"enable_thinking":false,"chat_template_kwargs":{{"thinking_budget":96}}"#
+            )),
+            chat(&format!(
+                r#"{tools},"reasoning_effort":"none","thinking_budget":96"#
+            )),
+            chat(&format!(
+                r#"{tools},"thinking_budget":96,"chat_template_kwargs":{{"reasoning_effort":"off"}}"#
+            )),
+        ] {
+            let reply = send_raw(&streamed, &request);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            assert!(reply.contains(r#""thinking":false"#));
+        }
+        for request in [
+            chat(""),
+            prioritized("background"),
+            responses_req.clone(),
+            chat(r#","stream":true,"temperature":1"#),
+            chat(r#","stream":true,"enable_thinking":true"#),
+            chat(r#","stream":true,"thinking_budget":96"#),
+            chat(r#","stream":true,"enable_thinking":true,"thinking_budget":96"#),
+            chat(r#","stream":true,"stop":"x""#),
+            chat(tools).replacen("\r\n", "\r\nX-Tokspur-Forkable: 1\r\n", 1),
+        ] {
+            let reply = send_raw(&streamed, &request);
+            assert!(reply.starts_with("HTTP/1.1 422 "), "{reply}");
+            assert!(reply.contains("unsupported_stream_request"), "{reply}");
+        }
+        let invalid = send_raw(
+            &streamed,
+            &chat(r#","stream":true,"enable_thinking":false,"thinking_budget":32769"#),
+        );
+        assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+        *pending.lock().unwrap() = AgentQueue::new(4);
         // A running background job plus two queued peers consume the
         // background allowance. The final slot still admits ordinary chat.
         let mut live = make_serving(false);
@@ -7437,6 +7715,7 @@ mod readiness_network_tests {
                 authorization: "Bearer test",
                 raw_api_key: "test",
                 live_forks: false,
+                streamed_tool_arrivals: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 admission: ResponseAdmission {
@@ -7450,6 +7729,7 @@ mod readiness_network_tests {
                 request_seconds: 3600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,
+                codex_tool_discovery: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,

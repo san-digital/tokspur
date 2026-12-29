@@ -4142,12 +4142,15 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
     const DRAFTER_REPO: &str = "san-digital/Qwen3.8-Flash-Next-DFlash2";
     let target_rev = "7c236c2d3f55e04045c4729ed4c7bac207eab069";
     let default_rev = "84fb99ec6b85c4a41d8007d53a6d41d835ae1d00";
+    let upgraded_rev = "62320e2e8e340bd16bce407056d5a6c7c2f382a6";
     let japanese_rev = "19651b4e62df18bf5982e25293c309649c151050";
     let base_bytes = b"synthetic-cpu-base-gguf-variant\n".to_vec();
     let pack_bytes = b"synthetic-prebuilt-pack-v3-variant\n".to_vec();
     let mtp_bytes = b"synthetic-mtp-sidecar-variant\n".to_vec();
     let cfg_bytes = b"{\"architectures\":[\"DFlash2\"]}\n".to_vec();
     let default_weights = b"synthetic-dflash2-default\n".to_vec();
+    let upgraded_weights = b"synthetic-dflash2-upgrade\n".to_vec();
+    assert_eq!(default_weights.len(), upgraded_weights.len());
     let japanese_weights = b"synthetic-dflash2-japanese-fit\n".to_vec();
     let local_weights = b"synthetic-dflash2-local-only-fit!\n".to_vec();
 
@@ -4234,15 +4237,15 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
     let server = AssetServer::start(BTreeMap::from([
         (
             target_route("Qwen3.8-Flash-Next-base.gguf"),
-            Reply::Sized(base_bytes),
+            Reply::Sized(base_bytes.clone()),
         ),
         (
             target_route("Qwen3.8-Flash-Next-Q4_K.tokspur.gguf"),
-            Reply::Sized(pack_bytes),
+            Reply::Sized(pack_bytes.clone()),
         ),
         (
             target_route("MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
-            Reply::Sized(mtp_bytes),
+            Reply::Sized(mtp_bytes.clone()),
         ),
         (
             drafter_route(default_rev, "config.json"),
@@ -4251,6 +4254,14 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
         (
             drafter_route(default_rev, "model.safetensors"),
             Reply::Sized(default_weights.clone()),
+        ),
+        (
+            drafter_route(upgraded_rev, "config.json"),
+            Reply::Sized(cfg_bytes.clone()),
+        ),
+        (
+            drafter_route(upgraded_rev, "model.safetensors"),
+            Reply::Sized(upgraded_weights.clone()),
         ),
         (
             drafter_route(japanese_rev, "config.json"),
@@ -4274,8 +4285,9 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
             })
             .collect()
     };
+    let cli_bin = fixture.cli_bin().to_path_buf();
     let pull = |args: &[&str]| -> Output {
-        Command::new(fixture.cli_bin())
+        Command::new(&cli_bin)
             .env("TOKSPUR_HF_BASE_URL", &server.base_url)
             .arg("pull")
             .args(args)
@@ -4520,6 +4532,113 @@ fn pull_and_serve_select_a_pinned_dflash2_variant_by_name() {
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_of(&out));
     assert_eq!(served_dir(&argv_file), local_dir);
     assert_eq!(requested_paths().len(), 7);
+
+    // 10. When a later release promotes a new primary checkpoint and moves the old same-size primary into variants, `pull --dflash2` upgrades the managed default directory atomically while still refusing explicit `--dflash2-dir` overrides and unrecognised files.
+    let mut upgraded_pack = file("Qwen3.8-Flash-Next-Q4_K.tokspur.gguf", &pack_bytes);
+    if let Json::Object(fields) = &mut upgraded_pack {
+        fields.push((b"role".to_vec(), Json::from("derived_pack")));
+    }
+    let upgraded_profile = Json::new_object([
+        ("schema", Json::integer(1)),
+        (
+            "target",
+            Json::new_object([
+                ("repo", Json::from(TARGET_REPO)),
+                ("revision", Json::from(target_rev)),
+                (
+                    "files",
+                    Json::Array(vec![
+                        file("Qwen3.8-Flash-Next-base.gguf", &base_bytes),
+                        upgraded_pack,
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "draft",
+            Json::new_object([
+                ("repo", Json::from(TARGET_REPO)),
+                ("revision", Json::from(target_rev)),
+                (
+                    "files",
+                    Json::Array(vec![file(
+                        "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+                        &mtp_bytes,
+                    )]),
+                ),
+            ]),
+        ),
+        (
+            "dflash2_draft",
+            Json::new_object([
+                ("repo", Json::from(DRAFTER_REPO)),
+                ("revision", Json::from(upgraded_rev)),
+                ("files", checkpoint(&upgraded_weights)),
+                (
+                    "variants",
+                    Json::Array(vec![
+                        Json::new_object([
+                            ("name", Json::from("v0.6.0-block16")),
+                            ("revision", Json::from(default_rev)),
+                            ("files", checkpoint(&default_weights)),
+                        ]),
+                        Json::new_object([
+                            ("name", Json::from("local-only")),
+                            ("files", checkpoint(&local_weights)),
+                        ]),
+                        Json::new_object([
+                            ("name", Json::from("japanese")),
+                            ("revision", Json::from(japanese_rev)),
+                            ("files", checkpoint(&japanese_weights)),
+                        ]),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    write_mode(
+        &fixture.root.join("profiles/flash-next-assets.json"),
+        &dump_json(&upgraded_profile),
+        0o644,
+    );
+    fixture.refresh_build_manifest();
+
+    let explicit_refused = pull(&["--dflash2", "--dflash2-dir", default_dir_arg]);
+    assert_eq!(explicit_refused.status.code(), Some(1));
+    assert!(
+        stderr_of(&explicit_refused).contains("Checksum mismatch: model.safetensors"),
+        "stderr={}",
+        stderr_of(&explicit_refused)
+    );
+    assert_eq!(requested_paths().len(), 7);
+
+    let tampered_weights = b"synthetic-dflash2-tamper!\n".to_vec();
+    assert_eq!(tampered_weights.len(), upgraded_weights.len());
+    fs::write(default_dir.join("model.safetensors"), &tampered_weights).unwrap();
+    let tampered_refused = pull(&["--dflash2"]);
+    assert_eq!(tampered_refused.status.code(), Some(1));
+    assert!(
+        stderr_of(&tampered_refused).contains("Checksum mismatch: model.safetensors"),
+        "stderr={}",
+        stderr_of(&tampered_refused)
+    );
+    assert_eq!(requested_paths().len(), 7);
+
+    fs::write(default_dir.join("model.safetensors"), &default_weights).unwrap();
+    let in_place = pull(&["--dflash2"]);
+    assert!(in_place.status.success(), "stderr={}", stderr_of(&in_place));
+    assert_eq!(
+        requested_paths()[7..],
+        [drafter_route(upgraded_rev, "model.safetensors")]
+    );
+    assert_eq!(
+        fs::read(default_dir.join("model.safetensors")).unwrap(),
+        upgraded_weights
+    );
+    assert_eq!(
+        recorded_drafter(),
+        (default_dir.clone(), sha256_bytes(&upgraded_weights))
+    );
 }
 
 #[test]

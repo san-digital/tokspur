@@ -3736,6 +3736,16 @@ int target_cli(int argc, char** argv) {
             require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && mib <= 16384, "parked lanes require 0..16384 MiB");
             parked_lane_budget_bytes = mib << 20; parked_lanes_explicit = true; candidate_opt_selected = true;
         }
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+        else if (option == "--qwen4-fp32-layer-mask" || option == "--native-qwen4-fp32-layer-mask") {
+            const std::string s_val(value);
+            char* end = nullptr;
+            const unsigned long mval = std::strtoul(s_val.c_str(), &end, 0);
+            require(!s_val.empty() && end == s_val.c_str() + s_val.size() && mval <= 0xfful,
+                    "qwen4 FP32 layer mask requires 0..255 (0x00..0xff)");
+            set_qwen4_fp32_layer_mask(uint32_t(mval));
+        }
+#endif
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
         else if (option == "--raw-decode") {
             require(value == "on" || value == "off", "raw routed decode requires on or off"); native_raw_decode = value == "on";
@@ -5515,13 +5525,16 @@ int target_cli(int argc, char** argv) {
             mtp_lookup_match = *dflash2_lookup_match;
         }
         dflash2_verify16 = !verify_cost_profile && dflash2->burst_max_drafts() > 7u;
-        const uint32_t dflash_tap_verify_rows = dflash2_verify16 ? 16u : 8u;
+        const bool verify16_workspace = dflash2_verify16 ||
+            (!verify_cost_profile && mtp_depth == 7 && gpu.verify_nax() && gpu.verify_nax_m8() &&
+             gpu.verify_canonical() && live_group_gdn_supported(gpu));
+        const uint32_t dflash_tap_verify_rows = verify16_workspace ? 16u : 8u;
         stack.prepare_dflash_tap(dflash2->target_layer_ids(), dflash2_tap_budget(
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
             mtp_chunked_prefill ? stack_known_cap :
 #endif
             8u, dflash_tap_verify_rows), dflash_tap_verify_rows, dflash2->tap_dtype());
-        if (dflash2_verify16) {
+        if (verify16_workspace) {
             stack.prepare_sampled_verification16(maximum_stack_verification16_budget, {true, QsaVerifyRowsMode::core_and_q8});
         } else {
             stack.prepare_sampled_verification2(maximum_stack_verification_budget, {true, QsaVerifyRowsMode::core_and_q8});
@@ -5632,6 +5645,12 @@ int target_cli(int argc, char** argv) {
         const uint8_t rr = res_reuse ? 1u : 0u;
         CC_SHA256_Update(&ctx, &rr, sizeof(rr));
         CC_SHA256_Update(&ctx, kp.data(), sizeof(kp));
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM
+        if (geometry.fused_projections && qwen4_fp32_layer_mask() != 0xffu) {
+            const uint32_t q4_mask = qwen4_fp32_layer_mask();
+            CC_SHA256_Update(&ctx, &q4_mask, sizeof(q4_mask));
+        }
+#endif
         std::array<uint8_t, 32> digest{};
         CC_SHA256_Final(digest.data(), &ctx);
         return digest;
@@ -6726,6 +6745,10 @@ int target_cli(int argc, char** argv) {
                 if (native_verify_hc_gdn_fused.has_value()) fields.emplace_back("native_verify_hc_gdn_fused", Json(gpu.verify_hc_gdn_fused_enabled()));
                 if (gpu.verify_canonical() || native_verify_canonical.has_value())
                     fields.emplace_back("native_verify_canonical", Json(gpu.verify_canonical()));
+                if (dflash2) {
+                    fields.emplace_back("native_verify_flash_fused_mix_hc", Json(gpu.verify_flash_fused_mix_hc()));
+                    fields.emplace_back("native_verify_flash_native_m16", Json(gpu.verify_flash_native_m16()));
+                }
 #endif
 #ifdef TOKSPUR_PRIVATE_MOE_ROUTER_WINDOW
                 if (native_prefill_router_fast.has_value()) fields.emplace_back("native_prefill_router_fast", Json(gpu.prefill_router_fast()));
@@ -7307,6 +7330,7 @@ int target_cli(int argc, char** argv) {
     constexpr bool parked_weight_residency = false;
 #endif
 #ifdef TOKSPUR_LIVE_LANE_WORKER
+    const bool streamed_arrivals = geometry.fused_projections && target_context_length == 131072 && live_prompt_marker;
 #if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
     const bool live_grouped_decode = dflash2 && mtp_depth == 7 && gpu.verify_nax() && live_group_gdn_supported(gpu);
 #else
@@ -7318,21 +7342,25 @@ int target_cli(int argc, char** argv) {
             auto fields = value.object();
             fields.emplace_back("live_prompt_points", Json(true));
 #ifdef TOKSPUR_LIVE_LANE_WORKER
-            if (target_context_length == 32768 && mtp_request_carry && !agent_batch && !use_prompt_delta &&
+            if ((target_context_length == 32768 || streamed_arrivals) && mtp_request_carry && !agent_batch && !use_prompt_delta &&
                 parked_lane_budget_bytes && !broker && !ssd_manager && !branches && !lookup && !measured_controller) {
                 fields.emplace_back("live_gpu_lanes_v1", Json(true));
                 if (!overlap_prefill && native_prefill_final_logits && shared_prefix_cache_enabled) {
                     fields.emplace_back("live_prefill_plan_v2", Json(true));
-                    fields.emplace_back("live_prompt_forks_v1", Json(true));
-                    if (utf8_mask.enabled()) fields.emplace_back("live_latest_forks_v1", Json(true));
-                    fields.emplace_back("live_page_restore_v1", Json(true));
-                    fields.emplace_back("live_repeat_restore_v1", Json(true));
-                    fields.emplace_back("live_edit_restore_v1", Json(true));
-                    fields.emplace_back("live_page_reservations_v1", Json(true));
-                    if (ple_overlap && stack_known_cap >= 32)
-                        fields.emplace_back("live_suffix_stages_v1", Json(true));
-                    if (live_grouped_decode)
-                        fields.emplace_back("live_grouped_decode_v1", Json(true));
+                    if (streamed_arrivals) {
+                        fields.emplace_back("live_stream_arrivals_v1", Json(true));
+                    } else {
+                        fields.emplace_back("live_prompt_forks_v1", Json(true));
+                        if (utf8_mask.enabled()) fields.emplace_back("live_latest_forks_v1", Json(true));
+                        fields.emplace_back("live_page_restore_v1", Json(true));
+                        fields.emplace_back("live_repeat_restore_v1", Json(true));
+                        fields.emplace_back("live_edit_restore_v1", Json(true));
+                        fields.emplace_back("live_page_reservations_v1", Json(true));
+                        if (ple_overlap && stack_known_cap >= 32)
+                            fields.emplace_back("live_suffix_stages_v1", Json(true));
+                        if (live_grouped_decode)
+                            fields.emplace_back("live_grouped_decode_v1", Json(true));
+                    }
                 }
             }
 #endif
@@ -8845,11 +8873,11 @@ int target_cli(int argc, char** argv) {
         const auto& gd = s0_turn.group;
         if (gd.lane_group_rounds > 0 || gd.leader_commands > 0) {
             require(gd.balanced(), "grouped decode timings disagree with verification histograms");
-            Json::Array lw_hist, wide_hist, pr_hist, sp_hist, call_w_arr;
+            Json::Array lw_hist, wide_hist, pr_hist, pr_wide_hist, sp_hist, call_w_arr;
             for (size_t i = 1; i < gd.lane_logical_width_hist.size(); ++i)
                 (i <= 8 ? lw_hist : wide_hist).push_back(Json::integer(gd.lane_logical_width_hist[i]));
             for (size_t i = 1; i < gd.leader_packed_total_rows_hist.size(); ++i)
-                pr_hist.push_back(Json::integer(gd.leader_packed_total_rows_hist[i]));
+                (i <= 8 ? pr_hist : pr_wide_hist).push_back(Json::integer(gd.leader_packed_total_rows_hist[i]));
             for (size_t i = 1; i < gd.leader_subpasses_per_call_hist.size(); ++i)
                 sp_hist.push_back(Json::integer(gd.leader_subpasses_per_call_hist[i]));
             for (const auto& tup : gd.leader_call_widths) {
@@ -8878,6 +8906,7 @@ int target_cli(int argc, char** argv) {
                 {"leader_packed_subpass_wall_ms", number(gd.leader_packed_subpass_wall_ms)},
                 {"leader_packed_subpass_gpu_ms", number(gd.leader_packed_subpass_gpu_ms)},
                 {"leader_packed_total_rows_hist_1_to_8", Json(std::move(pr_hist))},
+                {"leader_packed_total_rows_hist_9_to_16", Json(std::move(pr_wide_hist))},
                 {"leader_subpasses_per_call_hist_1_to_4", Json(std::move(sp_hist))},
                 {"leader_solo_overflow_subpasses", Json::integer(gd.leader_solo_overflow_subpasses)},
                 {"leader_solo_overflow_wall_ms", number(gd.leader_solo_overflow_wall_ms)},
@@ -9346,6 +9375,105 @@ int target_cli(int argc, char** argv) {
                 }).dump());
                 continue;
             }
+#ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+            if (const auto* nll_seq = body.find("s0_score_prefill_nll")) {
+                require(s0_allow_layer_mask, "TOKSPUR_ALLOW_S0_LAYER_MASK not enabled");
+                require(geometry.fused_projections && !checkpoint_slots && !worker_broker && !prompt_lookup &&
+                        !live_gpu_lanes && !transient_lane,
+                        "s0_score_prefill_nll requires an isolated Qwen4 target");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                require(!mtp && !mtp_generation.active() && !mtp_generation.pending_overflow(),
+                        "s0_score_prefill_nll requires an idle DFlash2 worker");
+#endif
+                const auto& arr = nll_seq->array();
+                require(arr.size() >= 2 && arr.size() <= target_context_length,
+                        "s0_score_prefill_nll requires 2..target_context_length token IDs");
+                std::vector<uint32_t> seq_ids;
+                seq_ids.reserve(arr.size());
+                for (const auto& v_tok : arr) {
+                    const uint64_t tid = v_tok.unsigned_integer();
+                    require(tid < shape.vocabulary, "s0_score_prefill_nll token ID out of vocabulary range");
+                    seq_ids.push_back(uint32_t(tid));
+                }
+                s0_mutating = true;
+                stack.reset();
+                retained.clear();
+                sampler.invalidate();
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                prefill_anchor = {};
+                static_cast<void>(mtp_generation.clear());
+                if (dflash2) dflash2->reset();
+                if (mtp_lookup) { static_cast<void>(mtp_lookup->reset()); mtp_lookup_valid = true; }
+#endif
+                const size_t total_preds = seq_ids.size() - 1;
+                std::vector<TextStack::KnownPositionScore> all_scores(total_preds);
+                double prefill_wall_ms = 0.0;
+                double prefill_gpu_ms = 0.0;
+                double score_head_wall_ms = 0.0;
+                uint32_t chunks_count = 0;
+
+                for (size_t off = 0; off < total_preds; off += stack_known_cap) {
+                    const size_t cnt = std::min<size_t>(stack_known_cap, total_preds - off);
+                    const auto sub_in = std::span<const uint32_t>(seq_ids).subspan(off, cnt);
+                    const auto sub_tgt = std::span<const uint32_t>(seq_ids).subspan(off + 1, cnt);
+                    const auto steps_lkp = stack.lookups(sub_in);
+                    for (size_t t = 0; t < cnt; ++t) {
+                        dequantize(token_table.type,
+                                   files.tensor_bytes(token_table.name).subspan(uint64_t(sub_in[t]) * row_bytes, row_bytes),
+                                   std::span(known_rows).subspan(t * channels, channels));
+                        cache.gather(steps_lkp[t].rows,
+                                     std::span(known_embeddings).subspan(t * channels, channels));
+                    }
+                    const auto t_pf0 = Clock::now();
+                    const auto sr = stack.step_known(sub_in,
+                                                     std::span(known_rows).first(cnt * channels),
+                                                     std::span(known_embeddings).first(cnt * channels),
+                                                     false);
+                    prefill_wall_ms += milliseconds(t_pf0);
+                    prefill_gpu_ms += sr.batch.gpu_ms;
+
+                    const auto t_sc0 = Clock::now();
+                    stack.score_last_known_chunk_targets(uint32_t(cnt), sub_tgt,
+                                                         std::span(all_scores).subspan(off, cnt));
+                    score_head_wall_ms += milliseconds(t_sc0);
+                    ++chunks_count;
+                }
+
+                stack.reset();
+                retained.clear();
+                sampler.invalidate();
+
+                double nll_sum = 0.0;
+                Json::Array nlls_json, top1_json, margins_json;
+                nlls_json.reserve(total_preds);
+                top1_json.reserve(total_preds);
+                margins_json.reserve(total_preds);
+                for (const auto& sc : all_scores) {
+                    nll_sum += sc.nll;
+                    nlls_json.push_back(number(sc.nll));
+                    top1_json.push_back(Json::integer(sc.top1_id));
+                    margins_json.push_back(number(sc.top1_minus_top2_margin));
+                }
+                const double mean_nll = nll_sum / double(total_preds);
+                reply.finish(std::cout, Json(Json::Object{
+                    {"event", Json("s0_prefill_nll_done")},
+                    {"qwen4_fp32_layer_mask", Json::integer(qwen4_fp32_layer_mask())},
+                    {"scored_tokens", Json::integer(total_preds)},
+                    {"chunks", Json::integer(chunks_count)},
+                    {"chunk_capacity", Json::integer(stack_known_cap)},
+                    {"nll_sum", number(nll_sum)},
+                    {"mean_nll", number(mean_nll)},
+                    {"ppl", number(std::exp(mean_nll))},
+                    {"prefill_wall_ms", number(prefill_wall_ms)},
+                    {"prefill_gpu_ms", number(prefill_gpu_ms)},
+                    {"score_head_wall_ms", number(score_head_wall_ms)},
+                    {"nlls", Json(std::move(nlls_json))},
+                    {"top1_ids", Json(std::move(top1_json))},
+                    {"top1_margins", Json(std::move(margins_json))},
+                }).dump());
+                continue;
+            }
+#endif
 #endif
 #if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
             if (body.find("s0_width_audit")) {
@@ -9354,8 +9482,9 @@ int target_cli(int argc, char** argv) {
                 require(!pressure_reset_required && resident.rows <= position, "s0_width_audit needs a complete prefix covering the resident rows");
                 require(!live_gpu_lanes && !broker && !mtp_generation.active() && !mtp_generation.pending_overflow(),
                     "s0_width_audit requires an idle worker without live lanes or broker");
+                const bool audit_verify16 = stack.sampled_verification_capacity() >= 16u;
                 const auto [slot_prompts, reference_steps, run_packet_boundary_2033_2052, only_packet_boundary] =
-                    s0_width_plan(body, position, target_context_length, stack_known_cap, shape.vocabulary, dflash2_verify16);
+                    s0_width_plan(body, position, target_context_length, stack_known_cap, shape.vocabulary, audit_verify16);
                 const bool bench_solo_widths = body.find("bench_solo_widths") && body.find("bench_solo_widths")->boolean();
                 const bool only_bench_solo_widths = bench_solo_widths && body.find("only_bench_solo_widths") && body.find("only_bench_solo_widths")->boolean();
                 const bool skip_solo_audit = only_packet_boundary || only_bench_solo_widths || slot_prompts.has_value();
@@ -9369,7 +9498,7 @@ int target_cli(int argc, char** argv) {
                     return qsa_diag.route(base, rows, supported);
                 };
                 // Reject an unavailable requested mode before mutating the prefix or preparing any live lanes.
-                const auto base_route = qsa_route(position, dflash2_verify16 ? 16u : 8u);
+                const auto base_route = qsa_route(position, audit_verify16 ? 16u : 8u);
                 if (slot_prompts) for (const auto& slot : *slot_prompts) static_cast<void>(qsa_route(uint32_t(slot.size()), 4u));
                 s0_mutating = true;
                 if (dflash2->deferred_context()) static_cast<void>(dflash2->flush_context());
@@ -9455,7 +9584,7 @@ int target_cli(int argc, char** argv) {
                 };
 
                 const uint32_t base_pos = stack.position();
-                const uint32_t max_w = dflash2_verify16 ? 16u : 8u;
+                const uint32_t max_w = audit_verify16 ? 16u : 8u;
                 const uint64_t snap_bytes = stack.ssd_checkpoint_payload_bytes(base_pos);
                 std::vector<std::byte> frozen_snap(snap_bytes);
                 require(stack.read_ssd_checkpoint_span(0, frozen_snap), "s0_width_audit snapshot capture failed");
@@ -9470,7 +9599,7 @@ int target_cli(int argc, char** argv) {
                 };
                 const auto stage_many = [&](std::span<const uint32_t> toks) {
                     std::array<uint64_t, 256> ple_rows{};
-                    if (dflash2_verify16) {
+                    if (audit_verify16) {
                         const auto st = stack.sampled_verification16_lookups(toks);
                         for (size_t t = 0; t < toks.size(); ++t) {
                             dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(toks[t]) * row_bytes, row_bytes),
@@ -9552,7 +9681,7 @@ int target_cli(int argc, char** argv) {
                     const auto cands = std::span<const uint32_t>(traj).first(w);
                     stage_many(cands);
                     AuditCapture cap{w, {}};
-                    const auto vres = dflash2_verify16
+                    const auto vres = audit_verify16
                         ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(w) * channels),
                                                  std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditCapture::choose, &cap, false})
                         : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(w) * channels),
@@ -9571,7 +9700,7 @@ int target_cli(int argc, char** argv) {
                     require(stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap), "s0_width_audit restore before topk check failed");
                     stage_many(cands);
                     AuditTopkCapture tk_cap{w, {}};
-                    static_cast<void>(dflash2_verify16
+                    static_cast<void>(audit_verify16
                         ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(w) * channels),
                                                  std::span(audit_mem).first(uint64_t(w) * channels), base_pos, {AuditTopkCapture::choose, &tk_cap, true})
                         : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(w) * channels),
@@ -9656,7 +9785,7 @@ int target_cli(int argc, char** argv) {
                     const auto cands = std::span<const uint32_t>(pert).first(pc.w);
                     stage_many(cands);
                     AuditCapture cap{pc.k, {}};
-                    const auto vres = dflash2_verify16
+                    const auto vres = audit_verify16
                         ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(pc.w) * channels),
                                                  std::span(audit_mem).first(uint64_t(pc.w) * channels), base_pos, {AuditCapture::choose, &cap, false})
                         : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(pc.w) * channels),
@@ -9744,7 +9873,7 @@ int target_cli(int argc, char** argv) {
                             const auto cands = std::span<const uint32_t>(bnd_traj).subspan(off, bw);
                             stage_many(cands);
                             AuditCapture cap{bw, {}};
-                            const auto vr = dflash2_verify16
+                            const auto vr = audit_verify16
                                 ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
                                                          std::span(audit_mem).first(uint64_t(bw) * channels), b, {AuditCapture::choose, &cap, false})
                                 : stack.verify_sampled8(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
@@ -9777,7 +9906,7 @@ int target_cli(int argc, char** argv) {
                         };
                         stage_many(pert4);
                         AuditCapture pcap{2u, {}};
-                        const auto pvr = dflash2_verify16
+                        const auto pvr = audit_verify16
                             ? stack.verify_sampled16(pert4, std::span(audit_rows).first(4ull * channels),
                                                      std::span(audit_mem).first(4ull * channels), b, {AuditCapture::choose, &pcap, false})
                             : stack.verify_sampled8(pert4, std::span(audit_rows).first(4ull * channels),
@@ -9824,11 +9953,11 @@ int target_cli(int argc, char** argv) {
                     std::array<std::array<uint32_t, 8>, 4> slot_traj{};
                     std::array<std::vector<std::vector<float>>, 4> slot_m1_logits;
                     std::array<std::array<std::string, 8>, 4> slot_m1_sha;
-                    // Solo reference per slot and per width w in 1..5: [slot][w] -> row logits + pre-probe state sha + post-probe logits + post-probe state sha.
-                    std::array<std::array<std::vector<std::vector<float>>, 6>, 4> slot_solo_w_logits;
-                    std::array<std::array<std::string, 6>, 4> slot_solo_w_commit_sha;
-                    std::array<std::array<std::vector<float>, 6>, 4> slot_solo_w_probe_logits;
-                    std::array<std::array<std::string, 6>, 4> slot_solo_w_probe_sha;
+                    // Solo reference per slot and per width w in 1..6: [slot][w] -> row logits + pre-probe state sha + post-probe logits + post-probe state sha.
+                    std::array<std::array<std::vector<std::vector<float>>, 7>, 4> slot_solo_w_logits;
+                    std::array<std::array<std::string, 7>, 4> slot_solo_w_commit_sha;
+                    std::array<std::array<std::vector<float>, 7>, 4> slot_solo_w_probe_logits;
+                    std::array<std::array<std::string, 7>, 4> slot_solo_w_probe_sha;
 
                     for (uint32_t sl = 0; sl < 4u; ++sl) {
                         static_cast<void>(stack.select_live_lane(sl));
@@ -9859,7 +9988,7 @@ int target_cli(int argc, char** argv) {
                             slot_m1_sha[sl][s] = hash_stack_now();
                             if (s + 1u < 8u) slot_traj[sl][s + 1u] = argmax_id(slot_m1_logits[sl][s]);
                         }
-                        for (uint32_t w = 1u; w <= 5u; ++w) {
+                        for (uint32_t w = 1u; w <= 6u; ++w) {
                             if (w == 1u && !gpu.verify_canonical()) continue;
                             require(stack.restore_live_repeat_point() == slot_base[sl], "slot live_repeat_point restore failed");
                             const auto cands = std::span<const uint32_t>(slot_traj[sl]).first(w);
@@ -9901,8 +10030,15 @@ int target_cli(int argc, char** argv) {
                         specs.push_back({"4+4_partial_1_and_3", {{0, 4, 1}, {1, 4, 3}}});
                         specs.push_back({"2+2+2+2_partial_1_1_1_1", {{0, 2, 1}, {1, 2, 1}, {2, 2, 1}, {3, 2, 1}}});
                     }
-                    if (dflash2_verify16) {
+                    if (audit_verify16) {
+                        require(!live_group_tile_fits(10u, 6u, 16u), "3+5+2+6 (offset 10, steps 6) must not fit 16-row GDN scratch");
+                        require(live_group_tile_fits(14u, 2u, 16u), "3+5+6+2 (offset 14, steps 2) must fit 16-row GDN scratch");
                         specs.push_back({"3+5_slots_0_1_cap16", {{0, 3, 3}, {1, 5, 5}}});
+                        specs.push_back({"4+4+4+4_slots_0_1_2_3_cap16", {{0, 4, 4}, {1, 4, 4}, {2, 4, 4}, {3, 4, 4}}});
+                        specs.push_back({"4+4+4+4_slots_3_2_1_0_permuted_cap16", {{3, 4, 4}, {2, 4, 4}, {1, 4, 4}, {0, 4, 4}}});
+                        specs.push_back({"3+5+6+2_slots_0_1_2_3_cap16", {{0, 3, 3}, {1, 5, 5}, {2, 6, 6}, {3, 2, 2}}});
+                        specs.push_back({"5+6+3+2_slots_1_2_0_3_sorted_cap16", {{1, 5, 5}, {2, 6, 6}, {0, 3, 3}, {3, 2, 2}}});
+                        specs.push_back({"4+4+4+4_partial_2_1_3_4_cap16", {{0, 4, 2}, {1, 4, 1}, {2, 4, 3}, {3, 4, 4}}});
                     }
 
                     for (const auto& sp : specs) {
@@ -10509,7 +10645,7 @@ int target_cli(int argc, char** argv) {
                         for (uint32_t it = 0; it < warmup_n + timed_n; ++it) {
                             s0_prepare_bench_sample(it, [&] { return stack.write_ssd_checkpoint_span(base_pos, 0, frozen_snap); }, [&] { stage_many(cands); });
                             AuditTopkCapture tk_cap{bw, {}};
-                            const auto vr = dflash2_verify16
+                            const auto vr = audit_verify16
                                 ? stack.verify_sampled16(cands, std::span(audit_rows).first(uint64_t(bw) * channels),
                                                          std::span(audit_mem).first(uint64_t(bw) * channels), base_pos,
                                                          {AuditTopkCapture::choose, &tk_cap, true})
@@ -10545,6 +10681,8 @@ int target_cli(int argc, char** argv) {
                 reply.finish(std::cout, Json(Json::Object{
                     {"event", Json("s0_width_audit_done")},
                     {"native_verify_canonical", Json(gpu.verify_canonical())},
+                    {"native_verify_flash_fused_mix_hc", Json(gpu.verify_flash_fused_mix_hc())},
+                    {"native_verify_flash_native_m16", Json(gpu.verify_flash_native_m16())},
                     {"flash_verify_per_row_qsa_mode", qsa_diag.flash_mode(base_route)},
                     {"base_prefix", Json::integer(base_pos)},
                     {"max_solo_width", Json::integer(max_w)},
@@ -12165,7 +12303,7 @@ int target_cli(int argc, char** argv) {
                 // Partial and abandoned prompts never enter the shared history.
                 commit_recent_shared_prefix();
                 const auto length = stack.position();
-                if (!live_images[*live_index]->binding && !live_repeat && !retain_live_prompt &&
+                if (!streamed_arrivals && !live_images[*live_index]->binding && !live_repeat && !retain_live_prompt &&
                     (length <= mtp_input_packet_max || live_images[*live_index]->long_repeat) &&
                     shared_prefix_cache.active_valid && shared_prefix_cache.active_tokens.size() == length &&
                     sampler.options().policy.temperature == 0 && retained.matches(length)) {

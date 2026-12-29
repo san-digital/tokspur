@@ -192,6 +192,28 @@ void live_partitions() {
     };
     rejects([&] { a.prepare(grid, 0, 8192, 0); });
     rejects([&] { a.prepare(grid, 32767, 8192, 0); });
+    for (const size_t length : {865u, 65536u, 131070u}) {
+        std::vector<uint32_t> input(length, 19);
+        const auto cut = first_prompt_boundary(length, 512, 0, [](size_t) { return true; });
+        a.prepare_streamed(grid, input, 8192, cut, 0);
+        check(!a.restored() && !a.inherited(), "unexpected streamed prompt reuse");
+        size_t pos = 0;
+        while (a.pending()) {
+            const auto chunk = a.next_chunk_tokens();
+            check(!chunk.empty() && chunk.size() <= std::min<size_t>(4096, 8192 - pos % 8192),
+                  "invalid streamed prefill projection");
+            const auto full = pos == 0 && chunk.size() < length ? std::span(input) : std::span<uint32_t>{};
+            const bool final = pos + chunk.size() == length;
+            auto packet = std::span(input).subspan(pos, chunk.size());
+            packet.back() = 20;
+            rejects([&] { (void)a.consume(pos, pos == 0, final, packet, full); });
+            packet.back() = 19;
+            (void)a.consume(pos, pos == 0, final, packet, full);
+            pos += chunk.size();
+        }
+        check(pos == length, "incomplete streamed prompt");
+    }
+    rejects([&] { a.prepare_streamed(grid, std::vector<uint32_t>(131071), 8192, 0, 0); });
     rejects([&] { a.prepare(grid, 513, 0, 0); });
     rejects([&] { a.prepare(grid, 513, 8192, 513); });
     std::vector<uint32_t> ids(8195, 7);

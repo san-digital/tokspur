@@ -373,6 +373,8 @@ struct Schedule {
     // In foreground nanoseconds. An underestimated background quantum incurs
     // debt. No additional grant until both the debt and the next cost fit.
     balance: i128,
+    // In the two-lane trial the decoder gets as much time as the last competing prefill packet took.
+    decode_until: Option<Instant>,
     last_fg_ns: i128,
     last_bg_ns: [i128; LIVE_SLOTS],
     fresh_fg: bool,
@@ -689,13 +691,15 @@ impl Schedule {
         }
         // Give each streaming client one decode round (plus any zero-compute
         // overflow drain) between prefill packets.
+        let protect_decode = self.decode_until.is_some_and(|until| now < until);
         for offset in 0..LIVE_SLOTS {
             let slot = (self.next_fg + offset) % LIVE_SLOTS;
             if let Some(w) = self.waiting[slot]
                 && w.packet.priority == Priority::Foreground
                 && w.packet.kind.output()
                 && self.runnable(slot, w.packet.kind)
-                && (!self.decoded_since_prefill[slot]
+                && (protect_decode
+                    || !self.decoded_since_prefill[slot]
                     || matches!(
                         w.packet.kind,
                         Kind::Publish | Kind::LatePublish | Kind::Drain
@@ -722,9 +726,10 @@ impl Schedule {
         let yield_to_handoff = (0..LIVE_SLOTS).any(|i| {
             self.waiting[i].is_none()
                 && self.handoff[i].is_some_and(|until| now < until)
-                && ((self.awaiting_first_output[i]
-                    && self.prefill_packets_left[i] == 0
-                    && !self.decoded_since_prefill[i])
+                && ((protect_decode && self.decoded_since_prefill[i])
+                    || (self.awaiting_first_output[i]
+                        && self.prefill_packets_left[i] == 0
+                        && !self.decoded_since_prefill[i])
                     || (self.prefill_packets_left[i] > 0
                         && self.runnable(i, Kind::Prefill)
                         && self.slot_rows_left[i].is_some_and(|rows| rows < best_rows)))
@@ -1199,6 +1204,15 @@ impl Schedule {
         if packet.priority == Priority::Foreground {
             self.handoff[slot] = Some(now + HANDOFF);
             if !packet.is_plan && packet.kind.needs_prefill() {
+                if self.decode_until.is_some()
+                    && self
+                        .waiting
+                        .iter()
+                        .flatten()
+                        .any(|w| w.packet.kind.output())
+                {
+                    self.decode_until = Some(now + elapsed);
+                }
                 self.decoded_since_prefill = [false; LIVE_SLOTS];
             } else if packet.kind.output() {
                 self.awaiting_first_output[slot] = false;
@@ -1266,6 +1280,9 @@ impl Schedule {
         self.decode_handoff[slot] = None;
         self.decode_requests[slot] = None;
         self.completed_outcomes[slot] = None;
+        if self.decode_until.is_some() {
+            self.decode_until = Some(now);
+        }
         self.clear_plan(slot);
         self.decoded_since_prefill[slot] = false;
         self.child_started[slot] = false;
@@ -2877,21 +2894,15 @@ pub(super) fn generation_loop(
     telemetry: Option<&super::Telemetry>,
     diagnostic_errors: bool,
 ) {
-    debug_assert_eq!(sessions.len(), LIVE_SLOTS);
+    let arrivals = sessions.len() == super::STREAM_LANES;
+    debug_assert!(arrivals || sessions.len() == LIVE_SLOTS);
     let group_policy = if matches!(
         worker.ready().find("live_grouped_decode_v1"),
         Ok(Some(Json::Bool(true)))
     ) {
-        if worker.options().qwen4 {
-            GroupPolicy {
-                max_unrelated_lanes: 2,
-                max_fork_lanes: 2,
-            }
-        } else {
-            GroupPolicy {
-                max_unrelated_lanes: 4,
-                max_fork_lanes: 2,
-            }
+        GroupPolicy {
+            max_unrelated_lanes: 4,
+            max_fork_lanes: 2,
         }
     } else {
         GroupPolicy::default()
@@ -2905,6 +2916,7 @@ pub(super) fn generation_loop(
         gate: Gate {
             schedule: Mutex::new(Schedule {
                 policy: group_policy,
+                decode_until: arrivals.then(Instant::now),
                 ..Schedule::default()
             }),
             changed: Condvar::new(),
@@ -4750,6 +4762,34 @@ read -r line
             Packet::new(Priority::Background, Kind::UnbufferedDecode).kind,
             Kind::Decode
         );
+    }
+
+    #[test]
+    fn streamed_arrivals_repay_prefill_time_without_waiting_for_a_slow_reader() {
+        let now = Instant::now();
+        let prefill = Packet::with_rows(Priority::Foreground, Kind::Prefill, 65_536);
+        let mut s = Schedule {
+            decode_until: Some(now),
+            ..Schedule::default()
+        };
+        s.register(0, FG, now);
+        run(&mut s, now, 0, FG, 20);
+        s.register(0, FG, now);
+        s.register(1, prefill, now);
+        run(&mut s, now, 1, prefill, 180);
+        s.register(1, prefill, now);
+        run(&mut s, now, 0, FG, 20);
+        assert_eq!(s.pick(now), None);
+        assert_eq!(s.pick(now + HANDOFF), Some(1));
+        s.register(0, FG, now);
+        run(&mut s, now + Duration::from_millis(30), 0, FG, 20);
+        s.register(0, FG, now);
+        assert_eq!(s.pick(now + Duration::from_millis(179)), Some(0));
+        let completed = now + Duration::from_millis(180);
+        assert_eq!(s.pick(completed), Some(1));
+        s.waiting[0] = None;
+        s.end(0, Priority::Foreground, completed);
+        assert_eq!(s.pick(completed), Some(1));
     }
 
     #[test]

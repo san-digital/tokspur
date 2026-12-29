@@ -14,6 +14,7 @@ pub(crate) enum Priority {
 }
 
 pub(crate) const LIVE_SLOTS: usize = 4;
+pub(crate) const STREAM_LANES: usize = 2;
 
 // Routing is a hint. Only the native worker can validate a repeat image.
 // Never include prompt IDs or document keys in Debug or telemetry.
@@ -84,6 +85,7 @@ pub(crate) struct AgentQueue<T> {
     // A private GPU slot stays assigned across every parser, SSE and
     // dispatch boundary. It never enters the legacy cooperative wave.
     live: [Option<Priority>; LIVE_SLOTS],
+    live_slots: usize,
     // Completed parents retain a physical bank until the matching native
     // release has drained. Active parents already count as running jobs.
     pinned: [bool; LIVE_SLOTS],
@@ -106,6 +108,13 @@ impl<T> AgentQueue<T> {
         Self::with_routes(agents, |_| None)
     }
 
+    pub(crate) fn streamed_arrivals() -> Self {
+        Self {
+            live_slots: STREAM_LANES,
+            ..Self::new(8)
+        }
+    }
+
     pub(crate) fn with_routes(agents: usize, route: fn(&T) -> Option<&Arc<LiveRoute>>) -> Self {
         Self {
             ready: VecDeque::new(),
@@ -115,6 +124,7 @@ impl<T> AgentQueue<T> {
             running: 0,
             running_priority: Priority::Foreground,
             live: [None; LIVE_SLOTS],
+            live_slots: LIVE_SLOTS,
             pinned: [false; LIVE_SLOTS],
             route,
             owners: [const { None }; LIVE_SLOTS],
@@ -147,6 +157,18 @@ impl<T> AgentQueue<T> {
 
     pub(crate) fn cooperative(&self) -> bool {
         self.agents > 1
+    }
+
+    pub(crate) fn agents(&self) -> usize {
+        self.agents
+    }
+
+    pub(crate) fn capacity(&self, live: bool) -> (usize, usize) {
+        if live {
+            (self.live_slots, self.agents - self.live_slots)
+        } else {
+            (1, self.waiting())
+        }
     }
 
     fn in_flight(&self) -> usize {
@@ -282,7 +304,7 @@ impl<T> AgentQueue<T> {
     // Always consider just the priority FIFO head. Recompute after each
     // wake under the same queue lock. A handoff never extends its deadline.
     pub(crate) fn live_choice(&self, now: Instant) -> (Option<usize>, Option<Duration>) {
-        debug_assert_eq!(self.agents, LIVE_SLOTS);
+        debug_assert!(self.agents >= self.live_slots);
         debug_assert_eq!(self.running, 0);
         let Some(job) = self.front() else {
             return (None, None);
@@ -303,15 +325,15 @@ impl<T> AgentQueue<T> {
             .flatten()
             .find(|o| o.published)
             .and_then(|o| o.route.edit_page());
-        let displaced = route
-            .and_then(|r| r.edit_page())
-            .filter(|page| Some(*page) != shared);
+        let requested = route.and_then(|r| r.edit_page());
+        let can_share = requested.is_some() && requested == shared;
+        let displaced = requested.filter(|_| !can_share);
         let mut best = None;
         let mut exact_handoff = false;
         let mut edit_handoff = false;
         let mut idle_page = false;
         for slot in 0..LIVE_SLOTS {
-            if self.pinned[slot] {
+            if slot >= self.live_slots || self.pinned[slot] {
                 continue;
             }
             let owner = self.owners[slot].as_ref();
@@ -347,7 +369,7 @@ impl<T> AgentQueue<T> {
             if busy {
                 continue;
             }
-            idle_page |= sibling;
+            idle_page |= sibling || (can_share && owner.is_none());
             let class = match owner {
                 // The document and cut can match even when the question starts before the checkpoint.
                 _ if same_layout && sibling => 0,
@@ -586,6 +608,40 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_shared_page_can_feed_an_empty_slot_during_cleanup() {
+        for (change, confirmed, full, proceed) in [
+            (4097, true, false, true),
+            (4097, false, false, false),
+            (4096, true, false, false),
+            (4095, true, false, false),
+            (4097, true, true, false),
+        ] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let current = page(4224, 1, 4096);
+            start(&mut q, Foreground, &current, 0);
+            if full {
+                for slot in 1..4 {
+                    complete(&mut q, Foreground, &route(slot as u32, None), slot);
+                }
+            }
+            q.record_live_page(0, confirmed.then_some(4096));
+            current.delivered();
+            let request = page(4224, 1, change);
+            let wait = Duration::from_millis(5);
+            let now = request.wait_until - wait;
+            q.admit(Some(request));
+            let expected = if proceed {
+                (Some(1), None)
+            } else {
+                (None, Some(wait))
+            };
+            assert_eq!(q.live_choice(now), expected);
+            q.finish_live(0);
+            assert_eq!(q.live_choice(now), (Some(0), None));
+        }
+    }
+
+    #[test]
     fn a_delivered_spare_holds_the_only_matching_edit_page_until_cleanup() {
         let mut q = Routes::with_routes(4, Option::as_ref);
         let first = page(9371, 1, 9001);
@@ -773,6 +829,26 @@ mod tests {
         q.finish_live(0);
         assert!(q.take_live(1).is_none());
         assert!(q.take_live(0).is_some());
+    }
+
+    #[test]
+    fn streamed_arrivals_keep_six_fifo_waiters_and_two_owners() {
+        let mut queue = AgentQueue::streamed_arrivals();
+        assert_eq!(queue.capacity(true), (2, 6));
+        for n in 0..8 {
+            queue.admit(n);
+        }
+        assert_eq!(queue.take_live(0), Some(0));
+        assert_eq!(queue.take_live(1), Some(1));
+        assert!(queue.is_full());
+        assert_eq!(queue.next_live_slot(), None);
+        for n in 2..8 {
+            queue.finish_live(1);
+            assert_eq!(queue.take_live(1), Some(n));
+        }
+        queue.finish_live(0);
+        queue.finish_live(1);
+        assert!(queue.is_idle());
     }
 
     #[test]

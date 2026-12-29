@@ -366,12 +366,12 @@ pub(crate) fn parse_state_json(bytes: &[u8]) -> Result<Json, CliError> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FileIdentity {
-    device: i32,
-    inode: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
+pub(crate) struct FileIdentity {
+    pub(crate) device: i32,
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
     volume_uuid: Option<String>,
 }
 
@@ -1042,11 +1042,111 @@ fn verify_asset_with_specs(
     asset_record_json(&resolved, digest, recorded_identity, role)
 }
 
+/// Returns pinned variant file specs in `dflash2_draft.variants` sharing `file_name` whose SHA-256 differs from `primary_sha256`.
+pub(crate) fn dflash2_superseded_file_specs<'a>(
+    assets_profile: &'a Json,
+    file_name: &str,
+    primary_sha256: &str,
+) -> Result<Vec<&'a Json>, CliError> {
+    let Some(key) = dflash2_profile_group_key(assets_profile) else {
+        return Ok(Vec::new());
+    };
+    let Some(group) = assets_profile.find(key).ok().flatten() else {
+        return Ok(Vec::new());
+    };
+    let Some(variants) = group
+        .find("variants")
+        .ok()
+        .flatten()
+        .and_then(|v| v.array().ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for variant in variants {
+        if let Some(files) = variant
+            .find("files")
+            .ok()
+            .flatten()
+            .and_then(|f| f.array().ok())
+        {
+            for spec in files {
+                if json_str(spec, "name")? == file_name
+                    && json_str(spec, "sha256")? != primary_sha256
+                {
+                    out.push(spec);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Checks whether `path` is an unmodified, single-link regular file matching one of `superseded_specs` by size and full SHA-256.
+pub(crate) fn verify_superseded_asset(
+    path: &Path,
+    superseded_specs: &[&Json],
+) -> Result<Option<FileIdentity>, CliError> {
+    if superseded_specs.is_empty() {
+        return Ok(None);
+    }
+    let resolved = fs::canonicalize(path).map_err(|source| CliError::Io {
+        context: "cannot resolve existing asset".to_owned(),
+        source,
+    })?;
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| CliError::Validation("asset path has no parent".to_owned()))?;
+    let file_name = resolved
+        .file_name()
+        .ok_or_else(|| CliError::Validation("asset path has no filename".to_owned()))?;
+    let dir_fd = open_nofollow_dir(parent, "asset parent directory")?;
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| CliError::Validation("asset filename contains NUL".to_owned()))?;
+    let lstat_info = lstat_at(dir_fd.as_fd(), &c_name).map_err(|source| CliError::Io {
+        context: "cannot stat existing asset".to_owned(),
+        source,
+    })?;
+    if !lstat_info.is_regular() || lstat_info.nlink != 1 {
+        return Ok(None);
+    }
+    let mut matching_size: Vec<&Json> = Vec::new();
+    for cand in superseded_specs {
+        if optional_asset_role(cand)?.is_none() && json_u64(cand, "size")? == lstat_info.size {
+            matching_size.push(*cand);
+        }
+    }
+    let Some(&first_spec) = matching_size.first() else {
+        return Ok(None);
+    };
+    if verify_asset_with_specs(&resolved, first_spec, &matching_size).is_err() {
+        return Ok(None);
+    }
+    let after = FileIdentity::of_resolved_path(&resolved)?;
+    if (
+        after.device,
+        after.inode,
+        after.size,
+        after.mtime_ns,
+        after.ctime_ns,
+    ) != (
+        lstat_info.dev,
+        lstat_info.ino,
+        lstat_info.size,
+        lstat_info.mtime_ns,
+        lstat_info.ctime_ns,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(after))
+}
+
 /// Verifies a downloaded `.part` file in a single streaming SHA-256 pass, unlinking on checksum mismatch, and atomically publishes `dest_path`.
 pub(crate) fn publish_verified_part(
     part_path: &Path,
     dest_path: &Path,
     spec: &Json,
+    replace_existing: Option<&FileIdentity>,
 ) -> Result<Json, CliError> {
     let spec_name = json_str(spec, "name")?;
     let expected_size = json_u64(spec, "size")?;
@@ -1194,6 +1294,19 @@ pub(crate) fn publish_verified_part(
 
     match lstat_at(dir_fd.as_fd(), &dest_c) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(existing)
+            if !is_derived_pack
+                && existing.is_regular()
+                && existing.nlink == 1
+                && replace_existing.is_some_and(|old| {
+                    (
+                        existing.dev,
+                        existing.ino,
+                        existing.size,
+                        existing.mtime_ns,
+                        existing.ctime_ns,
+                    ) == (old.device, old.inode, old.size, old.mtime_ns, old.ctime_ns)
+                }) => {}
         Ok(_) => {
             return Err(CliError::Validation(format!(
                 "Refusing to overwrite existing asset: {short}"
@@ -2061,8 +2174,8 @@ mod tests {
         assert_eq!(sizes("draft", false), [1]);
         // The MTP sidecar, then the DFlash2 checkpoint a receipt may name instead.
         assert_eq!(sizes("draft", true), [1, 2]);
-        // Primary f951d24 plus the v0.5.0 (1ddcc67) and v0.4.0 (dd826e3) variants.
-        assert_eq!(sizes("dflash2_draft", false), [2, 2, 2]);
+        // Primary 62320e2 (wiseft50-block8) plus v0.6.0 (f951d24), v0.5.0 (1ddcc67) and v0.4.0 (dd826e3) variants.
+        assert_eq!(sizes("dflash2_draft", false), [2, 2, 2, 2]);
     }
 
     #[test]
@@ -2118,8 +2231,26 @@ mod tests {
             "Unknown DFlash2 variant 'korean': this model pins radixark-stage1, japanese"
         );
 
+        for name in [None, Some(DEFAULT_DFLASH2_VARIANT)] {
+            let flash_primary = select_dflash2_checkpoint(&flash_next, name).unwrap();
+            assert_eq!(flash_primary.variant, None);
+            assert_eq!(
+                flash_primary.revision,
+                Some("62320e2e8e340bd16bce407056d5a6c7c2f382a6")
+            );
+            assert_eq!(
+                flash_primary.managed_leaf().unwrap(),
+                "Qwen3.8-Flash-Next-DFlash2"
+            );
+            assert_eq!(
+                json_str(&flash_primary.files[1], "sha256").unwrap(),
+                "3ea8b9ceec83e24148af2a1b21795a59d3c75e0673b968765a11d2374dc7ffac"
+            );
+        }
+
         // Flash-Next's older checkpoints carry revisions, so the same option downloads them.
         for (name, revision) in [
+            ("v0.6.0-block16", "f951d24e0959ab87d3ec182ae9e68473ca964d42"),
             ("v0.5.0-block16", "1ddcc67fa6916f58136a6ea3e99d2e816da90a0a"),
             ("v0.4.0-block8", "dd826e37c887c4b6f360023d0ae855683f51068d"),
         ] {

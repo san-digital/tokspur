@@ -87,6 +87,7 @@ struct PrefillFixture<'a> {
     // Some runs a long, ordinary prompt either cold or with a page hit.
     page: Option<bool>,
     long_edit: bool,
+    streamed_tool: bool,
     latest: Option<LatestCase>,
     wide: bool,
     preview: bool,
@@ -113,15 +114,17 @@ fn run_fixture(
         drained,
         page,
         long_edit,
+        streamed_tool,
         latest,
         wide,
         preview,
     } = input;
     let terminal = match latest {
+        _ if streamed_tool => Some(1),
         Some(LatestCase::Buffered(id)) => Some(id),
         _ => None,
     };
-    let stream = terminal.is_none();
+    let stream = streamed_tool || terminal.is_none();
     let partial = matches!(latest, Some(LatestCase::PartialUtf8));
     let requested = latest.is_some() && !matches!(latest, Some(LatestCase::Idle));
     let drain_latest = requested && stream;
@@ -178,6 +181,25 @@ fn run_fixture(
         }
     }
     let mut text = parked_reasoning_codec();
+    if streamed_tool && let Json::Object(fields) = &mut ready {
+        fields.extend([
+            (b"live_gpu_lanes_v1".to_vec(), Json::Bool(true)),
+            (b"live_stream_arrivals_v1".to_vec(), Json::Bool(true)),
+            (b"context_length".to_vec(), Json::integer(131_072)),
+        ]);
+        let decode = text.decode;
+        text.decode = Box::new(move |input| {
+            let mut bytes = Vec::new();
+            for id in input {
+                match id {
+                    282 => bytes.extend_from_slice(b"<tool_call>"),
+                    283 => bytes.extend_from_slice(b"</tool_call>"),
+                    _ => bytes.extend(decode(std::slice::from_ref(id))?),
+                }
+            }
+            Ok(bytes)
+        });
+    }
     text.control_ids = vec![280, 281, 282, 283];
     let tag = b'A' + slot;
     // The trusted header on lane 3 starts inside the second input packet
@@ -234,6 +256,7 @@ fn run_fixture(
             mtp_ready: ready.clone(),
             lane_parking: true,
             qwen4,
+            context_length: if streamed_tool { 131_072 } else { 65_536 },
             repetition_guard: true,
             ..SessionOptions::default()
         },
@@ -283,7 +306,7 @@ fn run_fixture(
     session.set_phase_stamps(true);
     let seed = 123 + u64::from(slot);
     let budget = if slot == 1 { 72 } else { 64 };
-    let request = Json::new_object([
+    let mut request = Json::new_object([
         ("model", Json::from("tokspur")),
         ("temperature", Json::integer(0)),
         ("max_tokens", Json::integer(budget as u64)),
@@ -310,7 +333,16 @@ fn run_fixture(
         answer[63] = 0xe2;
     }
     let mut output = ids(&answer);
-    if let Some(id) = terminal {
+    if streamed_tool && let Json::Object(fields) = &mut request {
+        let tools = tokspur_json::parse_json(br#"[{"type":"function","function":{"name":"get","parameters":{"type":"object","properties":{"parcel":{"type":"string"}},"required":["parcel"]}}}]"#).unwrap();
+        fields.push((b"tools".to_vec(), tools));
+        output = vec![282];
+        output.extend(ids(
+            b"<function=get><parameter=parcel>\nA531\n</parameter></function>",
+        ));
+        output.extend([283, 1]);
+        assert_eq!(output.len(), budget);
+    } else if let Some(id) = terminal {
         output[63] = id;
     }
     let response_id = format!("live-{slot}");
@@ -333,7 +365,7 @@ fn run_fixture(
     // siblings. The known reset IDs and all generation frontiers must match.
     let restored = if let Some(hit) = page {
         u64::from(hit) * if long_edit { 8704 } else { 2048 }
-    } else if preempt && slot == 0 {
+    } else if preempt && slot == 0 && !streamed_tool {
         prompt.len() as u64
     } else {
         0
@@ -727,12 +759,16 @@ fn run_fixture(
                 commands.len(),
                 input_commands + if speculative { 4 } else { 2 }
             );
-            assert_eq!(visible, answer[..if speculative { 5 } else { 7 }]);
+            if streamed_tool {
+                assert!(visible.is_empty() && choices.len() == 1);
+            } else {
+                assert_eq!(visible, answer[..if speculative { 5 } else { 7 }]);
+            }
         }
         assert!(session.mtp_resync && !session.reusable && session.committed.is_empty());
         assert!(session.mtp_stage_a_controller.is_none());
     } else {
-        let done = result.unwrap();
+        let done = result.unwrap_or_else(|error| panic!("{error}"));
         let usage = field(&done, "usage").unwrap();
         let details = field(usage, "prompt_tokens_details").unwrap();
         assert_eq!(
@@ -767,11 +803,61 @@ fn run_fixture(
         assert!(!telemetry.ssd_restored);
         let choice = &field(&done, "choices").unwrap().array().unwrap()[0];
         let message = field(choice, "message").unwrap();
-        let content = &answer[..64 - usize::from(partial || terminal.is_some())];
-        assert_eq!(
-            field(message, "content").unwrap().string().unwrap(),
+        let content = if streamed_tool {
+            assert_eq!(choices.len(), 3);
+            let delta = field(&choices[1], "delta").unwrap();
+            let call = &field(delta, "tool_calls").unwrap().array().unwrap()[0];
+            assert_eq!(field(call, "id").unwrap(), &Json::from("live-0_call_0"));
+            let function = field(call, "function").unwrap();
+            assert_eq!(field(function, "name").unwrap(), &Json::from("get"));
+            assert_eq!(
+                field(function, "arguments").unwrap(),
+                &Json::from(r#"{"parcel":"A531"}"#)
+            );
+            assert_eq!(
+                field(&choices[2], "finish_reason").unwrap(),
+                &Json::from("tool_calls")
+            );
+            let replay = |id: &str| {
+                let mut history = request.clone();
+                if let Json::Object(fields) = &mut history {
+                    let (_, Json::Array(messages)) = fields
+                        .iter_mut()
+                        .find(|(key, _)| key == b"messages")
+                        .unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    messages.push(message.clone());
+                    messages.push(Json::new_object([
+                        ("role", Json::from("tool")),
+                        ("tool_call_id", Json::from(id)),
+                        ("content", Json::from("W604")),
+                    ]));
+                }
+                admit_chat_for_model(
+                    &history,
+                    b"tokspur",
+                    ToolEnumValidation::Strict,
+                    ToolArgValidation::Strict,
+                    131_072,
+                    true,
+                )
+            };
+            let admitted = replay("live-0_call_0").unwrap();
+            let rendered = tokspur_text::chat::qwen4::render(&admitted.render).unwrap();
+            let prompt = String::from_utf8(rendered.prompt).unwrap();
+            assert!(prompt.contains("A531") && prompt.contains("W604"));
+            assert!(replay("live-1_call_0").is_err());
+            &[][..]
+        } else {
+            let content = &answer[..64 - usize::from(partial || terminal.is_some())];
+            assert_eq!(
+                field(message, "content").unwrap().string().unwrap(),
+                content
+            );
             content
-        );
+        };
         assert_eq!(visible, if stream { content } else { &[] });
         // The first round always drains before another decode. Lane 2 drains six more times on alternate probes.
         let expected_probes = match () {
@@ -1061,6 +1147,61 @@ fn live_prompt_forks_bind_exact_history_and_submit_only_the_suffix() {
         // A cancelled prefill must never publish its bound handle.
         run_bound_lane(3, qwen4, true, true, Some(&prefix), None, || {});
     }
+}
+
+#[test]
+fn streamed_arrivals_keep_tool_ids_through_replay_and_drop_partial_calls() {
+    for interrupt in [false, true] {
+        run_fixture(
+            0,
+            true,
+            interrupt,
+            true,
+            PrefillFixture {
+                streamed_tool: true,
+                ..Default::default()
+            },
+            || {},
+        );
+    }
+}
+
+#[test]
+fn streamed_arrivals_validate_a_long_plan_before_prefill() {
+    let mut cancelled = || false;
+    let mut seed = || 0;
+    let mut sink = ServeSink {
+        chunk: None,
+        cancelled: &mut cancelled,
+        new_seed: &mut seed,
+        prefix_trace: None,
+    };
+    let mut ask = |length: usize, slot, chunks: &[usize], restored| {
+        let mut target = |request: &Json, _: TokenCallback<'_>| {
+            assert_eq!(request.object()?.len(), 2);
+            assert_eq!(field(request, "live_prefill_plan")?.array()?.len(), length);
+            assert!(!field(request, "retain_live_prompt")?.boolean()?);
+            Ok(plan_with_restore(slot, length, chunks, restored))
+        };
+        live_prefill_plan(
+            &mut target,
+            &mut sink,
+            &vec![7; length],
+            8192,
+            false,
+            None,
+            LiveRestores {
+                streamed: true,
+                ..Default::default()
+            },
+        )
+    };
+    let chunks = [4096; 16];
+    assert_eq!(ask(65536, 1, &chunks, 0).unwrap().chunks.len(), 16);
+    assert!(ask(65536, 2, &chunks, 0).is_err());
+    assert!(ask(65536, 1, &chunks, 4096).is_err());
+    assert!(ask(65536, 1, &[65536], 65536).is_err());
+    assert!(ask(131071, 0, &[1], 0).is_err());
 }
 
 #[test]
@@ -1373,6 +1514,7 @@ fn live_repeat_plan_requires_explicit_negotiation_and_a_whole_prompt() {
             retain,
             None,
             LiveRestores {
+                streamed: false,
                 page_cut: Some(length - 2),
                 repeat,
                 edit: false,
@@ -1434,6 +1576,7 @@ fn long_edit_plan_preserves_the_new_suffix_grid_on_both_models() {
             false,
             None,
             LiveRestores {
+                streamed: false,
                 page_cut: marker,
                 repeat: true,
                 edit: enabled,
@@ -1508,6 +1651,7 @@ fn partial_plan_requires_a_complete_aligned_reset_before_the_header() {
             retain,
             None,
             LiveRestores {
+                streamed: false,
                 page_cut: cut,
                 repeat: false,
                 edit: false,

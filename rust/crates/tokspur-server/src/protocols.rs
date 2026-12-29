@@ -251,7 +251,7 @@ fn append_tool_references(
 }
 
 /// The name a namespace member is declared to the model under: `<namespace>__<member>`, the flat spelling Codex itself used for MCP tools.
-fn qualified_tool_name(namespace: &[u8], member: &[u8]) -> Vec<u8> {
+pub(crate) fn qualified_tool_name(namespace: &[u8], member: &[u8]) -> Vec<u8> {
     let mut qualified = namespace.to_vec();
     qualified.extend_from_slice(b"__");
     qualified.extend_from_slice(member);
@@ -259,6 +259,11 @@ fn qualified_tool_name(namespace: &[u8], member: &[u8]) -> Vec<u8> {
 }
 
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 16_384;
+
+pub(crate) fn namespace_description_fits(member: &[u8], namespace: &[u8]) -> bool {
+    let separator = if member.is_empty() { 0 } else { b"\n\n".len() };
+    member.len() + separator + namespace.len() <= MAX_TOOL_DESCRIPTION_BYTES
+}
 
 fn tool_description(value: Option<&Json>) -> Result<Option<&[u8]>> {
     let Some(description) = value.filter(|v| !v.is_null()) else {
@@ -330,8 +335,7 @@ fn admit_namespace_tool(
             let separator: &[u8] = if description.is_empty() { b"" } else { b"\n\n" };
             if !namespace_description.is_empty()
                 && (!out.named_tool_choice || out.tool_choice == qualified)
-                && description.len() + separator.len() + namespace_description.len()
-                    <= MAX_TOOL_DESCRIPTION_BYTES
+                && namespace_description_fits(&description, namespace_description)
             {
                 description.extend_from_slice(separator);
                 description.extend_from_slice(namespace_description);
@@ -631,6 +635,7 @@ pub fn admit_messages_for_model(
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
         namespaced: Vec::new(),
+        codex: None,
         notes: AdmissionNotes::default(),
     };
 
@@ -1497,6 +1502,7 @@ pub fn admit_responses_for_model(
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
         namespaced: Vec::new(),
+        codex: None,
         notes: AdmissionNotes::default(),
     };
 
@@ -1578,14 +1584,12 @@ pub fn admit_responses_for_model(
         }
     }
 
-    // Codex sends `client_metadata` on every request: session, thread and turn identifiers plus a JSON string of turn details. It names no model input, so it is bounded and then ignored, as `metadata` is.
     if let Some(meta) = request.find("client_metadata")?
         && !meta.is_null()
     {
         let obj = meta
             .object()
             .map_err(|e| AdmissionError::from(e).in_scope("client_metadata"))?;
-        out.notes.client_metadata_ignored = true;
         require(obj.len() <= 64, "metadata field count bound")
             .map_err(|e| e.in_scope("client_metadata"))?;
         for (k, v) in obj {
@@ -1599,6 +1603,10 @@ pub fn admit_responses_for_model(
                     .map_err(|e| e.in_scope("client_metadata"))?;
             }
         }
+        if qwen4 && out.stream {
+            out.codex = crate::codex::CodexTurn::read(request, meta);
+        }
+        out.notes.client_metadata_ignored = out.codex.is_none();
     }
 
     if let Some(text_cfg) = request.find("text")?
@@ -2016,11 +2024,16 @@ pub fn admit_responses_for_model(
                                 None => field(item, "id")?.string()?.to_vec(),
                             };
                             let mut name = field(item, "name")?.string()?;
+                            let namespace = item
+                                .find("namespace")?
+                                .filter(|ns| !ns.is_null())
+                                .map(Json::string)
+                                .transpose()?;
+                            if let Some(turn) = &mut out.codex {
+                                turn.last_namespace_len = namespace.map(<[u8]>::len);
+                            }
                             let unlisted;
-                            if let Some(namespace) = item.find("namespace")?
-                                && !namespace.is_null()
-                            {
-                                let namespace = namespace.string()?;
+                            if let Some(namespace) = namespace {
                                 require(!namespace.is_empty(), "tool namespace name bound")
                                     .map_err(|e| e.in_scope("namespace"))?;
                                 require(!name.is_empty(), "tool name bound")

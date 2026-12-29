@@ -165,6 +165,8 @@ const auto live_command = [&](const Json& body) -> Json {
     require(!edit || (long_repeat && edit->boolean()), "invalid live edit negotiation");
     require(!long_repeat || (request && !root && !prepare && !stage && !release && !cancel_page && !seal && !group_round &&
             !body.find("live_switch") && long_repeat->boolean()), "invalid live repeat negotiation");
+    require(!streamed_arrivals || (!root && !release && !cancel_page && !seal && !stage && !group_round && !long_repeat),
+            "streamed arrivals require independent prompts");
     const bool valid_shape = group_round
         ? body.object().size() == 1
         : stage
@@ -862,15 +864,17 @@ const auto live_command = [&](const Json& body) -> Json {
             std::array<uint32_t, 4> solo_verify_order{};
             uint32_t solo_verify_cnt = 0;
             // A paused suffix owns the scratch shared by the grouped verifier.
-            // VerificationStore8 always holds an 8-row capacity buffer across both models;
-            // pack untrimmed logical drafts by descending GDN tile padding into one or two
-            // <= 8-row verification groups, overflowing unpairable or > 8-row lanes to solo.
+            // Pack untrimmed <= 8-row logical drafts by descending GDN tile padding into
+            // the prepared aggregate verifier capacity (16 rows on canonical NAX M8, 8 otherwise),
+            // overflowing unpairable or > 8-row solo burst lanes to isolated verification.
             if (verify_cnt >= 2 && live_grouped_decode && !live_suffix.group) {
-                constexpr uint32_t scratch_cap = 8u;
+                const uint32_t scratch_cap = stack.sampled_verification_capacity();
+                constexpr uint32_t max_lane_steps = 8u;
                 std::stable_sort(verify_order.begin(), verify_order.begin() + verify_cnt,
                     [&](uint32_t a, uint32_t b) {
                         const uint32_t sa = 1u + preps[a].k, sb = 1u + preps[b].k;
-                        const bool fa = sa <= scratch_cap, fb = sb <= scratch_cap;
+                        const bool fa = sa <= max_lane_steps && sa <= scratch_cap;
+                        const bool fb = sb <= max_lane_steps && sb <= scratch_cap;
                         if (fa != fb) return fa > fb;
                         if (!fa) return sa > sb;
                         const uint32_t ca = live_group_tile_capacity(sa), cb = live_group_tile_capacity(sb);
@@ -882,7 +886,8 @@ const auto live_command = [&](const Json& body) -> Json {
                     });
                 std::array<bool, 4> assigned{};
                 for (uint32_t i = 0; i < verify_cnt; ++i) {
-                    if (1u + preps[verify_order[i]].k > scratch_cap) {
+                    const uint32_t steps_i = 1u + preps[verify_order[i]].k;
+                    if (steps_i > max_lane_steps || steps_i > scratch_cap) {
                         assigned[i] = true;
                         solo_verify_order[solo_verify_cnt++] = verify_order[i];
                     }
@@ -1688,6 +1693,7 @@ const auto live_command = [&](const Json& body) -> Json {
                 shared_prefix_cache_enabled && !mtp_generation.active(),
                 "live plans require a selected, idle DFlash2 slot");
         const bool retain = field(body, "retain_live_prompt").boolean();
+        require(!streamed_arrivals || !retain, "streamed arrivals cannot retain a fork");
         const auto length = request->array().size();
         require(length > 0 && length <= target_context_length - 2, "invalid live prompt length");
         std::vector<uint32_t> ids;
@@ -1723,7 +1729,7 @@ const auto live_command = [&](const Json& body) -> Json {
         require(!long_repeat || (!retain && length > mtp_input_packet_max), "unexpected long repeat plan");
         image.long_repeat = long_repeat != nullptr;
         const auto rows = references ? references->rows(ids) : FlashReferenceRows{};
-        const bool compatible = !root && !retain && (length <= mtp_input_packet_max || image.long_repeat) &&
+        const bool compatible = !streamed_arrivals && !root && !retain && (length <= mtp_input_packet_max || image.long_repeat) &&
             image.repeat_reference.bits == rows.bits && image.repeat_reference.end == rows.end &&
             image.repeat_logits.size() == shape.vocabulary && image.repeat_policy == gpu.kernel_policy() &&
             image.repeat_execution == uint32_t(stack.execution()) && image.repeat_residual == stack.known_residual_reuse();
@@ -1739,7 +1745,7 @@ const auto live_command = [&](const Json& body) -> Json {
         require(!edit || (ideal && marker != ids.rend() && marker - ids.rbegin() < 7 &&
                          size_t(marker.base() - ids.begin()) > ideal + 1),
                 "invalid live edit boundary");
-        const bool boundary = !root && !retain && checkpoint >= 2048 && checkpoint % 512 == 0 &&
+        const bool boundary = !streamed_arrivals && !root && !retain && checkpoint >= 2048 && checkpoint % 512 == 0 &&
             checkpoint + 64 <= length && marker != ids.rend() &&
             size_t(marker.base() - ids.begin()) > checkpoint + 1;
         const bool candidate = boundary && (!edit || checkpoint == ideal) &&
@@ -1770,6 +1776,8 @@ const auto live_command = [&](const Json& body) -> Json {
                     "unavailable live prompt parent");
             plan.prepare_child(prefill_partition, std::span(source.bound_ids).first(binding->cut),
                                std::move(ids), mtp_input_packet_max, checkpoint);
+        } else if (streamed_arrivals) {
+            plan.prepare_streamed(prefill_partition, std::move(ids), mtp_input_packet_max, checkpoint, lcp);
         } else {
             plan.prepare_prompt(prefill_partition, std::move(ids), mtp_input_packet_max,
                                 checkpoint, lcp, retain, hit, image.long_repeat);
@@ -1965,7 +1973,8 @@ const auto live_command = [&](const Json& body) -> Json {
     if (prepare) {
         const auto n = prepare->unsigned_integer();
         require(select && !live_index && !active && !live_gpu_lanes && index == 0 &&
-                n >= 2 && n <= 4 && target_context_length == 32768 && !use_prompt_delta &&
+                ((n >= 2 && n <= 4 && target_context_length == 32768) || (n == 2 && streamed_arrivals)) &&
+                !use_prompt_delta &&
                 parked.lanes.empty() && shared_prefix_cache.anchors.empty(),
                 "expected an empty private worker and 2-4 independent GPU lanes");
         const auto count = uint32_t(n);

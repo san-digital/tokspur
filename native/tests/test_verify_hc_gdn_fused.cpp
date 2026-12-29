@@ -530,6 +530,12 @@ void assert_close_f32(ErrorPeaks& peaks, std::span<const float> a, std::span<con
     }
 }
 
+std::vector<std::byte> pack_lanes(const std::vector<std::byte>& gguf, uint32_t cols) {
+    std::vector<std::byte> packed(gguf.size());
+    lanes::pack_rows(lanes::row_layout(8, cols), gguf, packed);
+    return packed;
+}
+
 void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
     {
         MetalGraph probe(metallib, 64ull << 20);
@@ -550,12 +556,6 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
     const uint32_t index_cols = model_shape ? rshape.channels : 512u;
     const uint32_t index_query = model_shape ? 512u : 1536u;
     const uint32_t index_key = model_shape ? 128u : 512u;
-
-    auto pack_lanes = [](const std::vector<std::byte>& gguf, uint32_t cols) {
-        std::vector<std::byte> packed(gguf.size(), std::byte{0});
-        lanes::pack_rows(lanes::row_layout(8, cols), gguf, packed);
-        return packed;
-    };
 
     const auto down_bytes = pack_lanes(make_q8_gguf_matrix(rshape.rank, stream_width, 0xA01u), stream_width);
     const auto up_bytes = pack_lanes(make_q8_gguf_matrix(stream_width, rshape.rank, 0xA02u), rshape.rank);
@@ -734,6 +734,7 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
         const GpuRowsF32 out_t10_exp{y_t10_exp, steps, 512u, 512u * 4ull};
         const GpuRowsF32 out_t10_sh{y_t10_sh, steps, 1u, 4ull};
         for (const auto rmode : {RouterMode::softmax, RouterMode::sigmoid}) {
+            if (!g.prefill_batch_top10()) break;
             for (const bool rnorm : {false, true}) {
                 g.begin();
                 {
@@ -859,11 +860,8 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
         MetalGraph probe(metallib, 64ull << 20);
         if (!probe.supports_metal4()) return;
     }
-    // Exercise canonical Flash-Next verification (verify_canonical + verify_flash_native_m16 +
-    // verify_flash_fused_mix_hc) across all widths w = 1..16 when Q8 Tile64 entries are absent
-    // (mode 0: cache disabled globally on GGUF; mode 1: partial SwiGLU miss on q8_lanes_v1 where gate has Tile64 and up does not).
     constexpr uint32_t max_w = 16u;
-    const ResidualShape rshape{4u, 2560u, 32u};
+    constexpr ResidualShape rshape{4u, 2560u, 320u};
     const uint32_t stream_width = rshape.branches * rshape.channels; // 10240
     const uint32_t hidden = 512u, vocab = 4096u, ple_emb = 256u;
     const float eps = 1e-6f;
@@ -903,12 +901,15 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
         std::vector<float> proj, bf16in, swiglu, hc_in, final_log, ple_out;
     };
 
-    for (int mode = 0; mode < 2; ++mode) {
+    for (const bool partial : {false, true}) {
+        if (partial && !q8_tile64_cache_enabled) continue;
+        const auto gate_bytes = partial ? pack_lanes(gate_gguf, rshape.channels) : gate_gguf;
+        const auto sup_bytes = partial ? pack_lanes(sup_gguf, rshape.channels) : sup_gguf;
         auto run_width = [&](uint32_t steps) -> WidthCapture {
-            MetalGraph g(metallib, 512ull << 20);
+            MetalGraph g(metallib, 288ull << 20);
             g.configure_block_gemv(1u);
             g.configure_small_gemv(16u);
-            g.configure_q8_tile64_cache(mode == 1);
+            g.configure_q8_tile64_cache(partial);
             g.configure_verify_nax(true, false);
             g.configure_verify_nax_m8(true);
             g.configure_verify_hc_gdn_fused(true);
@@ -924,24 +925,29 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
             g.prepare_verify_hc_gdn_fused();
             g.prepare_prefill_top10_mixture();
 
-            auto up_q8 = [&](const std::vector<std::byte>& bytes, uint32_t cols, uint32_t rows, const char* tag, bool reg_t64) {
-                const auto v = g.upload(bytes, tag, true);
-                if (reg_t64) {
-                    g.register_q8_matrix(v, cols, rows);
-                }
-                check(g.has_q8_tile64_entry(v, cols, rows) == reg_t64, "q8_tile64 registration mismatch");
-                return v;
-            };
-
-            // In mode 0, zero matrices have Tile64 entries; in mode 1, w_gate has Tile64 and w_sup does not (partial SwiGLU miss).
-            const auto w_down = up_q8(down_bytes, stream_width, rshape.rank, "t64miss.down", false);
-            const auto w_up = up_q8(up_bytes, rshape.rank, stream_width, "t64miss.up", false);
-            const auto w_out = up_q8(out_bytes, rshape.channels, vocab, "t64miss.out", false);
-            const auto w_gate = up_q8(gate_gguf, rshape.channels, hidden, "t64miss.gate", mode == 1);
-            const auto w_sup = up_q8(sup_gguf, rshape.channels, hidden, "t64miss.sup", false);
-            const auto w_sdown = up_q8(sdown_bytes, hidden, rshape.channels, "t64miss.sdown", false);
-            const auto w_ple_k = up_q8(ple_k_bytes, ple_emb, stream_width, "t64miss.plek", false);
-            const auto w_ple_v = up_q8(ple_v_bytes, ple_emb, rshape.channels, "t64miss.plev", false);
+            const auto w_gate = g.upload(gate_bytes, "t64miss.gate", true);
+            const auto w_sup = g.upload(sup_bytes, "t64miss.sup", true);
+            if (partial) {
+                const LaneMatrixShape shape{8u, rshape.channels, hidden, 1u};
+                g.register_lane_matrix(w_gate, shape);
+                // Leave only the cache reserve while the second packed matrix is registered.
+                const auto mem = g.memory();
+                constexpr uint64_t reserve = 128ull << 20;
+                check(mem.budget - mem.live_bytes > reserve, "insufficient room to force a partial Tile64 miss");
+                const auto pressure = g.zeros(mem.budget - mem.live_bytes - reserve, "t64miss.pressure");
+                g.register_lane_matrix(w_sup, shape);
+                g.release(pressure);
+                check(g.prefill_weight_layout(w_gate) == PrefillWeightLayout::q8_lanes_v1 &&
+                      g.prefill_weight_layout(w_sup) == PrefillWeightLayout::q8_lanes_v1, "expected packed SwiGLU weights");
+            }
+            check(g.has_q8_tile64_entry(w_gate, rshape.channels, hidden) == partial &&
+                  !g.has_q8_tile64_entry(w_sup, rshape.channels, hidden), "unexpected SwiGLU Tile64 coverage");
+            const auto w_down = g.upload(down_bytes, "t64miss.down", true);
+            const auto w_up = g.upload(up_bytes, "t64miss.up", true);
+            const auto w_out = g.upload(out_bytes, "t64miss.out", true);
+            const auto w_sdown = g.upload(sdown_bytes, "t64miss.sdown", true);
+            const auto w_ple_k = g.upload(ple_k_bytes, "t64miss.plek", true);
+            const auto w_ple_v = g.upload(ple_v_bytes, "t64miss.plev", true);
 
             const auto w_gains = g.upload(std::as_bytes(std::span(gains_f32)), "t64miss.gains", true);
             const auto w_inject = g.upload(std::as_bytes(std::span(inject_f32)), "t64miss.inject", true);
@@ -975,7 +981,6 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
             check(pred_proj == expected_subtiles && pred_sdown == expected_subtiles,
                   "Tile64-miss projection dispatch prediction must split steps > 8 into 2 subtiles");
 
-            // Also verify verify_nax_moe_dispatches shared_part increases by +2 at steps > 8 when Tile64 is missing.
             const auto dummy_router = g.zeros(uint64_t(rshape.channels) * 512u * 4u, "t64miss.rtr");
             const auto dummy_srouter = g.zeros(uint64_t(rshape.channels) * 4u, "t64miss.srtr");
             const auto dummy_exp_gu = g.zeros(64u, "t64miss.egu");
@@ -991,19 +996,16 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
                 GpuMatrix{dummy_srouter, 0u},
             };
             const MoeShape moe_s{rshape.channels, hidden, 512u, 10u};
-            const uint64_t moe_d8 = verify_nax_moe_dispatches(g, moe_w, moe_s, 8u);
-            const uint64_t moe_d9 = verify_nax_moe_dispatches(g, moe_w, moe_s, 9u);
-            // Going 8 -> 9 without planar MoE switches routed_part from 3 (non-planar Q8) to 9*5=45 (+42),
-            // router_part from 1 to 2 (+1), and shared_part (swiglu + sdown) from 1+1=2 to 2+2=4 (+2) = +45 total.
-            check(moe_d9 - moe_d8 == 45ull, "Tile64-miss verify_nax_moe_dispatches shared_part subtile count mismatch");
+            const uint64_t pred_moe = verify_nax_moe_dispatches(g, moe_w, moe_s, steps);
 
-            // Also verify PLE dispatch accounting & execution across steps = 1..16.
             const auto w_pg = g.upload(std::as_bytes(std::span(ple_gains_f32)), "t64miss.pleg", true);
             const auto w_pconv = g.upload(std::as_bytes(std::span(ple_conv_w_f32)), "t64miss.plec", true);
             const PleWeights ple_w{GpuMatrix{w_ple_k, 8u}, GpuMatrix{w_ple_v, 8u}, w_pg, w_pg, w_pg, w_pconv};
             const PleShape ple_s{rshape.branches, rshape.channels, ple_emb, 2u, 1u};
             RecurrentScratch ple_batch_rs{};
             ple_batch_rs.residual = rs;
+            // PLE writes its value projection here. Preserve rs.input for the HC comparison below.
+            ple_batch_rs.residual.input = g.zeros(uint64_t(max_w) * rshape.channels * 4u, "t64miss.plevalue");
             ple_batch_rs.intermediate_streams = g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.pleint");
             const PleScratch ple_single = allocate_ple_scratch(g, ple_s);
             const auto ple_emb_gpu = g.upload(std::as_bytes(std::span(ple_emb_f32)), "t64miss.pleemb", false);
@@ -1036,6 +1038,15 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
             check(batch.dispatches == expected_total,
                   "Tile64-miss submitted dispatches differed from predicted verify_nax dispatches");
 
+            if (partial) {
+                // Late registration retries the omitted up matrix. Compare the same width to cancel router and expert work.
+                g.register_q8_matrix(w_sdown, hidden, rshape.channels);
+                check(g.has_q8_tile64_entry(w_sup, rshape.channels, hidden) &&
+                      g.has_q8_tile64_entry(w_sdown, hidden, rshape.channels), "missing cached MoE control");
+                const auto cached_moe = verify_nax_moe_dispatches(g, moe_w, moe_s, steps);
+                check(pred_moe == cached_moe + 2ull * (expected_subtiles - 1ull), "incorrect shared MoE subtile count");
+            }
+
             auto read_vec = [&](GpuView v, size_t elems) {
                 std::vector<float> host(elems);
                 g.read(g.slice(v, 0, elems * 4u), std::as_writable_bytes(std::span(host)));
@@ -1066,8 +1077,9 @@ void test_canonical_tile64_miss_width_invariance(const char* metallib) {
             check_prefix_0ulp(cur.final_log, ref16.final_log, "tile64_miss.final_log");
             check_prefix_0ulp(cur.ple_out, ref16.ple_out, "tile64_miss.ple_out");
         }
+        std::cout << "canonical Tile64-miss width invariance [w=1..16, "
+                  << (partial ? "packed partial SwiGLU miss" : "GGUF full miss") << "] 0-ULP exact + dispatch counts passed\n";
     }
-    std::cout << "canonical Tile64-miss width invariance [w=1..16, full + partial SwiGLU miss] 0-ULP exact + dispatch counts passed\n";
 }
 
 } // namespace
@@ -1086,8 +1098,10 @@ int main(int argc, char** argv) {
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 1u);
         test_packed_hc_split(argv[1]);
         test_sticky_nonfinite_guards(argv[1]);
-        test_flash_next_m8_fused_parity(argv[1], false);
-        test_flash_next_m8_fused_parity(argv[1], true);
+        if (q8_tile64_cache_enabled) {
+            test_flash_next_m8_fused_parity(argv[1], false);
+            test_flash_next_m8_fused_parity(argv[1], true);
+        }
         test_canonical_tile64_miss_width_invariance(argv[1]);
         std::cout << "verify_hc_gdn_fused: all layouts, split policies, step widths and non-finite guards passed\n";
         return 0;

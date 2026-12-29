@@ -4,6 +4,7 @@
 
 pub mod admission;
 mod agent_queue;
+mod codex;
 pub mod http;
 pub mod native_text;
 mod pattern;

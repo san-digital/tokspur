@@ -222,7 +222,7 @@ struct Fake {
             stopped = id == 248046;
         };
         if (n) {
-            prefix += n; counters[1] += n - (reset ? 1 : 0); hc_count += 100 * n;
+            prefix += n; counters[1] += n - (reset && depth != 7 ? 1 : 0); hc_count += 100 * n;
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
             if (mtp_input_packet(prepared) >= 512) {
                 if (n == 1) {
@@ -1340,6 +1340,16 @@ void dflash2_capped_rows() {
         capped = with(capped, "native_dflash2_ane", Json("off"));
         capped = with(capped, "native_dflash2_prepared_rows", Json::integer(16));
         validate_mtp_ready(capped, "split16", true, 7);
+        for (const auto* name : {"native_verify_flash_fused_mix_hc", "native_verify_flash_native_m16"}) {
+            const auto prepared = with(capped, name, Json(true));
+            Fake fake; fake.prepared = prepared;
+            const auto job = input(); const auto done = fake(job, [](const Json&) {});
+            MtpWireReply unchanged(prepared, prepared, job); unchanged.finish(done);
+            for (const auto& changed : {without(done, name), with(done, name, Json(false))}) {
+                MtpWireReply reply(prepared, prepared, job);
+                refuses([&] { reply.finish(changed); });
+            }
+        }
         validate_mtp_ready(with(capped, "native_dflash2_ane", Json("prime-only")), "split16", true, 7);
         const auto narrow = with(capped, "native_dflash2_prepared_rows", Json::integer(8));
         const auto full_ane = with(narrow, "native_dflash2_ane", Json("full"));

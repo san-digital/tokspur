@@ -2801,7 +2801,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     const DFlash2VerifyCostProfile cost_profile =
         (checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify())
             ? DFlash2VerifyCostProfile::qwen4
-            : ((checkpoint_block_size_ == 16u && gpu_.verify_nax_m8())
+            : ((!gpu_.qwen4_dflash2_verify() && gpu_.verify_nax_m8())
                 ? DFlash2VerifyCostProfile::flash_next
                 : DFlash2VerifyCostProfile::legacy);
     out.deferred_context_rows = committed_pending_rows;

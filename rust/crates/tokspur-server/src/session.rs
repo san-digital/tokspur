@@ -328,6 +328,8 @@ pub struct ServeSession {
     pub(crate) sampled_prompt_retry: bool,
     /// Reasoning this session generated, keyed by the assistant message's ordinal in the request history.
     saved_reasoning: Vec<(usize, Vec<u8>)>,
+    saved_tools: Option<crate::codex::SavedTools>,
+    handoff: Option<crate::codex::Handoff>,
     /// Reasoning saved from conversations parked on a lane switch, verified against their exact committed token IDs.
     parked_reasoning: Vec<ParkedReasoning>,
     /// Off by default; only the opt-in `request_timing` record reads the stamps.
@@ -591,6 +593,8 @@ impl ServeSession {
             lane_parking: options.lane_parking && mtp,
             sampled_prompt_retry: false,
             saved_reasoning: Vec::new(),
+            saved_tools: None,
+            handoff: None,
             parked_reasoning: Vec::new(),
             phase_stamps_enabled: false,
             phase_stamps: PhaseStamps::default(),
@@ -1001,6 +1005,8 @@ impl ServeSession {
     pub fn invalidate(&mut self) {
         self.set_live_prompt_retention(false);
         self.saved_reasoning.clear();
+        self.saved_tools = None;
+        self.handoff = None;
         self.parked_reasoning.clear();
         self.committed.clear();
         self.sampling.clear();
@@ -1081,6 +1087,85 @@ impl ServeSession {
 
     pub fn committed_tokens(&self) -> usize {
         self.committed.len()
+    }
+
+    fn summary_prompt(&self, request: &AdmittedChat, limit: usize) -> Option<Vec<u32>> {
+        let saved = self.saved_tools.as_ref()?;
+        // Restore placements only after the summary has matched the original calls and results.
+        let (mut render, positions) = saved.render_summary(request)?;
+        let superseded = match &self.handoff {
+            Some(h) => h.restore_prefix(saved, request, &mut render)?,
+            None => false,
+        };
+        let prefix = self.committed.get(..saved.prompt_len)?;
+        let encode = |render: &Json| {
+            let rendered = match &positions {
+                Some(positions) => qwen4::render_with_tool_positions(render, positions).ok()?,
+                None => (self.codec.render)(render).ok()?,
+            };
+            (self.codec.encode)(&rendered).ok()
+        };
+        let matching = |render: &Json| {
+            let ids = encode(render)?;
+            if ids.starts_with(prefix) {
+                return Some(ids);
+            }
+            // An earlier append may have kept the worker's spelling. Join only at a terminal and check the rest of the saved prompt exactly.
+            let end = prefix
+                .iter()
+                .rposition(|&id| self.codec.admission.is_stop(id))?;
+            let respelled = self.respelled_on_committed(&prefix[..=end], &ids).ok()??;
+            respelled.starts_with(prefix).then_some(respelled)
+        };
+        let mut ids = if let Some(ids) = matching(&render) {
+            ids
+        } else {
+            // Recover only earlier assistant turns. The tool call's own reasoning follows the prefix being checked.
+            let earlier = self.saved_reasoning.get(..saved.prior_reasoning)?;
+            render = self.fill_saved_reasoning(&render, earlier).ok()??;
+            matching(&render)?
+        };
+        if superseded {
+            // The checked prefix includes the old reminder. Keep the tool declarations and clipping guidance when dropping it.
+            self.handoff.as_ref()?.remove_reminder(&mut render)?;
+            ids = encode(&render)?;
+        }
+        (ids.len() <= limit).then_some(ids)
+    }
+
+    fn discovery_prompt(
+        &self,
+        request: &AdmittedChat,
+        limit: usize,
+    ) -> Option<(Vec<usize>, Vec<u32>)> {
+        let positions = self.saved_tools.as_ref()?.discovery_positions(request)?;
+        let render = request
+            .codex
+            .as_ref()?
+            .discovery_render(&request.render, &positions)?;
+        let matching = |render: &Json| {
+            let candidate = qwen4::render_with_tool_positions(render, &positions).ok()?;
+            let ids = (self.codec.encode)(&candidate).ok()?;
+            let ids = if ids.starts_with(&self.committed) {
+                ids
+            } else {
+                self.respelled_on_committed(&self.committed, &ids).ok()??
+            };
+            (ids.len() <= limit).then_some(ids)
+        };
+        let ids = matching(&render).or_else(|| {
+            let filled = self
+                .fill_saved_reasoning(&render, &self.saved_reasoning)
+                .ok()??;
+            matching(&filled)
+        })?;
+        Some((positions, ids))
+    }
+
+    fn handoff_prompt(&self, request: &AdmittedChat, limit: usize) -> Option<(Json, Vec<u32>)> {
+        let render = self.handoff.as_ref()?.render(request)?;
+        let ids = (self.codec.encode)(&(self.codec.render)(&render).ok()?).ok()?;
+        (ids.len() <= limit).then_some((render, ids))
     }
 
     /// Build a cache candidate from prior reasoning. The caller still checks the full committed prefix.
@@ -1598,13 +1683,45 @@ impl ServeSession {
             .saturating_sub(prompt.len())
             .min(request.maximum_tokens as usize);
         let reuse_limit = context_cap - answer_space.max(1);
+        let mut summary = false;
+        let mut handoff = None;
+        let mut tool_positions = None;
+        if self.reusable
+            && compatible_sampling
+            && protocol == ApiProtocol::OpenAiResponses
+            && !resume
+            && !in_batch
+        {
+            if let Some(candidate) = self.summary_prompt(request, reuse_limit) {
+                prompt = candidate;
+                summary = true;
+            } else if routed.is_none()
+                && live_binding.is_none()
+                && let Some((render, candidate)) = self.handoff_prompt(request, reuse_limit)
+            {
+                prompt = candidate;
+                handoff = Some(render);
+            } else if self.qwen4
+                && self.handoff.is_none()
+                && routed.is_none()
+                && live_binding.is_none()
+                && turn.is_none()
+                && !self.committed.is_empty()
+                && let Some((positions, candidate)) = self.discovery_prompt(request, reuse_limit)
+            {
+                prompt = candidate;
+                tool_positions = Some(positions);
+            }
+        }
+        let history = handoff.as_ref().unwrap_or(&request.render);
         let mut restored_reasoning: Option<Vec<(usize, Vec<u8>)>> = None;
         // A malformed raw argument must not acquire reasoning from a matching token prefix. Keep the previous lane intact if this request fails before reaching the worker.
         let previous_reusable = self.reusable;
         self.reusable &= replayable;
         let mut restored_lane_idx: Option<usize> = None;
         let mut cached_by_turns: Vec<CachedReasoningPrompt<'_>> = Vec::new();
-        if !resume
+        if !summary
+            && !resume
             && !in_batch
             && self.reusable
             && compatible_sampling
@@ -1612,9 +1729,7 @@ impl ServeSession {
         {
             let mut restored = None;
             if !self.saved_reasoning.is_empty() {
-                if let Some(filled) =
-                    self.fill_saved_reasoning(&request.render, &self.saved_reasoning)?
-                {
+                if let Some(filled) = self.fill_saved_reasoning(history, &self.saved_reasoning)? {
                     let candidate = (self.codec.encode)(&(self.codec.render)(&filled)?)?;
                     cached_by_turns.push((&self.saved_reasoning, Some(candidate.clone())));
                     if candidate.len() <= reuse_limit && candidate.starts_with(&self.committed) {
@@ -1636,8 +1751,10 @@ impl ServeSession {
                 prompt = respelled;
             }
         }
-        if !resume
+        if !summary
+            && !resume
             && !in_batch
+            && handoff.is_none()
             && self.can_park()
             && (!self.reusable || !compatible_sampling || !prompt.starts_with(&self.committed))
             && replayable
@@ -1809,6 +1926,8 @@ impl ServeSession {
                 )
             });
         let mut completion = Completion {
+            summary,
+            tool_positions,
             plain_start: turn.is_some() && !resume && !in_batch && self.can_slice(request),
             request_start,
             maximum_tokens,
@@ -1893,6 +2012,8 @@ impl ServeSession {
         }
         if result.is_err() && completion.state_touched {
             self.invalidate();
+        } else if result.is_ok() && !summary && handoff.is_none() {
+            self.handoff = None;
         }
         result
     }
@@ -2024,6 +2145,8 @@ fn shared_boundary(prompts: &[Vec<u32>]) -> Option<usize> {
 
 /// The per-request state the C++ lambdas capture by reference.
 struct Completion<'r> {
+    summary: bool,
+    tool_positions: Option<Vec<usize>>,
     plain_start: bool,
     request_start: std::time::Instant,
     maximum_tokens: u32,
@@ -2127,6 +2250,7 @@ fn live_publish_latest(
 
 #[derive(Default)]
 struct LiveRestores {
+    streamed: bool,
     page_cut: Option<usize>,
     repeat: bool,
     edit: bool,
@@ -2147,7 +2271,17 @@ fn live_prefill_plan(
     let page_cut = restores.page_cut;
     let repeat = restores.repeat && root.is_none() && !retain && prompt.len() > input_packet;
     require(
-        (1..=32_766).contains(&prompt.len()) && input_packet > 0,
+        !prompt.is_empty()
+            && input_packet > 0
+            && if restores.streamed {
+                prompt.len() <= 131_070
+                    && root.is_none()
+                    && !retain
+                    && page_cut.is_none()
+                    && !repeat
+            } else {
+                prompt.len() <= 32_766
+            },
         "invalid live prefill length or input packet",
     )?;
     cancelled(sink)?;
@@ -2181,6 +2315,9 @@ fn live_prefill_plan(
     require(!stray_event, "unexpected live prefill event")?;
     // The owned worker also checks the exact slot against its active binding.
     Ok(match (root, page_cut) {
+        _ if restores.streamed => {
+            LivePrefillPlan::parse_streamed(&plan, prompt.len(), input_packet)?
+        }
         (Some(root), _) => {
             LivePrefillPlan::parse_root(&plan, prompt.len(), input_packet, retain, root)?
         }
@@ -3743,6 +3880,8 @@ impl Completion<'_> {
                     self.retain_live_prompt,
                     root.as_ref(),
                     LiveRestores {
+                        streamed: session.mtp_ready.find("live_stream_arrivals_v1")?
+                            == Some(&Json::Bool(true)),
                         page_cut,
                         repeat: session.mtp_ready.find("live_repeat_restore_v1")?
                             == Some(&Json::Bool(true)),
@@ -4558,6 +4697,33 @@ impl Completion<'_> {
             if !self.append {
                 session.saved_reasoning = self.restored_reasoning.take().unwrap_or_default();
             }
+            if self.summary {
+                let prior = session.handoff.take();
+                if session.reusable && effective_stopped && completed_calls.is_empty() {
+                    session.handoff = session.saved_tools.as_ref().and_then(|saved| {
+                        prior
+                            .as_ref()
+                            .and_then(|h| h.advance(saved, request, &content))
+                            .or_else(|| crate::codex::Handoff::capture(saved, request, &content))
+                    });
+                }
+            }
+            session.saved_tools = if session.reusable
+                && session.qwen4
+                && self.protocol == ApiProtocol::OpenAiResponses
+            {
+                crate::codex::SavedTools::capture(
+                    request,
+                    &completed_calls,
+                    original_prompt_len,
+                    session.saved_reasoning.len(),
+                )
+            } else {
+                None
+            };
+            if effective_stopped && let Some(saved) = &mut session.saved_tools {
+                saved.remember_discovery(request, self.tool_positions.take(), &content);
+            }
             if !thinking.is_empty() {
                 let mut ordinal = 0;
                 for message in field(&request.render, "messages")?.array()? {
@@ -4874,6 +5040,7 @@ mod tests {
     use super::*;
     use crate::admission::admit_chat_with_policies;
 
+    mod codex;
     mod live_stream;
 
     fn codec() -> ServeCodec {

@@ -163,6 +163,16 @@ This mode accepts text through Chat Completions at temperature zero with thinkin
 
 On a 128 GB M5 Max, the signed v1.2.0 release kept **up to 4 replies in progress**, schedules shorter remaining prompts first at packet boundaries and groups compatible decoding rounds. Across 4 shared 9K groups per model, aggregate output reached **51.0 tokens/s** on Qwen4 and **40.3 tokens/s** on Flash-Next (up from 30.6 and 34.2 tokens/s in v1.1.0), with [all 24 shared 9K branches](https://tokspur.com/results/#live-forks) returning text before the original reply finished.
 
+## Stream tool calls
+
+This branch adds an experimental Qwen4 mode for eight requests. Two independent GPU lanes take turns, with up to six more requests waiting in arrival order. When a new prompt interrupts a reply, the decoder gets priority for as long as the previous prefill packet took. A slow reader can hold that priority for up to 2 ms between packets.
+
+```sh
+tokspur --model qwen4 serve --speed-preset --drafter dflash2 --agents 8 --context-length 131072 --streamed-tool-arrivals
+```
+
+Send streaming Chat Completions at temperature zero with thinking off. Tools are optional. Return each result with the call ID from its own stream. This mode reads each prompt in full, so include the tool history on follow-ups. Leave out custom stops, fork headers and scheduling priorities. The server checks both GPU allocations against the existing memory limits before accepting requests.
+
 ## Connect a client
 
 Run `tokspur key` for the local API key and set the model name to `tokspur`. If you’ve set up both models, use `tokspur --model qwen4 key` or `tokspur --model flash-next key` to match the running server.
