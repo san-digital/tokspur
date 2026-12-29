@@ -87,9 +87,13 @@ struct Fixture {
     ProfileMode profile_mode = ProfileMode::disabled;
     std::array<Layer, 3> layers{};
     uint64_t startup_allocations = 0, startup_bytes = 0;
-    Fixture(const char* library, const std::array<Packed, 3>& weights, bool profile = true) : graph(library, graph_budget) {
+    Fixture(const char* library, const std::array<Packed, 3>& weights, bool profile = true, bool canonical = false) : graph(library, graph_budget) {
         graph.configure_verify_nax(true);
         graph.configure_verify_nax_m8(true);
+        if (canonical) {
+            graph.configure_verify_hc_gdn_fused(true);
+            graph.configure_verify_canonical(true);
+        }
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& w = weights[i];
             auto& l = layers[i];
@@ -272,6 +276,18 @@ int main(int argc, char** argv) {
         need(absent.allocations == zero.allocations && absent.bytes == zero.bytes, "disabled selector changed graph allocation");
         need(enabled.allocations == absent.allocations + 1 && enabled.bytes >= absent.bytes + 3 * 9280, "diagnostic bank allocation differs");
         selector.set("1");
+        {
+            Fixture canonical(argv[1], weights, true, true);
+            write_inputs(canonical, 8, 1);
+            canonical.graph.begin();
+            canonical.encode(0, 1);
+            need(canonical.graph.submit().dispatches == 3, "canonical singleton skipped the union");
+            // A nine-row verification encodes the same gate twice. Only the first eight rows bind a profile record.
+            canonical.graph.begin();
+            canonical.encode(0, 8);
+            canonical.encode(0, 1);
+            canonical.graph.abort();
+        }
         {
             Fixture missing_profile(argv[1], weights, false);
             refuses([&] { missing_profile.graph.begin(); }, "direct dispatch profiling", "missing_profile_scope");

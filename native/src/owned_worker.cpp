@@ -509,6 +509,12 @@ struct OwnedWorker::Impl {
             "BF16 DFlash2 tap staging requires q8_0 DFlash2 precision");
         require(!options.dflash2_proposal_schedule || (!options.dflash2_dir.empty() && (*options.dflash2_proposal_schedule == "stock" || *options.dflash2_proposal_schedule == "horizon")),
             "dflash2 proposal schedule requires --dflash2-dir and stock or horizon");
+        if (options.dflash2_verify_rows) {
+            const auto rows = parse_dflash2_verify_rows(*options.dflash2_verify_rows);
+            require(!rows.capped || (!options.dflash2_dir.empty() && !options.qwen4.value_or(false)),
+                "DFlash2 auto8 and budget8 require Flash-Next with --dflash2-dir");
+            rows.validate(options.dflash2_max_drafts.value_or(dflash2_default_max_drafts), options.verify_cost_profile.has_value());
+        }
         require(!options.dflash2_ane || (!options.dflash2_dir.empty() &&
             (*options.dflash2_ane == "off" || *options.dflash2_ane == "prime-only" || *options.dflash2_ane == "full")),
             "dflash2 ane mode requires --dflash2-dir and off, prime-only or full");
@@ -772,6 +778,7 @@ struct OwnedWorker::Impl {
                  "TOKSPUR_ALLOW_KNOWN_PROFILE",
                  "TOKSPUR_DUMP_VERIFY_PROFILE",
                  "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+                 "TOKSPUR_S0_TURN_TIMING",
              }) {
             if (const char* val = std::getenv(name)) {
                 if (std::string_view(name) == "TOKSPUR_FORCE_METAL32" && std::string_view(val) != "0" && std::string_view(val) != "1")

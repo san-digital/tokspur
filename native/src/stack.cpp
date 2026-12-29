@@ -1743,7 +1743,8 @@ struct TextStack::Impl {
         float next_epsilon = 0.0f;
     };
     Verify8BoundaryFusion verify8_boundary_fusion(size_t i, uint32_t steps) const {
-        if (!verification8 || !g.verify_nax() || steps < 2 || steps > verification8->capacity || weights.layers.empty() || i >= weights.layers.size()) {
+        const uint32_t min_steps = g.verify_canonical() ? 1u : 2u;
+        if (!verification8 || !g.verify_nax() || steps < min_steps || steps > verification8->capacity || weights.layers.empty() || i >= weights.layers.size()) {
             return {};
         }
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
@@ -2292,7 +2293,7 @@ struct TextStack::Impl {
                 "grouped live verification requires standard row-batched GDN core");
             if (verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)) {
                 encode_verify_nax_dense_q8_seg2(g, w->attention.qkv, w->attention.gate, s.residual.input, tape.projected, s.gdn.gate, shape.recurrent.channels, raw, value, total_steps);
-                ++dispatches;
+                dispatches += (g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull;
             } else {
                 encode_verify_nax_projection(g, w->attention.qkv, s.residual.input, tape.projected, shape.recurrent.channels, raw, total_steps);
                 encode_verify_nax_projection(g, w->attention.gate, s.residual.input, s.gdn.gate, shape.recurrent.channels, value, total_steps);
@@ -2327,7 +2328,7 @@ struct TextStack::Impl {
             } else {
                 const uint64_t core_single = verify_nax_gdn_core_dispatches(g, w->attention, shape.recurrent, total_steps, false);
                 const uint64_t proj_in = verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)
-                    ? 1ull
+                    ? ((g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull)
                     : (verify_nax_projection_dispatches(g, w->attention.qkv, shape.recurrent.channels, raw, total_steps) +
                        verify_nax_projection_dispatches(g, w->attention.gate, shape.recurrent.channels, value, total_steps));
                 const uint64_t proj_out = verify_nax_projection_dispatches(g, w->attention.output, value, shape.recurrent.channels, total_steps);
@@ -2412,7 +2413,7 @@ struct TextStack::Impl {
         if (verify_nax_dense_q8_seg3_supported(g, aw.attention.query_gate, aw.attention.key, aw.attention.value, c, 2 * q, k, k, total_steps)) {
             encode_verify_nax_dense_q8_seg3(g, aw.attention.query_gate, aw.attention.key, aw.attention.value,
                 s.residual.input, ar.packed, ar.raw_key, ar.raw_value, c, 2 * q, k, k, total_steps);
-            ++dispatches;
+            dispatches += (g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull;
         } else {
             encode_verify_nax_projection(g, aw.attention.query_gate, s.residual.input, ar.packed, c, 2 * q, total_steps);
             encode_verify_nax_projection(g, aw.attention.key, s.residual.input, ar.raw_key, c, k, total_steps);
@@ -2424,7 +2425,7 @@ struct TextStack::Impl {
         if (verify_nax_bf16_seg2_supported(g, aw.attention.index_query, aw.attention.index_key, c, iq, ik, total_steps)) {
             encode_verify_nax_bf16_seg2(g, aw.attention.index_query, aw.attention.index_key,
                 s.residual.input, ar.raw_index_query, ar.raw_index_key, c, iq, ik, total_steps);
-            ++dispatches;
+            dispatches += (g.verify_canonical() && total_steps > 8u) ? 2ull : 1ull;
         } else {
             encode_verify_nax_projection(g, aw.attention.index_query, s.residual.input, ar.raw_index_query, c, iq, total_steps);
             encode_verify_nax_projection(g, aw.attention.index_key, s.residual.input, ar.raw_index_key, c, ik, total_steps);
@@ -2469,9 +2470,9 @@ struct TextStack::Impl {
             const auto rot_q_l = slice_rows(ar.rotary_query, q, 0, lane.steps);
             const auto gate_l = slice_rows(ar.gate, q, 0, lane.steps);
             const auto rot_iq_l = slice_rows(ar.rotary_index_query, iq, 0, lane.steps);
-            const auto prefix_sums_l = slice_rows(v.prefix_sums[i], ik, lane.prefix_offset, lane.steps - 1u);
+            const auto prefix_sums_l = slice_rows(v.prefix_sums[i], ik, lane.prefix_offset, std::max(1u, lane.steps - 1u));
             const bool fuse_qsa_prep = g.verify_m8_fused() && g.verify_hc_gdn_fused_enabled() &&
-                lane.steps >= 2u && lane.steps <= 16u && qsa.compression == 4u && ik >= 32u && ik <= 128u &&
+                lane.steps >= (g.verify_canonical() ? 1u : 2u) && lane.steps <= 16u && qsa.compression == 4u && ik >= 32u && ik <= 128u &&
                 aw.attention.query_gains.bytes == uint64_t(qsa.head_width) * 4ull &&
                 aw.attention.key_gains.bytes == uint64_t(qsa.head_width) * 4ull &&
                 aw.attention.index_query_gains.bytes == uint64_t(ik) * 4ull &&
@@ -2540,14 +2541,14 @@ struct TextStack::Impl {
             const auto attn_l = slice_rows(ar.attention, q, 0, lane.steps);
             const auto gated_l = slice_rows(ar.gated, q, lane.row_offset, lane.steps);
             if (g.verify_nax_qsa_attention_supported(qsa, lane.base)) {
-                const bool qsa_gate_fused = qsa_verify_attention_splits(lane.base, qsa) > 1u;
+                const bool qsa_gate_fused = qsa_verify_attention_splits(lane.base, qsa, g.verify_canonical()) > 1u;
                 g.nax_qsa_attention(
                     rot_q_l, active_cache.keys, active_cache.values,
                     g.slice(ar.selected_ids, 0, uint64_t(lane.steps) * budget * 4),
                     qsa_gate_fused ? gated_l : attn_l,
                     lane.base, lane.steps, qsa, budget,
                     qsa_gate_fused ? gate_l : GpuView{});
-                dispatches += qsa_nax_attention_dispatches(lane.base, lane.steps, qsa, true);
+                dispatches += qsa_nax_attention_dispatches(lane.base, lane.steps, qsa, true, g.verify_canonical());
                 if (!qsa_gate_fused) {
                     g.multiply(attn_l, gate_l, gated_l, true);
                     ++dispatches;
@@ -4348,6 +4349,46 @@ std::vector<NgramStep> TextStack::lookups(std::span<const uint32_t> tokens) cons
     return staged;
 }
 StackResult TextStack::step(uint32_t token, std::span<const float> row, std::span<const float> memory) {
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
+    auto& p = *impl_; p.check_thread();
+    if (p.g.verify_nax() && p.g.verify_canonical() &&
+        p.sampled_verification_prepared && p.verification8 && !p.checkpoints &&
+        !p.pending_verification && p.execution == StackExecution::direct &&
+        (bool(p.final_hc_tap)
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+         || bool(p.dflash_tap)
+#endif
+        ) && p.prefix < p.shape.attention.capacity
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        && (!p.chunked || !p.chunked->live || !p.chunked->live->staging())
+#endif
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        && !p.g.carrier_diagnostic_active() && !p.g.carrier_capture_enabled()
+#endif
+#if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
+        && !p.g.qsa_route_attribution_enabled()
+#endif
+#if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_GDN_PORTED)
+        && !p.g.gdn_route_attribution_enabled()
+#endif
+        ) {
+        const auto kp = p.g.kernel_policy();
+        std::vector<float> single_logits;
+        struct SingleRowCapture {
+            std::vector<float>* dst;
+            static uint32_t choose(void* raw, const StackSampledVerificationRows& evaluated) {
+                auto& self = *static_cast<SingleRowCapture*>(raw);
+                self.dst->assign(evaluated.logits[0].begin(), evaluated.logits[0].end());
+                return 1u;
+            }
+        } capture{&single_logits};
+        const auto verified = verify_sampled_bounded(
+            std::span<const uint32_t>(&token, 1), row, memory, p.prefix,
+            {SingleRowCapture::choose, &capture, false}, {}, 2u);
+        p.kernel_policy = kp;
+        return {std::move(single_logits), verified.verification, verified.position, true};
+    }
+#endif
     return step_with_logits(token, row, memory, true);
 }
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
@@ -4367,6 +4408,16 @@ StackResult TextStack::step_masked_pair(uint32_t token, std::span<const float> r
             "masked verification padding shape mismatch");
     require_all_finite(pad_row, "nonfinite padding token embedding");
     require_all_finite(pad_memory, "nonfinite padding lookup embedding");
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+    if (p.g.verify_nax() && p.g.verify_canonical() && p.verification8 &&
+        !p.pending_verification && p.execution == StackExecution::direct
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        && !p.g.carrier_diagnostic_active() && !p.g.carrier_capture_enabled()
+#endif
+        ) {
+        return step(token, row, memory);
+    }
+#endif
     // Borrow the second row of the already charged verifier. The active lane
     // retains the ordinary step bindings, including the output and tap buffers.
     auto& v = *p.verification8;
@@ -4592,12 +4643,40 @@ std::optional<StackResult> TextStack::step_known_range(std::span<const uint32_t>
 #endif
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
         const auto logical_started = p.known_layer_submit ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const auto accumulate = [&](BatchResult part) {
+#endif
+        const auto accumulate = [&](const BatchResult& part, size_t first, size_t end) {
+#ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
             batch.dispatches = checked_add(batch.dispatches, part.dispatches);
             batch.capture_executes = checked_add(batch.capture_executes, part.capture_executes);
             batch.wall_ms += part.wall_ms; batch.gpu_ms += part.gpu_ms;
-        };
+#else
+            batch = part;
 #endif
+            // begin() clears the counters, so report each submission with its own timings before encoding the next one.
+            const auto& profile = p.g.last_profile();
+            if (!profile.timings_valid || !std::getenv("TOKSPUR_DUMP_VERIFY_PROFILE")) return;
+            size_t group = 1, count = 1;
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+            if (groups) { group = packet->completed + 1; count = groups; }
+#endif
+#ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
+            if (p.known_layer_submit) { group = first + 1; count = end_layer + 1; }
+#endif
+            std::map<std::string, std::pair<uint32_t, double>> agg;
+            for (const auto& kt : profile.kernels) {
+                auto& e = agg[kt.kernel];
+                e.first += 1;
+                e.second += kt.milliseconds;
+            }
+            std::cerr << "PREFILL_PROFILE sampled_ms=" << profile.sampled_milliseconds
+                      << " gpu_ms=" << part.gpu_ms << " dispatches=" << part.dispatches
+                      << " rows=" << steps << " group=" << group << " groups=" << count
+                      << " first_layer=" << first << " end_layer=" << end;
+            for (const auto& [kname, kv] : agg) {
+                std::cerr << " " << kname << "=" << kv.first << ":" << kv.second;
+            }
+            std::cerr << "\n";
+        };
         p.g.begin();
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
         if (p.chunked && p.chunked->live) p.chunked->live->use_suspended_banks();
@@ -4609,14 +4688,14 @@ std::optional<StackResult> TextStack::step_known_range(std::span<const uint32_t>
 #endif
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
             if (p.known_layer_submit) {
-                accumulate(p.g.submit());
+                accumulate(p.g.submit(), i, i + 1);
                 p.g.begin();
             }
 #endif
         }
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
         if (end_layer != p.weights.layers.size()) {
-            accumulate(p.g.submit());
+            accumulate(p.g.submit(), first_layer, end_layer);
             require(batch.dispatches < expected && !batch.capture_executes && p.g.memory().allocations == allocations,
                     "partial live suffix invariant failed");
             if (!resume) {
@@ -4651,27 +4730,12 @@ std::optional<StackResult> TextStack::step_known_range(std::span<const uint32_t>
             p.g.gemv(p.weights.output.encoding, p.weights.output.view, p.m.mixed, p.logits, channels, p.shape.vocabulary);
         }
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
-        accumulate(p.g.submit(p.known_layer_submit ? nullptr : timing));
+        accumulate(p.g.submit(p.known_layer_submit ? nullptr : timing), p.known_layer_submit ? end_layer : first_layer, end_layer);
         if (p.known_layer_submit)
             batch.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - logical_started).count();
 #else
-        batch = p.g.submit(timing);
+        accumulate(p.g.submit(timing), first_layer, end_layer);
 #endif
-        if (p.g.last_profile().timings_valid && std::getenv("TOKSPUR_DUMP_VERIFY_PROFILE")) {
-            std::map<std::string, std::pair<uint32_t, double>> agg;
-            for (const auto& kt : p.g.last_profile().kernels) {
-                auto& e = agg[kt.kernel];
-                e.first += 1;
-                e.second += kt.milliseconds;
-            }
-            std::cerr << "PREFILL_PROFILE sampled_ms=" << p.g.last_profile().sampled_milliseconds
-                      << " gpu_ms=" << batch.gpu_ms
-                      << " dispatches=" << batch.dispatches;
-            for (const auto& [kname, kv] : agg) {
-                std::cerr << " " << kname << "=" << kv.first << ":" << kv.second;
-            }
-            std::cerr << "\n";
-        }
         require(batch.dispatches == expected && batch.capture_executes == 0 && p.g.memory().allocations == allocations,
             "known-token full stack dispatch/allocation/capture invariant failed");
         if (emit_logits) {
@@ -5190,7 +5254,7 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
                 v.host_streams.begin() + uint64_t(t) * width + uint64_t(b) * channels);
         const bool use_verify_nax =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-            p.g.verify_nax() && steps >= 2;
+            p.g.verify_nax() && (steps >= 2u || p.g.verify_canonical());
 #else
             false;
 #endif
@@ -6254,6 +6318,168 @@ std::string TextStack::accepted_state_sha256() const {
     constexpr char hex[] = "0123456789abcdef"; std::string out; out.reserve(64);
     for (const auto value : digest) { out += hex[value >> 4]; out += hex[value & 15]; }
     return out;
+}
+#endif
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+TextStack::DebugVerifyLayerTrace TextStack::debug_trace_verify8_layers(
+        std::span<const uint32_t> tokens,
+        std::span<const float> rows,
+        std::span<const float> memory,
+        uint32_t committed_prefix) {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    const uint32_t steps = uint32_t(tokens.size());
+    auto& v = *p.verification8;
+    require(p.sampled_verification_prepared && steps >= 1u && steps <= v.capacity &&
+        committed_prefix == p.prefix && p.prefix + steps <= p.shape.attention.capacity,
+        "debug_trace_verify8_layers requires 1..capacity tokens within context at current prefix");
+    const uint32_t channels = p.shape.residual.channels, vocabulary = p.shape.vocabulary;
+    const uint64_t width = uint64_t(p.shape.residual.branches) * channels;
+    const uint32_t selected = p.shape.experts.selected;
+    require(rows.size() == uint64_t(steps) * channels &&
+        memory.size() == uint64_t(steps) * p.shape.memory.embedding,
+        "debug_trace_verify8_layers input shape mismatch");
+
+    auto sha_bytes = [](std::span<const std::byte> bytes) -> std::string {
+        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
+        CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
+        constexpr char hex[] = "0123456789abcdef";
+        std::string s; s.reserve(64);
+        for (const auto val : digest) { s += hex[val >> 4]; s += hex[val & 15]; }
+        return s;
+    };
+
+    for (uint32_t t = 0; t < steps; ++t) {
+        for (uint32_t b = 0; b < p.shape.residual.branches; ++b) {
+            std::copy_n(rows.begin() + uint64_t(t) * channels, channels,
+                v.host_streams.begin() + uint64_t(t) * width + uint64_t(b) * channels);
+        }
+    }
+    const bool use_verify_nax =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        p.g.verify_nax() && (steps >= 2u || p.g.verify_canonical());
+#else
+        false;
+#endif
+    p.invalidate_aliased_final_hc(v.streams, v.second);
+    const uint64_t stream_floats = uint64_t(steps) * width;
+    p.g.write(p.g.slice(v.streams, 0, stream_floats * sizeof(float)),
+        std::as_bytes(std::span(v.host_streams).first(stream_floats)));
+    p.g.write(p.g.slice(v.embeddings, 0, uint64_t(memory.size()) * sizeof(float)), std::as_bytes(memory));
+
+    DebugVerifyLayerTrace trace{};
+    trace.steps = steps;
+    trace.selected = selected;
+    trace.layers.resize(p.weights.layers.size());
+
+    {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        VerifyNaxScopeGuard scope_guard(p.g, use_verify_nax, true);
+#endif
+        bool captured_first_qsa_floats = false;
+        for (size_t i = 0; i < p.weights.layers.size(); ++i) {
+            p.g.begin();
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+            if (p.chunked && p.chunked->live) p.chunked->live->use_suspended_banks();
+#endif
+            p.encode_verification8_layer(i, steps);
+            static_cast<void>(p.g.submit());
+
+            auto& snap = trace.layers[i];
+            const auto attn_bytes = p.g.read(p.g.slice(v.recurrent.attention_output, 0, uint64_t(steps) * channels * sizeof(float)));
+            const auto ffn_bytes = p.g.read(p.g.slice(v.recurrent.ffn_output, 0, uint64_t(steps) * channels * sizeof(float)));
+            const auto out_view = i % 2 ? v.streams : v.second;
+            const auto stream_bytes = p.g.read(p.g.slice(out_view, 0, uint64_t(steps) * width * sizeof(float)));
+            const auto idx_bytes = p.g.read(p.g.slice(v.recurrent.moe.indices, 0, uint64_t(steps) * selected * sizeof(uint32_t)));
+            snap.router_indices.resize(size_t(steps) * selected);
+            std::memcpy(snap.router_indices.data(), idx_bytes.data(), idx_bytes.size());
+
+            for (uint32_t r = 0; r < steps; ++r) {
+                snap.row_attn_out_sha[r] = sha_bytes(std::span<const std::byte>(attn_bytes).subspan(size_t(r) * channels * sizeof(float), size_t(channels) * sizeof(float)));
+                snap.row_ffn_out_sha[r] = sha_bytes(std::span<const std::byte>(ffn_bytes).subspan(size_t(r) * channels * sizeof(float), size_t(channels) * sizeof(float)));
+                snap.row_stream_out_sha[r] = sha_bytes(std::span<const std::byte>(stream_bytes).subspan(size_t(r) * width * sizeof(float), size_t(width) * sizeof(float)));
+            }
+#if defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_QSA_PREFILL)
+            if (std::holds_alternative<AttentionLayerWeights>(p.weights.layers[i]) &&
+                v.qsa_rows_memory.config.mode != QsaVerifyRowsMode::off) {
+                const auto& qsa = p.shape.attention;
+                const uint32_t budget = qsa.token_budget / 4u;
+                const uint32_t q_w = qsa.query_heads * qsa.head_width;
+                const bool gate_fused = use_verify_nax &&
+                    verify_nax_qsa_batch_supported(qsa) &&
+                    p.g.verify_nax_qsa_attention_supported(qsa, p.prefix) &&
+                    qsa_verify_attention_splits(p.prefix, qsa, p.g.verify_canonical()) > 1u;
+                snap.is_qsa_layer = true;
+                snap.qsa_pre_gate_valid = !gate_fused;
+                snap.qsa_block_budget = budget;
+                snap.qsa_q_width = q_w;
+                if ((p.prefix + steps) / 4u > budget && budget > 0u) {
+                    snap.qsa_sparse_selected = true;
+                    const auto sel_bytes = p.g.read(p.g.slice(v.qsa_rows.selected_ids, 0, uint64_t(steps) * budget * sizeof(uint32_t)));
+                    snap.qsa_selected_ids.resize(size_t(steps) * budget);
+                    std::memcpy(snap.qsa_selected_ids.data(), sel_bytes.data(), sel_bytes.size());
+                }
+                const auto post_bytes = p.g.read(p.g.slice(v.qsa_rows.gated, 0, uint64_t(steps) * q_w * sizeof(float)));
+                for (uint32_t r = 0; r < steps; ++r) {
+                    snap.row_qsa_post_gate_sha[r] = sha_bytes(
+                        std::span<const std::byte>(post_bytes).subspan(size_t(r) * q_w * sizeof(float), size_t(q_w) * sizeof(float)));
+                }
+                std::vector<std::byte> pre_bytes;
+                if (!gate_fused) {
+                    pre_bytes = p.g.read(p.g.slice(v.qsa_rows.attention, 0, uint64_t(steps) * q_w * sizeof(float)));
+                    for (uint32_t r = 0; r < steps; ++r) {
+                        snap.row_qsa_pre_gate_sha[r] = sha_bytes(
+                            std::span<const std::byte>(pre_bytes).subspan(size_t(r) * q_w * sizeof(float), size_t(q_w) * sizeof(float)));
+                    }
+                }
+                if (!captured_first_qsa_floats) {
+                    captured_first_qsa_floats = true;
+                    const uint32_t cap_rows = std::min<uint32_t>(steps, 2u);
+                    snap.row01_qsa_post_gate.resize(size_t(cap_rows) * q_w);
+                    std::memcpy(snap.row01_qsa_post_gate.data(), post_bytes.data(), size_t(cap_rows) * q_w * sizeof(float));
+                    if (!gate_fused) {
+                        snap.row01_qsa_pre_gate.resize(size_t(cap_rows) * q_w);
+                        std::memcpy(snap.row01_qsa_pre_gate.data(), pre_bytes.data(), size_t(cap_rows) * q_w * sizeof(float));
+                    }
+                }
+            }
+#endif
+        }
+
+        const auto streams = p.weights.layers.size() % 2 ? v.second : v.streams;
+        p.g.begin();
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        if (p.g.verify_nax_active() && verify_nax_final_supported(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual, p.shape.residual, vocabulary)) {
+            const bool final_prenorm = !p.weights.layers.empty() && p.verify8_boundary_fusion(p.weights.layers.size() - 1, steps).enabled;
+            encode_verify_nax_final_logits(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual,
+                streams, v.mixed, v.logits, p.shape.residual, vocabulary, steps, p.policy.attention.rms_epsilon, final_prenorm);
+        } else
+#endif
+        {
+            for (uint32_t t = 0; t < steps; ++t) {
+                auto mixer = p.m; mixer.mixed = p.known_row(v.mixed, channels, t);
+                encode_mixer(p.g, p.weights.mixer, mixer, p.known_row(streams, width, t),
+                    p.shape.residual, p.policy.attention.rms_epsilon);
+            }
+            uint32_t at = 0;
+            while (at < steps) {
+                const uint32_t n = p.g.q8_many_width(steps - at);
+                p.g.q8_matvec_many(p.weights.output.view,
+                    p.g.slice(v.mixed, uint64_t(at) * channels * 4, uint64_t(n) * channels * 4),
+                    p.g.slice(v.logits, uint64_t(at) * vocabulary * 4, uint64_t(n) * vocabulary * 4), channels, vocabulary, n);
+                at += n;
+            }
+        }
+        static_cast<void>(p.g.submit());
+        const auto logit_bytes = p.g.read(p.g.slice(v.logits, 0, uint64_t(steps) * vocabulary * sizeof(float)));
+        trace.row_logits.resize(steps);
+        for (uint32_t r = 0; r < steps; ++r) {
+            trace.row_logits[r].resize(vocabulary);
+            std::memcpy(trace.row_logits[r].data(),
+                        logit_bytes.data() + size_t(r) * vocabulary * sizeof(float),
+                        size_t(vocabulary) * sizeof(float));
+        }
+    }
+    return trace;
 }
 #endif
 void TextStack::configure_verify_early_commit(uint32_t layers) {

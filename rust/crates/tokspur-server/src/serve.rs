@@ -4,6 +4,9 @@
 mod fork_request;
 mod forks;
 mod live;
+mod telemetry;
+
+use telemetry::{Output, Telemetry};
 
 use crate::agent_queue::{AgentQueue, LIVE_SLOTS, LiveRoute, Priority};
 use crate::session::{AgentTurn, WaveFailure};
@@ -279,8 +282,13 @@ fn owned_mode(metadata: &std::fs::Metadata, mode: u32) -> bool {
 /// The most bytes the private telemetry trace file may hold. The size already on disk counts, so the bound holds across server starts.
 const TELEMETRY_TRACE_LIMIT: u64 = 16 << 20;
 
-/// Members of the worker's `done` record that derive from the reply and so never reach the telemetry trace file. `generated_ids` are the reply's token IDs, which the tokenizer turns straight back into text. `final_logit_top8` is the model's prediction after the whole conversation. Production builds repeat it inside `branch8_session`, so the members are dropped at every depth.
-const TELEMETRY_WITHHELD: [&[u8]; 3] = [b"generated_ids", b"final_logit_top8", b"answers"];
+/// Remove generated tokens and model predictions at every depth. A forced reasoning close can leave a prefill preview in the final worker reply.
+const TELEMETRY_WITHHELD: [&[u8]; 4] = [
+    b"generated_ids",
+    b"final_logit_top8",
+    b"prefill_first_token",
+    b"answers",
+];
 
 /// A copy of the worker's `done` record without the members in [`TELEMETRY_WITHHELD`]. The counters, timings and memory figures stay. The worker's line parser refuses nesting beyond 12 and the writer beyond 64, which bounds the recursion.
 fn telemetry_record(record: &Json) -> Json {
@@ -1024,8 +1032,8 @@ fn options(args: &[OsString]) -> Result<Options> {
             }
             "--native-dflash2-verify-rows" | "--dflash2-verify-rows" => {
                 require(
-                    matches!(value, "all" | "auto" | "budget"),
-                    "native DFlash2 verify rows must be all, auto or budget",
+                    matches!(value, "all" | "auto" | "budget" | "auto8" | "budget8"),
+                    "native DFlash2 verify rows must be all, auto, budget, auto8 or budget8",
                 )?;
                 out.worker.dflash2_verify_rows = Some(value.to_owned());
             }
@@ -1607,6 +1615,14 @@ fn options(args: &[OsString]) -> Result<Options> {
         w.dflash2_ane.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 ANE mode requires --dflash2-dir",
     )?;
+    if matches!(w.dflash2_verify_rows.as_deref(), Some("auto8" | "budget8")) {
+        require(
+            !w.dflash2_dir.as_os_str().is_empty()
+                && w.dflash2_max_drafts.unwrap_or(7) == 7
+                && w.verify_cost_profile.is_none(),
+            "auto8 and budget8 require DFlash2 with seven drafts and no measured cost profile",
+        )?;
+    }
     require(
         w.dflash2_max_drafts.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 max drafts requires --dflash2-dir",
@@ -1915,7 +1931,7 @@ fn optional_review_telemetry() {
 struct Serving<'a> {
     listener: &'a Listener,
     ready_value: &'a Json,
-    telemetry_stdout: bool,
+    telemetry: Option<&'a Telemetry>,
     worker_pid: Option<u32>,
     guardian_pid: Option<u32>,
     alias: &'a str,
@@ -2048,6 +2064,7 @@ enum AgentBatchMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PerfEnvConfig {
     agents: usize,
+    waiting: usize,
     kv_mode: KvMode,
     agent_batch: AgentBatchMode,
     agent_batch_explicit: bool,
@@ -2115,6 +2132,26 @@ where
         Some("4") => 4,
         Some("8") => 8,
         Some(_) => return Err(ServerError::Refused("TOKSPUR_AGENTS requires 1, 4 or 8")),
+    };
+    // How many requests the ordinary server holds behind the running one.
+    // Cooperative serving sizes its queue from the agent count.
+    let waiting = match lookup("TOKSPUR_WAITING_REQUESTS") {
+        None => 1,
+        Some(value) => {
+            let limit = value
+                .to_str()
+                .filter(|text| text.len() == 1)
+                .and_then(|text| text.parse::<usize>().ok())
+                .filter(|limit| (1..=8).contains(limit))
+                .ok_or(ServerError::Refused(
+                    "TOKSPUR_WAITING_REQUESTS requires 1 to 8",
+                ))?;
+            require(
+                agents == 1,
+                "TOKSPUR_WAITING_REQUESTS requires TOKSPUR_AGENTS=1",
+            )?;
+            limit
+        }
     };
 
     let kv_mode = match read_aliased_env(
@@ -2225,6 +2262,7 @@ where
 
     Ok(PerfEnvConfig {
         agents,
+        waiting,
         kv_mode,
         agent_batch,
         agent_batch_explicit,
@@ -2289,7 +2327,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         "startup cancelled before asset preparation",
     )?;
     let state_dir = config.state.clone();
-    let telemetry_stdout = config.telemetry_stdout;
+
     let mut state = PrivateState::new(&config.state)?;
     if config.prefix_trace {
         state.enable_prefix_trace()?;
@@ -2303,6 +2341,14 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         .map(|s| s.string_value("tokenizer.ggml.pre"))
         .transpose()?
         .is_some_and(|pre| pre == b"qwen4");
+    require(
+        !is_qwen4
+            || !matches!(
+                config.worker.dflash2_verify_rows.as_deref(),
+                Some("auto8" | "budget8")
+            ),
+        "auto8 and budget8 require Flash-Next",
+    )?;
     config.worker.qwen4 = is_qwen4;
     let (tokenizer_pin, template_pin) = if is_qwen4 {
         (qwen4::TOKENIZER_PIN, qwen4::TEMPLATE_PIN)
@@ -2496,15 +2542,29 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let pending = Mutex::new(if config.live_forks {
         AgentQueue::with_routes(perf_env.agents, |job: &Job| job.route.as_ref())
     } else {
-        AgentQueue::new(perf_env.agents)
+        AgentQueue::new(perf_env.agents).with_waiting(perf_env.waiting)
     });
     let condition = Condvar::new();
     let raw_api_key = state.key.clone();
     let authorization = format!("Bearer {raw_api_key}");
+    let telemetry_stdout = config.telemetry_stdout;
+    let output = telemetry_stdout
+        .then(|| {
+            std::io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .and_then(|fd| Output::start(File::from(fd)))
+        })
+        .transpose()
+        .map_err(|source| ServerError::StateIo {
+            reason: "cannot start telemetry writer",
+            source: Some(source),
+        })?;
+    let telemetry = output.as_ref().map(|o| &o.records);
     let serving = Serving {
         listener: &listener,
         ready_value: &ready_value,
-        telemetry_stdout,
+        telemetry,
         worker_pid: if telemetry_stdout { worker_pid } else { None },
         guardian_pid: if telemetry_stdout { guardian_pid } else { None },
         alias: &config.alias,
@@ -2558,7 +2618,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
                     &condition,
                     state_ref,
                     prefix_trace,
-                    telemetry_stdout,
+                    telemetry,
                     diagnostic_errors,
                 );
             }
@@ -2572,7 +2632,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
                 &condition,
                 state_ref,
                 prefix_trace,
-                telemetry_stdout,
+                telemetry,
                 diagnostic_errors,
             );
         });
@@ -2592,11 +2652,15 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         .into_inner()
         .map_err(|_| ServerError::Refused("private state is poisoned"))?;
     state._lock.release()?;
-    print_line(&Json::new_object([
+    let end = Json::new_object([
         ("event", Json::from("end")),
         ("owned_worker_exit_verified", Json::Bool(true)),
         ("tools_executed", Json::Bool(false)),
-    ]))
+    ]);
+    match output {
+        Some(writer) => writer.finish(&end),
+        None => print_line(&end),
+    }
 }
 
 fn batch_eligible(session: &ServeSession, job: &Job) -> bool {
@@ -2685,7 +2749,7 @@ fn generation_loop(
     condition: &Condvar,
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
-    telemetry_stdout: bool,
+    telemetry: Option<&Telemetry>,
     diagnostic_errors: bool,
 ) {
     let batching = !prefix_trace
@@ -2764,7 +2828,7 @@ fn generation_loop(
                     available,
                     state,
                     prefix_trace,
-                    telemetry_stdout,
+                    telemetry,
                     diagnostic_errors,
                 );
                 let Ok(mut guard) = pending.lock() else {
@@ -2799,7 +2863,7 @@ fn generation_loop(
                 available,
                 state,
                 prefix_trace,
-                telemetry_stdout,
+                telemetry,
                 diagnostic_errors,
             );
             {
@@ -2910,6 +2974,22 @@ fn failure_status(error: &JobError, expired: bool, target_started: bool) -> i32 
     }
 }
 
+// Count successful SSE event framing and socket writes, excluding headers, JSON encoding and stream termination.
+fn publish_sse_event(
+    connection: &mut Connection,
+    event_name: Option<&[u8]>,
+    payload: &[u8],
+    deadline: Instant,
+    publication_delay: Option<&mut Duration>,
+) -> std::result::Result<(), HttpError> {
+    let start = publication_delay.as_ref().map(|_| Instant::now());
+    connection.send_sse_event(event_name, payload, deadline)?;
+    if let (Some(total), Some(start)) = (publication_delay, start) {
+        *total += start.elapsed();
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_job(
     mut worker: live::Dispatch<'_, '_>,
@@ -2919,7 +2999,7 @@ fn run_job(
     available: &AtomicBool,
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
-    telemetry_stdout: bool,
+    telemetry: Option<&Telemetry>,
     diagnostic_errors: bool,
 ) -> Option<Job> {
     let mut yielded = false;
@@ -2946,13 +3026,14 @@ fn run_job(
             crate::http::ForkHeader::Point(value.as_str())
         }
     });
-    session.set_phase_stamps(telemetry_stdout);
-    let timing = telemetry_stdout.then(|| {
+    session.set_phase_stamps(telemetry.is_some());
+    let timing = telemetry.map(|_| {
         RefCell::new(
             RequestTiming::new(job.arrival, dequeued, job.admitted.stream).queued(job.enqueued),
         )
     });
     let timed_id = RefCell::new(None::<String>);
+    let mut publication_delay = matches!(worker, live::Dispatch::Live(_)).then_some(Duration::ZERO);
     let cancelled = || {
         shutdown.load(Ordering::SeqCst)
             || tokspur_sys::stop_requested()
@@ -3007,10 +3088,12 @@ fn run_job(
                 )?;
                 streaming.set(true);
             }
-            connection.send_sse_event(
+            publish_sse_event(
+                &mut connection,
                 event_name,
                 &event.dump_limited(1024 * 1024)?,
                 deadline.min(Instant::now() + Duration::from_secs(5)),
+                publication_delay.as_mut(),
             )?;
             if timing.is_some() || stream_open.is_some() {
                 let written = Instant::now();
@@ -3107,8 +3190,8 @@ fn run_job(
         Ok(())
     })();
     let print_timing = |session: &ServeSession, outcome: Outcome, error: Option<(&str, &[u8])>| {
-        if let Some(timing) = timing.as_ref()
-            && emits_record(telemetry_stdout, outcome)
+        if let (Some(timing), Some(log)) = (timing.as_ref(), telemetry)
+            && emits_record(true, outcome)
         {
             let id = timed_id.borrow();
             let record = timing.borrow().record_with_error(
@@ -3118,7 +3201,7 @@ fn run_job(
                 session.phase_stamps(),
                 Instant::now(),
             );
-            drop(print_line(&record));
+            log.record(&record);
         }
     };
     let should_emit_telemetry = outcome.is_ok()
@@ -3134,7 +3217,11 @@ fn run_job(
             _ => false,
         } {
             let mut enriched = session.apply_request_telemetry(last_resp);
-            worker.annotate(&mut enriched, timed_id.borrow().as_deref());
+            worker.annotate(
+                &mut enriched,
+                timed_id.borrow().as_deref(),
+                publication_delay.unwrap_or_default(),
+            );
             session.clear_request_telemetry();
             if let Some(turn) = &job.agent
                 && turn.yields != 0
@@ -3155,8 +3242,8 @@ fn run_job(
             if let Ok(mut state_guard) = state.lock() {
                 drop(state_guard.write_telemetry_trace(&enriched));
             }
-            if telemetry_stdout {
-                drop(print_line(&telemetry_record(&enriched)));
+            if let Some(log) = telemetry {
+                log.record(&telemetry_record(&enriched));
             }
         }
     }
@@ -3260,6 +3347,12 @@ type Arrival = (
 
 /// A routing failure, handled like the C++ inner `catch` clauses.
 enum Failure {
+    Unsupported {
+        is_anthropic: bool,
+        stream: bool,
+        kind: &'static str,
+        message: &'static [u8],
+    },
     Http {
         is_anthropic: bool,
         error: HttpError,
@@ -3301,13 +3394,41 @@ fn answer(
     Ok(())
 }
 
+const SERVER_BUSY: &[u8] = b"server is busy with other connections; retry shortly";
+
+/// Writes the timing record of a request that ended before the generation thread took it. `error_type` and `error_message` are those of its reply, unless the client is told less.
+fn record_unstarted(
+    telemetry: Option<&Telemetry>,
+    arrival: Instant,
+    stream: bool,
+    outcome: Outcome,
+    kind: &str,
+    message: &[u8],
+) {
+    let Some(log) = telemetry.filter(|_| emits_record(true, outcome)) else {
+        return;
+    };
+    let now = Instant::now();
+    let record = RequestTiming::new(arrival, now, stream).record_with_error(
+        None,
+        outcome,
+        Some((kind, message)),
+        &PhaseStamps::default(),
+        now,
+    );
+    log.record(&record);
+    #[cfg(test)]
+    tests::REFUSALS.with(|seen| seen.borrow_mut().push(record));
+}
+
+/// How a request ended that the generation thread never took. One given up while it waited ran out of time, lost its client or met a stopping server; any other was refused.
+fn unstarted_outcome(given_up: bool, deadline: Instant) -> Outcome {
+    Outcome::of_failure(given_up && Instant::now() >= deadline, given_up, false)
+}
+
 /// Turns away a peer whose request cannot be taken, with a 503 rather than a bare close. Written without waiting: the accept thread calls this, and it reads every other peer.
 fn refuse_busy(mut connection: Connection) {
-    let Ok(body) = error_json(
-        b"server is busy with other connections; retry shortly",
-        "server_busy",
-    )
-    .dump_limited(8192) else {
+    let Ok(body) = error_json(SERVER_BUSY, "server_busy").dump_limited(8192) else {
         return;
     };
     if connection.refuse_json(503, &body).is_err() {
@@ -3315,12 +3436,17 @@ fn refuse_busy(mut connection: Connection) {
     }
 }
 
-/// Hands a whole request, or the refusal reading it produced, to the request workers. A full queue answers the peer 503. `false` once the workers are gone.
-fn hand_off(sender: &std::sync::mpsc::SyncSender<Arrival>, arrival: Arrival) -> bool {
+/// Hands a whole request, or the refusal reading it produced, to the request workers. A full queue answers the peer 503 and passes what was read to `turned_away`. `false` once the workers are gone.
+fn hand_off(
+    sender: &std::sync::mpsc::SyncSender<Arrival>,
+    arrival: Arrival,
+    turned_away: impl FnOnce(Instant, &std::result::Result<crate::http::Request, HttpError>),
+) -> bool {
     match sender.try_send(arrival) {
         Ok(()) => true,
-        Err(std::sync::mpsc::TrySendError::Full((connection, _, _))) => {
+        Err(std::sync::mpsc::TrySendError::Full((connection, arrival, read))) => {
             refuse_busy(connection);
+            turned_away(arrival, &read);
             true
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
@@ -3334,6 +3460,11 @@ fn admit_reading(reading: &mut Vec<(Connection, Instant)>, connection: Connectio
         refuse_busy(oldest);
     }
     reading.push((connection, now));
+}
+
+fn anthropic_path(path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    route == "/v1/messages" || route.starts_with("/v1/messages/")
 }
 
 impl Serving<'_> {
@@ -3385,7 +3516,7 @@ impl Serving<'_> {
         if let Some(pid) = self.guardian_pid {
             ready.push((b"guardian_pid".to_vec(), Json::integer(u64::from(pid))));
         }
-        if self.telemetry_stdout {
+        if self.telemetry.is_some() {
             ready.push((b"native_ready".to_vec(), self.ready_value.clone()));
         }
         let copy = |ready: &mut Vec<(Vec<u8>, Json)>, names: &[&str]| -> Result<()> {
@@ -3496,6 +3627,7 @@ impl Serving<'_> {
                 "native_dflash2_proposal_schedule",
                 "native_dflash2_ane",
                 "native_dflash2_ane_residency",
+                "native_dflash2_verify_rows",
                 "native_dflash2_max_drafts",
                 "native_dflash2_burst_max_drafts",
                 "native_dflash2_vocab_slice",
@@ -3629,7 +3761,9 @@ impl Serving<'_> {
                         Err(error) if error.disconnected() => continue,
                         Err(error) => Err(error),
                     };
-                    if !hand_off(&sender, (connection, arrival, read)) {
+                    if !hand_off(&sender, (connection, arrival, read), |arrival, read| {
+                        self.record_turned_away(arrival, read);
+                    }) {
                         break 'serve Err(ServerError::Refused("HTTP readers stopped"));
                     }
                 }
@@ -3668,7 +3802,10 @@ impl Serving<'_> {
         arrival: Instant,
         read: std::result::Result<crate::http::Request, HttpError>,
     ) -> Result<()> {
-        let routed = match self.route(&mut connection, read) {
+        let asks_for_reply = read
+            .as_ref()
+            .is_ok_and(|request| self.asks_for_reply(request));
+        let routed = match self.route(&mut connection, arrival, read) {
             Ok(Some((protocol, admitted, live))) => {
                 self.enqueue(connection, protocol, admitted, live, arrival)
             }
@@ -3678,8 +3815,26 @@ impl Serving<'_> {
         let Err((mut connection, failure)) = routed else {
             return Ok(());
         };
+        if let Failure::Unsupported {
+            stream,
+            kind,
+            message,
+            ..
+        } = &failure
+        {
+            self.record_unstarted(arrival, *stream, Outcome::Refused, kind, message);
+        }
         let deadline = Instant::now() + Duration::from_secs(1);
         let sent = match failure {
+            Failure::Unsupported {
+                is_anthropic,
+                kind,
+                message,
+                stream: _stream,
+            } => {
+                let body = format_endpoint_error(is_anthropic, message, kind).dump_limited(8192)?;
+                connection.send_json(422, &body, Instant::now() + Duration::from_secs(2))
+            }
             Failure::Http { error, .. } if error.disconnected() => Ok(()),
             Failure::Http {
                 is_anthropic,
@@ -3703,16 +3858,14 @@ impl Serving<'_> {
                 diag_msg,
                 stream,
             } => {
-                if emits_record(self.telemetry_stdout, Outcome::Refused) {
-                    let now = Instant::now();
-                    let record = RequestTiming::new(arrival, now, stream).record_with_error(
-                        None,
+                if asks_for_reply {
+                    self.record_unstarted(
+                        arrival,
+                        stream,
                         Outcome::Refused,
-                        Some(("invalid_request_error", diag_msg.as_bytes())),
-                        &PhaseStamps::default(),
-                        now,
+                        "invalid_request_error",
+                        diag_msg.as_bytes(),
                     );
-                    drop(print_line(&record));
                 }
                 let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
                 let client_bytes = if self.diagnostic_errors {
@@ -3730,6 +3883,55 @@ impl Serving<'_> {
             // The C++ swallows a failed refusal write.
         }
         Ok(())
+    }
+
+    fn record_unstarted(
+        &self,
+        arrival: Instant,
+        stream: bool,
+        outcome: Outcome,
+        kind: &str,
+        message: &[u8],
+    ) {
+        record_unstarted(self.telemetry, arrival, stream, outcome, kind, message);
+    }
+
+    /// The record of a whole request turned away because every reader was busy. Its body was never parsed, so `stream` reads false.
+    fn record_turned_away(
+        &self,
+        arrival: Instant,
+        read: &std::result::Result<crate::http::Request, HttpError>,
+    ) {
+        if let Ok(request) = read
+            && self.asks_for_reply(request)
+            && self.authorised(request)
+        {
+            self.record_unstarted(arrival, false, Outcome::Refused, "server_busy", SERVER_BUSY);
+        }
+    }
+
+    /// Whether a request asks for a reply, rather than a token count, a status page or the release of a fork.
+    fn asks_for_reply(&self, request: &crate::http::Request) -> bool {
+        request.method == "POST"
+            && match request.path.as_str() {
+                "/v1/chat/completions" | "/v1/responses" => true,
+                "/v1/tokspur/forks" => self.live_forks && self.forks.is_some(),
+                path => path.split('?').next() == Some("/v1/messages"),
+            }
+    }
+
+    /// Whether a request carries this server's key, in either header on the Messages endpoints.
+    fn authorised(&self, request: &crate::http::Request) -> bool {
+        let bearer = request.header("authorization");
+        let bearer_ok = equal_secret(bearer.as_bytes(), self.authorization.as_bytes());
+        if !anthropic_path(&request.path) {
+            return bearer_ok;
+        }
+        let key = request.header("x-api-key");
+        let key_ok = equal_secret(key.as_bytes(), self.raw_api_key.as_bytes());
+        (!bearer.is_empty() || !key.is_empty())
+            && (bearer.is_empty() || bearer_ok)
+            && (key.is_empty() || key_ok)
     }
 
     /// The slot owner is the only thread allowed to seal its physical
@@ -3823,10 +4025,20 @@ impl Serving<'_> {
                     user
                 }
                 Err(error) => {
+                    let message = error.to_string();
+                    let given_up = error == forks::Error::Timeout
+                        || (error == forks::Error::Unavailable && tokspur_sys::stop_requested());
+                    self.record_unstarted(
+                        arrival,
+                        admitted.stream,
+                        unstarted_outcome(given_up, deadline),
+                        "fork_error",
+                        message.as_bytes(),
+                    );
                     return answer(
                         &mut connection,
                         error.status(),
-                        &error_json(error.to_string().as_bytes(), "fork_error"),
+                        &error_json(message.as_bytes(), "fork_error"),
                         false,
                     )
                     .map_err(|failure| (connection, failure));
@@ -3845,10 +4057,18 @@ impl Serving<'_> {
                     live::lock(registry).reject_child(user);
                 }
                 drop(slot);
+                let message = b"fork exceeds the model context";
+                self.record_unstarted(
+                    arrival,
+                    admitted.stream,
+                    Outcome::Refused,
+                    "invalid_request_error",
+                    message,
+                );
                 return answer(
                     &mut connection,
                     400,
-                    &error_json(b"fork exceeds the model context", "invalid_request_error"),
+                    &error_json(message, "invalid_request_error"),
                     false,
                 )
                 .map_err(|failure| (connection, failure));
@@ -3917,6 +4137,7 @@ impl Serving<'_> {
                 self.condition.notify_all();
             }
             let cooperative = slot.cooperative();
+            let waiting = slot.waiting();
             drop(slot);
             let (status, message, kind): (i32, &[u8], &str) = if unavailable {
                 (503, b"owned worker is unavailable", "worker_unavailable")
@@ -3924,9 +4145,20 @@ impl Serving<'_> {
                 (408, b"fork request deadline exceeded", "request_timeout")
             } else if cooperative {
                 (429, b"agent queue full", "queue_full")
-            } else {
+            } else if waiting == 1 {
                 (429, b"one waiting request already admitted", "queue_full")
+            } else {
+                (429, b"waiting requests already admitted", "queue_full")
             };
+            // This request never reaches the generation thread, so its record
+            // is written here to keep it in the denominator.
+            self.record_unstarted(
+                arrival,
+                admitted.stream,
+                unstarted_outcome(expired && !unavailable, deadline),
+                kind,
+                message,
+            );
             return answer(
                 &mut connection,
                 status,
@@ -3962,6 +4194,7 @@ impl Serving<'_> {
     fn route(
         &self,
         connection: &mut Connection,
+        arrival: Instant,
         read: std::result::Result<crate::http::Request, HttpError>,
     ) -> std::result::Result<Option<(ApiProtocol, AdmittedChat, LiveHeaders)>, Failure> {
         let request = read.map_err(|error| Failure::Http {
@@ -3969,33 +4202,17 @@ impl Serving<'_> {
             error,
         })?;
         let (route_path, _query) = request.path.split_once('?').unwrap_or((&request.path, ""));
-        let is_anthropic = route_path == "/v1/messages" || route_path.starts_with("/v1/messages/");
-        if is_anthropic {
-            let auth_hdr = request.header("authorization");
-            let x_api_key = request.header("x-api-key");
-            let has_any = !auth_hdr.is_empty() || !x_api_key.is_empty();
-            let bearer_ok = auth_hdr.is_empty()
-                || equal_secret(auth_hdr.as_bytes(), self.authorization.as_bytes());
-            let x_key_ok = x_api_key.is_empty()
-                || equal_secret(x_api_key.as_bytes(), self.raw_api_key.as_bytes());
-            if !has_any || !bearer_ok || !x_key_ok {
-                answer(
-                    connection,
-                    401,
-                    &anthropic_error_json(b"invalid API credentials", "authentication_error"),
-                    true,
-                )?;
-                return Ok(None);
-            }
-        } else if !equal_secret(
-            request.header("authorization").as_bytes(),
-            self.authorization.as_bytes(),
-        ) {
+        let is_anthropic = anthropic_path(&request.path);
+        if !self.authorised(&request) {
             answer(
                 connection,
                 401,
-                &error_json(b"invalid API credentials", "authentication_error"),
-                false,
+                &format_endpoint_error(
+                    is_anthropic,
+                    b"invalid API credentials",
+                    "authentication_error",
+                ),
+                is_anthropic,
             )?;
             return Ok(None);
         }
@@ -4094,15 +4311,22 @@ impl Serving<'_> {
         }
         let (max_bytes, max_values) = crate::admission::context_request_limits(self.context_length)
             .unwrap_or((1024 * 1024, 150_000));
+        // Messages echoes a generated parameter under messages[i].content[j].input.name, six levels below the root.
+        let depth = if is_anthropic {
+            tokspur_text::response::ResponseLimits::default().json_depth + 6
+        } else {
+            32
+        };
+        let limits = JsonLimits::new(max_bytes, max_values, depth);
         match endpoint {
             PostEndpoint::CountTokens => {
-                let input =
-                    parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))
-                        .map_err(|err| Failure::BadRequest {
+                let input = parse_json_limited(&request.body, limits).map_err(|err| {
+                    Failure::BadRequest {
                         protocol: ApiProtocol::AnthropicMessages,
                         diag_msg: err.to_string(),
                         stream: false,
-                    })?;
+                    }
+                })?;
                 let admitted = admit_messages_for_model(
                     &input,
                     self.alias.as_bytes(),
@@ -4141,21 +4365,27 @@ impl Serving<'_> {
             }
             PostEndpoint::Generate(protocol) => {
                 if !self.available.load(Ordering::SeqCst) {
+                    let message: &[u8] =
+                        b"owned worker is unavailable; no automatic restart or generation retry";
+                    if self.asks_for_reply(&request) {
+                        self.record_unstarted(
+                            arrival,
+                            false,
+                            Outcome::Refused,
+                            "worker_unavailable",
+                            message,
+                        );
+                    }
                     answer(
                         connection,
                         503,
-                        &format_endpoint_error(
-                            is_anthropic,
-                            b"owned worker is unavailable; no automatic restart or generation retry",
-                            "worker_unavailable",
-                        ),
+                        &format_endpoint_error(is_anthropic, message, "worker_unavailable"),
                         is_anthropic,
                     )?;
                     return Ok(None);
                 }
-                let input =
-                    parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))
-                        .map_err(|err| Failure::BadRequest {
+                let input = parse_json_limited(&request.body, limits).map_err(|err| {
+                    Failure::BadRequest {
                         protocol,
                         diag_msg: if fork_endpoint {
                             "invalid fork JSON".into()
@@ -4163,7 +4393,8 @@ impl Serving<'_> {
                             err.to_string()
                         },
                         stream: false,
-                    })?;
+                    }
+                })?;
                 if fork_endpoint && let Some(registry) = self.forks.as_ref() {
                     let malformed = |reason: &'static str| Failure::BadRequest {
                         protocol,
@@ -4220,10 +4451,12 @@ impl Serving<'_> {
                 if self.live_forks
                     && (protocol != ApiProtocol::ChatCompletions || !live_shape(&input))
                 {
-                    answer(connection, 422, &format_endpoint_error(is_anthropic,
-                            b"live forks require greedy text chat with thinking off, no tools and no custom stops",
-                            "unsupported_live_request"), is_anthropic)?;
-                    return Ok(None);
+                    return Err(Failure::Unsupported {
+                        is_anthropic,
+                        stream: stream_flag,
+                        kind: "unsupported_live_request",
+                        message: b"live forks require greedy text chat with thinking off, no tools and no custom stops",
+                    });
                 }
                 let admitted = match protocol {
                     ApiProtocol::ChatCompletions if self.live_forks => {
@@ -4320,6 +4553,11 @@ impl Serving<'_> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Refusal records the reader thread would have printed, kept for assertions.
+        pub(super) static REFUSALS: RefCell<Vec<Json>> = const { RefCell::new(Vec::new()) };
+    }
+
     #[test]
     fn document_hint_needs_a_body_and_keeps_the_system_scope() {
         let hint = |system: &str, text: &str| {
@@ -4375,6 +4613,26 @@ mod tests {
         use tokspur_cli::serve::{SpeculativeAsset, build_carrier_flags};
 
         for cli_args in [
+            vec![
+                "serve",
+                "--speed-preset",
+                "--drafter",
+                "dflash2",
+                "--dflash2-verify-rows",
+                "auto8",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
+            vec![
+                "serve",
+                "--speed-preset",
+                "--drafter",
+                "dflash2",
+                "--dflash2-verify-rows",
+                "budget8",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
             vec!["serve"],
             vec!["serve", "--speed-preset"],
             vec![
@@ -4446,6 +4704,7 @@ mod tests {
             .collect();
             args.extend(flags.into_iter().map(OsString::from));
             let parsed = options(&args).unwrap_or_else(|error| panic!("CLI {cli_args:?}: {error}"));
+            assert_eq!(parsed.worker.dflash2_verify_rows, cli.dflash2_verify_rows);
             assert!(!parsed.worker.checkpoint_ssd);
             assert!(!parsed.worker.prefill_router_window.unwrap_or(false));
             assert!(!parsed.worker.prefill_hc_down_window.unwrap_or(false));
@@ -4616,7 +4875,7 @@ mod tests {
     fn telemetry_record_withholds_reply_members_at_every_depth() {
         // Arrange
         let done = tokspur_json::parse_json(
-            br#"{"event":"done","answers":[[31,32]],"generated_ids":[11,22],"committed_prefix":7,"final_logit_top8":[{"id":3,"logit":1.5}],"branch8_session":{"stop_id":2,"final_logit_top8":[{"id":3,"logit":1.5}],"hc_exact_final_logit_sha256":"ab"},"profile":[{"generated_ids":[5],"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#,
+            br#"{"event":"done","answers":[[31,32]],"generated_ids":[11,22],"prefill_first_token":88,"prefill_first_prefix":7,"committed_prefix":7,"final_logit_top8":[{"id":3,"logit":1.5}],"branch8_session":{"stop_id":2,"prefill_first_token":99,"final_logit_top8":[{"id":3,"logit":1.5}],"hc_exact_final_logit_sha256":"ab"},"profile":[{"generated_ids":[5],"prefill_first_token":77,"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#,
         )
         .unwrap();
 
@@ -4626,7 +4885,7 @@ mod tests {
         // Assert
         assert_eq!(
             persisted,
-            br#"{"event":"done","committed_prefix":7,"branch8_session":{"stop_id":2,"hc_exact_final_logit_sha256":"ab"},"profile":[{"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#
+            br#"{"event":"done","prefill_first_prefix":7,"committed_prefix":7,"branch8_session":{"stop_id":2,"hc_exact_final_logit_sha256":"ab"},"profile":[{"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#
         );
     }
 
@@ -4712,7 +4971,7 @@ mod tests {
         )));
         let path = state.0.join("telemetry.jsonl");
         let done = tokspur_json::parse_json(
-            br#"{"event":"done","answers":[[31,32]],"generated_ids":[11,22],"final_logit_top8":[{"id":3,"logit":1.5}],"committed_prefix":7}"#,
+            br#"{"event":"done","answers":[[31,32]],"generated_ids":[],"prefill_first_token":88,"final_logit_top8":[{"id":3,"logit":1.5}],"committed_prefix":7}"#,
         )
         .unwrap();
 
@@ -4850,7 +5109,7 @@ mod tests {
             let serving = Serving {
                 listener: &listener,
                 ready_value: &ready_value,
-                telemetry_stdout: false,
+                telemetry: None,
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",
@@ -4923,6 +5182,7 @@ mod tests {
 
     #[test]
     fn ready_line_preserves_complete_native_ready_only_with_telemetry() {
+        let output = Output::start(std::io::sink()).unwrap();
         let listener = {
             let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
             Listener::new(0, 1).unwrap()
@@ -4942,7 +5202,7 @@ mod tests {
             let mut serving = Serving {
                 listener: &listener,
                 ready_value: &native_ready,
-                telemetry_stdout: false,
+                telemetry: None,
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",
@@ -4991,7 +5251,7 @@ mod tests {
             );
 
             // Telemetry is controlled by its explicit flag, even without PID metadata.
-            serving.telemetry_stdout = true;
+            serving.telemetry = Some(&output.records);
             let with_telemetry = serving.ready_line().unwrap();
             let nested = with_telemetry.find("native_ready").unwrap().unwrap();
             assert_eq!(nested, &native_ready);
@@ -5113,11 +5373,60 @@ mod tests {
         (connection, peer)
     }
 
+    #[test]
+    fn publication_delay_includes_a_blocked_sse_write() {
+        let (mut connection, mut peer) = peered();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        connection.begin_sse(deadline).unwrap();
+        let delay = Duration::from_millis(20);
+        let reader = std::thread::spawn(move || {
+            // Pause after the first chunk byte so the event write is already in progress.
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                peer.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            peer.read_exact(&mut [0]).unwrap();
+            std::thread::sleep(delay);
+            answered(peer)
+        });
+        let mut total = Duration::ZERO;
+        let payload = vec![b'x'; Limits::default().event_bytes - 8];
+        publish_sse_event(&mut connection, None, &payload, deadline, Some(&mut total)).unwrap();
+        connection.finish_sse(deadline).unwrap();
+        drop(connection);
+        let wire = reader.join().unwrap();
+        assert!(wire.contains("data: xxx"));
+        assert!(total >= delay, "SSE write took {total:?}");
+    }
+
     /// Everything the server wrote before closing its end.
     fn answered(mut peer: std::os::unix::net::UnixStream) -> String {
         let mut response = String::new();
         peer.read_to_string(&mut response).unwrap();
         response
+    }
+
+    /// The outcome, error type and message of every record this thread has written for a request the generation thread never took.
+    fn unstarted() -> Vec<(String, String, String)> {
+        REFUSALS.with(|seen| {
+            seen.take()
+                .iter()
+                .map(|record| {
+                    let text = |name: &str| {
+                        let value = record.find(name).unwrap().unwrap().string().unwrap();
+                        String::from_utf8(value.to_vec()).unwrap()
+                    };
+                    assert_eq!(text("event"), "request_timing");
+                    (text("outcome"), text("error_type"), text("error_message"))
+                })
+                .collect()
+        })
+    }
+
+    fn ended(outcome: &str, kind: &str, message: &str) -> Vec<(String, String, String)> {
+        vec![(outcome.into(), kind.into(), message.into())]
     }
 
     fn assert_busy(response: &str) {
@@ -5135,6 +5444,90 @@ mod tests {
     }
 
     #[test]
+    fn a_request_given_up_while_waiting_is_not_counted_as_refused() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        assert_eq!(unstarted_outcome(true, now), Outcome::Deadline);
+        assert_eq!(unstarted_outcome(true, later), Outcome::Cancelled);
+        assert_eq!(unstarted_outcome(false, now), Outcome::Refused);
+        assert_eq!(unstarted_outcome(false, later), Outcome::Refused);
+    }
+
+    #[test]
+    fn busy_replies_continue_when_telemetry_stalls() {
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+        struct SlowReader {
+            paused: Option<SyncSender<()>>,
+            resume: Receiver<()>,
+            bytes: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for SlowReader {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(paused) = self.paused.take() {
+                    paused.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.bytes.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (paused, blocked) = sync_channel(1);
+        let (resume, wait) = sync_channel(1);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let log = Output::start(SlowReader {
+            paused: Some(paused),
+            resume: wait,
+            bytes: bytes.clone(),
+        })
+        .unwrap();
+        let (sender, _receiver) = sync_channel::<Arrival>(1);
+        let (queued, _queued_peer) = peered();
+        let request = || Ok(crate::http::Request::default());
+        sender
+            .try_send((queued, Instant::now(), request()))
+            .unwrap();
+
+        for i in 0..256 {
+            let (connection, peer) = peered();
+            assert!(hand_off(
+                &sender,
+                (connection, Instant::now(), request()),
+                |at, _| {
+                    record_unstarted(
+                        Some(&log.records),
+                        at,
+                        false,
+                        Outcome::Refused,
+                        "server_busy",
+                        SERVER_BUSY,
+                    );
+                }
+            ));
+            assert_busy(&answered(peer));
+            if i == 0 {
+                blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }
+        resume.send(()).unwrap();
+        log.finish(&Json::new_object([("event", Json::from("end"))]))
+            .unwrap();
+
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.last(), Some(&r#"{"event":"end"}"#));
+        assert_eq!(
+            lines.iter().filter(|s| s.contains("server_busy")).count(),
+            129
+        );
+        assert!(lines.contains(&r#"{"event":"telemetry_dropped","records":127}"#));
+        assert_eq!(unstarted().len(), 256);
+    }
+
+    #[test]
     fn a_full_hand_off_queue_answers_503_instead_of_closing() {
         // Arrange
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Arrival>(1);
@@ -5143,11 +5536,18 @@ mod tests {
         let request = || Ok(crate::http::Request::default());
 
         // Act
-        let taken = hand_off(&sender, (queued, Instant::now(), request()));
-        let full = hand_off(&sender, (refused, Instant::now(), request()));
+        let arrivals = [Instant::now(), Instant::now() + Duration::from_secs(1)];
+        let mut turned_away = Vec::new();
+        let taken = hand_off(&sender, (queued, arrivals[0], request()), |arrival, _| {
+            turned_away.push(arrival);
+        });
+        let full = hand_off(&sender, (refused, arrivals[1], request()), |arrival, _| {
+            turned_away.push(arrival);
+        });
 
         // Assert
         assert!(taken && full);
+        assert_eq!(turned_away, [arrivals[1]]);
         assert_busy(&answered(refused_peer));
         // The queued peer is still waiting for a worker.
         let (connection, _, _) = receiver.try_recv().unwrap();
@@ -5157,7 +5557,11 @@ mod tests {
         // Stopped workers are reported, not answered.
         drop(receiver);
         let (late, _late_peer) = peered();
-        assert!(!hand_off(&sender, (late, Instant::now(), request())));
+        assert!(!hand_off(
+            &sender,
+            (late, Instant::now(), request()),
+            |_, _| unreachable!("a stopped server turned a peer away")
+        ));
     }
 
     #[test]
@@ -5259,6 +5663,7 @@ mod tests {
 
     #[test]
     fn messages_and_responses_http_routing_auth_count_tokens_and_diagnostic_errors() {
+        let output = Output::start(std::io::sink()).unwrap();
         let listener = {
             let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
             Listener::new(0, 1).unwrap()
@@ -5330,7 +5735,7 @@ mod tests {
         let make_serving = |diagnostic_errors: bool| Serving {
             listener: &listener,
             ready_value: &ready,
-            telemetry_stdout: false,
+            telemetry: None,
             worker_pid: None,
             guardian_pid: None,
             alias: "tokspur",
@@ -5430,13 +5835,58 @@ mod tests {
         assert_eq!(counter_calls.load(Ordering::SeqCst), 1);
 
         // Meanwhile generation on `/v1/messages` returns 503 `overloaded_error` in Anthropic format when worker is unavailable.
-        let unavail_resp = send_raw(&serving_terse, &req);
-        assert!(unavail_resp.starts_with("HTTP/1.1 503 "), "{unavail_resp}");
-        assert!(
-            unavail_resp.contains(r#""type":"overloaded_error""#),
-            "{unavail_resp}"
-        );
+        let mut recorded = make_serving(false);
+        recorded.telemetry = Some(&output.records);
+        assert_eq!(unstarted(), []);
+        for (serving, records) in [
+            (&serving_terse, vec![]),
+            (
+                &recorded,
+                ended(
+                    "refused",
+                    "worker_unavailable",
+                    "owned worker is unavailable; no automatic restart or generation retry",
+                ),
+            ),
+        ] {
+            let unavail_resp = send_raw(serving, &req);
+            assert!(unavail_resp.starts_with("HTTP/1.1 503 "), "{unavail_resp}");
+            assert!(
+                unavail_resp.contains(r#""type":"overloaded_error""#),
+                "{unavail_resp}"
+            );
+            assert_eq!(unstarted(), records);
+        }
+        // A token count is not a lost reply.
+        assert!(send_raw(&recorded, &count_req).starts_with("HTTP/1.1 200 "));
+        assert_eq!(unstarted(), []);
         available.store(true, Ordering::SeqCst);
+
+        // A whole request that finds every reader busy is recorded only when it carries the key and asks for a reply.
+        let turn_away = |raw: &str| {
+            let (mut connection, mut peer) = peered();
+            peer.write_all(raw.as_bytes()).unwrap();
+            let read = connection.read_request(Instant::now() + Duration::from_secs(1));
+            recorded.record_turned_away(Instant::now(), &read);
+            unstarted()
+        };
+        assert_eq!(
+            turn_away(&req),
+            ended(
+                "refused",
+                "server_busy",
+                "server is busy with other connections; retry shortly"
+            )
+        );
+        assert_eq!(turn_away(&req.replace("secret-token", "wrong")), []);
+        assert_eq!(turn_away(&count_req), []);
+        assert_eq!(
+            turn_away(
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\n\r\n"
+            ),
+            []
+        );
+        assert_eq!(turn_away("bad\r\n\r\n"), []);
 
         // 4. `/v1/responses` routes onto `ApiProtocol::OpenAiResponses`.
         let responses_body = r#"{"model":"tokspur","input":"hello codex","max_output_tokens":64}"#;
@@ -5465,6 +5915,19 @@ mod tests {
                 payload.len()
             )
         };
+
+        // A generated tool input comes back inside the assistant message, including on token counts.
+        for endpoint in ["/v1/messages", "/v1/messages/count_tokens?beta=true"] {
+            for (depth, expected) in [(26, 200), (27, 200), (32, 200), (33, 400)] {
+                let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                let replay = r#"{"model":"tokspur","max_tokens":128,"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"gone","input":{"p":VALUE}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}]}"#.replace("VALUE", &value);
+                let response = send_raw(&serving_terse, &post(endpoint, &replay));
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {expected} ")),
+                    "{endpoint} depth {depth}: {response}"
+                );
+            }
+        }
 
         let terse_chat = send_raw(&serving_terse, &post("/v1/chat/completions", bad_chat));
         assert!(
@@ -5507,6 +5970,7 @@ mod tests {
             let mut forkable = make_serving(false);
             forkable.qwen4 = false;
             forkable.live_forks = true;
+            forkable.telemetry = Some(&output.records);
             forkable.context_length = 32768;
             let encode =
                 |_: &Json| -> Result<Vec<u32>> { Ok(vec![248045, 21, 22, 248046, 30, 248045, 15]) };
@@ -5547,6 +6011,14 @@ mod tests {
                 r#"{"model":"tokspur","messages":[{"role":"user","content":"hi"}]}"#,
             );
             assert!(answered(route_raw(&forkable, &expired)).starts_with("HTTP/1.1 408 "));
+            assert_eq!(
+                unstarted(),
+                ended(
+                    "deadline",
+                    "request_timeout",
+                    "fork request deadline exceeded"
+                )
+            );
             assert!(live::lock(&registry).next_retired().is_none());
             forkable.request_seconds = seconds;
             let child = fork(0, "");
@@ -5561,12 +6033,43 @@ mod tests {
             };
             assert!(answered(route_raw(&serving_terse, &child)).starts_with("HTTP/1.1 404 "));
             rejected(&child.replace("Bearer secret-token", "Bearer wrong"), 401);
+            assert_eq!(unstarted(), []);
+            // A bad body counts as a lost reply only on a generation endpoint.
+            for path in [
+                "/v1/messages/count_tokens?beta=true",
+                "/v1/tokspur/forks/release",
+            ] {
+                rejected(&post(path, "{}"), 400);
+                assert_eq!(unstarted(), [], "{path}");
+            }
+            rejected(&post("/v1/tokspur/forks", "{}"), 400);
+            assert_eq!(
+                unstarted(),
+                ended(
+                    "refused",
+                    "invalid_request_error",
+                    "invalid live fork request"
+                )
+            );
             rejected(
                 &child.replacen("\r\n", "\r\nX-Tokspur-Forkable: 1\r\n", 1),
                 400,
             );
+            assert_eq!(unstarted().len(), 1);
             rejected(&fork(0, r#","from":"latest""#), 409);
+            assert_eq!(
+                unstarted(),
+                ended("refused", "fork_error", "fork point unavailable")
+            );
             rejected(&fork(1, ""), 400);
+            assert_eq!(
+                unstarted(),
+                ended(
+                    "refused",
+                    "invalid_request_error",
+                    "fork exceeds the model context"
+                )
+            );
             assert_eq!(live::lock(&registry).next_retired(), None);
 
             let peer = std::thread::scope(|scope| {
@@ -5602,7 +6105,13 @@ mod tests {
             );
             assert!(answered(route_raw(&forkable, &release)).starts_with("HTTP/1.1 200 "));
             rejected(&release, 404);
+            // Neither the served fork nor a release leaves a record here.
+            assert_eq!(unstarted(), []);
             rejected(&child, 404);
+            assert_eq!(
+                unstarted(),
+                ended("refused", "fork_error", "fork handle unavailable")
+            );
             let mut roots = live::lock(&registry);
             assert!(roots.admitted(&user));
             assert!(roots.next_retired().is_none());
@@ -5695,10 +6204,55 @@ mod tests {
             drop((job, other, first, second));
             assert!(answered(route_raw(&live, &point)).starts_with("HTTP/1.1 409 "));
             live.request_seconds = 0;
+            live.telemetry = Some(&output.records);
             assert!(answered(route_raw(&live, &latest)).starts_with("HTTP/1.1 408 "));
+            assert_eq!(
+                unstarted(),
+                ended("deadline", "fork_error", "fork request deadline exceeded")
+            );
             let mut roots = live::lock(&registry);
             assert!(roots.completed_request(0).is_none());
             assert_eq!(roots.evict_lru(Instant::now(), None), Some(parent.root));
+        }
+
+        // Ordinary serving holds its waiting limit behind the running
+        // request, then refuses and names the limit it refused at.
+        for (limit, message) in [
+            (1, "one waiting request already admitted"),
+            (3, "waiting requests already admitted"),
+        ] {
+            *pending.lock().unwrap() = AgentQueue::new(1).with_waiting(limit);
+            let mut serving = make_serving(false);
+            // The record is written only under telemetry and does not change the answer.
+            serving.telemetry = (limit == 3).then_some(&output.records);
+            assert_eq!(unstarted(), []);
+            let mut clients = vec![route_raw(&serving, &req_bearer)];
+            let running = pending.lock().unwrap().take().unwrap();
+            for _ in 0..limit {
+                clients.push(route_raw(&serving, &req_bearer));
+            }
+            let refused = answered(route_raw(&serving, &req_bearer));
+            assert!(refused.starts_with("HTTP/1.1 429 "), "{refused}");
+            assert!(
+                refused.contains(message) && refused.contains("rate_limit_error"),
+                "{refused}"
+            );
+            // Only the refused request leaves a record on this thread, and only under telemetry.
+            let records = if limit == 3 {
+                ended("refused", "queue_full", message)
+            } else {
+                vec![]
+            };
+            assert_eq!(unstarted(), records);
+            let mut queue = pending.lock().unwrap();
+            queue.finish(None);
+            drop(running);
+            for _ in 0..limit {
+                assert!(queue.take().is_some());
+                queue.finish(None);
+            }
+            assert!(queue.is_idle());
+            drop(clients);
         }
 
         // Live mode changes the default only for eligible Chat Completions.
@@ -5786,10 +6340,20 @@ mod tests {
                     "{extra} {reply}"
                 );
             }
+            serving.telemetry = Some(&output.records);
             for request in [&req_bearer, &responses_req] {
                 let reply = send_raw(&serving, request);
                 assert!(reply.starts_with("HTTP/1.1 422 "), "{reply}");
+                assert_eq!(
+                    unstarted(),
+                    ended(
+                        "refused",
+                        "unsupported_live_request",
+                        "live forks require greedy text chat with thinking off, no tools and no custom stops",
+                    )
+                );
             }
+            serving.telemetry = None;
             let invalid = send_raw(&serving, &chat(r#","temperature":"bad""#));
             assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
         }
@@ -5855,11 +6419,42 @@ mod tests {
             def,
             PerfEnvConfig {
                 agents: 1,
+                waiting: 1,
                 kv_mode: KvMode::Auto,
                 agent_batch: AgentBatchMode::Off,
                 agent_batch_explicit: false,
                 qsa_range: None,
             }
+        );
+
+        // The waiting limit is one digit from 1 to 8 and belongs to the ordinary server.
+        let waiting = |pairs: &[(&str, &str)]| {
+            validate_perf_env_with(&valid_share_worker, true, env_from(pairs))
+        };
+        for limit in [1, 3, 8] {
+            let text = limit.to_string();
+            let set = waiting(&[("TOKSPUR_WAITING_REQUESTS", &text)]).unwrap();
+            assert_eq!((set.agents, set.waiting), (1, limit));
+        }
+        for bad in ["0", "9", "03", "", "x", "-1"] {
+            assert!(
+                waiting(&[("TOKSPUR_WAITING_REQUESTS", bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            waiting(&[
+                ("TOKSPUR_AGENTS", "4"),
+                ("TOKSPUR_KV_MODE", "share"),
+                ("TOKSPUR_WAITING_REQUESTS", "3"),
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            waiting(&[("TOKSPUR_AGENTS", "4"), ("TOKSPUR_KV_MODE", "share")])
+                .unwrap()
+                .waiting,
+            1
         );
 
         // 2. Primary `TOKSPUR_*` and legacy `TOKSPUR_PERF_*` aliases both work, and identical pairs succeed.
@@ -6475,7 +7070,7 @@ for raw in sys.stdin:
                         &condition,
                         &state,
                         false,
-                        false,
+                        None,
                         false,
                     );
                 });
@@ -6815,10 +7410,11 @@ mod readiness_network_tests {
             let available = AtomicBool::new(true);
             let pending = Mutex::new(AgentQueue::new(1));
             let condition = Condvar::new();
+            let output = Output::start(std::io::sink()).unwrap();
             let serving = Serving {
                 listener: &listener,
                 ready_value: &ready,
-                telemetry_stdout: true,
+                telemetry: Some(&output.records),
                 worker_pid: None,
                 guardian_pid: None,
                 alias: "tokspur",

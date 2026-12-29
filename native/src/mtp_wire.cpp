@@ -5,6 +5,7 @@
 #include "tokspur/raw_decode_wire.hpp"
 #include "tokspur/serve.hpp"
 #include "tokspur/serve_verify8.hpp"
+#include "tokspur/speculative_controls.hpp"
 #ifdef TOKSPUR_PRIVATE_Q8_THREE_ROWS
 #include "tokspur/owned_worker.hpp"
 #endif
@@ -674,7 +675,22 @@ void validate_mtp_ready(const Json& value, std::string_view expected_draft_atten
     for (const auto name : {"lookup_match_tokens", "lookup_history_tokens", "lookup_proposal_tokens", "lookup_verification_budget_bytes",
         "lookup_caller_host_bytes", "lookup_verification_charged_bytes"}) need(!integer(value, name), "MTP cannot prepare greedy lookup state");
     const auto host = integer(value, "verification_host_bytes"), gpu = integer(value, "verification_gpu_bytes");
-    const uint64_t verify_budget_cap = (expected_depth == 7 && dflash2_max_proposals(value) > 7u) ? (256ull << 20) : (128ull << 20);
+    const auto* rows = value.find("native_dflash2_verify_rows");
+    const bool capped = rows && parse_dflash2_verify_rows(rows->string()).capped;
+    need(capped == bool(value.find("native_dflash2_prepared_rows")), "DFlash2 verifier capacity does not match row policy");
+    bool wide = expected_depth == 7 && dflash2_max_proposals(value) > 7u;
+    if (capped) {
+        need(expected_depth == 7 && integer(value, "native_dflash2_max_drafts") == 7u && !value.find("native_dflash2_burst_max_drafts") &&
+            !value.find("native_measured_controller") && !value.find("native_measured_timing_schema"),
+            "eight-row DFlash2 verification requires seven drafts without bursts or a measured controller");
+        const bool nax = get(value, "native_verify_nax").boolean(), m8 = get(value, "native_verify_nax_m8").boolean();
+        const auto ane = parse_dflash2_ane_mode(get(value, "native_dflash2_ane").string());
+        const auto prepared = integer(value, "native_dflash2_prepared_rows");
+        need(!m8 || nax, "DFlash2 M8 verification requires NAX");
+        need(prepared == 8 || (prepared == 16 && m8 && ane != DFlash2AneMode::full), "inconsistent DFlash2 verifier capacity");
+        wide = prepared == 16;
+    }
+    const uint64_t verify_budget_cap = wide ? (256ull << 20) : (128ull << 20);
     need(host && gpu && host <= verify_budget_cap && gpu <= verify_budget_cap - host &&
         integer(value, "verification_tape_payload_bytes") && integer(value, "verification_tape_payload_bytes") <= gpu,
         "MTP verifier workspace/tape budget");
@@ -736,6 +752,14 @@ MtpWireReply::MtpWireReply(const Json& ready, const Json& previous, const Json& 
     }
     reset_ = get(job_, "reset").boolean(); inputs_ = uint32_t(get(job_, "tokens").array().size());
     const auto outputs = integer(job_, "generate");
+    if (const auto anchor = generation_.authoritative_anchor) {
+        need(depth_ == 7 && generation_.begin && !abort_ && !reset_ && !inputs_ && outputs &&
+            !job_.find("plain_start_frames") && real(get(previous_, "sampling"), "temperature") == 0,
+            "authoritative first-token anchor requires a greedy depth-7 generation start");
+        need(*anchor < 248320 && integer(previous_, "prefill_first_token") == *anchor &&
+            integer(previous_, "prefill_first_prefix") == integer(previous_, "committed_prefix"),
+            "authoritative first-token anchor differs from the prefill preview");
+    }
     if (const auto* inherit = job_.find("lane_inherit_seed")) {
         need(inherit->boolean() && reset_ && inputs_ > 0 && outputs == 0,
             "MTP lane seed inheritance requires a fresh input packet");
@@ -910,6 +934,8 @@ void MtpWireReply::event(const Json& value) {
         keys(value, {"event", "id", "source_logit", "committed_prefix", "token_prefix", "round_committed_prefix", "entropy_words", "gpu_profile"});
         const auto id = integer(value, "id"), words = integer(value, "entropy_words");
         need(count_ < maximum_ && id < 248320 && words >= last_words_ && get(value, "gpu_profile").is_null(), "MTP token/entropy bound");
+        if (!count_ && generation_.authoritative_anchor)
+            need(id == *generation_.authoritative_anchor, "MTP first token differs from the authoritative anchor");
         static_cast<void>(real(value, "source_logit"));
         if (pending_tokens_) {
             need(integer(value, "committed_prefix") == round_end_ && integer(value, "round_committed_prefix") == round_end_ &&
@@ -929,7 +955,7 @@ void MtpWireReply::event(const Json& value) {
 
 void MtpWireReply::finish(const Json& done) {
     need(mapped_weight_limit(done) == mapped_weight_limit(ready_), "MTP immutable preparation drift");
-    for (const char* name : {"native_controller_policy_digest", "native_prepared_validation", "native_measured_controller", "native_measured_timing_schema", "native_dflash2_draft_policy", "native_dflash2_burst_max_drafts", "native_target_m8_split_digest", "native_verify_narrow_rows", "native_pack_shared_mapping"}) {
+    for (const char* name : {"native_controller_policy_digest", "native_prepared_validation", "native_measured_controller", "native_measured_timing_schema", "native_dflash2_draft_policy", "native_dflash2_verify_rows", "native_dflash2_prepared_rows", "native_dflash2_ane", "native_verify_nax", "native_verify_nax_m8", "native_dflash2_max_drafts", "native_dflash2_burst_max_drafts", "native_target_m8_split_digest", "native_verify_narrow_rows", "native_pack_shared_mapping"}) {
         const auto* policy = ready_.find(name), *observed = done.find(name);
         need(bool(policy) == bool(observed) && (!policy || policy->dump() == observed->dump()), "controller or validation policy differs from startup negotiation");
     }

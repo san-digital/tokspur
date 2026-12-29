@@ -854,6 +854,222 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
     }
 }
 
+void test_canonical_tile64_miss_width_invariance(const char* metallib) {
+    {
+        MetalGraph probe(metallib, 64ull << 20);
+        if (!probe.supports_metal4()) return;
+    }
+    // Exercise canonical Flash-Next verification (verify_canonical + verify_flash_native_m16 +
+    // verify_flash_fused_mix_hc) across all widths w = 1..16 when Q8 Tile64 entries are absent
+    // (mode 0: cache disabled globally on GGUF; mode 1: partial SwiGLU miss on q8_lanes_v1 where gate has Tile64 and up does not).
+    constexpr uint32_t max_w = 16u;
+    const ResidualShape rshape{4u, 2560u, 32u};
+    const uint32_t stream_width = rshape.branches * rshape.channels; // 10240
+    const uint32_t hidden = 512u, vocab = 4096u, ple_emb = 256u;
+    const float eps = 1e-6f;
+
+    const auto down_bytes = make_q8_gguf_matrix(rshape.rank, stream_width, 9101u);
+    const auto up_bytes = make_q8_gguf_matrix(stream_width, rshape.rank, 9102u);
+    const auto out_bytes = make_q8_gguf_matrix(vocab, rshape.channels, 9103u);
+    const auto gate_gguf = make_q8_gguf_matrix(hidden, rshape.channels, 9104u);
+    const auto sup_gguf = make_q8_gguf_matrix(hidden, rshape.channels, 9105u);
+    const auto sdown_bytes = make_q8_gguf_matrix(rshape.channels, hidden, 9106u);
+    const auto ple_k_bytes = make_q8_gguf_matrix(stream_width, ple_emb, 9107u);
+    const auto ple_v_bytes = make_q8_gguf_matrix(rshape.channels, ple_emb, 9108u);
+
+    std::mt19937 rng(9199u);
+    std::uniform_real_distribution<float> fdist(-0.35f, 0.35f);
+    auto rand_f32 = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = fdist(rng);
+        return v;
+    };
+    const auto gains_f32 = rand_f32(rshape.channels);
+    const auto inject_f32 = rand_f32(size_t(rshape.branches) * stream_width);
+    const auto streams_f32 = rand_f32(size_t(max_w) * stream_width);
+    const auto x2560_f32 = rand_f32(size_t(max_w) * rshape.channels);
+    const auto ple_emb_f32 = rand_f32(size_t(max_w) * ple_emb);
+    const auto ple_gains_f32 = rand_f32(rshape.channels);
+    const auto ple_conv_w_f32 = rand_f32(size_t(stream_width) * 2u);
+    const auto ple_mem_f32 = rand_f32(stream_width);
+    std::vector<uint16_t> x2560_bf16(x2560_f32.size());
+    for (size_t i = 0; i < x2560_f32.size(); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &x2560_f32[i], sizeof(bits));
+        x2560_bf16[i] = uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    }
+
+    struct WidthCapture {
+        std::vector<float> proj, bf16in, swiglu, hc_in, final_log, ple_out;
+    };
+
+    for (int mode = 0; mode < 2; ++mode) {
+        auto run_width = [&](uint32_t steps) -> WidthCapture {
+            MetalGraph g(metallib, 512ull << 20);
+            g.configure_block_gemv(1u);
+            g.configure_small_gemv(16u);
+            g.configure_q8_tile64_cache(mode == 1);
+            g.configure_verify_nax(true, false);
+            g.configure_verify_nax_m8(true);
+            g.configure_verify_hc_gdn_fused(true);
+            g.configure_verify_canonical(true);
+            g.configure_verify_flash_fused_mix_hc(true);
+            g.configure_verify_flash_native_m16(true);
+            check(g.verify_canonical() && g.verify_flash_native_m16(), "canonical native m16 not active");
+            g.prepare_q8_matvec_many_all();
+            g.prepare_gdn_chunk();
+            g.prepare_hc_rows();
+            const std::array<std::pair<uint32_t, PrefillWeightLayout>, 0> no_moe{};
+            g.prepare_verify_nax(no_moe);
+            g.prepare_verify_hc_gdn_fused();
+            g.prepare_prefill_top10_mixture();
+
+            auto up_q8 = [&](const std::vector<std::byte>& bytes, uint32_t cols, uint32_t rows, const char* tag, bool reg_t64) {
+                const auto v = g.upload(bytes, tag, true);
+                if (reg_t64) {
+                    g.register_q8_matrix(v, cols, rows);
+                }
+                check(g.has_q8_tile64_entry(v, cols, rows) == reg_t64, "q8_tile64 registration mismatch");
+                return v;
+            };
+
+            // In mode 0, zero matrices have Tile64 entries; in mode 1, w_gate has Tile64 and w_sup does not (partial SwiGLU miss).
+            const auto w_down = up_q8(down_bytes, stream_width, rshape.rank, "t64miss.down", false);
+            const auto w_up = up_q8(up_bytes, rshape.rank, stream_width, "t64miss.up", false);
+            const auto w_out = up_q8(out_bytes, rshape.channels, vocab, "t64miss.out", false);
+            const auto w_gate = up_q8(gate_gguf, rshape.channels, hidden, "t64miss.gate", mode == 1);
+            const auto w_sup = up_q8(sup_gguf, rshape.channels, hidden, "t64miss.sup", false);
+            const auto w_sdown = up_q8(sdown_bytes, hidden, rshape.channels, "t64miss.sdown", false);
+            const auto w_ple_k = up_q8(ple_k_bytes, ple_emb, stream_width, "t64miss.plek", false);
+            const auto w_ple_v = up_q8(ple_v_bytes, ple_emb, rshape.channels, "t64miss.plev", false);
+
+            const auto w_gains = g.upload(std::as_bytes(std::span(gains_f32)), "t64miss.gains", true);
+            const auto w_inject = g.upload(std::as_bytes(std::span(inject_f32)), "t64miss.inject", true);
+            const auto streams_gpu = g.upload(std::as_bytes(std::span(streams_f32)), "t64miss.streams", false);
+            const auto x_gpu = g.upload(std::as_bytes(std::span(x2560_f32)), "t64miss.x", false);
+            const auto x_bf16_gpu = g.upload(std::as_bytes(std::span(x2560_bf16)), "t64miss.xbf16", false);
+
+            const ResidualWeights rw{w_gains, GpuMatrix{w_down, 8u}, GpuMatrix{w_up, 8u}, GpuMatrix{w_inject, 0u}};
+            const MixerWeights mw{w_gains, GpuMatrix{w_down, 8u}, GpuMatrix{w_up, 8u}};
+            ResidualScratch rs{
+                g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.rnorm"),
+                g.zeros(uint64_t(max_w) * rshape.rank * 4u, "t64miss.rbot"),
+                g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.rsc"),
+                g.zeros(uint64_t(max_w) * 16u * rshape.branches * 4u, "t64miss.rinj"),
+                g.zeros(uint64_t(max_w) * rshape.channels * 4u, "t64miss.rin"),
+                g.zeros(uint64_t(max_w) * rshape.branches * 4u, "t64miss.rscales"),
+            };
+
+            const auto y_proj = g.zeros(uint64_t(max_w) * hidden * 4u, "t64miss.yproj");
+            const auto y_bf16in = g.zeros(uint64_t(max_w) * hidden * 4u, "t64miss.ybf16in");
+            const auto y_swi = g.zeros(uint64_t(max_w) * hidden * 4u, "t64miss.yswi");
+            const auto y_sdown = g.zeros(uint64_t(max_w) * rshape.channels * 4u, "t64miss.ysdown");
+            const auto final_mix = g.zeros(uint64_t(max_w) * rshape.channels * 4u, "t64miss.fmix");
+            const auto final_log = g.zeros(uint64_t(max_w) * vocab * 4u, "t64miss.flog");
+
+            const uint64_t pred_proj = verify_nax_projection_dispatches(g, GpuMatrix{w_sup, 8u}, rshape.channels, hidden, steps);
+            const uint64_t pred_sdown = verify_nax_projection_dispatches(g, GpuMatrix{w_sdown, 8u}, hidden, rshape.channels, steps);
+            const uint64_t pred_hc = verify_nax_residual_read_dispatches(g, rw, rshape, steps);
+            const uint64_t pred_fin = verify_nax_final_dispatches(g, mw, GpuMatrix{w_out, 8u}, rs, rshape, vocab, steps);
+            const uint64_t expected_subtiles = steps > 8u ? 2ull : 1ull;
+            check(pred_proj == expected_subtiles && pred_sdown == expected_subtiles,
+                  "Tile64-miss projection dispatch prediction must split steps > 8 into 2 subtiles");
+
+            // Also verify verify_nax_moe_dispatches shared_part increases by +2 at steps > 8 when Tile64 is missing.
+            const auto dummy_router = g.zeros(uint64_t(rshape.channels) * 512u * 4u, "t64miss.rtr");
+            const auto dummy_srouter = g.zeros(uint64_t(rshape.channels) * 4u, "t64miss.srtr");
+            const auto dummy_exp_gu = g.zeros(64u, "t64miss.egu");
+            const auto dummy_exp_dn = g.zeros(64u, "t64miss.edn");
+            const MoeWeights moe_w{
+                GpuMatrix{dummy_router, 0u},
+                GpuMatrix{dummy_exp_gu, 8u},
+                GpuMatrix{dummy_exp_gu, 8u},
+                GpuMatrix{dummy_exp_dn, 8u},
+                GpuMatrix{w_gate, 8u},
+                GpuMatrix{w_sup, 8u},
+                GpuMatrix{w_sdown, 8u},
+                GpuMatrix{dummy_srouter, 0u},
+            };
+            const MoeShape moe_s{rshape.channels, hidden, 512u, 10u};
+            const uint64_t moe_d8 = verify_nax_moe_dispatches(g, moe_w, moe_s, 8u);
+            const uint64_t moe_d9 = verify_nax_moe_dispatches(g, moe_w, moe_s, 9u);
+            // Going 8 -> 9 without planar MoE switches routed_part from 3 (non-planar Q8) to 9*5=45 (+42),
+            // router_part from 1 to 2 (+1), and shared_part (swiglu + sdown) from 1+1=2 to 2+2=4 (+2) = +45 total.
+            check(moe_d9 - moe_d8 == 45ull, "Tile64-miss verify_nax_moe_dispatches shared_part subtile count mismatch");
+
+            // Also verify PLE dispatch accounting & execution across steps = 1..16.
+            const auto w_pg = g.upload(std::as_bytes(std::span(ple_gains_f32)), "t64miss.pleg", true);
+            const auto w_pconv = g.upload(std::as_bytes(std::span(ple_conv_w_f32)), "t64miss.plec", true);
+            const PleWeights ple_w{GpuMatrix{w_ple_k, 8u}, GpuMatrix{w_ple_v, 8u}, w_pg, w_pg, w_pg, w_pconv};
+            const PleShape ple_s{rshape.branches, rshape.channels, ple_emb, 2u, 1u};
+            RecurrentScratch ple_batch_rs{};
+            ple_batch_rs.residual = rs;
+            ple_batch_rs.intermediate_streams = g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.pleint");
+            const PleScratch ple_single = allocate_ple_scratch(g, ple_s);
+            const auto ple_emb_gpu = g.upload(std::as_bytes(std::span(ple_emb_f32)), "t64miss.pleemb", false);
+            const auto ple_cur_mem = g.upload(std::as_bytes(std::span(ple_mem_f32)), "t64miss.plecur", false);
+            const auto ple_pfx_mem = g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.plepfx");
+            const auto ple_nxt_mem = g.zeros(stream_width * 4u, "t64miss.plenxt");
+            const auto ple_out_gpu = g.zeros(uint64_t(max_w) * stream_width * 4u, "t64miss.pleout");
+            const uint64_t pred_ple = verify_nax_ple_dispatches(g, ple_w, ple_batch_rs, ple_s, steps);
+            check(pred_ple == 4ull + 2ull * expected_subtiles + 2ull * steps,
+                  "Tile64-miss PLE dispatch prediction mismatch");
+
+            const GpuRowsF32 in_x{g.slice(x_gpu, 0, uint64_t(steps) * rshape.channels * 4u), steps, rshape.channels, rshape.channels * 4ull};
+            const GpuRowsF32 in_x_bf16{g.slice(x_bf16_gpu, 0, uint64_t(steps) * rshape.channels * 2u), steps, rshape.channels, rshape.channels * 2ull};
+            const GpuRowsF32 out_swi{g.slice(y_swi, 0, uint64_t(steps) * hidden * 4u), steps, hidden, hidden * 4ull};
+            const GpuRowsF32 out_bf16in{g.slice(y_bf16in, 0, uint64_t(steps) * hidden * 4u), steps, hidden, hidden * 4ull};
+
+            g.begin();
+            {
+                VerifyNaxScopeGuard scope(g, true);
+                encode_verify_nax_projection(g, GpuMatrix{w_sup, 8u}, x_gpu, y_proj, rshape.channels, hidden, steps);
+                encode_verify_nax_projection(g, GpuMatrix{w_sdown, 8u}, y_proj, y_sdown, hidden, rshape.channels, steps);
+                g.nax_m8_dense_q8_bf16in(w_sup, in_x_bf16, out_bf16in);
+                g.verify_nax_dense_q8_swiglu(w_gate, w_sup, in_x, out_swi);
+                encode_verify_nax_residual_read(g, rw, rs, streams_gpu, rshape, steps, eps);
+                encode_verify_nax_final_logits(g, mw, GpuMatrix{w_out, 8u}, rs, streams_gpu, final_mix, final_log, rshape, vocab, steps, eps);
+                encode_verify_nax_ple(g, ple_w, ple_single, ple_batch_rs, ple_emb_gpu, streams_gpu, ple_cur_mem, ple_pfx_mem, ple_nxt_mem, ple_out_gpu, ple_s, steps, eps);
+            }
+            const auto batch = g.submit();
+            const uint64_t expected_total = pred_proj + pred_sdown + expected_subtiles + expected_subtiles + pred_hc + pred_fin + pred_ple;
+            check(batch.dispatches == expected_total,
+                  "Tile64-miss submitted dispatches differed from predicted verify_nax dispatches");
+
+            auto read_vec = [&](GpuView v, size_t elems) {
+                std::vector<float> host(elems);
+                g.read(g.slice(v, 0, elems * 4u), std::as_writable_bytes(std::span(host)));
+                return host;
+            };
+            return WidthCapture{
+                read_vec(y_proj, size_t(steps) * hidden),
+                read_vec(y_bf16in, size_t(steps) * hidden),
+                read_vec(y_swi, size_t(steps) * hidden),
+                read_vec(rs.input, size_t(steps) * rshape.channels),
+                read_vec(final_log, size_t(steps) * vocab),
+                read_vec(ple_out_gpu, size_t(steps) * stream_width),
+            };
+        };
+
+        const auto ref16 = run_width(max_w);
+        for (uint32_t w = 1u; w < max_w; ++w) {
+            const auto cur = run_width(w);
+            auto check_prefix_0ulp = [&](const std::vector<float>& got, const std::vector<float>& full, const char* label) {
+                check(got.size() <= full.size(), "prefix larger than w=16 reference");
+                std::vector<float> expected(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(got.size()));
+                assert_exact_f32(expected, got, label);
+            };
+            check_prefix_0ulp(cur.proj, ref16.proj, "tile64_miss.proj");
+            check_prefix_0ulp(cur.bf16in, ref16.bf16in, "tile64_miss.bf16in");
+            check_prefix_0ulp(cur.swiglu, ref16.swiglu, "tile64_miss.swiglu");
+            check_prefix_0ulp(cur.hc_in, ref16.hc_in, "tile64_miss.hc_in");
+            check_prefix_0ulp(cur.final_log, ref16.final_log, "tile64_miss.final_log");
+            check_prefix_0ulp(cur.ple_out, ref16.ple_out, "tile64_miss.ple_out");
+        }
+    }
+    std::cout << "canonical Tile64-miss width invariance [w=1..16, full + partial SwiGLU miss] 0-ULP exact + dispatch counts passed\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -872,6 +1088,7 @@ int main(int argc, char** argv) {
         test_sticky_nonfinite_guards(argv[1]);
         test_flash_next_m8_fused_parity(argv[1], false);
         test_flash_next_m8_fused_parity(argv[1], true);
+        test_canonical_tile64_miss_width_invariance(argv[1]);
         std::cout << "verify_hc_gdn_fused: all layouts, split policies, step widths and non-finite guards passed\n";
         return 0;
     } catch (const std::exception& error) {

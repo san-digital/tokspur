@@ -38,6 +38,33 @@ private:
     std::string value_;
 };
 
+const Json* tool_properties(const Json& request, const Json::Array* tools, std::string_view name) {
+    if (const auto* hidden = request.find("history_properties"); hidden && hidden->kind() == Json::Kind::object) {
+        if (const auto* properties = hidden->find(name)) return properties;
+    }
+    if (!tools) return nullptr;
+    for (const auto& tool : *tools) {
+        const auto* function = tool.find("function");
+        if (!function) function = &tool;
+        if (function->kind() != Json::Kind::object) continue;
+        const auto* key = function->find("name");
+        if (!key || key->kind() != Json::Kind::string || key->string() != name) continue;
+        const auto* schema = function->find("parameters");
+        if (schema && schema->kind() == Json::Kind::object) return schema->find("properties");
+    }
+    return nullptr;
+}
+
+bool needs_quotes(const Json* properties, std::string_view key, std::string_view raw) {
+    const auto* field = properties && properties->kind() == Json::Kind::object ? properties->find(key) : nullptr;
+    const auto* type = field && field->kind() == Json::Kind::object ? field->find("type") : nullptr;
+    if (type && type->kind() == Json::Kind::string && type->string() == "string" && !field->find("anyOf")) return false;
+    // History can contain more nodes and bytes than a newly generated call.
+    try { static_cast<void>(parse_json(raw)); }
+    catch (const FormatError&) { return false; }
+    return true;
+}
+
 bool whitespace(uint32_t c) {
     // Python-style str.strip semantics used by the pinned template, not NFC.
     return (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0 || c == 0x1680 ||
@@ -226,7 +253,7 @@ std::string chat_trim(std::string_view value) {
     return output;
 }
 
-std::string template_json(const Json& value) {
+static std::string template_json(const Json& value, bool exact_decimals) {
     Builder output;
     const auto quoted = [&](std::string_view text) {
         static_cast<void>(unicode_scalar_count(text));
@@ -257,8 +284,11 @@ std::string template_json(const Json& value) {
             case Json::Kind::boolean: output.add(item.boolean() ? "true" : "false"); break;
             case Json::Kind::number: {
                 const auto text = item.number_lexeme();
-                if (text.find_first_of(".eE") != std::string_view::npos) output.add(float_json(text));
-                else { require(text.size() <= 4300, "chat integer exceeds digit limit"); output.add(text == "-0" ? "0" : text); }
+                if (text.find_first_of(".eE") != std::string_view::npos) {
+                    // Check the same range for every number. Tool validation compares the original decimal.
+                    const auto formatted = float_json(text);
+                    output.add(exact_decimals ? text : std::string_view(formatted));
+                } else { require(text.size() <= 4300, "chat integer exceeds digit limit"); output.add(text == "-0" ? "0" : text); }
                 break;
             }
             case Json::Kind::string: quoted(item.string()); break;
@@ -280,6 +310,8 @@ std::string template_json(const Json& value) {
     visit(value, 0);
     return output.finish();
 }
+
+std::string template_json(const Json& value) { return template_json(value, false); }
 
 ChatStrings extract_flash_next_literals(std::string_view source) {
     const auto values = literals(source);
@@ -304,7 +336,7 @@ RenderedChat ChatRenderer::render(const Json& request) const {
         static_cast<void>(value);
         require(name == "messages" || name == "tools" || name == "enable_thinking" || name == "preserve_thinking" ||
                 name == "add_generation_prompt" || name == "reasoning_effort" || name == "late_system_policy" ||
-                name == "parse_tool_arguments", "unknown chat request field");
+                name == "history_properties" || name == "parse_tool_arguments", "unknown chat request field");
     }
     const auto* raw_messages = request.find("messages");
     require(raw_messages, "no messages provided");
@@ -361,7 +393,7 @@ RenderedChat ChatRenderer::render(const Json& request) const {
         output.add("<|im_start|>system\n");
         if (!instructions.empty()) { output.add(instructions); output.add("\n\n"); }
         output.add(strings_.tools_header);
-        for (const auto& tool : *tools) { static_cast<void>(tool.object()); output.add("\n"); output.literal(template_json(tool)); }
+        for (const auto& tool : *tools) { static_cast<void>(tool.object()); output.add("\n"); output.literal(template_json(tool, true)); }
         output.add("\n</tools>"); output.add(strings_.tool_instructions);
         if (!merged_system.empty()) { output.add("\n\n"); output.literal(merged_system); }
         output.add("<|im_end|>\n");
@@ -404,11 +436,12 @@ RenderedChat ChatRenderer::render(const Json& request) const {
                     if (const auto* args = function.find("arguments"); args && !args->is_null()) {
                         if (args->kind() == Json::Kind::object) {
                             require(args->object().size() <= 256, "too many tool parameters");
+                            const auto* properties = tool_properties(request, tools, name->string());
                             for (const auto& [key, argument] : args->object()) {
                                 safe_name(key, false);
                                 output.add("<parameter="); output.add(key); output.add(">\n");
-                                if (argument.kind() == Json::Kind::string) output.parameter(argument.string());
-                                else output.parameter(template_json(argument));
+                                if (argument.kind() == Json::Kind::string && !needs_quotes(properties, key, argument.string())) output.parameter(argument.string());
+                                else output.parameter(template_json(argument, true));
                                 output.add("\n</parameter>\n");
                             }
                         } else if (args->kind() == Json::Kind::string) require(chat_trim(args->string()).empty(), "parse nonempty JSON-string tool arguments before raw template rendering");

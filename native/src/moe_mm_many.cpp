@@ -5,14 +5,31 @@
 #include "tokspur/operator_checkpoints.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 
 namespace tokspur {
 namespace {
+std::atomic<uint32_t>& qwen4_fp32_layer_mask_slot() {
+    static std::atomic<uint32_t> slot{[]() -> uint32_t {
+        const char* raw = std::getenv("TOKSPUR_QWEN4_FP32_LAYER_MASK");
+        if (!raw || !*raw) return 0xffu;
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(raw, &end, 0);
+        if (end == raw || *end != '\0' || parsed > 0xfful) {
+            throw FormatError("TOKSPUR_QWEN4_FP32_LAYER_MASK must be an 8-bit integer (0..0xff)");
+        }
+        return static_cast<uint32_t>(parsed);
+    }()};
+    return slot;
+}
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
 // Protect the first two four-layer attention cycles from expert input rounding.
 // Small batches (including the prompt tail) stay entirely on the FP32 path.
 bool preserve_qwen4_experts(const MoeWeights& w, uint32_t n) {
-    return w.qwen4_prefill_layer != UINT32_MAX && (n < 1024u || w.qwen4_prefill_layer < 8u);
+    if (w.qwen4_prefill_layer == UINT32_MAX) return false;
+    if (n < 1024u) return true;
+    return w.qwen4_prefill_layer < 8u && ((qwen4_fp32_layer_mask() & (1u << w.qwen4_prefill_layer)) != 0u);
 }
 #endif
 void need(bool ok,const char* why){if(!ok)throw FormatError(why);}
@@ -47,6 +64,13 @@ MoeScratch token(MetalGraph& g,const MoeScratch& s,MoeShape shape,uint32_t at){
     return {v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9]};
 }
 GpuView active(MetalGraph& g,GpuView v,uint64_t width,uint32_t n){return g.slice(v,0,checked_mul(checked_mul(width,n),4));}
+}
+uint32_t qwen4_fp32_layer_mask() {
+    return qwen4_fp32_layer_mask_slot().load(std::memory_order_relaxed);
+}
+void set_qwen4_fp32_layer_mask(uint32_t mask) {
+    need(mask <= 0xffu, "Qwen4 early-layer FP32 mask must fit 8 bits");
+    qwen4_fp32_layer_mask_slot().store(mask, std::memory_order_relaxed);
 }
 MoeMmManyScratch allocate_moe_mm_many_scratch(MetalGraph& g,MoeShape shape,uint32_t capacity,bool allow_nax_2k,bool allow_nax_4k){
     const auto b=moe_mm_many_bytes(shape,capacity,allow_nax_2k,allow_nax_4k);std::array<GpuView,13> v{};

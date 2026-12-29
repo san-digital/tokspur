@@ -30,6 +30,9 @@ def extract(source, *, include_prefill_timing=False):
         parts.extend(
             (
                 between("using Clock =", "\ndouble milliseconds("),
+                between(
+                    "// BEGIN S0 width audit helpers.", "// END S0 width audit helpers."
+                ),
                 between("Json number(", "\n#ifdef TOKSPUR_PRIVATE_GROUPED_MM"),
                 between(
                     "Json prefill_timing_json(", "\nJson verify_nax_batch_metadata("
@@ -77,6 +80,171 @@ void check_saved_prefill_timing() {
 """
 
 
+# Only the standalone protocol harness runs the S0 checks. The lookup and HC fixtures reuse CHECKS.
+S0_DIAGNOSTIC_CHECKS = r"""
+void check_s0_widths() {
+    constexpr uint32_t context = 32768u, prefix = context - 16u;
+    uint32_t position = prefix, last_token = 19u;
+    for (const uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u}) {
+        uint32_t staged = 0;
+        for (uint32_t it = 0; it < 18; ++it) {
+            s0_prepare_bench_sample(it, [&] { position = prefix; last_token = 19u; return true; }, [&] {
+                require(position + width <= context && last_token == 19u, "staging used the previous width's prefix");
+                ++staged;
+            });
+            require(position == prefix && staged == 1, "timed input was restaged or not restored");
+            position += width;
+            last_token = 23u + width;
+        }
+    }
+    refuses([] { s0_prepare_bench_sample(0, [] { return false; }, [] { throw std::runtime_error("staged after failed restore"); }); },
+        "width benchmark accepted a failed restore");
+
+    const QsaShape flash{2560, 24, 2, 256, 4, 128, 64, 4, 2048, context};
+    const QsaShape qwen{2048, 16, 2, 256, 4, 128, 64, 4, 2048, context};
+    const Json g12("g12"), one("per_row_splits1"), eight("per_row_splits8");
+    auto smaller = flash;
+    smaller.query_heads = 12;
+    smaller.kv_heads = 1;
+    refuses([&] { S0WidthQsa(smaller, &one).route(2048, 4, true); }, "12x1 geometry accepted a Flash control");
+    auto short_budget = flash;
+    short_budget.token_budget = 1024;
+    refuses([&] { S0WidthQsa(short_budget, &eight).route(2048, 4, true); }, "unsupported budget silently fell back to one split");
+    const auto check_route = [](const Json& route, const char* mode, uint32_t splits, bool fused) {
+        require(field(route, "mode").string() == mode && field(route, "gate_fused").boolean() == fused &&
+            (splits ? field(route, "splits").unsigned_integer() == splits : field(route, "splits").is_null()), "incorrect QSA route");
+    };
+    {
+        const S0WidthQsa qsa(flash, nullptr);
+        check_route(qsa.route(2048, 8, true), "g12", 16, false);
+        check_route(qsa.route(2048, 16, true), "g12", 8, false);
+        check_route(qsa.route(2048, 4, false), "non_nax", 0, false);
+        require(qsa.flash_mode(qsa.route(2048, 4, false)).is_null(), "reported G12 without a NAX verifier");
+    }
+    {
+        const S0WidthQsa qsa(qwen, nullptr);
+        check_route(qsa.route(2047, 4, false), "non_nax", 0, false);
+        check_route(qsa.route(2048, 4, true), "per_row_splits8", 8, true);
+        require(qsa.flash_mode(qsa.route(2048, 4, true)).is_null(), "reported Flash mode for Qwen4");
+    }
+    {
+        const S0WidthQsa qsa(flash, &one);
+        check_route(qsa.route(2048, 4, true), "per_row_splits1", 1, false);
+        require(qsa_nax_attention_dispatches(2048, 4, flash, true) == 1, "single-split launch count");
+    }
+    {
+        const S0WidthQsa qsa(flash, &eight);
+        check_route(qsa.route(2048, 1, true), "non_nax", 0, false);
+        check_route(qsa.route(2048, 4, true), "per_row_splits8", 8, true);
+        require(qsa.flash_mode(qsa.route(2048, 4, true)).string() == eight.string() &&
+            qsa_nax_attention_dispatches(2048, 4, flash, true) == 2, "split reduction route");
+        refuses([&] { qsa.route(2047, 4, true); }, "short grouped lane silently fell back to one split");
+    }
+    for (const auto& shape : {flash, qwen}) {
+        const S0WidthQsa canonical(shape, nullptr, true);
+        for (const auto prefix : {1u, 32u, 33u, 224u, 225u}) {
+            check_route(canonical.route(prefix - 1, 1, true), "per_row_splits8", 8, true);
+            require(qsa_nax_attention_dispatches(prefix - 1, 1, shape, true, true) == 2, "canonical short split reduction skipped");
+        }
+    }
+    for (const auto* mode : {&g12, &one, &eight}) {
+        refuses([&] { S0WidthQsa(flash, mode).route(2048, 4, false); }, "forced mode accepted without verifier support");
+        refuses([&] { S0WidthQsa(qwen, mode).route(2048, 4, true); }, "Qwen4 accepted a Flash control");
+        require(flash_verify_per_row_qsa_diag() == FlashVerifyPerRowQsaDiag::off, "diagnostic mode leaked after refusal");
+    }
+}
+void check_post_reply() {
+    const std::string done = R"({"event":"done"})";
+    std::ostringstream wire;
+    TargetReply first;
+    first.finish(wire, done);
+    require(first.closed && wire.str() == done + "\n", "command still open during prefetch");
+    require(!optional_cache_copy([]() -> bool { throw FormatError("unexpected EOF during embedding tensor pread"); }),
+            "failed optional read published");
+    require(!optional_cache_copy([]() -> bool { throw std::bad_alloc(); }), "failed snapshot allocation published");
+    require(!optional_cache_copy([] { return false; }), "incomplete snapshot published");
+    refuses([&] { first.finish(wire, "error"); }, "diagnostic cleanup sent a second terminal event");
+    require(wire.str() == done + "\n", "post-reply failure changed the wire");
+    TargetReply second;
+    require(!second.closed && optional_cache_copy([] { return true; }), "next command could not prepare a snapshot");
+    second.finish(wire, done);
+    require(second.closed && wire.str() == done + "\n" + done + "\n", "subsequent command did not finish cleanly");
+
+    TargetReply failed;
+    std::ostringstream broken;
+    broken.setstate(std::ios::badbit);
+    refuses([&] { failed.finish(broken, done); }, "broken terminal write succeeded");
+    require(failed.closed, "failed terminal write allowed an error reply");
+    bool driver_failed = false;
+    try {
+        static_cast<void>(optional_cache_copy([]() -> bool { throw std::runtime_error("driver failure"); }));
+    } catch (const std::runtime_error&) {
+        driver_failed = true;
+    }
+    require(driver_failed, "worker reused after driver failure");
+
+    constexpr uint64_t mib = 1ull << 20, budget = 384 * mib;
+    const ParkedUsage full{300 * mib, 0};
+    require(!full.can_stage(budget, 200 * mib), "snapshot overcommitted a nearly full cache");
+    require(full.can_stage(budget, 84 * mib) && !full.can_stage(budget, 84 * mib + 1), "snapshot admission boundary changed");
+    require(!ParkedUsage{budget + 1, 0}.can_stage(budget, 1), "over-budget lane charge wrapped");
+    const ParkedUsage on_entry{300 * mib, 84 * mib};
+    require(on_entry.total() == budget && !on_entry.can_stage(budget, 1), "idle snapshot missing from parking charge");
+    require(ParkedUsage{budget, 0}.total() == on_entry.total(), "snapshot transfer charged the payload twice");
+}
+
+void check_s0_diagnostics() {
+    check_s0_widths();
+    S0LogitTotals boundary, rollback;
+    boundary.add(0, 0);
+    rollback.add(1, 1);
+    rollback.add(0, 0);
+    boundary.add(rollback.bit_mismatches, rollback.max_ulp);
+    require(boundary.bit_mismatches == 1 && boundary.max_ulp == 1, "rollback-only logit drift missing from boundary audit");
+    boundary.add(2, 3);
+    boundary.add(1, 1);
+    require(boundary.bit_mismatches == 4 && boundary.max_ulp == 3, "boundary audit lost an earlier maximum");
+    require(!s0_layer_mask_control(true, nullptr, nullptr), "ordinary SSD worker enabled mask changes");
+    for (const char* mask : {"0xff", "0x00"}) {
+        refuses([&] { s0_layer_mask_control(true, mask, nullptr); }, "persistent prefix accepted with an explicit initial mask");
+        require(!s0_layer_mask_control(false, mask, nullptr), "initial mask enabled runtime changes");
+        require(s0_layer_mask_control(false, mask, "1"), "RAM-only mask sweep refused");
+    }
+    for (const char* opt_in : {"1", "0", ""}) {
+        refuses([&] { s0_layer_mask_control(true, nullptr, opt_in); }, "persistent prefix accepted with a runtime mask control");
+    }
+    const auto solo = parse_json(R"({"s0_width_audit":true})");
+    const auto short_plan = s0_width_plan(solo, 2, 18, 0, 10, false);
+    require(!short_plan.slots && short_plan.reference_steps == 16 && !short_plan.run_boundary && !short_plan.only_boundary,
+        "ordinary width-eight audit plan changed");
+    refuses([&] { s0_width_plan(solo, 3, 18, 8, 10, false); }, "serial reference past context accepted");
+    refuses([&] { s0_width_plan(solo, 2, 18, 8, 10, true); }, "full width-16 probe past context accepted");
+    require(s0_width_plan(solo, 2, 19, 8, 10, true).reference_steps == 17, "width-16 post-commit reference missing");
+    const auto sweep = parse_json(R"({"packet_boundary_2033_2052":true})");
+    const auto only = parse_json(R"({"only_packet_boundary":true})");
+    const auto both = parse_json(R"({"packet_boundary_2033_2052":true,"only_packet_boundary":true})");
+    for (const auto* body : {&sweep, &only, &both}) {
+        const auto plan = s0_width_plan(*body, 2032, 2068, 8, 10, true);
+        require(plan.run_boundary && plan.only_boundary == (body != &sweep), "packet sweep selection differs");
+        refuses([&] { s0_width_plan(*body, 2048, 8192, 8, 10, true); }, "wrong sweep prefix accepted");
+        refuses([&] { s0_width_plan(*body, 2032, 2067, 8, 10, true); }, "sweep past context accepted");
+    }
+    for (const char* request : {R"({"only_packet_boundary":true,"packet_boundary_2033_2052":false})",
+                                R"({"only_packet_boundary":true,"live_group_prompts":[[0],[1],[2],[3]]})",
+                                R"({"packet_boundary_2033_2052":1})", R"({"only_packet_boundary":"yes"})"}) {
+        refuses([&] { s0_width_plan(parse_json(request), 2032, 8192, 8, 10, true); }, "invalid packet sweep accepted");
+    }
+    const auto group = parse_json(R"({"s0_width_audit":true,"live_group_prompts":[[0,9],[1],[2],[3]]})");
+    const auto slots = s0_width_plan(group, 2, 18, 8, 10, false).slots;
+    require(slots && (*slots)[0] == std::vector<uint32_t>({0, 9}) && (*slots)[3].front() == 3, "grouped prompt order or bounds changed");
+    refuses([&] { s0_width_plan(group, 2, 18, 0, 10, false); }, "grouped audit accepted a zero prefill stride");
+    for (const char* prompts : {"[[1],[2],[3]]", "[[1],[2],[3],[]]", "[[1],[2],[3],[1,2,3]]", "[[1],[2],[3],[10]]", "[[1],[2],[3],[4294967296]]"}) {
+        const auto bad = parse_json(std::string(R"({"live_group_prompts":)") + prompts + "}");
+        refuses([&] { s0_width_plan(bad, 2, 18, 8, 10, false); }, "invalid grouped audit prompt accepted");
+    }
+}
+"""
+
 CHECKS = r"""
 struct FakeResult { std::vector<float> logits; };
 int checks = 0, parked_checks = 0;
@@ -97,7 +265,8 @@ struct FakeParkedLane { std::vector<uint32_t> tokens; bool has_logits; TargetSam
     bool retry_boundary = false, retry_root = false;
     uint64_t last_access_tick = 0;
     bool prompt_boundary = false;
-    uint64_t ram_bytes() const { return 10; }
+    uint64_t bytes = 10;
+    uint64_t ram_bytes() const { return bytes; }
 };
 void check_parked_lanes() {
     const auto input = [](std::string_view body, bool enabled = true, bool ssd_enabled = false) {
@@ -212,11 +381,11 @@ void check_parked_lanes() {
     pb_prefix.prompt_boundary = true;
     pb_prefix.last_access_tick = 5;
     const std::vector<FakeParkedLane> with_pb{old_unrelated, pb_prefix};
-    plan = plan_parked_lane_admission(with_pb, 20, 20, next, false, same, 10, nullptr, false);
+    plan = plan_parked_lane_admission(with_pb, 20, 20, next, false, same, 10, nullptr, {.is_prompt_boundary = false});
     check(plan.pre_copy_evictions == std::vector<size_t>{0}, "turn tail preserves prompt-boundary checkpoint by evicting older unrelated lane");
-    plan = plan_parked_lane_admission(with_pb, 20, 20, next, true, same, 10, nullptr, true);
+    plan = plan_parked_lane_admission(with_pb, 20, 20, next, true, same, 10, nullptr, {.is_prompt_boundary = true});
     check(plan.pre_copy_evictions == std::vector<size_t>{1}, "later prompt boundary supersedes earlier non-root prompt boundary");
-    plan = plan_parked_lane_admission(std::vector<FakeParkedLane>{pb_prefix}, 10, 10, next, false, same, 10, nullptr, false);
+    plan = plan_parked_lane_admission(std::vector<FakeParkedLane>{pb_prefix}, 10, 10, next, false, same, 10, nullptr, {.is_prompt_boundary = false});
     check(plan.pre_copy_evictions == std::vector<size_t>{0}, "prompt-boundary checkpoint still yields when no older lane exists");
     parked.bytes = 237;
     check(parked.reclaim() == 237 && parked.bytes == 0 && parked.lanes.empty() && parked.evictions == 4, "parked reclaim must release every accounted entry");
@@ -255,9 +424,123 @@ void check_parked_lanes() {
     sync_parked_lane_tokens(lt_over, lt_over_valid, turn_2, gen_one, 0, 0, 5);
     check(!lt_over_valid && lt_over.empty(), "overflow guard failed to clear oversized lane_tokens");
 }
+// Which saved conversations a park may evict once the budget is short.
+// These lanes hold ten bytes a token.
+void check_parked_lane_victims() {
+    const auto job = [](std::string_view body) {
+        return request(parse_json(body), 0, 0, 0, false, false, false, true, 0, false, false,
+            8, false, false, 0, false, false, false, false, 65536, true);
+    };
+    const auto same = job(R"({"tokens":[2],"generate":0,"reset":true,"seed":7})").sampling;
+    const auto lane = [&](std::vector<uint32_t> tokens, uint64_t tick) {
+        FakeParkedLane out{std::move(tokens), true, same};
+        out.last_access_tick = tick;
+        out.bytes = 10 * out.tokens.size();
+        return out;
+    };
+    const auto plan = [&](const std::vector<FakeParkedLane>& lanes, uint64_t budget, const std::vector<uint32_t>& live,
+                          const Request* incoming = nullptr,
+                          size_t ceiling = std::numeric_limits<size_t>::max()) {
+        uint64_t parked_bytes = 0;
+        for (const auto& saved : lanes) parked_bytes += saved.ram_bytes();
+        return plan_parked_lane_admission(lanes, parked_bytes, budget, live, true, same, 10 * live.size(), incoming,
+            {.restore_ceiling = ceiling});
+    };
+    const auto evicts = [](const ParkedLanePlan& made, std::vector<size_t> victims) {
+        return !made.budget_exceeded && !made.skip_without_penalty && !made.refresh_exact_index &&
+            made.pre_copy_evictions == victims;
+    };
+    // The one refusal the worker knows: it falls back to the SSD and counts a skip.
+    const auto refuses_park = [](const ParkedLanePlan& made) {
+        return made.budget_exceeded && !made.skip_without_penalty && !made.refresh_exact_index &&
+            made.pre_copy_evictions.empty() && !made.pre_copy_reclaimed_bytes;
+    };
+    // A conversation saved at the end of its prompt and after its turn, the
+    // requests that return to it, and unrelated lanes.
+    const std::vector<uint32_t> head{1,3,5}, prompt{1,3,5,7,9,11}, turn{1,3,5,7,9,11,13,15};
+    const std::vector<uint32_t> other{21,23,25,27}, spare{31,33,35,37,39,41};
+    const std::vector<uint32_t> short_live{2,4,6}, mid_live{2,4,6,8,10}, long_live{2,4,6,8,10,12,14,16,18};
+    const auto returning = job(R"({"tokens":[1,3],"lane_prompt":[1,3,5,7,9,11,13,15,17,19],"generate":0,"reset":true,"seed":7})");
+    const auto edited = job(R"({"tokens":[1,3],"lane_prompt":[1,3,5,7,9,11,14,16,18],"generate":0,"reset":true,"seed":7})");
+    const auto stranger = job(R"({"tokens":[40,42],"generate":0,"reset":true,"seed":7})");
+    const auto direct = request(parse_json(R"({"tokens":[1,3,5,7,9,11,13,15,17],"generate":0,"reset":true,"seed":7})"),
+        0, 0, 0, false, false, false);
+    const auto verifier = job(R"({"tokens":[1,3],"lane_prompt":[1,3,5,7,9,11,13,15,17,19],"generate":0,"reset":true,"seed":7,"transient_verifier":true})");
+
+    // The incoming job's resume point makes no room, even as the oldest lane.
+    std::vector<FakeParkedLane> saved{lane(turn, 1)};
+    check(refuses_park(plan({}, 50, long_live)), "a lane larger than the budget is refused");
+    check(refuses_park(plan(saved, 100, long_live, &returning)), "a park may not evict the lane its incoming job resumes");
+    saved = {lane(turn, 1), lane(other, 2)};
+    check(evicts(plan(saved, 170, long_live, &returning), {1}), "a newer lane makes room in place of the resumed one");
+    check(evicts(plan(saved, 170, long_live, &verifier), {0}), "a transient verifier keeps nothing");
+    saved = {lane(prompt, 1), lane(other, 2), lane(turn, 3)};
+    check(evicts(plan(saved, 240, long_live, &edited), {1}), "an edited turn resumes from its prompt, which stays");
+    check(evicts(plan(saved, 240, long_live, &returning), {0}), "the resumed conversation's other lane is not kept");
+    check(evicts(plan(saved, 240, long_live, &returning, 7), {1}), "a restore ceiling moves the resume point to the earlier lane");
+    check(evicts(plan(saved, 240, long_live, &returning, 8), {0}), "a lane exactly at the restore ceiling is still the resume point");
+    saved = {lane(mid_live, 1), lane(turn, 2)};
+    check(refuses_park(plan(saved, 160, long_live, &returning)), "a refused park leaves the outgoing conversation its earlier point");
+
+    // Only a refusal that keeping the resume point caused is counted as one.
+    saved = {lane(turn, 1)};
+    check(plan(saved, 100, long_live, &returning).refused_for_resume, "a park refused for the resume point says so");
+    check(!plan(saved, 50, long_live, &returning).refused_for_resume, "a lane larger than the budget is not refused for the resume point");
+    check(!plan(saved, 100, long_live, &verifier).refused_for_resume && evicts(plan(saved, 100, long_live, &direct), {0}),
+        "a transient verifier and a request without known prefill leave the old lane available for eviction");
+    saved = {lane(turn, 1), lane(other, 2)};
+    check(!plan(saved, 170, long_live, &returning).refused_for_resume, "a park that finds room is not refused");
+
+    // Keeping the resumed lane may not free more bytes than giving it up.
+    saved = {lane(prompt, 1), lane(turn, 2)};
+    check(evicts(plan(saved, 220, long_live, &edited), {0}), "the resumed lane goes when keeping it would free more bytes");
+    saved = {lane(prompt, 1), lane(spare, 2)};
+    check(evicts(plan(saved, 200, long_live, &edited), {1}), "a lane of equal size makes room for the resumed one");
+
+    // A negotiated retry resumes from its whole saved prompt.
+    saved = {lane(prompt, 1), lane(other, 2)};
+    saved[0].retry_boundary = true;
+    const auto retry = job(R"({"tokens":[1,3],"lane_prompt":[1,3,5,7,9,11],"generate":0,"reset":true,"seed":7,"retry_prompt":false})");
+    check(retry.exact_retry_match(saved[0]) && evicts(plan(saved, 150, long_live, &retry), {1}), "a prompt about to be retried stays");
+    check(evicts(plan(saved, 150, long_live, &retry, 5), {0}), "a retry cannot keep a prompt above the restore ceiling");
+    check(evicts(plan(saved, 120, {1,3,5,7}, &retry), {1}), "a prompt about to be retried stays under a live lane it extends");
+    saved = {lane(head, 1), lane(prompt, 2), lane(other, 3)};
+    saved[1].retry_boundary = true;
+    check(evicts(plan(saved, 200, long_live, &retry), {0}), "a retry keeps its whole saved prompt and not the prefix beside it");
+    saved = {lane(head, 1), lane({51,53}, 2), lane(prompt, 3)};
+    saved[2].retry_boundary = true;
+    check(evicts(plan(saved, 190, long_live, &retry, 5), {1}), "a retry above the restore ceiling resumes from the prefix under it");
+
+    // The job restores the lane being parked in place of a shorter prefix.
+    saved = {lane(prompt, 1)};
+    saved[0].retry_boundary = saved[0].retry_root = true;
+    check(evicts(plan(saved, 100, turn, &returning), {0}), "a capped root yields to the longer live lane its job restores");
+    check(refuses_park(plan(saved, 100, turn, &returning, 7)), "a root below the restore ceiling stays when the live lane is above it");
+    check(evicts(plan(saved, 100, turn, &returning, 8), {0}), "a live lane exactly at the restore ceiling still replaces the root");
+    saved = {lane(turn, 1), lane(other, 2)};
+    check(evicts(plan(saved, 150, prompt, &returning), {1}), "a live lane shorter than the resume point does not replace it");
+    saved[0].lane_sampling.seed = 99;
+    const auto inheriting = job(R"({"tokens":[1,3],"lane_prompt":[1,3,5,7,9,11,13,15,17,19],"generate":0,"reset":true,"seed":7,"lane_inherit_seed":true})");
+    check(evicts(plan(saved, 160, turn, &inheriting), {0}), "an equal lane of another stream is not kept beside the live one");
+    check(evicts(plan({lane(other, 1)}, 100, turn, &returning), {0}), "a lane its job extends parks over an unrelated one");
+
+    // Everything else keeps the order it had: superseded lanes, then age.
+    saved = {lane(turn, 1), lane(other, 2)};
+    check(evicts(plan(saved, 210, short_live, &returning), {}), "nothing changes while everything fits");
+    check(evicts(plan(saved, 130, short_live), {0}), "with no incoming job the oldest lane goes, whatever its size");
+    check(evicts(plan(saved, 130, short_live, &stranger), {0}), "an unrelated incoming job keeps nothing");
+    saved = {lane(other, 1), lane(prompt, 2), lane(turn, 3)};
+    check(evicts(plan(saved, 200, short_live), {0}), "a conversation's earlier point waits its turn by age");
+    saved = {lane(prompt, 1)};
+    const auto abandoned = plan(saved, 100, turn, &edited);
+    check(abandoned.skip_without_penalty && !abandoned.budget_exceeded && abandoned.pre_copy_evictions.empty(),
+        "an abandoned turn is not parked over the prompt its edit resumes");
+    check(evicts(plan(saved, 100, turn, &returning), {0}), "a turn the incoming job extends replaces its prompt");
+}
 void run() {
     const int before_parking = checks;
     check_parked_lanes();
+    check_parked_lane_victims();
     parked_checks = checks - before_parking;
     hc_down_f32_preparation(false, false, false, false, false, false, true);
     hc_down_f32_preparation(true, true, true, true, true, true, false);
@@ -655,9 +938,10 @@ def main():
         return
     unit = (
         '#include "tokspur/context_length.hpp"\n'
+        '#include "tokspur/qsa_prefill_plan.hpp"\n'
         '#include "tokspur/graph.hpp"\n#include "tokspur/json.hpp"\n#include "tokspur/gguf.hpp"\n#include "tokspur/sampling.hpp"\n#include "tokspur/prompt_lookup.hpp"\n'
         "#include <algorithm>\n#include <array>\n#include <charconv>\n#include <cmath>\n#include <limits>\n"
-        "#include <chrono>\n#include <iostream>\n#include <optional>\n#include <set>\n#include <variant>\n"
+        "#include <chrono>\n#include <iostream>\n#include <sstream>\n#include <optional>\n#include <set>\n#include <variant>\n"
         "#include <type_traits>\n#include <utility>\n"
         "namespace tokspur { namespace {\n"
         + (
@@ -668,8 +952,11 @@ def main():
         + protocol
         + PREFILL_TIMING_CHECKS
         + CHECKS
+        + S0_DIAGNOSTIC_CHECKS
         + "\n} }\nint main() { try { tokspur::check_saved_prefill_timing(); tokspur::run(); tokspur::run_stack_experiments(); "
-        + 'std::cout << "Owned CPU target protocol checks passed: " << tokspur::checks - tokspur::parked_checks << "\\n" '
+        + "const int core = tokspur::checks; tokspur::check_s0_diagnostics(); tokspur::check_post_reply(); "
+        + 'std::cout << "Owned CPU target protocol checks passed: " << core - tokspur::parked_checks << "\\n" '
+        + '<< "Owned CPU S0 diagnostic refusals passed: " << tokspur::checks - core << "\\n" '
         + '<< "Owned CPU parked conversation checks passed: " << tokspur::parked_checks << "\\n" '
         + '<< "Owned CPU target stack-experiment protocol checks passed: " << tokspur::stack_checks << "\\n"; return 0; } '
         + 'catch (const std::exception& error) { std::cerr << error.what() << "\\n"; return 1; } }\n'
@@ -693,6 +980,7 @@ def main():
                 "-I" + str(ROOT / "native/include"),
                 str(unit_path),
                 str(ROOT / "native/src/json.cpp"),
+                str(ROOT / "native/src/qsa_prefill_plan.cpp"),
                 str(ROOT / "native/src/unicode.cpp"),
                 str(ROOT / "native/src/sampling.cpp"),
                 str(ROOT / "native/src/prompt_lookup.cpp"),

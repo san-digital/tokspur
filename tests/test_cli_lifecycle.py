@@ -151,6 +151,7 @@ class Harness:
 
     def popen(self, *args, **kwargs):
         self.last_command = args[0] if args else kwargs.get("args")
+        self.last_env = kwargs.get("env")
         self.events.append(("popen",))
         self.launched += 1
         if self.fail_popen:
@@ -278,6 +279,26 @@ def test_natural_child_exit_code_is_preserved(harness):
     assert exit.value.code == 7
     assert not any(event[0] == "signal" for event in harness.events)
     harness.assert_restored()
+
+
+@pytest.mark.parametrize(
+    ("ambient", "waiting"),
+    [
+        ({}, "3"),
+        ({"TOKSPUR_AGENTS": "1"}, "3"),
+        ({"TOKSPUR_WAITING_REQUESTS": "5"}, "5"),
+        ({"TOKSPUR_AGENTS": "4"}, None),
+        ({"TOKSPUR_PERF_AGENTS": "8"}, None),
+    ],
+)
+def test_serve_tells_the_ordinary_server_how_many_requests_may_wait(
+    harness, monkeypatch, ambient, waiting
+):
+    harness.stop_during_wait = False
+    monkeypatch.setattr(cli, "isolated_environment", lambda: dict(ambient))
+    with pytest.raises(SystemExit):
+        cli.serve()
+    assert harness.last_env.get("TOKSPUR_WAITING_REQUESTS") == waiting
 
 
 def test_serve_refuses_when_derived_pack_missing(harness):
@@ -859,7 +880,7 @@ def test_verify_nax_m8_enables_fused_verification_without_separate_nax_flag(
         assert command[command.index(flag) + 1] == "on"
 
 
-@pytest.mark.parametrize("mode", ["all", "auto", "budget"])
+@pytest.mark.parametrize("mode", ["all", "auto", "budget", "auto8", "budget8"])
 def test_dflash2_verify_rows_are_forwarded_and_refused_for_mtp(harness, tmp_path, mode):
     with pytest.raises(ValueError, match="requires --drafter dflash2"):
         cli.serve(native_dflash2_verify_rows=mode)
@@ -878,8 +899,19 @@ def test_dflash2_verify_rows_are_forwarded_and_refused_for_mtp(harness, tmp_path
     assert command[command.index("--native-dflash2-verify-rows") + 1] == mode
 
 
+@pytest.mark.parametrize("mode", ["auto8", "budget8"])
+def test_capped_dflash2_refuses_other_draft_limits(harness, mode):
+    with pytest.raises(ValueError, match="require seven drafts"):
+        cli.serve(
+            drafter="dflash2", native_dflash2_verify_rows=mode, dflash2_max_drafts=8
+        )
+    assert harness.launched == 0
+
+
 def test_dflash2_verify_rows_refuses_invalid_mode_before_launch(harness):
-    with pytest.raises(ValueError, match="expected all, auto or budget"):
+    with pytest.raises(
+        ValueError, match="expected all, auto, budget, auto8 or budget8"
+    ):
         cli.serve(native_dflash2_verify_rows="off")
     assert harness.launched == 0
 

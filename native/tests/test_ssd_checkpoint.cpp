@@ -1207,7 +1207,88 @@ static void test_two_session_64k_cap_preserves_sqrt_milestone() {
     std::cout << "PASS two-session 64k cap preserves sqrt milestone" << std::endl;
 }
 
+static void test_verify_flash_env_ssd_identity() {
+    auto compute_digest = [](const char* env_mix_hc, const char* env_m16,
+                             std::optional<bool> cli_mix_hc = std::nullopt,
+                             std::optional<bool> cli_m16 = std::nullopt) {
+        std::optional<bool> mix_hc = cli_mix_hc;
+        std::optional<bool> m16 = cli_m16;
+        apply_verify_flash_env_overrides(mix_hc, m16, env_mix_hc, env_m16);
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        const char prefix[] = "tokspur-execution-v4-fixture";
+        CC_SHA256_Update(&ctx, prefix, CC_LONG(sizeof(prefix) - 1));
+        size_t appended_bytes = 0;
+        append_verify_flash_ssd_identity(
+            [&](std::span<const std::byte> data) {
+                appended_bytes += data.size();
+                CC_SHA256_Update(&ctx, data.data(), CC_LONG(data.size()));
+            },
+            mix_hc, m16);
+        std::array<uint8_t, 32> digest{};
+        CC_SHA256_Final(digest.data(), &ctx);
+        return std::pair{digest, appended_bytes};
+    };
+
+    // Unset environment appends zero bytes, preserving legacy SSD checkpoint digests.
+    const auto [d_unset, bytes_unset] = compute_digest(nullptr, nullptr);
+    assert(bytes_unset == 0);
+
+    // Every {unset, "0", "1"} x {unset, "0", "1"} combination must yield a distinct SHA-256 digest.
+    const std::array<const char*, 3> vals{nullptr, "0", "1"};
+    std::vector<std::array<uint8_t, 32>> seen;
+    for (const char* a : vals) {
+        for (const char* b : vals) {
+            const auto [d, nbytes] = compute_digest(a, b);
+            if (a != nullptr || b != nullptr) assert(nbytes > 0);
+            for (const auto& prev : seen) assert(prev != d);
+            seen.push_back(d);
+        }
+    }
+    assert(seen.size() == 9);
+
+    // Synonym parity ("off" == "0", "on" == "1") and CLI precedence over env.
+    assert(compute_digest("off", "on").first == compute_digest("0", "1").first);
+    assert(compute_digest("0", "0", true, false).first == compute_digest("1", "0").first);
+
+    // Invalid environment values are refused.
+    bool bad_mix = false, bad_m16 = false;
+    try { static_cast<void>(compute_digest("auto", nullptr)); } catch (const FormatError&) { bad_mix = true; }
+    try { static_cast<void>(compute_digest(nullptr, "2")); } catch (const FormatError&) { bad_m16 = true; }
+    assert(bad_mix && bad_m16);
+
+    // End-to-end SsdCheckpointManager execution-identity rejection across env overrides.
+    const std::filesystem::path test_dir = "/tmp/tokspur_test_verify_flash_env_" + std::to_string(::getpid());
+    std::filesystem::remove_all(test_dir);
+    {
+        SsdCheckpointManager writer(test_dir, 64ull << 20, 0);
+        writer.set_execution_identity(d_unset);
+        SlotHandshake hs;
+        CheckpointFileHeader hdr{};
+        hdr.prefix_tokens = 512;
+        hdr.total_payload_bytes = 64;
+        hdr.model_execution_digest = d_unset;
+        hdr.state_digest = checkpoint_state_digest(d_unset, std::array<uint32_t, 2>{11u, 22u}, 64, 0, false);
+        CheckpointMetadata meta{};
+        assert(writer.spill_checkpoint("env_id.ckpt", hs, hdr, meta,
+            [](size_t, std::span<std::byte> dst) {
+                std::fill(dst.begin(), dst.end(), std::byte{0x3a});
+                return true;
+            }));
+        assert(writer.has_checkpoint("env_id.ckpt"));
+    }
+    {
+        // Re-opening under TOKSPUR_VERIFY_FLASH_NATIVE_M16=0 evicts/ignores the stale identity.
+        SsdCheckpointManager reader(test_dir, 64ull << 20, 0);
+        reader.set_execution_identity(compute_digest(nullptr, "0").first);
+        assert(!reader.has_checkpoint("env_id.ckpt"));
+    }
+    std::filesystem::remove_all(test_dir);
+    std::cout << "PASS verify Flash env overrides bind SSD checkpoint execution identity" << std::endl;
+}
+
 int main() {
+    test_verify_flash_env_ssd_identity();
     test_late_restore_refusal_preserves_valid_checkpoints("lru");
     test_late_restore_refusal_preserves_valid_checkpoints("recompute-cost");
     test_corrupt_restore_preserves_substituted_checkpoint();

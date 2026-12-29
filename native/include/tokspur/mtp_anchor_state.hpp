@@ -417,6 +417,7 @@ struct MtpGenerationCommand {
     uint32_t remaining_compute = 0;
     uint32_t total_budget = 0;
     std::optional<StageAControllerState> stage_a_controller{};
+    std::optional<uint32_t> authoritative_anchor{};
     bool v2 = false;
 
     // A peer may decode or abandon its own generation while a child owns
@@ -444,7 +445,20 @@ inline MtpGenerationCommand mtp_generation_command(const Json& value) {
         out.remaining = uint32_t(n);
         out.total_budget = out.remaining;
         out.remaining_compute = out.remaining;
-        if (value.object().size() != 3) {
+        if (const auto* auth = value.find("authoritative_anchor")) {
+            if (!out.begin) throw FormatError("authoritative_anchor requires begin");
+            const auto raw = auth->unsigned_integer();
+            if (raw >= maximum_sampling_vocabulary)
+                throw FormatError("MTP generation authoritative_anchor bound exceeded");
+            out.authoritative_anchor = uint32_t(raw);
+        }
+        const size_t v1_fields = 3u + size_t(out.authoritative_anchor.has_value());
+        if (value.object().size() == v1_fields && !value.find("committed")) {
+            for (const auto& [k, _] : value.object()) {
+                if (k != "id" && k != "begin" && k != "remaining" && k != "authoritative_anchor")
+                    throw FormatError("unknown MTP generation command field");
+            }
+        } else {
             const auto* committed = value.find("committed");
             const auto* emitted = value.find("emitted");
             const auto* pending = value.find("pending");
@@ -452,7 +466,7 @@ inline MtpGenerationCommand mtp_generation_command(const Json& value) {
             for (const auto& [k, v] : value.object()) {
                 if (k != "id" && k != "begin" && k != "remaining" && k != "committed" &&
                     k != "emitted" && k != "pending" && k != "remaining_compute" &&
-                    k != "total_budget" && k != "stage_a_controller")
+                    k != "total_budget" && k != "stage_a_controller" && k != "authoritative_anchor")
                     throw FormatError("unknown MTP generation command field");
             }
             out.v2 = true;
@@ -636,6 +650,7 @@ public:
         return carry_.clear();
     }
     [[nodiscard]] MtpAnchorCarry& carry() noexcept { return carry_; }
+    [[nodiscard]] const MtpAnchorCarry& carry() const noexcept { return carry_; }
     [[nodiscard]] uint64_t id() const noexcept { return id_; }
     [[nodiscard]] uint32_t remaining() const noexcept { return remaining_; }
     [[nodiscard]] uint32_t compute_remaining() const noexcept { return compute_remaining_; }

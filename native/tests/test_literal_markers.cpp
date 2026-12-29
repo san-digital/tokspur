@@ -77,6 +77,22 @@ void run() {
         catch (const FormatError&) { refused = true; }
         check(refused, "leading parameter delimiter rendered");
     }
+    const std::string separator = "\n\r\n\r\n";
+    for (const bool controls : {false, true}) {
+        for (const std::string_view answer : {"    indented\r\nnext", "\tcode", "\r", "\rX", "\r\r\n"}) {
+            const std::string bytes = separator + std::string(answer);
+            for (size_t split = 0; split <= bytes.size(); ++split) {
+                ResponseParser reply(manifest(), true);
+                if (controls) reply.enable_control_tokens();
+                reply.feed_control("</think>");
+                reply.feed(std::string_view(bytes).substr(0, split));
+                if (split <= separator.size()) check(reply.records().empty(), "partial line break reached the answer");
+                reply.feed(std::string_view(bytes).substr(split));
+                check(reply.finish() == ResponseStatus::complete, "split answer refused");
+                check(text(reply, ResponseKind::text) == answer, "answer whitespace changed");
+            }
+        }
+    }
     // Control-token mode repairs invalid UTF-8 streamingly, suppresses added <tool_call> inside Markdown code spans/fences,
     // and admits multi-function <tool_call> frames as well as empty <parameter=k>\n</parameter>.
     {

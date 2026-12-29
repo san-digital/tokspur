@@ -249,7 +249,7 @@ fn reasoning_quotes_do_not_close_thinking_and_real_calls_still_validate() {
             text(&p, ResponseKind::Thinking),
             b"Quote `</think>` and `<tool_call>`.\n```xml\n</think>\n```\n"
         );
-        assert_eq!(text(&p, ResponseKind::Text), b"\nAnswer <think>.");
+        assert_eq!(text(&p, ResponseKind::Text), b"Answer <think>.");
     }
     let source = b"<tool_call><function=write><parameter=text>\n&lt;tool_call&gt;\n&lt;/parameter&gt; &amp;lt; &amp; &gt;\n</parameter></function></tool_call>";
     let expected = Json::from("&lt;tool_call&gt;\n&lt;/parameter&gt; &amp;lt; &amp; &gt;");
@@ -521,6 +521,32 @@ fn copied_frame_text_cannot_forge_a_second_call() {
 }
 
 #[test]
+fn only_complete_line_breaks_separate_reasoning_from_the_answer() {
+    let separator = "\n\r\n\r\n";
+    for controls in [false, true] {
+        for answer in ["    indented\r\nnext", "\tcode", "\r", "\rX", "\r\r\n"] {
+            let bytes = format!("{separator}{answer}");
+            for split in 0..=bytes.len() {
+                let mut reply = if controls {
+                    control_parser(true)
+                } else {
+                    ResponseParser::new(manifest(), true, ResponseLimits::default()).unwrap()
+                };
+                reply.feed_control(b"</think>");
+                let (prefix, suffix) = bytes.as_bytes().split_at(split);
+                reply.feed(prefix);
+                if split <= separator.len() {
+                    assert!(reply.records().is_empty());
+                }
+                reply.feed(suffix);
+                assert_eq!(reply.finish(), ResponseStatus::Complete);
+                assert_eq!(text(&reply, ResponseKind::Text), answer.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn added_thinking_close_ignores_markdown_while_added_tool_calls_respect_code_spans_and_fences() {
     let mut thinking = control_parser(true);
     thinking.feed(b"Use the ` key.\n");
@@ -528,8 +554,28 @@ fn added_thinking_close_ignores_markdown_while_added_tool_calls_respect_code_spa
     thinking.feed(b"\n\nDone <tool_call> here.");
     assert_eq!(thinking.finish(), ResponseStatus::Complete);
     assert_eq!(text(&thinking, ResponseKind::Thinking), b"Use the ` key.\n");
-    assert!(text(&thinking, ResponseKind::Text).ends_with(b"Done <tool_call> here."));
+    assert_eq!(
+        text(&thinking, ResponseKind::Text),
+        b"Done <tool_call> here."
+    );
     assert_eq!(calls(&thinking), 0);
+
+    // Line breaks alone between the reasoning and a call are no answer. Other leading space is kept.
+    let mut called = control_parser(true);
+    called.feed_control(b"</think>");
+    called.feed(b"\r\n\r\n");
+    called.feed_control(b"<tool_call>");
+    called.feed(b"<function=write><parameter=text>\nok\n</parameter></function>");
+    called.feed_control(b"</tool_call>");
+    assert_eq!(called.finish(), ResponseStatus::Complete);
+    assert_eq!((called.records().len(), calls(&called)), (1, 1));
+    let mut indented = control_parser(true);
+    indented.feed_control(b"</think>");
+    for piece in [b"\n".as_slice(), b"\n    let", b" x;\n"] {
+        indented.feed(piece);
+    }
+    assert_eq!(indented.finish(), ResponseStatus::Complete);
+    assert_eq!(text(&indented, ResponseKind::Text), b"    let x;\n");
 
     // Inside an unclosed fenced code block, added `<tool_call>` stays literal text.
     let mut unclosed = control_parser(false);

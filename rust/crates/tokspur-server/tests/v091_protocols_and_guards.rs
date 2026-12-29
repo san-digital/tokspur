@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use tokspur_json::{Json, parse_json};
-use tokspur_server::admission::{ToolArgValidation, ToolEnumValidation, admit_chat};
+use tokspur_server::admission::{AdmittedChat, ToolArgValidation, ToolEnumValidation, admit_chat};
 use tokspur_server::http::{Connection, Limits};
 use tokspur_server::protocols::{ApiProtocol, admit_messages_for_model, admit_responses_for_model};
 use tokspur_server::request_timing::{Outcome, PhaseStamps, RequestTiming, delta_kinds};
@@ -807,6 +807,365 @@ fn reasoning_tokens_exact_across_modes_thinking_budget_and_request_timing_order(
     );
 }
 
+fn admit_thinking_message(body: &str) -> AdmittedChat {
+    admit_messages_for_model(
+        &json(body),
+        b"tokspur",
+        ToolEnumValidation::Strict,
+        ToolArgValidation::Strict,
+        65_536,
+        true,
+        false,
+    )
+    .unwrap()
+}
+
+fn run_thinking_reply(
+    request: &AdmittedChat,
+    protocol: ApiProtocol,
+    generated: Vec<u32>,
+) -> (Json, Json) {
+    run_thinking_reply_with_events(request, protocol, generated, None)
+}
+
+fn run_thinking_reply_with_events(
+    request: &AdmittedChat,
+    protocol: ApiProtocol,
+    generated: Vec<u32>,
+    events: Option<EventChunkSink<'_>>,
+) -> (Json, Json) {
+    let mut session =
+        ServeSession::new(make_test_codec(true, Vec::new()), SessionOptions::default()).unwrap();
+    session.set_phase_stamps(true);
+    let mut worker = DirectWorker::default();
+    worker.push_tokens(generated);
+    let mut cancelled = || false;
+    let mut seed = || 7u64;
+    let mut sink = ServeSink {
+        chunk: None,
+        cancelled: &mut cancelled,
+        new_seed: &mut seed,
+        prefix_trace: None,
+    };
+    let mut target = |job: &Json, cb: TokenCallback<'_>| worker.call(job, cb);
+    let started = Instant::now();
+    let reply = session
+        .complete_admitted(
+            request,
+            protocol,
+            b"msg_cap",
+            &mut target,
+            &mut sink,
+            events,
+        )
+        .unwrap();
+    let record = RequestTiming::new(started, started, false).record(
+        Some(b"msg_cap"),
+        Outcome::Ok,
+        session.phase_stamps(),
+        Instant::now(),
+    );
+    (reply, record)
+}
+
+fn four_token_reply() -> Vec<u32> {
+    let mut tokens = ids_for_ascii(b"ab");
+    tokens.push(ID_THINK_CLOSE);
+    tokens.extend(ids_for_ascii(b"X"));
+    tokens
+}
+
+#[test]
+fn messages_preserves_the_answer_at_four_tokens() {
+    let request = admit_thinking_message(
+        r#"{"model":"tokspur","max_tokens":4,"thinking":{"type":"adaptive","display":"omitted"},"messages":[{"role":"user","content":"think"}]}"#,
+    );
+    let (reply, timing) =
+        run_thinking_reply(&request, ApiProtocol::AnthropicMessages, four_token_reply());
+    let blocks = get(&reply, "content").array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(get(&blocks[0], "thinking").string().unwrap(), b"");
+    assert_eq!(get(&blocks[1], "text").string().unwrap(), b"X");
+    assert_eq!(
+        get(get(&reply, "usage"), "output_tokens"),
+        &Json::integer(4)
+    );
+    assert!(timing.find("thinking_closed").unwrap().is_none());
+}
+
+#[test]
+fn responses_preserves_the_answer_at_four_tokens() {
+    let request = admit_responses_for_model(
+        &json(r#"{"model":"tokspur","max_output_tokens":4,"input":"think"}"#),
+        b"tokspur",
+        ToolEnumValidation::Strict,
+        ToolArgValidation::Strict,
+        65_536,
+        true,
+    )
+    .unwrap();
+    let (reply, timing) =
+        run_thinking_reply(&request, ApiProtocol::OpenAiResponses, four_token_reply());
+    let output = get(&reply, "output").array().unwrap();
+    assert_eq!(output.len(), 2);
+    let content = get(&output[1], "content").array().unwrap();
+    assert_eq!(get(&content[0], "text").string().unwrap(), b"X");
+    let usage = get(&reply, "usage");
+    assert_eq!(get(usage, "output_tokens"), &Json::integer(4));
+    assert_eq!(
+        get(get(usage, "output_tokens_details"), "reasoning_tokens"),
+        &Json::integer(2)
+    );
+    assert!(timing.find("thinking_closed").unwrap().is_none());
+}
+
+#[test]
+fn a_stop_skips_the_blank_line_after_reasoning_and_matches_one_in_the_answer() {
+    // The server closes the reasoning after eight tokens, or the model does. Both leave a blank line before the answer.
+    let answer = b"X\n\nY";
+    let mut forced = ids_for_ascii(b"abcdefgh");
+    forced.extend(ids_for_ascii(answer));
+    let natural = |gap: &[u8]| {
+        let mut tokens = ids_for_ascii(b"abcd\n");
+        tokens.push(ID_THINK_CLOSE);
+        tokens.extend(ids_for_ascii(gap));
+        tokens.extend(ids_for_ascii(answer));
+        tokens
+    };
+    for (stop, end) in [("\\n\\n", 3), ("\\n", 2)] {
+        let messages = admit_thinking_message(&format!(
+            r#"{{"model":"tokspur","max_tokens":16,"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"think"}}],"stop_sequences":["{stop}"]}}"#
+        ));
+        let responses = admit_responses_for_model(
+            &json(&format!(
+                r#"{{"model":"tokspur","max_output_tokens":16,"input":"think","stop":["{stop}"]}}"#
+            )),
+            b"tokspur",
+            ToolEnumValidation::Strict,
+            ToolArgValidation::Strict,
+            65_536,
+            true,
+        )
+        .unwrap();
+        for (tokens, before) in [
+            (forced.clone(), 12),
+            (natural(b"\n\n"), 8),
+            (natural(b"\r\n\r\n"), 10),
+        ] {
+            let (reply, _) =
+                run_thinking_reply(&messages, ApiProtocol::AnthropicMessages, tokens.clone());
+            let blocks = get(&reply, "content").array().unwrap();
+            assert_eq!(get(&blocks[1], "text").string().unwrap(), b"X");
+            assert_eq!(
+                get(&reply, "stop_reason").string().unwrap(),
+                b"stop_sequence"
+            );
+            let expected = Json::integer(before + end);
+            assert_eq!(get(get(&reply, "usage"), "output_tokens"), &expected);
+
+            let (reply, _) =
+                run_thinking_reply(&responses, ApiProtocol::OpenAiResponses, tokens.clone());
+            let output = get(&reply, "output").array().unwrap();
+            let content = get(&output[1], "content").array().unwrap();
+            assert_eq!(get(&content[0], "text").string().unwrap(), b"X");
+            assert_eq!(get(get(&reply, "usage"), "output_tokens"), &expected);
+
+            for (request, protocol) in [
+                (&messages, ApiProtocol::AnthropicMessages),
+                (&responses, ApiProtocol::OpenAiResponses),
+            ] {
+                let mut event_text = Vec::new();
+                let mut collect = |_: Option<&'static [u8]>, event: &Json| {
+                    if delta_kinds(event).content {
+                        let delta = get(event, "delta");
+                        let text = if protocol == ApiProtocol::AnthropicMessages {
+                            get(delta, "text")
+                        } else {
+                            delta
+                        };
+                        event_text.extend_from_slice(text.string().unwrap());
+                    }
+                    Ok(())
+                };
+                let mut streamed = request.clone();
+                streamed.stream = true;
+                run_thinking_reply_with_events(
+                    &streamed,
+                    protocol,
+                    tokens.clone(),
+                    Some(&mut collect),
+                );
+                assert_eq!(event_text, b"X");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lone_carriage_return_after_reasoning_is_answer_text_at_the_token_limit() {
+    let mut tokens = ids_for_ascii(b"x");
+    tokens.push(ID_THINK_CLOSE);
+    tokens.extend(ids_for_ascii(b"\n\r"));
+    let mut request = admit_thinking_message(
+        r#"{"model":"tokspur","max_tokens":4,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"think"}]}"#,
+    );
+    let (reply, _) = run_thinking_reply(&request, ApiProtocol::AnthropicMessages, tokens.clone());
+    let blocks = get(&reply, "content").array().unwrap();
+    assert_eq!(get(&blocks[1], "text").string().unwrap(), b"\r");
+    assert_eq!(get(&reply, "stop_reason").string().unwrap(), b"max_tokens");
+
+    request.stop_sequences = vec![b"\r".to_vec()];
+    let (reply, _) = run_thinking_reply(&request, ApiProtocol::AnthropicMessages, tokens);
+    assert_eq!(get(&reply, "content").array().unwrap().len(), 1);
+    assert_eq!(
+        get(&reply, "stop_reason").string().unwrap(),
+        b"stop_sequence"
+    );
+}
+
+#[test]
+fn automatic_close_must_leave_room_for_an_answer_token() {
+    // The codec needs four tokens for the close, or three if the reasoning already ends with a newline.
+    let mut natural = ids_for_ascii(b"abcd");
+    natural.push(ID_THINK_CLOSE);
+    natural.extend(ids_for_ascii(b"XYZ"));
+    for (limit, tokens, forced, text) in [
+        (8, natural, false, &b"XYZ"[..]),
+        (9, ids_for_ascii(b"abcdX"), true, b"X"),
+        (8, ids_for_ascii(b"abc\nX"), true, b"X"),
+    ] {
+        let request = admit_thinking_message(&format!(
+            r#"{{"model":"tokspur","max_tokens":{limit},"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"think"}}]}}"#
+        ));
+        let (reply, timing) = run_thinking_reply(&request, ApiProtocol::AnthropicMessages, tokens);
+        assert_eq!(timing.find("thinking_closed").unwrap().is_some(), forced);
+        let blocks = get(&reply, "content").array().unwrap();
+        assert_eq!(get(&blocks[1], "text").string().unwrap(), text);
+        let usage = get(&reply, "usage");
+        assert_eq!(
+            get(usage, "output_tokens").unsigned_integer().unwrap(),
+            limit
+        );
+    }
+}
+
+#[test]
+fn explicit_thinking_budget_still_closes_at_four_tokens() {
+    let explicit = admit_thinking_message(
+        r#"{"model":"tokspur","max_tokens":4,"thinking":{"type":"enabled","budget_tokens":2},"messages":[{"role":"user","content":"think"}]}"#,
+    );
+    let (reply, timing) = run_thinking_reply(
+        &explicit,
+        ApiProtocol::AnthropicMessages,
+        four_token_reply(),
+    );
+    assert!(get(&timing, "thinking_closed").boolean().unwrap());
+    assert_eq!(get(&reply, "content").array().unwrap().len(), 1);
+    assert_eq!(
+        get(get(&reply, "usage"), "output_tokens"),
+        &Json::integer(4)
+    );
+}
+
+#[test]
+fn effort_with_no_budget_closes_the_reasoning_at_the_server_ceiling() {
+    // Without a budget the ceiling is half of `max_tokens`.
+    let capped = admit_thinking_message(
+        r#"{"model":"tokspur","max_tokens":16,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"think"}]}"#,
+    );
+    assert!(capped.thinking);
+    assert_eq!(
+        (capped.thinking_budget, capped.thinking_cap),
+        (None, Some(8))
+    );
+
+    let run =
+        |request, generated| run_thinking_reply(request, ApiProtocol::AnthropicMessages, generated);
+    let kinds = |reply: &Json| -> Vec<Vec<u8>> {
+        get(reply, "content")
+            .array()
+            .unwrap()
+            .iter()
+            .map(|block| get(block, "type").string().unwrap().to_vec())
+            .collect()
+    };
+
+    // The server closes the reasoning after eight tokens and the answer follows in the same reply.
+    let mut still_thinking = ids_for_ascii(b"abcdefgh");
+    still_thinking.extend(ids_for_ascii(b"OK"));
+    still_thinking.push(ID_IM_END);
+    let (reply, record) = run(&capped, still_thinking.clone());
+    assert_eq!(kinds(&reply), [b"thinking".to_vec(), b"text".to_vec()]);
+    let blocks = get(&reply, "content").array().unwrap();
+    // The reasoning keeps the newline that goes before the close.
+    assert_eq!(get(&blocks[0], "thinking").string().unwrap(), b"abcdefgh\n");
+    // The blank line put after the closing marker is not part of the answer.
+    assert_eq!(get(&blocks[1], "text").string().unwrap(), b"OK");
+    assert_eq!(get(&reply, "stop_reason").string().unwrap(), b"end_turn");
+    // Eight tokens and the newline put before the close.
+    assert_eq!(
+        get(&record, "reasoning_tokens").unsigned_integer().unwrap(),
+        9
+    );
+    assert!(get(&record, "thinking_closed").boolean().unwrap());
+    assert_eq!(
+        get(get(&record, "admission"), "thinking_cap")
+            .unsigned_integer()
+            .unwrap(),
+        8
+    );
+
+    // A long prompt leaves the same 16 tokens, even though the client asked for 32,000.
+    let body = r#"{"model":"tokspur","max_tokens":32000,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"think"}]}"#;
+    let codec = make_test_codec(true, Vec::new());
+    let token_count = |chat: &AdmittedChat| {
+        (codec.encode)(&(codec.render)(&chat.render).unwrap())
+            .unwrap()
+            .len()
+    };
+    let overhead = token_count(&admit_thinking_message(body)) - "think".len();
+    let nearly_full =
+        admit_thinking_message(&body.replace("think", &"x".repeat(65_520 - overhead)));
+    assert_eq!(token_count(&nearly_full), 65_520);
+    assert_eq!(nearly_full.thinking_cap, Some(4096));
+    let (short_reply, timing) = run(&nearly_full, still_thinking);
+    assert_eq!(get(&short_reply, "content"), get(&reply, "content"));
+    assert_eq!(
+        get(&short_reply, "stop_reason").string().unwrap(),
+        b"end_turn"
+    );
+    assert!(get(&timing, "thinking_closed").boolean().unwrap());
+    assert_eq!(
+        get(get(&timing, "admission"), "thinking_cap")
+            .unsigned_integer()
+            .unwrap(),
+        8
+    );
+
+    // The context window can leave just four tokens even with a large output limit.
+    let last_four = admit_thinking_message(&body.replace("think", &"x".repeat(65_532 - overhead)));
+    assert_eq!(token_count(&last_four), 65_532);
+    let (short_reply, timing) = run(&last_four, four_token_reply());
+    let blocks = get(&short_reply, "content").array().unwrap();
+    assert_eq!(get(&blocks[1], "text").string().unwrap(), b"X");
+    assert!(timing.find("thinking_closed").unwrap().is_none());
+
+    // When the model closes its own reasoning, it supplies the blank line before the answer.
+    let mut own_close = ids_for_ascii(b"abcdef\n");
+    own_close.push(ID_THINK_CLOSE);
+    own_close.extend(ids_for_ascii(b"\n\nOK"));
+    own_close.push(ID_IM_END);
+    let (reply, record) = run(&capped, own_close);
+    assert!(record.find("thinking_closed").unwrap().is_none());
+    assert_eq!(
+        get(&record, "reasoning_tokens").unsigned_integer().unwrap(),
+        7
+    );
+    let blocks = get(&reply, "content").array().unwrap();
+    assert_eq!(get(&blocks[0], "thinking").string().unwrap(), b"abcdef\n");
+    assert_eq!(get(&blocks[1], "text").string().unwrap(), b"OK");
+}
+
 #[test]
 fn repetition_guard_aborts_mtp_cleanly_invalidates_mid_packet_and_recovers_next_turn() {
     // Custom BPE chunks spelling `"albaed"` across two different token splits (`"alba"+"ed"` vs `"al"+"baed"`)
@@ -1046,7 +1405,39 @@ fn diagnostic_messages_preserve_cpp_display_and_never_echo_user_values() {
 }
 
 #[test]
+fn messages_stream_start_counts_each_input_token_once() {
+    use tokspur_server::protocols::AnthropicStreamEmitter;
+
+    for cached in [0, 1154, 1451] {
+        let expected = Json::new_object([
+            ("input_tokens", Json::integer(1451 - cached)),
+            ("cache_creation_input_tokens", Json::integer(0)),
+            ("cache_read_input_tokens", Json::integer(cached)),
+            ("output_tokens", Json::integer(0)),
+        ]);
+        let mut start = None;
+        AnthropicStreamEmitter::new(b"id", b"model")
+            .ensure_started(1451, cached, &mut |event, data| {
+                assert_eq!(event, b"message_start");
+                start = Some(get(get(data, "message"), "usage").clone());
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(start.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
 fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_cache_reuse() {
+    messages_tool_loop(false);
+}
+
+#[test]
+fn omitted_thinking_keeps_the_signature_and_tool_call_without_sending_reasoning() {
+    messages_tool_loop(true);
+}
+
+fn messages_tool_loop(omit: bool) {
     let codec = make_test_codec(true, Vec::new());
     let mut session = ServeSession::new(codec, SessionOptions::default()).unwrap();
     let mut worker = DirectWorker::default();
@@ -1062,8 +1453,7 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
     turn1_gen.push(ID_IM_END);
     worker.push_tokens(turn1_gen);
 
-    let req1 = json(
-        r#"{
+    let req1 = r#"{
             "model":"tokspur",
             "max_tokens":256,
             "stream":true,
@@ -1072,8 +1462,15 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
             "tools":[{"name":"get_weather","type":"custom","description":"Weather lookup","cache_control":{"type":"ephemeral"},"input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
             "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
             "messages":[{"role":"user","content":"Weather in London?"}]
-        }"#,
-    );
+        }"#;
+    let req1 = if omit {
+        json(&req1.replace(
+            r#""budget_tokens":128"#,
+            r#""budget_tokens":128,"display":"omitted""#,
+        ))
+    } else {
+        json(req1)
+    };
     let admitted1 = admit_messages_for_model(
         &req1,
         b"tokspur",
@@ -1152,10 +1549,14 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
     let event_names: Vec<&str> = sse_events.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(event_names.first().copied(), Some("message_start"));
     assert_eq!(event_names.last().copied(), Some("message_stop"));
-    assert!(
+    assert_eq!(
         sse_events.iter().any(|(_, p)| delta_kinds(p).reasoning),
-        "expected thinking_delta recognised by delta_kinds"
+        !omit
     );
+    assert!(raw_wire.contains("signature_delta"));
+    if omit {
+        assert!(!raw_wire.contains("thinking_delta") && !raw_wire.contains("plan"));
+    }
     assert!(
         sse_events.iter().any(|(_, p)| delta_kinds(p).tool_call),
         "expected tool_use / input_json_delta recognised by delta_kinds"
@@ -1172,6 +1573,12 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
     assert_eq!(get(&blocks1[1], "type").string().unwrap(), b"tool_use");
     assert_eq!(get(&blocks1[1], "id").string().unwrap(), b"toolu_turn1_0");
     assert_eq!(worker.resets, 1);
+    let text = get(&blocks1[0], "thinking").string().unwrap();
+    if omit {
+        assert!(text.is_empty());
+        return;
+    }
+    assert_eq!(text, b"plan");
 
     // Turn 2: buffered `/v1/messages` with `tool_result` + `stop_sequences: ["\nDONE"]` -> reuses Turn 1 KV prefix!
     let mut turn2_gen = ids_for_ascii(b"check");
@@ -1211,7 +1618,11 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
         false,
     )
     .unwrap();
-    let mut target2 = |job: &Json, cb: TokenCallback<'_>| worker.call(job, cb);
+    let mut uncached = 0;
+    let mut target2 = |job: &Json, cb: TokenCallback<'_>| {
+        uncached += get(job, "tokens").array()?.len() as u64;
+        worker.call(job, cb)
+    };
     let buffered2 = session
         .complete_admitted(
             &admitted2,
@@ -1223,14 +1634,17 @@ fn anthropic_messages_buffered_sse_stop_sequence_and_multiturn_tool_loop_with_ca
         )
         .unwrap();
 
-    // Prefix reuse: no second reset, and `cache_read_input_tokens > 0`!
+    // Only the input sent to the worker on this turn belongs in input_tokens.
     assert_eq!(worker.resets, 1);
+    let usage = get(&buffered2, "usage");
     assert!(
-        get(get(&buffered2, "usage"), "cache_read_input_tokens")
+        get(usage, "cache_read_input_tokens")
             .unsigned_integer()
             .unwrap()
             > 0
     );
+    assert_eq!(get(usage, "cache_creation_input_tokens"), &Json::integer(0));
+    assert_eq!(get(usage, "input_tokens"), &Json::integer(uncached));
     assert_eq!(
         get(&buffered2, "stop_reason").string().unwrap(),
         b"stop_sequence"

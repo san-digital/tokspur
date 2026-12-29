@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokspur_wire::mtp_wire::live_edit_cut;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Priority {
@@ -48,8 +49,19 @@ impl LiveRoute {
         self.delivered.store(true, Ordering::Release);
     }
 
+    fn edit_page(&self) -> Option<&[u32]> {
+        let cut = live_edit_cut(self.ids.len())?;
+        // A slot's own edit point can span more than one shared packet.
+        Some(&self.ids[..cut])
+    }
+
     fn same_document(&self, other: &Self) -> bool {
         self.document.is_some() && self.document == other.document
+    }
+
+    fn same_layout(&self, other: &Self) -> bool {
+        self.same_document(other)
+            && self.edit_page().map(<[u32]>::len) == other.edit_page().map(<[u32]>::len)
     }
 }
 
@@ -58,12 +70,15 @@ struct LiveOwner {
     priority: Priority,
     claimed: u64,
     last_used: u64,
+    published: bool,
 }
 
 pub(crate) struct AgentQueue<T> {
     ready: VecDeque<T>,
     background: VecDeque<T>,
     agents: usize,
+    // Ordinary serving queues this many requests behind the running one.
+    waiting: usize,
     running: usize,
     running_priority: Priority,
     // A private GPU slot stays assigned across every parser, SSE and
@@ -96,6 +111,7 @@ impl<T> AgentQueue<T> {
             ready: VecDeque::new(),
             background: VecDeque::new(),
             agents,
+            waiting: 1,
             running: 0,
             running_priority: Priority::Foreground,
             live: [None; LIVE_SLOTS],
@@ -106,8 +122,18 @@ impl<T> AgentQueue<T> {
         }
     }
 
+    // Cooperative serving sizes its queue from the agent count instead.
+    pub(crate) fn with_waiting(mut self, waiting: usize) -> Self {
+        self.waiting = waiting.max(1);
+        self
+    }
+
     pub(crate) fn waiting(&self) -> usize {
-        self.agents.saturating_sub(1).max(1)
+        if self.cooperative() {
+            self.agents - 1
+        } else {
+            self.waiting
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -132,11 +158,15 @@ impl<T> AgentQueue<T> {
     }
 
     pub(crate) fn is_full(&self) -> bool {
+        let queued = self.ready.len() + self.background.len();
         if self.cooperative() {
-            self.ready.len() + self.background.len() + self.in_flight() >= self.agents
+            queued + self.in_flight() >= self.agents
+        } else if self.waiting == 1 {
+            // Keep the original single waiting slot for the bare server and explicit limit 1.
+            queued != 0
         } else {
-            // Preserve the original single waiting slot in ordinary serving.
-            !self.is_empty()
+            // The first request claims the worker slot even before the generation thread takes it.
+            queued + self.running > self.waiting
         }
     }
 
@@ -229,7 +259,24 @@ impl<T> AgentQueue<T> {
         self.owners
             .iter()
             .flatten()
-            .any(|other| owner.route.same_document(&other.route) && rank(other) > rank(owner))
+            .any(|other| owner.route.same_layout(&other.route) && rank(other) > rank(owner))
+    }
+
+    // The worker publishes one page at prefill, independently of HTTP completion.
+    // A missing acknowledgement or a failed owner leaves no positive hint.
+    pub(crate) fn record_live_page(&mut self, slot: usize, cut: Option<u64>) -> bool {
+        let mut changed = false;
+        for (index, owner) in self.owners.iter_mut().enumerate() {
+            if let Some(o) = owner {
+                let published = index == slot
+                    && o.route
+                        .edit_page()
+                        .is_some_and(|page| page.len() <= 8192 && Some(page.len() as u64) == cut);
+                changed |= o.published != published;
+                o.published = published;
+            }
+        }
+        changed
     }
 
     // Always consider just the priority FIFO head. Recompute after each
@@ -242,8 +289,27 @@ impl<T> AgentQueue<T> {
         };
         let background = self.ready.is_empty();
         let route = (self.route)(job);
+        // Multiline edits can change the document hint. Prefer an existing owner to a different document with the same prefix.
+        let has_owner = route.is_some_and(|request| {
+            self.owners
+                .iter()
+                .flatten()
+                .any(|o| request.same_document(&o.route))
+        });
+        // Keep exact repeats when the shared page can feed an empty slot.
+        let shared = self
+            .owners
+            .iter()
+            .flatten()
+            .find(|o| o.published)
+            .and_then(|o| o.route.edit_page());
+        let displaced = route
+            .and_then(|r| r.edit_page())
+            .filter(|page| Some(*page) != shared);
         let mut best = None;
-        let mut handoff = None;
+        let mut exact_handoff = false;
+        let mut edit_handoff = false;
+        let mut idle_page = false;
         for slot in 0..LIVE_SLOTS {
             if self.pinned[slot] {
                 continue;
@@ -252,50 +318,69 @@ impl<T> AgentQueue<T> {
             let busy = self.live[slot].is_some();
             let spare = owner.is_some_and(|o| self.spare(o));
             let mut same_document = false;
+            let mut same_layout = false;
+            let mut sibling = false;
             if let (Some(request), Some(owner)) = (route, owner) {
                 let exact = request.ids() == owner.route.ids();
                 if exact && !busy {
                     return (Some(slot), None);
                 }
-                same_document = !spare
-                    && (!background || owner.priority == Priority::Background)
-                    && request.same_document(&owner.route);
                 if busy
-                    && (exact || same_document)
-                    && now < request.wait_until
-                    && owner.route.delivered.load(Ordering::Acquire)
+                    && (now >= request.wait_until || !owner.route.delivered.load(Ordering::Acquire))
                 {
-                    // A later slot might hold this exact question already.
-                    handoff = Some(request.wait_until - now);
+                    continue;
+                }
+                let eligible = !background || owner.priority == Priority::Background;
+                let same_key = request.same_document(&owner.route);
+                same_document = !spare && eligible && same_key;
+                same_layout = same_document && request.same_layout(&owner.route);
+                sibling = eligible
+                    && (!has_owner || same_key)
+                    && displaced.is_some()
+                    && displaced == owner.route.edit_page();
+                if busy {
+                    // A later slot might hold this exact question or another copy of the page.
+                    exact_handoff |= exact;
+                    edit_handoff |= same_document || sibling;
                 }
             }
             if busy {
                 continue;
             }
-            // Prefer the document's slot even for a cold edit. Empty slots
-            // precede LRU eviction, with foreground images protected last.
+            idle_page |= sibling;
             let class = match owner {
-                _ if same_document => 0,
-                None => 1,
-                Some(o) if spare && (!background || o.priority == Priority::Background) => 2,
-                Some(o) if o.priority == Priority::Background => 3,
-                Some(_) if spare => 4,
-                Some(_) => 5,
+                // The document and cut can match even when the question starts before the checkpoint.
+                _ if same_layout && sibling => 0,
+                _ if sibling => 1,
+                _ if same_layout => 2,
+                None => 3,
+                _ if same_document => 4,
+                Some(o) if spare && (!background || o.priority == Priority::Background) => 5,
+                Some(o) if o.priority == Priority::Background => 6,
+                Some(_) if spare => 7,
+                Some(_) => 8,
             };
             let tie = if background {
                 LIVE_SLOTS - 1 - slot
             } else {
                 slot
             };
-            let key = (class, owner.map_or(0, |o| o.last_used), tie, slot);
+            // For equally useful siblings prefer background, then spare owners, before LRU.
+            let protect = sibling.then(|| {
+                (
+                    owner.is_some_and(|o| o.priority == Priority::Foreground),
+                    !spare,
+                )
+            });
+            let key = (class, protect, owner.map_or(0, |o| o.last_used), tie, slot);
             if best.is_none_or(|previous| key < previous) {
                 best = Some(key);
             }
         }
-        if handoff.is_some() {
-            return (None, handoff);
+        if exact_handoff || (edit_handoff && !idle_page) {
+            return (None, route.map(|request| request.wait_until - now));
         }
-        (best.map(|key| key.3), None)
+        (best.map(|key| key.4), None)
     }
 
     pub(crate) fn next_live_slot(&self) -> Option<usize> {
@@ -343,6 +428,7 @@ impl<T> AgentQueue<T> {
                 },
                 claimed: self.clock,
                 last_used: 0,
+                published: false,
             });
         }
         Some(job)
@@ -431,8 +517,233 @@ mod tests {
 
     fn complete(q: &mut Routes, priority: Priority, job: &Arc<LiveRoute>, slot: usize) {
         start(q, priority, job, slot);
+        q.record_live_page(
+            slot,
+            job.edit_page()
+                .filter(|p| p.len() <= 8192)
+                .map(|p| p.len() as u64),
+        );
         job.delivered();
         q.finish_live(slot);
+    }
+
+    fn page(length: usize, document: u8, changed: usize) -> Arc<LiveRoute> {
+        let now = Instant::now();
+        let mut ids = vec![0; length];
+        ids[changed] = document.into();
+        Arc::new(LiveRoute::new(
+            ids,
+            Some([document; 32]),
+            now,
+            now + Duration::from_secs(1),
+        ))
+    }
+
+    #[test]
+    fn a_matching_page_beats_a_newer_question_with_the_same_document_and_length() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let a = page(9371, 1, 9001);
+        let b = page(9371, 1, 9002);
+        let mut edit = page(9371, 1, 9001);
+        Arc::get_mut(&mut edit).unwrap().ids[9370] = 3;
+        assert_eq!(edit.edit_page(), a.edit_page());
+        assert_ne!(edit.edit_page(), b.edit_page());
+        start(&mut q, Foreground, &a, 0);
+        start(&mut q, Foreground, &b, 1);
+        a.delivered();
+        q.finish_live(0);
+        b.delivered();
+        q.finish_live(1);
+        complete(&mut q, Foreground, &edit, 0);
+        complete(&mut q, Foreground, &b, 1);
+    }
+
+    #[test]
+    fn an_idle_page_only_waits_for_an_exact_repeat() {
+        for exact in [false, true] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let spare = page(9371, 1, 9300);
+            let current = page(9371, 1, if exact { 9301 } else { 9002 });
+            let request = page(9371, 1, 9301);
+            start(&mut q, Foreground, &spare, 0);
+            start(&mut q, Foreground, &current, 1);
+            spare.delivered();
+            q.finish_live(0);
+            let wait = Duration::from_millis(5);
+            let now = request.wait_until - wait;
+            q.admit(Some(request));
+            assert_eq!(q.live_choice(now), (Some(0), None));
+            current.delivered();
+            let expected = if exact {
+                (None, Some(wait))
+            } else {
+                (Some(0), None)
+            };
+            assert_eq!(q.live_choice(now), expected);
+            q.finish_live(1);
+            assert_eq!(q.live_choice(now), (Some(usize::from(exact)), None));
+        }
+    }
+
+    #[test]
+    fn a_delivered_spare_holds_the_only_matching_edit_page_until_cleanup() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let first = page(9371, 1, 9001);
+        start(&mut q, Foreground, &first, 0);
+        complete(&mut q, Foreground, &page(9371, 1, 9002), 1);
+        let mut edit = page(9371, 1, 9001);
+        Arc::get_mut(&mut edit).unwrap().ids[9370] = 3;
+        let until = edit.wait_until;
+        let wait = Duration::from_millis(5);
+        q.admit(Some(edit));
+        assert_eq!(q.live_choice(until - wait), (Some(1), None));
+        first.delivered();
+        assert_eq!(q.live_choice(until - wait), (None, Some(wait)));
+        assert_eq!(q.live_choice(until), (Some(1), None));
+        q.finish_live(0);
+        assert_eq!(q.live_choice(until), (Some(0), None));
+    }
+
+    #[test]
+    fn a_spare_does_not_delay_idle_matches_or_lower_priority_edits() {
+        for (priority, change, slot) in [
+            (Foreground, 9301, 1),
+            (Foreground, 9302, 1),
+            (Background, 9302, 3),
+        ] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let first = page(9371, 1, 9300);
+            start(&mut q, Foreground, &first, 0);
+            complete(&mut q, Foreground, &page(9371, 1, 9301), 1);
+            first.delivered();
+            let edit = page(9371, 1, change);
+            let now = edit.wait_until - Duration::from_millis(5);
+            q.admit_with_priority(priority, Some(edit));
+            assert_eq!(q.live_choice(now), (Some(slot), None));
+        }
+    }
+
+    #[test]
+    fn a_longer_sibling_leaves_the_shorter_edit_point_on_its_owner() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        complete(&mut q, Foreground, &page(4736, 2, 4141), 1);
+        complete(&mut q, Foreground, &page(4224, 3, 4096), 0);
+        complete(&mut q, Foreground, &page(4736, 2, 4141), 1);
+        complete(&mut q, Foreground, &page(4224, 4, 4095), 2);
+    }
+
+    #[test]
+    fn prefill_order_survives_late_failed_and_pending_writes() {
+        for (finish_b, deliver_b) in [(true, true), (true, false), (false, false)] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let a = page(4224, 1, 4185);
+            let b = page(4736, 2, 4141);
+            start(&mut q, Foreground, &a, 0);
+            q.record_live_page(0, Some(4096));
+            start(&mut q, Foreground, &b, 1);
+            q.record_live_page(1, Some(4608));
+            if deliver_b {
+                b.delivered();
+            }
+            if finish_b {
+                q.finish_live(1);
+            }
+            a.delivered();
+            q.finish_live(0);
+            complete(&mut q, Foreground, &page(4224, 3, 4096), 0);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_pages_fall_back_to_the_idle_owner() {
+        for cut in [None, Some(4608)] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let a = page(4224, 1, 4185);
+            start(&mut q, Foreground, &a, 0);
+            q.record_live_page(0, cut);
+            a.delivered();
+            q.finish_live(0);
+            complete(&mut q, Foreground, &page(4224, 3, 4096), 0);
+        }
+    }
+
+    #[test]
+    fn equally_useful_siblings_preserve_foreground_repeats() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        complete(&mut q, Background, &page(4224, 2, 4185), 3);
+        complete(&mut q, Foreground, &page(4736, 3, 4240), 1);
+        complete(&mut q, Foreground, &page(4736, 4, 334), 2);
+        complete(&mut q, Foreground, &page(4224, 5, 4096), 3);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+    }
+
+    #[test]
+    fn spare_sibling_precedes_an_older_independent_document() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        let first = page(4224, 2, 4185);
+        start(&mut q, Foreground, &first, 1);
+        complete(&mut q, Foreground, &page(4224, 2, 4186), 2);
+        first.delivered();
+        q.finish_live(1);
+        complete(&mut q, Foreground, &page(4736, 3, 4240), 3);
+        complete(&mut q, Foreground, &page(4224, 4, 4096), 1);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+    }
+
+    #[test]
+    fn private_edit_points_keep_their_owners_across_packet_boundaries() {
+        for cut in [8192, 8704, 25600] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            complete(&mut q, Foreground, &page(cut + 128, 1, cut + 89), 0);
+            complete(&mut q, Foreground, &page(cut + 640, 1, cut + 45), 1);
+            complete(&mut q, Foreground, &page(cut + 128, 1, cut), 0);
+            complete(&mut q, Foreground, &page(cut + 640, 1, cut + 45), 1);
+        }
+    }
+
+    #[test]
+    fn questions_on_one_document_can_use_adjacent_pages() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        complete(&mut q, Foreground, &page(4736, 1, 4141), 1);
+        complete(&mut q, Foreground, &page(4224, 1, 4186), 0);
+        complete(&mut q, Foreground, &page(4736, 1, 4141), 1);
+    }
+
+    #[test]
+    fn a_shared_page_does_not_cost_an_immediate_exact_repeat() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        start(&mut q, Foreground, &page(4736, 9, 4141), 1);
+        q.finish_live(1);
+        for slot in 1..4 {
+            complete(&mut q, Foreground, &page(4224, slot as u8 + 1, 4185), slot);
+        }
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+    }
+
+    #[test]
+    fn a_growing_question_keeps_its_slot_when_every_document_has_an_owner() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        for slot in 0..4 {
+            complete(&mut q, Foreground, &page(4224, slot as u8 + 1, 42), slot);
+        }
+        complete(&mut q, Foreground, &page(4736, 4, 42), 3);
+        complete(&mut q, Foreground, &page(4224, 1, 42), 0);
+    }
+
+    #[test]
+    fn sibling_routing_respects_foreground_work_and_busy_slots() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        complete(&mut q, Foreground, &page(4736, 2, 4141), 1);
+        complete(&mut q, Background, &page(4224, 3, 4185), 3);
+        start(&mut q, Foreground, &page(4224, 1, 4185), 0);
+        start(&mut q, Foreground, &page(4224, 3, 4185), 3);
+        complete(&mut q, Foreground, &page(4224, 4, 4185), 2);
     }
 
     #[test]
@@ -663,6 +974,65 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_bursts_can_fill_the_worker_slot_before_dispatch() {
+        for waiting in 2..=8 {
+            let mut q = AgentQueue::new(1).with_waiting(waiting);
+            for job in 0..=waiting {
+                assert!(!q.is_full_for(Foreground));
+                q.admit(job);
+            }
+            assert!(q.is_full_for(Foreground));
+            assert_eq!(q.take(), Some(0));
+            assert!(q.is_full_for(Foreground));
+            q.finish(None);
+            assert!(!q.is_full_for(Foreground));
+            q.admit(waiting + 1);
+            for job in 1..=waiting + 1 {
+                assert_eq!(q.take(), Some(job));
+                q.finish(None);
+            }
+            assert!(q.is_idle());
+        }
+    }
+
+    #[test]
+    fn ordinary_serving_queues_up_to_its_waiting_limit_in_arrival_order() {
+        let mut single = AgentQueue::new(1);
+        assert_eq!(single.waiting(), 1);
+        single.admit(1);
+        assert!(single.is_full());
+        assert_eq!(single.take(), Some(1));
+        assert!(!single.is_full());
+        single.admit(2);
+        assert!(single.is_full());
+
+        let mut q = AgentQueue::new(1).with_waiting(3);
+        assert!(!q.cooperative());
+        assert_eq!(q.waiting(), 3);
+        q.admit(1);
+        assert_eq!(q.take(), Some(1));
+        for job in 2..=4 {
+            assert!(!q.is_full());
+            q.admit(job);
+        }
+        assert!(q.is_full());
+        q.finish(None);
+        assert_eq!(q.take(), Some(2));
+        assert!(!q.is_full());
+        q.admit(5);
+        assert!(q.is_full());
+        for job in 3..=5 {
+            q.finish(None);
+            assert_eq!(q.take(), Some(job));
+        }
+        q.finish(None);
+        assert!(q.is_idle());
+        // The agent count sizes a cooperative queue, whatever the limit says.
+        assert_eq!(AgentQueue::<u8>::new(4).with_waiting(8).waiting(), 3);
+        assert_eq!(AgentQueue::<u8>::new(1).with_waiting(0).waiting(), 1);
+    }
+
+    #[test]
     fn failed_worker_returns_both_queues_for_refusal() {
         let mut q = AgentQueue::new(4);
         assert!(!q.reclaimable_for(Foreground));
@@ -779,5 +1149,105 @@ mod tests {
             queue.finish_live(slot);
         }
         assert!(queue.is_idle());
+    }
+
+    fn long_route(body: u32, question: u32, document: u8) -> Arc<LiveRoute> {
+        let now = Instant::now();
+        let mut ids = vec![1; 2048];
+        ids.resize(25_600, body);
+        ids.resize(25_681, question);
+        Arc::new(LiveRoute::new(
+            ids,
+            Some([document; 32]),
+            now,
+            now + Duration::from_secs(1),
+        ))
+    }
+
+    #[test]
+    fn shared_header_keeps_both_documents_and_routes_a_multiline_edit() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &long_route(2, 10, 1), 0);
+        complete(&mut q, Foreground, &long_route(3, 11, 2), 1);
+        // A multiline question changes the text hint but preserves the checkpoint.
+        complete(&mut q, Foreground, &long_route(2, 12, 3), 0);
+        complete(&mut q, Foreground, &long_route(3, 11, 2), 1);
+    }
+
+    #[test]
+    fn document_key_takes_precedence_over_a_shared_checkpoint() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &long_route(2, 10, 1), 0);
+        complete(&mut q, Foreground, &long_route(3, 11, 2), 1);
+        complete(&mut q, Foreground, &long_route(2, 12, 2), 1);
+    }
+
+    #[test]
+    fn growing_document_keeps_an_unrelated_matching_checkpoint_available() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        complete(&mut q, Foreground, &page(9344, 1, 9300), 0);
+        complete(&mut q, Foreground, &page(8832, 2, 8793), 1);
+        complete(&mut q, Foreground, &page(9344, 2, 9216), 2);
+        complete(&mut q, Foreground, &page(9344, 1, 9300), 0);
+        complete(&mut q, Foreground, &page(8832, 2, 8793), 1);
+    }
+
+    #[test]
+    fn multiline_edit_waits_for_a_delivered_private_checkpoint() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let a = long_route(2, 10, 1);
+        start(&mut q, Foreground, &a, 0);
+        let edit = long_route(2, 12, 3);
+        let now = edit.wait_until - Duration::from_millis(5);
+        q.admit(Some(edit));
+        assert_eq!(q.live_choice(now), (Some(1), None));
+        a.delivered();
+        assert_eq!(q.live_choice(now), (None, Some(Duration::from_millis(5))));
+        q.finish_live(0);
+        assert_eq!(q.live_choice(now), (Some(0), None));
+    }
+
+    #[test]
+    fn edit_affinity_stops_at_the_last_checkpoint_token() {
+        for (length, cut) in [
+            (8_234, 7_680),
+            (8_236, 7_680),
+            (8_366, 8_192),
+            (8_368, 8_192),
+            (25_757, 25_600),
+            (25_759, 25_600),
+        ] {
+            assert_eq!(super::live_edit_cut(length), Some(cut));
+            for (changed, slot) in [(cut - 1, 2), (cut, 0)] {
+                let mut q = Routes::with_routes(4, Option::as_ref);
+                let mut a = long_route(2, 10, 1);
+                let mut b = long_route(3, 11, 2);
+                let mut edit = long_route(2, 10, 3);
+                for job in [&mut a, &mut b, &mut edit] {
+                    Arc::get_mut(job).unwrap().ids.resize(length, 10);
+                }
+                Arc::get_mut(&mut edit).unwrap().ids[changed] = 4;
+                assert_eq!(
+                    a.ids.iter().zip(&edit.ids).position(|(x, y)| x != y),
+                    Some(changed)
+                );
+                complete(&mut q, Foreground, &a, 0);
+                complete(&mut q, Foreground, &b, 1);
+                complete(&mut q, Foreground, &edit, slot);
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_affinity_requires_a_matching_reusable_boundary() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let a = long_route(2, 10, 1);
+        complete(&mut q, Foreground, &a, 0);
+        let mut b = long_route(2, 11, 2);
+        Arc::get_mut(&mut b).unwrap().ids.resize(26_193, 11);
+        complete(&mut q, Foreground, &b, 1);
+        let mut c = long_route(2, 12, 3);
+        Arc::get_mut(&mut c).unwrap().ids[25_599] = 4;
+        complete(&mut q, Foreground, &c, 2);
     }
 }

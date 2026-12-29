@@ -1954,17 +1954,12 @@ void DFlash2Drafter::set_proposal_schedule(DFlash2ProposalSchedule schedule) {
 uint32_t DFlash2Drafter::burst_max_drafts() const noexcept {
     if (ane_mode_ == DFlash2AneMode::full || checkpoint_block_size_ < 16u) return std::min(max_drafts_, 7u);
     if (max_drafts_ > 7u) return std::min(max_drafts_, 15u);
-    if (!measured_budget_ && adaptive_budget_ && max_drafts_ == 7u && gpu_.verify_nax_m8()) return 15u;
+    if (!measured_budget_ && adaptive_budget() && max_drafts_ == 7u && gpu_.verify_nax_m8()) return 15u;
     return max_drafts_;
 }
 
 uint32_t DFlash2Drafter::effective_max_drafts() const noexcept {
-    if (ane_mode_ == DFlash2AneMode::full || checkpoint_block_size_ < 16u) return std::min(max_drafts_, 7u);
-    if (max_drafts_ > 7u) return std::min(max_drafts_, 15u);
-    if (!measured_budget_ && adaptive_budget_ && max_drafts_ == 7u && gpu_.verify_nax_m8() && consecutive_full_accepts_ >= 1u) {
-        return 15u;
-    }
-    return max_drafts_;
+    return verify_rows_.draft_limit(max_drafts_, burst_max_drafts(), consecutive_full_accepts_);
 }
 
 void DFlash2Drafter::note_lookup_round(uint32_t proposed, uint32_t accepted, bool stopped) noexcept {

@@ -77,6 +77,8 @@ struct LivePacketImage {
     bool published_valid = false, prefix_valid = false, lookup_valid = false;
     bool generated = false, retry = false;
     uint32_t prefilled = 0;
+    S0TurnTiming s0_turn{};
+    AuthoritativePrefillAnchor prefill_anchor{};
     // Native V2 replies use cumulative, per-session counter deltas.
     uint64_t head_calls = 0, proposed = 0, prime_calls = 0, rounds = 0, accepted = 0, recoveries = 0;
     uint64_t lookup_rounds = 0, lookup_accepted = 0, carried = 0, discarded = 0, submits = 0;
@@ -115,7 +117,7 @@ constexpr uint32_t live_suffix_groups = 6;
 struct LiveSuffix {
     uint32_t slot = 0, group = 0, marker = 0;
     uint64_t target_bytes = 0, draft_bytes = 0, dispatches = 0;
-    double setup_ms = 0, advance_ms = 0;
+    double setup_ms = 0, advance_ms = 0, inherit_ms = 0;
 } live_suffix;
 // The worker owns one immutable document image, including the attention
 // rows. A matching plan pins it until the reset packet drains. After that
@@ -231,6 +233,7 @@ const auto live_command = [&](const Json& body) -> Json {
         image.edit_hit = false;
         image.planned_cut = 0;
         image.page_cut = 0;
+        image.prefill_anchor = {};
         return Json(Json::Object{{"event", Json("live_cancel_page")}, {"slot", Json::integer(slot)}});
     }
     if (group_round) {
@@ -308,6 +311,8 @@ const auto live_command = [&](const Json& body) -> Json {
             swap(session_generated_since_reset, image.generated);
             swap(save_retry_boundary, image.retry);
             swap(prefilled_prompt_tokens_this_turn, image.prefilled);
+            if (s0_timing) swap(s0_turn, image.s0_turn);
+            swap(prefill_anchor, image.prefill_anchor);
             swap(mtp_head_calls, image.head_calls); swap(mtp_proposed, image.proposed);
             swap(mtp_prime_calls, image.prime_calls); swap(mtp_rounds, image.rounds);
             swap(mtp_accepted, image.accepted); swap(mtp_recoveries, image.recoveries);
@@ -326,11 +331,21 @@ const auto live_command = [&](const Json& body) -> Json {
         live_images[*live_index]->position = stack.position();
         swap_slot_cpu(*live_images[*live_index]);
 
+        // Keep timings by wire index while slot state moves between the active worker and its image.
+        std::optional<std::array<S0GroupDecodeTiming, 4>> s0_jobs;
+        if (s0_timing) s0_jobs.emplace();
         const auto select_target_lane = [&](uint32_t slot) {
             if (*live_index == slot) return;
+            const auto sw_started = s0_timing ? Clock::now() : Clock::time_point{};
             const auto& previous = live_images[*live_index]->generation;
-            static_cast<void>(stack.select_live_lane(slot, previous.active() && !previous.stop_queued()));
+            const auto copied = stack.select_live_lane(slot, previous.active() && !previous.stop_queued());
             live_index = slot;
+            if (s0_timing) {
+                auto& leader = (*s0_jobs)[0];
+                ++leader.leader_target_switches;
+                leader.leader_target_switch_wall_ms += milliseconds(sw_started);
+                leader.leader_target_switch_copied_bytes += copied;
+            }
         };
 
         struct GroupLaneJob {
@@ -338,7 +353,7 @@ const auto live_command = [&](const Json& body) -> Json {
             uint32_t generate = 0;
             uint32_t max_verify_rows = 4;
             bool fixed_verify_rows = false;
-            bool preserve_solo_width = false;
+            bool preserve_solo_width = true;
             bool has_plain_start = false;
             std::array<uint32_t, 4> start_frames{};
             std::vector<uint32_t> stops;
@@ -382,7 +397,12 @@ const auto live_command = [&](const Json& body) -> Json {
             require(!jb.command.abort && jb.command.v2,
                     "grouped live decode requires active V2 generation commands");
             const auto& img = *live_images[jb.slot];
-            jb.preserve_solo_width = img.binding.has_value();
+            if (const auto* fvr = item.find("fixed_verify_rows")) {
+                jb.fixed_verify_rows = fvr->boolean();
+            }
+            // Schedule-independent drafting: default preserve_solo_width to true for all lanes
+            // unless fixed_verify_rows is explicitly requested or preserve_solo_width is overridden.
+            jb.preserve_solo_width = !jb.fixed_verify_rows;
             if (const auto* psw = item.find("preserve_solo_width")) {
                 jb.preserve_solo_width = psw->boolean();
             }
@@ -391,11 +411,11 @@ const auto live_command = [&](const Json& body) -> Json {
                 const auto v = mvr->unsigned_integer();
                 require(v >= 2 && v <= 8, "grouped live decode max_verify_rows must be 2..8");
                 jb.max_verify_rows = uint32_t(v);
+                if (!item.find("preserve_solo_width")) {
+                    jb.preserve_solo_width = false;
+                }
             } else {
                 jb.max_verify_rows = default_cap;
-            }
-            if (const auto* fvr = item.find("fixed_verify_rows")) {
-                jb.fixed_verify_rows = fvr->boolean();
             }
             require(!jb.fixed_verify_rows || !jb.preserve_solo_width,
                     "cannot combine fixed_verify_rows with preserve_solo_width");
@@ -420,6 +440,31 @@ const auto live_command = [&](const Json& body) -> Json {
             require(pos != 0 && img.position == pos && !img.prefill.pending(),
                     "grouped live decode requires a prefilled idle or continuable live slot");
             require(!jb.command.begin || img.retained.continuable(pos), "grouped live decode requires a continuable prefix");
+        }
+
+        // Validate every frontier and every authoritative first-token anchor before admitting any lane or draining overflow.
+        for (uint32_t u = 0; u < n_lanes; ++u) {
+            const auto& jb = jobs[u];
+            const auto& img = *live_images[jb.slot];
+            const uint32_t pos = img.position;
+            dflash2->select_live_lane(jb.slot);
+            require(dflash2->context_len() == pos && img.sampler.matches(pos),
+                    "grouped live decode target/drafter/sampler frontier mismatch");
+            if (jb.command.authoritative_anchor.has_value()) {
+                const uint64_t expected_epoch = img.binding ? img.binding->epoch : resident.epoch;
+                require(jb.command.begin && !jb.has_plain_start &&
+                        img.generation.pending_overflow() == 0 &&
+                        !img.generation.carry().peek(pos) &&
+                        img.sampler.options().policy.temperature == 0.0 &&
+                        img.prefill_anchor.valid &&
+                        img.prefill_anchor.prefix == pos &&
+                        img.prefill_anchor.lane_epoch == expected_epoch &&
+                        img.prefill_anchor.sampler_seed == img.sampler.options().seed &&
+                        img.prefill_anchor.entropy_words == img.sampler.random().words_consumed() &&
+                        img.prefill_anchor.utf8_state == img.sampler.utf8_state() &&
+                        img.prefill_anchor.token_id == *jb.command.authoritative_anchor,
+                        "grouped authoritative first-token anchor invalidated or mismatched on Packet 0");
+            }
         }
 
         // Check every requested prefix before admitting a peer or draining its overflow.
@@ -517,29 +562,49 @@ const auto live_command = [&](const Json& body) -> Json {
                 pr.pending_used = pending != nullptr;
                 pr.random = img.sampler.random();
                 const auto& current = img.retained.get(pr.base);
-                pr.anchor = pending
-                    ? pending->id
-                    : sample(sampling_distribution(current.logits, img.sampler.options().policy,
-                                                   img.sampler.utf8_mask_view()), pr.random);
-                if (jb.has_plain_start && jb.generated.empty()) {
-                    ++agent_plain_starts;
-                    require(!pr.pending_used && current.logits.size() == shape.vocabulary,
-                            "grouped plain start requires target logits");
-                    if (std::find(jb.start_frames.begin(), jb.start_frames.end(), pr.anchor) !=
-                        jb.start_frames.end()) {
-                        pr.anchor = agent_plain_token(current.logits, jb.start_frames);
-                        ++agent_start_reselections;
+                AnchorEntropyMetrics anchor_metrics{};
+                if (jb.command.begin && jb.generated.empty() && jb.command.authoritative_anchor.has_value()) {
+                    const uint64_t expected_epoch = img.binding ? img.binding->epoch : resident.epoch;
+                    require(!jb.has_plain_start && !pr.pending_used &&
+                            img.sampler.options().policy.temperature == 0.0 &&
+                            img.prefill_anchor.valid &&
+                            img.prefill_anchor.prefix == pr.base &&
+                            img.prefill_anchor.lane_epoch == expected_epoch &&
+                            img.prefill_anchor.sampler_seed == img.sampler.options().seed &&
+                            img.prefill_anchor.entropy_words == img.sampler.random().words_consumed() &&
+                            img.prefill_anchor.utf8_state == img.sampler.utf8_state() &&
+                            img.prefill_anchor.token_id == *jb.command.authoritative_anchor,
+                            "grouped authoritative first-token anchor invalidated or mismatched on Packet 0");
+                    pr.anchor = img.prefill_anchor.token_id;
+                    pr.anchor_score = img.prefill_anchor.source_logit;
+                    anchor_metrics = img.prefill_anchor.metrics;
+                    img.prefill_anchor = {};
+                } else {
+                    img.prefill_anchor = {};
+                    pr.anchor = pending
+                        ? pending->id
+                        : sample(sampling_distribution(current.logits, img.sampler.options().policy,
+                                                       img.sampler.utf8_mask_view()), pr.random);
+                    if (jb.has_plain_start && jb.generated.empty()) {
+                        ++agent_plain_starts;
+                        require(!pr.pending_used && current.logits.size() == shape.vocabulary,
+                                "grouped plain start requires target logits");
+                        if (std::find(jb.start_frames.begin(), jb.start_frames.end(), pr.anchor) !=
+                            jb.start_frames.end()) {
+                            pr.anchor = agent_plain_token(current.logits, jb.start_frames);
+                            ++agent_start_reselections;
+                        }
                     }
+                    pr.anchor_score = pending ? pending->source_logit : current.logits[pr.anchor];
+                    const auto* carried_metrics = pending ? img.generation.carry().peek_metrics(pr.base) : nullptr;
+                    anchor_metrics = carried_metrics
+                        ? *carried_metrics
+                        : ((!pending && !current.logits.empty())
+                            ? compute_anchor_entropy_metrics(current.logits, img.sampler.options().policy)
+                            : AnchorEntropyMetrics{});
                 }
                 pr.utf8_after_anchor = utf8_mask.advance_committed(img.sampler.utf8_state(), pr.anchor);
-                pr.anchor_score = pending ? pending->source_logit : current.logits[pr.anchor];
                 pr.anchor_stop = std::find(jb.stops.begin(), jb.stops.end(), pr.anchor) != jb.stops.end();
-                const auto* carried_metrics = pending ? img.generation.carry().peek_metrics(pr.base) : nullptr;
-                const AnchorEntropyMetrics anchor_metrics = carried_metrics
-                    ? *carried_metrics
-                    : ((!pending && !current.logits.empty())
-                        ? compute_anchor_entropy_metrics(current.logits, img.sampler.options().policy)
-                        : AnchorEntropyMetrics{});
 
                 const uint32_t share_cap = active_cnt == 1 ? 8u
                     : (active_cnt == 2 ? 4u
@@ -572,7 +637,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     const AnchorWidthGate width_gate = decide_anchor_width_gate(
                         anchor_metrics, mtp_depth, mtp_lookup_mode != MtpLookupMode::off,
                         (jb.preserve_solo_width && dflash2_verify16 && burst_cap_k > 7u) ? 16u : 8u);
-                    const bool apply_gate = dflash2_anchor_gate && dflash2->adaptive_budget();
+                    const bool apply_gate = dflash2_rows.anchor_gate;
                     const uint32_t gated_k = ((apply_gate && width_gate.max_dflash2_verify_rows <= 8u) || !dflash2_verify16)
                         ? std::min(7u, burst_cap_k)
                         : std::min(15u, burst_cap_k);
@@ -762,47 +827,142 @@ const auto live_command = [&](const Json& body) -> Json {
                 }
             }
 
-            std::array<uint32_t, 4> grouped_order{};
-            uint32_t grouped_cnt = 0;
+            const bool trace_group_draft = std::getenv("TOKSPUR_DFLASH2_TREE_TRACE") != nullptr;
+            const auto append_group_draft_trace = [&](Json::Object& round_obj, const RoundPrep& pr) {
+                if (!trace_group_draft) return;
+                dflash2->select_live_lane(pr.slot);
+                Json::Array confs, prop_ids, costs_arr;
+                for (uint32_t t = 0; t <= pr.k; ++t)
+                    prop_ids.push_back(Json::integer(pr.candidates[t]));
+                for (uint32_t t = 0; t < pr.draft.evaluated_proposals; ++t)
+                    confs.push_back(number(pr.draft.confidences[t]));
+                for (const double c_val : dflash2->verify_budget().costs())
+                    costs_arr.push_back(number(c_val));
+                round_obj.emplace_back("slot", Json::integer(pr.slot));
+                round_obj.emplace_back("proposed_ids", Json(std::move(prop_ids)));
+                round_obj.emplace_back("logical_width", Json::integer(1u + pr.k));
+                round_obj.emplace_back("max_k", Json::integer(pr.max_k));
+                round_obj.emplace_back("cap_verify_rows", Json::integer(pr.cap_verify_rows));
+                round_obj.emplace_back("controller_costs", Json(std::move(costs_arr)));
+                round_obj.emplace_back("post_optimistic_burst", Json(dflash2->optimistic_burst()));
+                round_obj.emplace_back("post_consecutive_full_accepts", Json::integer(dflash2->consecutive_full_accepts()));
+                round_obj.emplace_back("lookup_round", Json(pr.lookup_round));
+                round_obj.emplace_back("evaluated_proposals", Json::integer(pr.draft.evaluated_proposals));
+                round_obj.emplace_back("optimistic_burst", Json(pr.draft.optimistic_burst));
+                round_obj.emplace_back("consecutive_full_accepts", Json::integer(pr.draft.consecutive_full_accepts));
+                round_obj.emplace_back("confidences", Json(std::move(confs)));
+            };
+
+            struct PackedVerifyGroup {
+                std::array<uint32_t, 4> lanes{};
+                uint32_t count = 0;
+            };
+            std::array<PackedVerifyGroup, 2> packed_groups{};
+            uint32_t packed_group_cnt = 0;
             std::array<uint32_t, 4> solo_verify_order{};
             uint32_t solo_verify_cnt = 0;
             // A paused suffix owns the scratch shared by the grouped verifier.
+            // VerificationStore8 always holds an 8-row capacity buffer across both models;
+            // pack untrimmed logical drafts by descending GDN tile padding into one or two
+            // <= 8-row verification groups, overflowing unpairable or > 8-row lanes to solo.
             if (verify_cnt >= 2 && live_grouped_decode && !live_suffix.group) {
-                // Prefer the active slot when its rows fit within the 8-row group cap, then
-                // greedily pack as many remaining lanes as fit the GDN scratch layout.
-                for (uint32_t v_i = 1; v_i < verify_cnt; ++v_i) {
-                    if (preps[verify_order[v_i]].slot == *live_index &&
-                        1u + preps[verify_order[v_i]].k <= 8u) {
-                        std::swap(verify_order[0], verify_order[v_i]);
-                        break;
-                    }
-                }
-                uint32_t offset = 0;
-                const uint32_t scratch_cap = dflash2_verify16 ? 16u : 8u;
+                constexpr uint32_t scratch_cap = 8u;
+                std::stable_sort(verify_order.begin(), verify_order.begin() + verify_cnt,
+                    [&](uint32_t a, uint32_t b) {
+                        const uint32_t sa = 1u + preps[a].k, sb = 1u + preps[b].k;
+                        const bool fa = sa <= scratch_cap, fb = sb <= scratch_cap;
+                        if (fa != fb) return fa > fb;
+                        if (!fa) return sa > sb;
+                        const uint32_t ca = live_group_tile_capacity(sa), cb = live_group_tile_capacity(sb);
+                        const uint32_t pa = ca - sa, pb = cb - sb;
+                        if (pa != pb) return pa > pb;
+                        if (ca != cb) return ca > cb;
+                        if (sa != sb) return sa > sb;
+                        return (preps[a].slot == *live_index) > (preps[b].slot == *live_index);
+                    });
+                std::array<bool, 4> assigned{};
                 for (uint32_t i = 0; i < verify_cnt; ++i) {
-                    const uint32_t a = verify_order[i];
-                    const uint32_t steps = 1u + preps[a].k;
-                    if (steps <= 8u && live_group_tile_fits(offset, steps, scratch_cap)) {
-                        grouped_order[grouped_cnt++] = a;
-                        offset += steps;
-                    } else {
-                        solo_verify_order[solo_verify_cnt++] = a;
+                    if (1u + preps[verify_order[i]].k > scratch_cap) {
+                        assigned[i] = true;
+                        solo_verify_order[solo_verify_cnt++] = verify_order[i];
                     }
                 }
-            }
-            if (grouped_cnt < 2) {
-                grouped_cnt = 0;
+                while (packed_group_cnt < packed_groups.size()) {
+                    uint32_t first_unassigned = verify_cnt;
+                    for (uint32_t i = 0; i < verify_cnt; ++i) {
+                        if (!assigned[i]) { first_unassigned = i; break; }
+                    }
+                    if (first_unassigned >= verify_cnt) break;
+                    PackedVerifyGroup grp{};
+                    uint32_t offset = 0;
+                    for (uint32_t i = first_unassigned; i < verify_cnt; ++i) {
+                        if (assigned[i]) continue;
+                        const uint32_t a = verify_order[i];
+                        const uint32_t steps = 1u + preps[a].k;
+                        if (live_group_tile_fits(offset, steps, scratch_cap)) {
+                            grp.lanes[grp.count++] = a;
+                            assigned[i] = true;
+                            offset += steps;
+                        }
+                    }
+                    if (grp.count >= 2) {
+                        // If the currently bound slot is inside this packed group and switching it
+                        // to position 0 preserves all GDN tile endpoints, place it first to save a switch.
+                        for (uint32_t g_i = 1; g_i < grp.count; ++g_i) {
+                            if (preps[grp.lanes[g_i]].slot == *live_index) {
+                                auto trial = grp.lanes;
+                                std::swap(trial[0], trial[g_i]);
+                                uint32_t t_off = 0;
+                                bool ok = true;
+                                for (uint32_t k_i = 0; k_i < grp.count; ++k_i) {
+                                    const uint32_t st = 1u + preps[trial[k_i]].k;
+                                    if (!live_group_tile_fits(t_off, st, scratch_cap)) { ok = false; break; }
+                                    t_off += st;
+                                }
+                                if (ok) grp.lanes = trial;
+                                break;
+                            }
+                        }
+                        packed_groups[packed_group_cnt++] = grp;
+                    } else {
+                        // The anchor lane could not pair with any remaining lane; run it solo and continue packing remaining lanes.
+                        solo_verify_order[solo_verify_cnt++] = grp.lanes[0];
+                    }
+                }
+                for (uint32_t i = 0; i < verify_cnt; ++i) {
+                    if (!assigned[i]) solo_verify_order[solo_verify_cnt++] = verify_order[i];
+                }
+            } else {
                 solo_verify_cnt = verify_cnt;
                 for (uint32_t i = 0; i < verify_cnt; ++i) solo_verify_order[i] = verify_order[i];
             }
-            if (grouped_cnt >= 2) {
+            if (s0_timing) {
+                const uint32_t passes = packed_group_cnt + solo_verify_cnt + single_cnt;
+                (*s0_jobs)[0].record_round(passes, milliseconds(round_started));
+                std::vector<uint8_t> call_widths;
+                call_widths.reserve(active_cnt);
+                for (uint32_t a = 0; a < active_cnt; ++a) {
+                    const auto& pr = preps[a];
+                    const uint32_t lw = pr.is_ordinary ? 1u : 1u + pr.k;
+                    (*s0_jobs)[pr.job_idx].record_lane(lw, passes);
+                    call_widths.push_back(uint8_t(lw));
+                }
+                (*s0_jobs)[0].leader_call_widths.push_back(std::move(call_widths));
+            }
+            for (uint32_t g_idx = 0; g_idx < packed_group_cnt; ++g_idx) {
+                const auto& grp = packed_groups[g_idx];
+                const uint32_t grouped_cnt = grp.count;
+                const auto& grouped_order = grp.lanes;
+                const auto group_verify_started = Clock::now();
                 select_target_lane(preps[grouped_order[0]].slot);
 
                 std::array<StackLiveGroupedVerifyInput, 4> gin{};
                 std::array<std::optional<TargetDFlash2Selection>, 4> selectors{};
+                double group_draft_wall_sum = 0.0;
                 for (uint32_t v_i = 0; v_i < grouped_cnt; ++v_i) {
                     const uint32_t a = grouped_order[v_i];
                     auto& pr = preps[a];
+                    group_draft_wall_sum += pr.draft_wall;
                     const auto& jb = jobs[pr.job_idx];
                     auto& img = *live_images[pr.slot];
                     const bool allow_topk = stack.sampled_logit_topk() &&
@@ -822,7 +982,24 @@ const auto live_command = [&](const Json& body) -> Json {
                 }
 
                 const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(grouped_cnt));
-                const double shared_round_wall = milliseconds(round_started);
+                const double packed_subpass_wall = milliseconds(group_verify_started);
+                if (s0_timing) {
+                    auto& leader = (*s0_jobs)[0];
+                    ++leader.leader_packed_subpasses;
+                    leader.leader_packed_subpass_wall_ms += packed_subpass_wall;
+                    leader.leader_packed_subpass_gpu_ms += gres.verification.gpu_ms + gres.recovery.gpu_ms;
+                    ++leader.leader_packed_total_rows_hist.at(gres.total_steps);
+                    for (uint32_t v_i = 0; v_i < grouped_cnt; ++v_i) {
+                        auto& sg = (*s0_jobs)[preps[grouped_order[v_i]].job_idx];
+                        ++sg.lane_packed_rounds;
+                        if (grouped_cnt == 2u) ++sg.lane_packed_2lane_rounds;
+                        else if (grouped_cnt == 3u) ++sg.lane_packed_3lane_rounds;
+                        else if (grouped_cnt >= 4u) ++sg.lane_packed_4lane_rounds;
+                    }
+                }
+                const double shared_round_wall = (packed_group_cnt == 1 && solo_verify_cnt == 0 && single_cnt == 0)
+                    ? milliseconds(round_started)
+                    : (group_draft_wall_sum + packed_subpass_wall);
 
                 for (uint32_t v_i = 0; v_i < grouped_cnt; ++v_i) {
                     const uint32_t a = grouped_order[v_i];
@@ -889,8 +1066,7 @@ const auto live_command = [&](const Json& body) -> Json {
                             img.sampler.matches(new_pos) && dflash2->context_len() == new_pos,
                             "grouped DFlash2 visible/physical/drafter frontier differs");
 
-                    const double obs_ms = dflash2_observation_ms(
-                        shared_round_wall, img.sampler.options().policy.temperature == 0.0);
+                    const double obs_ms = dflash2_observation_ms(shared_round_wall, img.sampler.options().policy);
                     if (!pr.lookup_round) {
                         dflash2->observe_verify_round_any(
                             pr.draft.confidences, 1u + pr.k, decision.accepted, obs_ms, !decision.stopped);
@@ -934,6 +1110,7 @@ const auto live_command = [&](const Json& body) -> Json {
                         round_obj.emplace_back("head_calls", Json::integer(pr.lookup_round ? 0u : pr.k));
                         round_obj.emplace_back("prime_extra", Json::integer(0));
                     }
+                    append_group_draft_trace(round_obj, pr);
                     round_obj.emplace_back("draft_wall_ms", number(pr.draft_wall));
                     round_obj.emplace_back("draft_gpu_ms", number(pr.draft_gpu));
                     round_obj.emplace_back("verification_wall_ms", number(gres.verification.wall_ms));
@@ -1044,8 +1221,13 @@ const auto live_command = [&](const Json& body) -> Json {
                 if (pr.lookup_round) { ++mtp_lookup_rounds; mtp_lookup_accepted += decision.accepted; }
                 mtp_accepted += decision.accepted;
                 mtp_recoveries += decision.accepted < pr.k;
-                const double r_wall = pr.draft_wall + milliseconds(solo_started);
-                const double obs_ms = dflash2_observation_ms(r_wall, sampler.options().policy.temperature == 0.0);
+                const double solo_wall = milliseconds(solo_started);
+                const double r_wall = pr.draft_wall + solo_wall;
+                if (s0_timing) {
+                    (*s0_jobs)[0].record_solo((*s0_jobs)[pr.job_idx], verify_cnt, solo_wall,
+                        verified.verification.gpu_ms + verified.recovery.gpu_ms);
+                }
+                const double obs_ms = dflash2_observation_ms(r_wall, sampler.options().policy);
                 if (!pr.lookup_round) {
                     dflash2->observe_verify_round_any(pr.draft.confidences, 1u + pr.k, decision.accepted, obs_ms, !decision.stopped);
                 } else {
@@ -1081,6 +1263,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     round_obj.emplace_back("head_calls", Json::integer(pr.lookup_round ? 0u : pr.k));
                     round_obj.emplace_back("prime_extra", Json::integer(0));
                 }
+                append_group_draft_trace(round_obj, pr);
                 round_obj.emplace_back("draft_wall_ms", number(pr.draft_wall));
                 round_obj.emplace_back("draft_gpu_ms", number(pr.draft_gpu));
                 round_obj.emplace_back("verification_wall_ms", number(verified.verification.wall_ms));
@@ -1147,10 +1330,28 @@ const auto live_command = [&](const Json& body) -> Json {
                 static_cast<void>(mtp_generation.carry().clear());
                 jb.generated.push_back(Json::integer(pr.anchor));
                 const auto& committed = retained.get(stack.position());
-                const double s_wall = pr.draft_wall + milliseconds(single_started);
+                const double single_wall = milliseconds(single_started);
+                const double s_wall = pr.draft_wall + single_wall;
+                if (s0_timing) (*s0_jobs)[0].record_single((*s0_jobs)[pr.job_idx], single_wall);
                 if (!pr.is_ordinary) {
-                    const double obs_ms = dflash2_observation_ms(s_wall, sampler.options().policy.temperature == 0.0);
+                    const double obs_ms = dflash2_observation_ms(s_wall, sampler.options().policy);
                     dflash2->observe_verify_round_any(pr.draft.confidences, 1u, 0u, obs_ms, true);
+                    if (trace_group_draft) {
+                        pr.candidates[0] = pr.anchor;
+                        Json::Object round_obj{
+                            {"event", Json("mtp_round")}, {"base", Json::integer(pr.base)},
+                            {"committed_prefix", Json::integer(stack.position())},
+                            {"count", Json::integer(1u)},
+                            {"accepted", Json::integer(0u)},
+                            {"proposed", Json::integer(0u)},
+                            {"lookahead_anchor", Json(true)},
+                            {"used_carried_anchor", Json(pr.pending_used)},
+                            {"pending_anchor", Json(false)},
+                            {"round_wall_ms", number(s_wall)},
+                            {"timings_qualified", Json(false)}};
+                        append_group_draft_trace(round_obj, pr);
+                        jb.events.push_back(decorate(Json(std::move(round_obj)), stack.position()));
+                    }
                 }
                 jb.batch_wall += s_wall;
                 jb.batch_gpu += committed.batch.gpu_ms + pr.draft_gpu + (mtp_prime_gpu_ms - prime_before_l);
@@ -1172,6 +1373,12 @@ const auto live_command = [&](const Json& body) -> Json {
                 img.position = stack.position();
                 swap_slot_cpu(img);
             }
+        }
+
+        if (s0_timing) {
+            (*s0_jobs)[0].finish_command(milliseconds(group_started));
+            for (uint32_t u = 0; u < n_lanes; ++u)
+                live_images[jobs[u].slot]->s0_turn.group.merge((*s0_jobs)[u]);
         }
 
         // Finalise per-lane V2 packet state and emit each lane's standard done record.
@@ -1367,7 +1574,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     {"timings_qualified", Json(false)},
                     {"parked_lanes", Json(Json::Object{
                         {"count", Json::integer(parked.lanes.size())},
-                        {"bytes", Json::integer(parked.bytes)},
+                        {"bytes", Json::integer(parked_usage().total())},
                         {"budget_bytes", Json::integer(parked_lane_budget_bytes)},
                         {"parks", Json::integer(parked.parks)},
                         {"restores", Json::integer(parked.restores)},
@@ -1378,7 +1585,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     fields.emplace_back("agent_plain_starts", Json::integer(agent_plain_starts));
                     fields.emplace_back("agent_start_reselections", Json::integer(agent_start_reselections));
                 }
-                lane_done = decorate(Json(std::move(fields)), pos);
+                lane_done = decorate(attach_s0(Json(std::move(fields))), pos);
             }
             swap_slot_cpu(img);
             lane_replies.push_back(Json(Json::Object{
@@ -1448,8 +1655,10 @@ const auto live_command = [&](const Json& body) -> Json {
             stack.reset();
             dflash2->reset();
             const bool latest = key.cut != source.binding->cut;
+            const auto inherit_started = s0_timing ? Clock::now() : Clock::time_point{};
             live_suffix.target_bytes = stack.inherit_live_prompt(key.slot, key.cut, latest);
             live_suffix.draft_bytes = dflash2->inherit_live_prompt(key.slot, key.cut, latest);
+            if (s0_timing) live_suffix.inherit_ms = milliseconds(inherit_started);
             const auto history = stack.committed_history();
             static_cast<void>(gather_known_dedup(ids, history, ple_chunk_ids, ple_gather_scratch,
                                                  known_rows, known_embeddings, true, true));
@@ -1492,6 +1701,7 @@ const auto live_command = [&](const Json& body) -> Json {
         require(!image.binding, "release the previous live root before reusing this lane");
         // Replanning supersedes an abandoned generation on this slot only.
         cross_packet_ple_prefetch.clear_live_slot(uint32_t(*live_index));
+        prefill_anchor = {};
         image.page_hit = false;
         image.edit_hit = false;
         image.planned_cut = 0;
@@ -1671,6 +1881,8 @@ const auto live_command = [&](const Json& body) -> Json {
         swap(session_generated_since_reset, image.generated);
         swap(save_retry_boundary, image.retry);
         swap(prefilled_prompt_tokens_this_turn, image.prefilled);
+        if (s0_timing) swap(s0_turn, image.s0_turn);
+        swap(prefill_anchor, image.prefill_anchor);
         swap(mtp_head_calls, image.head_calls); swap(mtp_proposed, image.proposed);
         swap(mtp_prime_calls, image.prime_calls); swap(mtp_rounds, image.rounds);
         swap(mtp_accepted, image.accepted); swap(mtp_recoveries, image.recoveries);
@@ -1697,6 +1909,7 @@ const auto live_command = [&](const Json& body) -> Json {
         const auto copied = stack.release_live_lane();
         cross_packet_ple_prefetch.clear_live_slot(uint32_t(*live_index));
         if (live_suffix.group && live_suffix.slot == *live_index) live_suffix = {};
+        prefill_anchor = {};
         dflash2->reset();
         // Reset counters to the same ready frontier as the wire peer. Reuse
         // the per-slot lookup allocation instead of allocating a fifth lane.

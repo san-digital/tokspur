@@ -5,12 +5,37 @@
 
 namespace {
 using namespace tokspur;
-unsigned tap_checks = 0;
-void check(bool result, const char* why) { ++tap_checks; if (!result) throw FormatError(why); }
+unsigned checks = 0;
+void check(bool result, const char* why) { ++checks; if (!result) throw FormatError(why); }
 template<class F> void refuse(F&& action) {
     bool rejected = false;
     try { action(); } catch (const FormatError&) { rejected = true; }
-    check(rejected, "invalid DFlash tap plan admitted");
+    check(rejected, "invalid DFlash2 control admitted");
+}
+
+void verify_rows() {
+    const auto all = parse_dflash2_verify_rows("all");
+    check(!all.adaptive && !all.anchor_gate && !all.capped, "fixed verification policy changed");
+    for (const std::string_view mode : {"auto", "budget", "auto8", "budget8"}) {
+        const auto rows = parse_dflash2_verify_rows(mode);
+        const bool capped = mode.ends_with('8');
+        check(mode == rows.name && rows.adaptive && rows.anchor_gate == mode.starts_with("auto") && rows.capped == capped,
+            "adaptive verification policy differs");
+        rows.validate(dflash2_default_max_drafts, false);
+        check(rows.draft_limit(7, 15, 0) == 7, "first round started with a burst");
+        for (const auto streak : {1u, 2u, 8u}) {
+            check(rows.draft_limit(7, 15, streak) == (capped ? 7u : 15u), "full acceptance changed the draft ceiling");
+            check(rows.draft_limit(7, 7, streak) == 7, "eight-row workspace overflow");
+        }
+        if (capped) {
+            for (auto k : {1u, 6u, 8u, 15u}) refuse([&] { rows.validate(k, false); });
+            refuse([&] { rows.validate(7, true); });
+        } else {
+            check(rows.draft_limit(6, 6, 1) == 6 && rows.draft_limit(15, 15, 0) == 15, "explicit draft width changed");
+        }
+    }
+    for (auto invalid : {"", "auto7", "all8", "AUTO8", "budget16"})
+        refuse([&] { static_cast<void>(parse_dflash2_verify_rows(invalid)); });
 }
 
 void tap_budgets() {
@@ -184,7 +209,8 @@ int main() {
         try { static_cast<void>(resolve_dflash2_vocab_gather("qwen4-32k", 248320, {})); } catch (const FormatError&) { ++preset_refused; }
         if (preset_refused != 5) throw FormatError("invalid named preset admitted");
         tap_budgets();
-        std::cout << "speculative controls: supported modes and 36 unsupported-mode refusals passed; " << tap_checks << " DFlash tap planning checks, no GPU execution\n";
+        verify_rows();
+        std::cout << "Speculative controls passed 36 unsupported-mode refusals and " << checks << " DFlash2 tap and verification checks without GPU execution\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

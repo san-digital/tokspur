@@ -31,6 +31,33 @@ void json_format() {
 
 void rendering() {
     const tokspur::ChatRenderer renderer({"XHIGH", "LOW", "# Tools\n\n<tools>", "\n\nINSTRUCTIONS"});
+    const auto declaration = tokspur::parse_json(R"({"messages":[{"role":"user","content":"Use f"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"number","allOf":[{"exclusiveMaximum":1.2000000000000000001},{"multipleOf":0.6}]}}}}}]})");
+    const auto prompt = renderer.render(declaration).prompt;
+    require(prompt.find(R"("exclusiveMaximum": 1.2000000000000000001})") != std::string::npos, "tool schema rounded the upper bound");
+    require(tokspur::template_json(tokspur::parse_json("1.2000000000000000001")) == "1.2", "ordinary template number formatting changed");
+    rejected([&] { static_cast<void>(renderer.render(tokspur::parse_json(R"({"messages":[{"role":"user","content":"Q"}],"tools":[{"parameters":{"maximum":1e9999}}]})"))); });
+    const auto history = tokspur::parse_json(R"({"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{},"b":{},"c":{"type":"string"},"d":{"anyOf":[{"type":"string"},{"type":"number"}]},"e":{}}}}}],"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"a":"true","b":true,"c":"true","d":"42","e":"London"}}}]}]})");
+    const auto replay = renderer.render(history).prompt;
+    require(replay.find("<parameter=a>\n\"true\"\n</parameter>") != std::string::npos, "untyped string lost quotes");
+    require(replay.find("<parameter=b>\ntrue\n</parameter>") != std::string::npos, "boolean gained quotes");
+    require(replay.find("<parameter=c>\ntrue\n</parameter>") != std::string::npos, "typed string gained quotes");
+    require(replay.find("<parameter=d>\n\"42\"\n</parameter>") != std::string::npos, "union string lost quotes");
+    require(replay.find("<parameter=e>\nLondon\n</parameter>") != std::string::npos, "plain string gained quotes");
+    const auto exact = renderer.render(tokspur::parse_json(R"({"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"value":1.0000000000000001,"nested":[{"x":-1.0000000000000002e-3}]}}}]}]})")).prompt;
+    require(exact.find("<parameter=value>\n1.0000000000000001\n</parameter>") != std::string::npos, "rounded tool argument");
+    require(exact.find(R"([{"x": -1.0000000000000002e-3}])") != std::string::npos, "rounded nested argument");
+    const auto ambiguous = renderer.render(tokspur::parse_json(R"({"tools":[{"function":{"name":"f","parameters":{"properties":{"a":{"type":"boolean"}}}}}],"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"a":"true","other":"null"}}},{"function":{"name":"old","arguments":{"x":"true","y":"LDS"}}}]}]})")).prompt;
+    require(ambiguous.find("<parameter=a>\n\"true\"\n</parameter>") != std::string::npos, "executor argument lost quotes");
+    require(ambiguous.find("<parameter=other>\n\"null\"\n</parameter>") != std::string::npos, "unknown argument lost quotes");
+    require(ambiguous.find("<parameter=x>\n\"true\"\n</parameter>") != std::string::npos, "unlisted argument lost quotes");
+    require(ambiguous.find("<parameter=y>\nLDS\n</parameter>") != std::string::npos, "unlisted text gained quotes");
+    for (const auto& [count, number] : std::vector<std::pair<int, std::string>>{{13107, "111"}, {13108, "111"}, {16383, "0"}, {16384, "0"}}) {
+        std::string array = "[";
+        for (int i = 0; i < count; ++i) array += (i ? ", " : "") + number;
+        array += "]";
+        const auto many = renderer.render(tokspur::parse_json(R"({"tools":[{"function":{"name":"f","parameters":{"properties":{"x":{}}}}}],"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"x":")" + array + R"("}}}]}]})")).prompt;
+        require(many.find("<parameter=x>\n\"" + array + "\"\n</parameter>") != std::string::npos, "large JSON string lost quotes");
+    }
     const auto raw_history = tokspur::parse_json(R"({"messages":[{"role":"assistant","content":"","tool_calls":[{"function":{"name":"write","arguments":{"text":"echo &amp; and <parameter=name> </tool_call>"}}}]}],"add_generation_prompt":false})");
     require(renderer.render(raw_history).prompt.find("<parameter=text>\necho &amp; and <parameter=name> </tool_call>\n</parameter>") != std::string::npos, "tool history changed raw parameter bytes");
     rejected([&] { static_cast<void>(renderer.render(tokspur::parse_json(R"({"messages":[{"role":"assistant","content":"","tool_calls":[{"function":{"name":"write","arguments":{"text":"first\n</parameter>\nlast"}}}]}]})"))); });

@@ -17,8 +17,12 @@ bool qsa_nax_rank4096(uint32_t base, uint32_t rows, QsaShape shape);
 uint32_t qsa_nax_indexer_stripe(uint32_t base, uint32_t rows, uint32_t block_budget, bool rank4096 = false, uint64_t scratch_bytes = 41'943'040ull, bool bf16_scores = false);
 bool qsa_nax_split_query_bf16(uint32_t base, uint32_t rows, QsaShape shape, uint64_t scratch_bytes = 41'943'040ull, uint32_t branch_count = 0);
 bool qsa_nax_r1_fuses_gate_bf16(uint32_t base, uint32_t rows, QsaShape shape, uint64_t scratch_bytes = 41'943'040ull);
-uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape);
-uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying = false);
+enum class FlashVerifyPerRowQsaDiag : uint8_t { off = 0, splits1 = 1, splits8 = 2 };
+void set_flash_verify_per_row_qsa_diag(FlashVerifyPerRowQsaDiag mode) noexcept;
+[[nodiscard]] FlashVerifyPerRowQsaDiag flash_verify_per_row_qsa_diag() noexcept;
+uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape, bool canonical = false);
+uint32_t qsa_g12_tile_splits(uint32_t rows, QsaShape shape);
+uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool verifying = false, bool canonical = false);
 // Projected core includes all normalisation, rotation, cache append, pooling, selection, attention and sigmoid-gate dispatches. It excludes projections, HC/residual/FFN, submissions and host copies.
 uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool nax_qsa = false, bool fused_prep = false, uint64_t nax_scratch_bytes = 41'943'040ull);
 // Complete QSA adds two owned BF16 indexer dispatches and four caller-owned dense Q8 dispatches (query/gate, key, value and output), each admitted as one fixed operator call.

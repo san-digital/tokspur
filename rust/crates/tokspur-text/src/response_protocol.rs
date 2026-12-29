@@ -1,6 +1,6 @@
 //! Accumulated-response adapter, matched with `native/src/response_protocol.cpp`.
 //!
-//! The caller supplies generated assistant IDs, the renderer’s initial thinking mode, a typed tool manifest and the worker’s termination fields. Only a matching final terminal ID and stop metadata allow completion and publication of tool calls. Callers own correlation, epochs and tool side effects. Invalid envelopes, bytes or frames return an error, and the CLI returns an empty-call error envelope before starting a fresh parser for the next request.
+//! The caller supplies generated assistant IDs, the renderer's initial thinking mode, a typed tool manifest and the worker's termination fields. Only a matching final terminal ID and stop metadata allow completion and publication of tool calls. Callers own correlation, epochs and tool side effects. Invalid envelopes, bytes or frames return an error, and the CLI returns an empty-call error envelope before starting a fresh parser for the next request.
 
 use std::fmt;
 
@@ -406,6 +406,11 @@ pub fn parse_native_response_with_controls<E>(
         require(
             parser.finish() == ResponseStatus::Complete,
             "incomplete or invalid stopped response",
+        )?;
+    } else {
+        require(
+            parser.flush_separator() != ResponseStatus::Error,
+            "invalid response bytes or frames",
         )?;
     }
     let mut content = Vec::new();

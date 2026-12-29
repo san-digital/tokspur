@@ -1106,6 +1106,170 @@ kernel void verify_fused_mixture_hc_write_rms_rows_qwen4(
     if (simd_or(bad2) && !lane) verify_fused_detail::flag_nonfinite(error);
 }
 
+// 0-ULP fused MoE mixture + HC residual write + next-layer RMS norm for Flash-Next (channels == 2560, selected == 10).
+// Preserves the exact route = 0..9 FP32 multiply-add order of graph_mixture_batch and the exact sram_v[2560] k = 0..79
+// sg == 0 RMS square-sum reduction of verify_fused_hc_write_rms_rows.
+kernel void verify_fused_mixture_hc_write_rms_rows_flash(
+    device const float* experts [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const float* shared [[buffer(2)]],
+    device const float* shared_logit [[buffer(3)]],
+    device const float* streams [[buffer(4)]],
+    device const float* scales [[buffer(5)]],
+    device const float* gains [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    device float* ffn_output [[buffer(8)]],
+    device float* output [[buffer(9)]],
+    device float* normalized [[buffer(10)]],
+    constant uint4& shape [[buffer(11)]], // {branches, selected, tokens | (shared_gains << 16), eps_bits}
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint branches = shape.x;
+    const uint selected = shape.y;
+    const uint tokens = shape.z & 0xffffu;
+    const uint shared_gains = shape.z >> 16u;
+    const float eps = as_type<float>(shape.w);
+    if (!branches || branches > 16u || selected != 10u || !tokens || tokens > 64u || !isfinite(eps) || eps < 0.0f) {
+        if (!group.x && !group.y && !tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    alignas(16) threadgroup float sram_v[2560];
+    threadgroup uint sg_bad[8];
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+
+    const uint branch = group.x;
+    const uint token = group.y;
+    if (branch >= branches || token >= tokens) return;
+
+    if (!tid) {
+        shared_inv = 0.0f;
+        shared_abort = 0u;
+    }
+
+    const ulong base = (ulong(token) * branches + branch) * 2560ul;
+    const ulong x_base = ulong(token) * 2560ul;
+    const float sc = scales[ulong(token) * branches + branch];
+    const float slogit = shared_logit[token];
+
+    const uint col0 = uint(tid) << 2u;
+    const uint col1 = 1024u + col0;
+    const uint col2 = 2048u + col0;
+    uint bad = (isfinite(sc) && isfinite(slogit)) ? 0u : 1u;
+
+    float4 xv0 = float4(0.0f);
+    float4 xv1 = float4(0.0f);
+    float4 xv2 = float4(0.0f);
+    if (isfinite(slogit)) {
+        const float sgate = verify_fused_sigmoid_exact(slogit);
+        device const float* row_experts = experts + ulong(token) * (10ul * 2560ul);
+        device const float* row_weights = weights + ulong(token) * 10ul;
+        device const float* row_shared = shared + x_base;
+        xv0 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col0)) * sgate;
+        xv1 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col1)) * sgate;
+        if (tid < 128u) {
+            xv2 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col2)) * sgate;
+        }
+        #pragma unroll
+        for (uint route = 0u; route < 10u; ++route) {
+            const float w = row_weights[route];
+            if (!isfinite(w) || w < 0.0f) bad = 1u;
+            const ulong eoff = ulong(route) * 2560ul;
+            xv0 += w * float4(*reinterpret_cast<device const packed_float4*>(row_experts + eoff + col0));
+            xv1 += w * float4(*reinterpret_cast<device const packed_float4*>(row_experts + eoff + col1));
+            if (tid < 128u) {
+                xv2 += w * float4(*reinterpret_cast<device const packed_float4*>(row_experts + eoff + col2));
+            }
+        }
+        if (!all(isfinite(xv0)) || !all(isfinite(xv1)) || (tid < 128u && !all(isfinite(xv2)))) bad = 1u;
+        if (branch == 0u) {
+            *reinterpret_cast<device packed_float4*>(ffn_output + x_base + col0) = packed_float4(xv0);
+            *reinterpret_cast<device packed_float4*>(ffn_output + x_base + col1) = packed_float4(xv1);
+            if (tid < 128u) {
+                *reinterpret_cast<device packed_float4*>(ffn_output + x_base + col2) = packed_float4(xv2);
+            }
+        }
+    }
+
+    const float4 st0 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col0));
+    const float4 rv0 = float4(st0.x + sc * xv0.x, st0.y + sc * xv0.y, st0.z + sc * xv0.z, st0.w + sc * xv0.w);
+    if (!all(isfinite(st0)) || !all(isfinite(rv0))) bad = 1u;
+    if (isfinite(slogit)) {
+        *reinterpret_cast<device packed_float4*>(output + base + col0) = packed_float4(rv0);
+    }
+    *reinterpret_cast<threadgroup packed_float4*>(sram_v + col0) = packed_float4(rv0);
+
+    const float4 st1 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col1));
+    const float4 rv1 = float4(st1.x + sc * xv1.x, st1.y + sc * xv1.y, st1.z + sc * xv1.z, st1.w + sc * xv1.w);
+    if (!all(isfinite(st1)) || !all(isfinite(rv1))) bad = 1u;
+    if (isfinite(slogit)) {
+        *reinterpret_cast<device packed_float4*>(output + base + col1) = packed_float4(rv1);
+    }
+    *reinterpret_cast<threadgroup packed_float4*>(sram_v + col1) = packed_float4(rv1);
+
+    float4 rv2 = float4(0.0f);
+    if (tid < 128u) {
+        const float4 st2 = float4(*reinterpret_cast<device const packed_float4*>(streams + base + col2));
+        rv2 = float4(st2.x + sc * xv2.x, st2.y + sc * xv2.y, st2.z + sc * xv2.z, st2.w + sc * xv2.w);
+        if (!all(isfinite(st2)) || !all(isfinite(rv2))) bad = 1u;
+        if (isfinite(slogit)) {
+            *reinterpret_cast<device packed_float4*>(output + base + col2) = packed_float4(rv2);
+        }
+        *reinterpret_cast<threadgroup packed_float4*>(sram_v + col2) = packed_float4(rv2);
+    }
+
+    const uint sbad = simd_or(bad);
+    if (!lane) sg_bad[sg] = sbad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (uint k = 0u; k < 80u; ++k) {
+            const float vm = sram_v[k * 32u + uint(lane)];
+            sum += vm * vm;
+        }
+        sum = simd_sum(sum);
+        if (!lane) {
+            const uint all_bad = sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3] |
+                                 sg_bad[4] | sg_bad[5] | sg_bad[6] | sg_bad[7];
+            const float denominator = sum / float(2560u) + eps;
+            const uint abort_flag = (all_bad || !isfinite(sum) || !isfinite(denominator) || denominator <= 0.0f) ? 1u : 0u;
+            shared_abort = abort_flag;
+            shared_inv = abort_flag ? 0.0f : rsqrt(denominator);
+            if (abort_flag) verify_fused_detail::flag_nonfinite(error);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (shared_abort) return;
+
+    const float inv = shared_inv;
+    const ulong gain_base = shared_gains ? 0ul : ulong(branch) * 2560ul;
+    uint bad2 = 0u;
+
+    const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col0));
+    const float4 n0 = float4((rv0.x * inv) * g0.x, (rv0.y * inv) * g0.y, (rv0.z * inv) * g0.z, (rv0.w * inv) * g0.w);
+    if (!all(isfinite(g0)) || !all(isfinite(n0))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col0) = packed_float4(n0);
+
+    const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col1));
+    const float4 n1 = float4((rv1.x * inv) * g1.x, (rv1.y * inv) * g1.y, (rv1.z * inv) * g1.z, (rv1.w * inv) * g1.w);
+    if (!all(isfinite(g1)) || !all(isfinite(n1))) bad2 = 1u;
+    *reinterpret_cast<device packed_float4*>(normalized + base + col1) = packed_float4(n1);
+
+    if (tid < 128u) {
+        const float4 g2 = float4(*reinterpret_cast<device const packed_float4*>(gains + gain_base + col2));
+        const float4 n2 = float4((rv2.x * inv) * g2.x, (rv2.y * inv) * g2.y, (rv2.z * inv) * g2.z, (rv2.w * inv) * g2.w);
+        if (!all(isfinite(g2)) || !all(isfinite(n2))) bad2 = 1u;
+        *reinterpret_cast<device packed_float4*>(normalized + base + col2) = packed_float4(n2);
+    }
+
+    if (simd_or(bad2) && !lane) verify_fused_detail::flag_nonfinite(error);
+}
+
 namespace verify_fused_detail {
 
 template <uint T>

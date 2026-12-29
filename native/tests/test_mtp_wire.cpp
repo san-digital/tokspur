@@ -1238,6 +1238,44 @@ void depth2_sessions() {
          with(r,"native_mtp_protocol",Json("native-mtp-depth1-lookahead-v2"))})
         refuses([&]{ServeSession bad(session_codec(),"tokspur","direct",Json(),false,Json(),false,ToolEnumValidation::strict,false,invalid);});
 }
+void authoritative_anchor_contracts() {
+    auto ready7 = scoped_ready();
+    for (const auto& [name, field] : Json::Object{
+        {"native_mtp_depth", Json::integer(7)}, {"verification_max_tokens", Json::integer(8)},
+        {"native_mtp_protocol", Json("native-dflash2-depth7-lookahead-v2")}, {"native_mtp_draft_attention", Json("split16")},
+        {"native_mtp_attention", Json("sliding-window-2048")}, {"native_mtp_first_cache_position", Json::integer(0)},
+        {"native_mtp_tail_policy", Json("commit-through; round overflow drained across packets")}})
+        ready7 = with(std::move(ready7), name, field);
+    const auto prefill = [](Fake& worker, const Json& prepared) {
+        worker.prepared = prepared;
+        const auto greedy = with(scalar_fixture::sampled_policy(), "temperature", number(0));
+        auto prior = worker(with(input(), "sampling", greedy), [](const Json&) {});
+        prior = with(std::move(prior), "prefill_first_token", Json::integer(42));
+        return with(std::move(prior), "prefill_first_prefix", Json::integer(worker.prefix));
+    };
+    Fake worker;
+    const auto prior = prefill(worker, ready7);
+    const auto job = scope_job(generation_job(2), 1, true, 2);
+    const auto command = with(*job.find("mtp_generation"), "authoritative_anchor", Json::integer(42));
+    const auto anchored = with(job, "mtp_generation", command);
+    const auto ready2 = depth2_ready();
+    Fake other;
+    const auto prior2 = prefill(other, ready2);
+    MtpWireReply unanchored(ready2, prior2, job);
+    refuses([&] { MtpWireReply reply(ready2, prior2, anchored); });
+    for (const auto& bad : {without(prior, "prefill_first_token"), with(prior, "prefill_first_token", Json::integer(43)),
+         with(prior, "prefill_first_prefix", Json::integer(1)),
+         with(prior, "sampling", with(*prior.find("sampling"), "temperature", number(0.2)))})
+        refuses([&] { MtpWireReply reply(ready7, bad, anchored); });
+
+    MtpWireReply reply(ready7, prior, anchored);
+    const auto done = worker(anchored, [&](const Json& event) { reply.event(event); });
+    reply.finish(done);
+    MtpWireReply mismatch(ready7, prior, anchored);
+    refuses([&] { mismatch.event(with(worker.events.front(), "id", Json::integer(43))); });
+    refuses([&] { static_cast<void>(mismatch.events()); });
+}
+
 void depth2_contracts() {
     const auto r = depth2_ready(); validate_mtp_ready(r, "tiled128", true, 2);
     refuses([&] { validate_mtp_ready(r, "tiled128", true); });
@@ -1287,6 +1325,58 @@ Json depth3_ready() {
         {"native_mtp_protocol", Json("native-mtp-depth3-lookahead-v2")}, {"native_mtp_draft_attention", Json("tiled128")},
         {"native_mtp_tail_policy", Json("commit-through; round overflow drained across packets")}}) value = with(std::move(value), name, field);
     return value;
+}
+void dflash2_capped_rows() {
+    auto r = depth3_ready();
+    for (const auto& [name, field] : Json::Object{
+        {"native_mtp_depth", Json::integer(7)}, {"verification_max_tokens", Json::integer(8)},
+        {"native_mtp_protocol", Json("native-dflash2-depth7-lookahead-v2")}, {"native_mtp_draft_attention", Json("split16")},
+        {"native_mtp_attention", Json("sliding-window-2048")}, {"native_mtp_first_cache_position", Json::integer(0)},
+        {"native_dflash2_max_drafts", Json::integer(7)}, {"native_verify_nax_m8", Json(true)},
+        {"verification_gpu_bytes", Json::integer(160ull << 20)}}) r = with(std::move(r), name, field);
+    for (const char* mode : {"auto8", "budget8"}) {
+        auto capped = with(r, "native_dflash2_verify_rows", Json(mode));
+        capped = with(capped, "native_verify_nax", Json(true));
+        capped = with(capped, "native_dflash2_ane", Json("off"));
+        capped = with(capped, "native_dflash2_prepared_rows", Json::integer(16));
+        validate_mtp_ready(capped, "split16", true, 7);
+        validate_mtp_ready(with(capped, "native_dflash2_ane", Json("prime-only")), "split16", true, 7);
+        const auto narrow = with(capped, "native_dflash2_prepared_rows", Json::integer(8));
+        const auto full_ane = with(narrow, "native_dflash2_ane", Json("full"));
+        const auto limit = (128ull << 20) - full_ane.find("verification_host_bytes")->unsigned_integer();
+        const auto at_limit = with(full_ane, "verification_gpu_bytes", Json::integer(limit));
+        validate_mtp_ready(at_limit, "split16", true, 7);
+        validate_mtp_ready(with(with(at_limit, "native_verify_nax_m8", Json(false)), "native_verify_nax", Json(false)), "split16", true, 7);
+        refuses([&] { validate_mtp_ready(with(at_limit, "native_verify_nax", Json(false)), "split16", true, 7); });
+        refuses([&] { validate_mtp_ready(with(full_ane, "verification_gpu_bytes", Json::integer(limit + 1)), "split16", true, 7); });
+        for (const auto& invalid : {without(capped, "native_dflash2_max_drafts"),
+                 with(capped, "native_dflash2_max_drafts", Json::integer(8)),
+                 with(capped, "native_dflash2_burst_max_drafts", Json::integer(15)),
+                 with(capped, "native_verify_nax_m8", Json(false)),
+                 with(capped, "native_verify_nax", Json(false)),
+                 with(capped, "native_dflash2_ane", Json("full")),
+                 with(capped, "native_dflash2_ane", Json("unknown")),
+                 with(capped, "native_dflash2_verify_rows", Json("auto88")),
+                 with(capped, "native_dflash2_prepared_rows", Json::integer(32)),
+                 without(capped, "native_dflash2_prepared_rows"),
+                 without(capped, "native_verify_nax"),
+                 without(capped, "native_verify_nax_m8"),
+                 without(capped, "native_dflash2_ane"),
+                 without(capped, "native_dflash2_verify_rows"),
+                 narrow, full_ane,
+                 with(capped, "native_measured_controller", Json(true)),
+                 with(capped, "native_measured_timing_schema", Json::integer(1)),
+                 with(capped, "verification_max_tokens", Json::integer(16)),
+                 with(capped, "verification_tape_payload_bytes", Json::integer(0)),
+                 with(capped, "verification_tape_payload_bytes", Json::integer((160ull << 20) + 1)),
+                 with(capped, "verification_gpu_bytes", Json::integer(256ull << 20))}) {
+            refuses([&] { validate_mtp_ready(invalid, "split16", true, 7); });
+        }
+    }
+    for (const char* mode : {"auto", "budget"}) {
+        const auto wide = with(r, "native_dflash2_verify_rows", Json(mode));
+        validate_mtp_ready(with(wide, "native_dflash2_burst_max_drafts", Json::integer(15)), "split16", true, 7);
+    }
 }
 void depth3_contracts() {
     const auto r = depth3_ready();
@@ -1737,8 +1827,10 @@ int TOKSPUR_MTP_WIRE_TEST_ENTRY(int argc, char** argv) {
 #if defined(TOKSPUR_PRIVATE_HTTP_PREFILL512) && defined(TOKSPUR_PRIVATE_DENSE_Q8_STAGED) && defined(TOKSPUR_PRIVATE_GROUPED_MM_F32)
         mtp_fixture::expanded_prefill_packet_contracts();
 #endif
+        mtp_fixture::authoritative_anchor_contracts();
         mtp_fixture::depth2_contracts(); mtp_fixture::depth2_sessions(); mtp_fixture::cold_generation_resync(mtp_fixture::depth2_ready()); mtp_fixture::depth2_worker_refusals(std::filesystem::canonical(argv[0])); mtp_fixture::generation_workers(std::filesystem::canonical(argv[0]),2);
         mtp_fixture::depth3_contracts(); mtp_fixture::cold_generation_resync(mtp_fixture::depth3_ready());
+        mtp_fixture::dflash2_capped_rows();
 #endif
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
         scalar_fixture::lane_contracts();mtp_fixture::lane_sessions();mtp_fixture::lane_workers(std::filesystem::canonical(argv[0]));

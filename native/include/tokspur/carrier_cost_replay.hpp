@@ -1,4 +1,6 @@
 #pragma once
+#include "tokspur/sampling.hpp"
+
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
 #include "tokspur/gguf.hpp"
 #include "tokspur/json.hpp"
@@ -112,10 +114,8 @@ public:
 #endif
 
 namespace tokspur {
-// Verification width can change the reduction order of committed rows.
-// Verify width affects reduction order. Greedy requests learn acceptance
-// with fixed row costs so scheduling cannot change the next width.
-inline constexpr double dflash2_observation_ms(double wall_ms, bool greedy) noexcept {
-    return greedy ? 0.0 : wall_ms;
+// Greedy requests use fixed costs because width changes the reduction order. Sampled requests learn elapsed time in every lane.
+inline constexpr double dflash2_observation_ms(double wall_ms, const SamplingPolicy& policy) noexcept {
+    return policy.temperature == 0.0 ? 0.0 : wall_ms;
 }
 } // namespace tokspur

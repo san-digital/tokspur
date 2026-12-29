@@ -1031,4 +1031,41 @@ bool SsdCheckpointManager::restore_checkpoint(
     return true;
 }
 
+void apply_verify_flash_env_overrides(
+    std::optional<bool>& verify_flash_fused_mix_hc,
+    std::optional<bool>& verify_flash_native_m16,
+    const char* env_fused_mix_hc,
+    const char* env_native_m16) {
+    if (!verify_flash_fused_mix_hc.has_value() && env_fused_mix_hc != nullptr) {
+        const std::string_view sv(env_fused_mix_hc);
+        if (!(sv == "0" || sv == "1" || sv == "off" || sv == "on")) {
+            throw FormatError("TOKSPUR_VERIFY_FLASH_FUSED_MIX_HC requires 0, 1, off or on");
+        }
+        verify_flash_fused_mix_hc = (sv == "1" || sv == "on");
+    }
+    if (!verify_flash_native_m16.has_value() && env_native_m16 != nullptr) {
+        const std::string_view sv(env_native_m16);
+        if (!(sv == "0" || sv == "1" || sv == "off" || sv == "on")) {
+            throw FormatError("TOKSPUR_VERIFY_FLASH_NATIVE_M16 requires 0, 1, off or on");
+        }
+        verify_flash_native_m16 = (sv == "1" || sv == "on");
+    }
+}
+
+void append_verify_flash_ssd_identity(
+    const std::function<void(std::span<const std::byte>)>& sink,
+    std::optional<bool> verify_flash_fused_mix_hc,
+    std::optional<bool> verify_flash_native_m16) {
+    const auto feed_tagged = [&](std::string_view tag, const std::optional<bool>& opt) {
+        if (!opt.has_value()) return;
+        const uint64_t len = uint64_t(tag.size());
+        sink(std::as_bytes(std::span(&len, 1)));
+        sink(std::as_bytes(std::span(tag.data(), tag.size())));
+        const uint8_t enc = *opt ? 1u : 0u;
+        sink(std::as_bytes(std::span(&enc, 1)));
+    };
+    feed_tagged("verify-flash-fused-mix-hc", verify_flash_fused_mix_hc);
+    feed_tagged("verify-flash-native-m16", verify_flash_native_m16);
+}
+
 } // namespace tokspur

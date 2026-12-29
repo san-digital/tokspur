@@ -61,6 +61,7 @@ public:
     void enable_control_tokens() noexcept { token_framing_ = true; control_tokens_ = true; }
     ResponseStatus feed_control(std::string_view bytes);
     ResponseStatus feed(std::string_view bytes);
+    ResponseStatus flush_separator();
     ResponseStatus finish();
     void prepare_forced_thinking_close();
     [[nodiscard]] bool in_thinking() const noexcept;
@@ -82,6 +83,7 @@ private:
     } literal_;
     void process(bool final);
     void process_token_framed(bool final);
+    bool consume_separator(bool final);
     size_t token_framed_call_end();
     bool control_at(size_t offset) const;
     void mark_control();
@@ -104,6 +106,8 @@ private:
     std::array<unsigned char, 4> utf8_buf_{};
     unsigned utf8_len_ = 0, utf8_need_ = 0;
     bool thought_ = false, visible_ = false, had_calls_ = false, executor_parameters_ = false;
+    // No answer text has followed the reasoning yet. The line breaks there separate the two and belong to neither.
+    bool separator_ = false;
     bool token_framing_ = false, control_tokens_ = false;
     std::vector<size_t> control_offsets_;
     bool call_in_parameter_ = false;

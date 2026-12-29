@@ -728,12 +728,24 @@ def serve(
         raise ValueError(
             "--native-verify-hc-gdn-fused on requires --verify-nax or --drafter dflash2"
         )
-    if native_dflash2_verify_rows not in (None, "all", "auto", "budget"):
+    if native_dflash2_verify_rows not in (
+        None,
+        "all",
+        "auto",
+        "budget",
+        "auto8",
+        "budget8",
+    ):
         raise ValueError(
-            f"Unsupported native_dflash2_verify_rows: {native_dflash2_verify_rows} (expected all, auto or budget)"
+            f"Unsupported native_dflash2_verify_rows: {native_dflash2_verify_rows} (expected all, auto, budget, auto8 or budget8)"
         )
     if native_dflash2_verify_rows is not None and drafter != "dflash2":
         raise ValueError("--native-dflash2-verify-rows requires --drafter dflash2")
+    if native_dflash2_verify_rows in (
+        "auto8",
+        "budget8",
+    ) and dflash2_max_drafts not in (None, 7):
+        raise ValueError("auto8 and budget8 require seven drafts")
     if dflash2_max_drafts is not None:
         if drafter != "dflash2":
             raise ValueError("--dflash2-max-drafts requires --drafter dflash2")
@@ -1077,6 +1089,10 @@ def serve(
         )
         # The server reads and checks state/api-key itself.
         env = isolated_environment()
+        # The ordinary server holds three requests behind the running one,
+        # as the Rust CLI sets. Cooperative agents size their own queue.
+        if env.get("TOKSPUR_AGENTS", env.get("TOKSPUR_PERF_AGENTS", "1")) == "1":
+            env.setdefault("TOKSPUR_WAITING_REQUESTS", "3")
 
         server_bin = None
         for candidate in (
@@ -2032,9 +2048,9 @@ def main() -> None:
         "--dflash2-verify-rows",
         "--native-dflash2-verify-rows",
         dest="native_dflash2_verify_rows",
-        choices=["all", "auto", "budget"],
+        choices=["all", "auto", "budget", "auto8", "budget8"],
         default=None,
-        help="Opt-in DFlash2 verify row budget (default: all; auto or budget without anchor gate)",
+        help="DFlash2 verification rows. Auto uses the anchor gate. Budget skips it. Flash-Next auto8 and budget8 cap verification at eight rows with seven drafts.",
     )
     s.add_argument(
         "--drafter",

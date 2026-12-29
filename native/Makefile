@@ -677,7 +677,7 @@ $(BUILD)/test-challenger_m2_3: tests/test_stack.cpp
 $(BUILD)/test-source_retirement: tests/test_source_retirement.mm | $(BUILD)
 	$(CXX) $(CXXFLAGS) "$<" -framework Foundation -framework Metal -o "$@"
 
-$(BUILD)/test-planar_union_metadata: tests/test_planar_union_metadata.mm $(BUILD)/.cflags | $(BUILD)
+$(BUILD)/test-planar_union_metadata $(BUILD)/test-qsa_empty_splits: $(BUILD)/test-%: tests/test_%.mm $(BUILD)/.cflags | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc "$<" -framework Foundation -framework Metal -o "$@"
 
 $(OBJDIR)/ane_drafter.o: src/ane_drafter.mm include/tokspur/ane_drafter.hpp $(OBJDIR)/.cflags | $(OBJDIR)
@@ -689,11 +689,12 @@ $(BUILD)/test-ane_drafter: tests/test_ane_drafter.mm $(OBJDIR)/ane_drafter.o $(O
 test-ane-drafter: $(BUILD)/test-ane_drafter $(METAL_LIBRARY)
 	"$(BUILD)/test-ane_drafter" "$(METAL_LIBRARY)"
 
-carrier-test-metal: $(CARRIER_GPU_TEST_BINS) $(BUILD)/test-planar_union_metadata $(BUILD)/test-source_retirement $(BUILD)/test-gdn_cs64_reuse $(BUILD)/gdn-cs64-reference.metallib $(METAL_LIBRARY) $(NAX_METAL_LIBRARY)
+carrier-test-metal: $(CARRIER_GPU_TEST_BINS) $(BUILD)/test-qsa_empty_splits $(BUILD)/test-planar_union_metadata $(BUILD)/test-source_retirement $(BUILD)/test-gdn_cs64_reuse $(BUILD)/gdn-cs64-reference.metallib $(METAL_LIBRARY) $(NAX_METAL_LIBRARY)
 	MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1 "$(BUILD)/test-gdn_cs64_reuse" "$(BUILD)/gdn-cs64-reference.metallib" "$(METAL_LIBRARY)" --validate
 	"$(BUILD)/test-source_retirement" "$(METAL_LIBRARY)" third_party/sources.json
 	"$(BUILD)/test-qsa_sparse_attention" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-qsa_verify_rows_core" "$(METAL_LIBRARY)"
+	"$(BUILD)/test-qsa_empty_splits" "$(NAX_METAL_LIBRARY)" || test $$? -eq 77
 	"$(BUILD)/test-qsa_prefill" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-chunked_stack" "$(METAL_LIBRARY)"
 	"$(BUILD)/test-prefill_residual" "$(METAL_LIBRARY)"
@@ -785,9 +786,15 @@ coverage-fuzz: $(BUILD)/test-gguf $(BUILD)/coverage-fuzz-gguf
 
 # Model-free CI component contract suites (replacing obsolete .mk overlays)
 CI_COMPONENT_TESTS = prepared_sampling carrier_diagnostic measured_controller nax_split_policy http_concurrent mtp_wire mtp_sampling mtp_anchor_state mtp_packet64 http_fast_math http_gdn_ported moe_mm_many q8_three_rows probe_pack_census pack_v2_offset_safety derived_pack moe_adversarial_m2 sparse_residual_dual_order shared_kv_checkpoint ssd_checkpoint
+ifneq ($(filter carrier carrier-diagnostic,$(NATIVE_CONFIG)),)
+CI_COMPONENT_TESTS += s0_capacity_and_repack
+endif
 CI_COMPONENT_BINS = $(addprefix $(BUILD)/test-,$(CI_COMPONENT_TESTS))
 # Run the MTP wire and concurrent HTTP suites in their own processes. On macOS 26, retaining the previous suite's allocation stacks can make AddressSanitizer abort in libnotify's fork handler.
 ci-components: $(CI_COMPONENT_BINS)
+ifneq ($(filter s0_capacity_and_repack,$(CI_COMPONENT_TESTS)),)
+	"$(BUILD)/test-s0_capacity_and_repack"
+endif
 	"$(BUILD)/test-carrier_diagnostic"
 	"$(BUILD)/test-measured_controller"
 	"$(BUILD)/test-nax_split_policy"
@@ -898,3 +905,19 @@ $(PROBE_BUILD)/runtime_checks.air: probes/runtime_checks.metal | $(PROBE_BUILD)
 	xcrun metal -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 $(PROBE_BUILD)/tokspur-runtime-check-probe.metallib: $(PROBE_BUILD)/runtime_checks.air
 	xcrun metallib "$<" -o "$@"
+
+# S0 diagnostic unit tests and Metal 4 dense INT8 benchmark (excluded from release staging).
+.PHONY: s0-checks
+s0-checks: $(BUILD)/test-s0_capacity_and_repack $(BUILD)/test-s0_dense_q8_32_bench $(BUILD)/s0_dense_q8_32_bench.metallib $(METAL_LIBRARY) $(NAX_METAL_LIBRARY)
+
+$(BUILD)/test-s0_capacity_and_repack: tests/test_s0_capacity_and_repack.cpp include/tokspur/stack.hpp include/tokspur/s0_group_timing.hpp $(BUILD)/.cflags | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" -o "$@"
+
+$(BUILD)/s0_dense_q8_32_bench.air: tests/s0_dense_q8_32_bench.metal $(BUILD)/.metalflags | $(BUILD)
+	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
+
+$(BUILD)/s0_dense_q8_32_bench.metallib: $(BUILD)/s0_dense_q8_32_bench.air
+	xcrun metallib "$<" -o "$@"
+
+$(BUILD)/test-s0_dense_q8_32_bench: tests/test_s0_dense_q8_32_bench.mm $(OBJECTS) $(METAL_OBJECTS) $(BUILD)/.cflags | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc -pthread "$<" $(OBJECTS) $(METAL_OBJECTS) $(METAL_FLAGS) -o "$@"

@@ -321,3 +321,28 @@ fn pinned_template_literals_extract_and_render() {
     );
     assert!(contains(&prompt, &strings.tool_instructions));
 }
+
+#[test]
+fn a_reply_renders_the_same_with_or_without_the_blank_line_after_its_reasoning() {
+    let call = r#","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":{"x":"1"}}}]"#;
+    for (texts, calls) in [
+        (["\\n\\nOK", "OK"], ""),
+        (["\\n\\nOK", "OK"], call),
+        (["\\n\\n", ""], call),
+    ] {
+        let [with, without] = texts.map(|text| {
+            parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"q"}},{{"role":"assistant","reasoning_content":"why\n","content":"{text}"{calls}}},{{"role":"user","content":"next"}}],"preserve_thinking":true}}"#
+            ))
+        });
+        assert_eq!(
+            renderer().render(&with).unwrap().prompt,
+            renderer().render(&without).unwrap().prompt
+        );
+        let qwen4 = tokspur_text::chat::ModelChatRenderer::Qwen4;
+        assert_eq!(
+            qwen4.render(&with).unwrap().prompt,
+            qwen4.render(&without).unwrap().prompt
+        );
+    }
+}

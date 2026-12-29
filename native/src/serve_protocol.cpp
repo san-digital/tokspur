@@ -21,6 +21,7 @@
 #include <chrono>
 #include <map>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -632,13 +633,185 @@ void safe_name(std::string_view name, bool function) {
 }
 std::string_view schema_type(const Json& schema) {
     if (schema.find("anyOf")) return "any";
-    const auto value = field(schema, "type").string();
+    // A schema with neither `type` nor `anyOf` constrains nothing: JSON Schema reads it as any value.
+    const auto* declared = schema.find("type");
+    if (!declared) return "untyped";
+    const auto value = declared->string();
     require(value == "string" || value == "boolean" || value == "number" || value == "integer" || value == "object" || value == "array" || value == "null",
         "unsupported tool schema type"); return value;
 }
+// One `allOf` branch as a schema of its own: the branch's constraints on the parent's type. A branch may restate that type but not change it, and may not nest another union or intersection.
+Json all_of_branch(std::string_view type, const Json& branch) {
+    Json::Object merged; merged.emplace_back("type", Json(std::string(type)));
+    for (const auto& [key, value] : branch.object()) {
+        if (key == "type") require(value.string() == type, "allOf branch changes the type");
+        else { require(key != "anyOf" && key != "allOf", "nested schema combination in allOf"); merged.emplace_back(key, value); }
+    }
+    return Json(merged);
+}
+constexpr int64_t max_safe_integer = 9007199254740991;
+
+// Round inwards using the original decimal digits. More than 16 whole digits already puts the bound outside the safe range.
+int64_t integer_endpoint(const Decimal& value, bool exclusive, bool lower) {
+    const int64_t whole = int64_t(value.digits.size()) + value.exponent;
+    if (whole > 16) return value.negative ? -max_safe_integer - 1 : max_safe_integer + 1;
+    int64_t n = 0;
+    for (int64_t i = 0; i < whole; ++i) {
+        n = n * 10 + (size_t(i) < value.digits.size() ? value.digits[size_t(i)] - '0' : 0);
+    }
+    if (value.negative) n = -n;
+    // decimal() removes trailing zeroes, so a negative exponent means a nonzero fraction.
+    const bool adjust = value.exponent < 0 ? lower != value.negative : exclusive;
+    if (adjust) n += lower ? 1 : -1;
+    return n;
+}
+
+int64_t reduced_numerator(uint64_t digits, int64_t exponent) {
+    auto numerator = int64_t(digits);
+    for (int64_t i = exponent; i < 0; ++i) {
+        const auto factor = std::gcd(numerator, 10);
+        if (factor == 1) break;
+        numerator /= factor;
+    }
+    return numerator;
+}
+
+// Integer multiples of a decimal are multiples of its reduced numerator. Combine the numerators by least common multiple. Above the safe range only zero can match.
+int64_t integer_step(int64_t current, const Json& value) {
+    const auto [digits, exponent] = divisor(value);
+    auto numerator = reduced_numerator(digits, exponent);
+    for (int64_t i = 0; i < exponent; ++i) {
+        if (numerator > max_safe_integer / 10) return max_safe_integer + 1;
+        numerator *= 10;
+    }
+    const auto factor = current / std::gcd(current, numerator);
+    return factor > max_safe_integer / numerator ? max_safe_integer + 1 : factor * numerator;
+}
+
+// Divide a magnitude by the common step, returning the whole digits and whether the division was exact. The caller clips each endpoint to the coefficient budget before division.
+std::pair<std::string, bool> step_index(const Decimal& value, int64_t unit, const std::vector<int64_t>& factors) {
+    auto digits = value.digits;
+    digits.resize(size_t(std::max<int64_t>(0, int64_t(digits.size()) + value.exponent - unit)), '0');
+    bool exact = value.exponent >= unit || value.digits == "0";
+    for (const auto factor : factors) {
+        uint64_t remainder = 0;
+        for (auto& digit : digits) {
+            const auto n = remainder * 10 + uint64_t(digit - '0');
+            digit = char('0' + n / uint64_t(factor));
+            remainder = n % uint64_t(factor);
+        }
+        exact &= remainder == 0;
+    }
+    digits.erase(0, digits.find_first_not_of('0'));
+    return {std::move(digits), exact};
+}
+
+using Bound = std::pair<Decimal, bool>;
+// Maximum digits of an integer coefficient times 10^scale, after allowing for the sign.
+int64_t coefficient_budget(int64_t scale, int64_t bytes) {
+    if (scale >= 0) {
+        // Write trailing zeros or an exponent, whichever is shorter.
+        return bytes - std::min<int64_t>(scale, scale < 10 ? 2 : scale < 100 ? 3 : 4);
+    }
+    if (-scale <= bytes - 2) return bytes - 1; // Ordinary decimal, including a leading zero for a fraction.
+    // With bytes - 4 digits, moving the point after the first digit leaves at most e-9.
+    if (-scale <= bytes + 4) return bytes - 4;
+    return bytes - 5; // The integer coefficient and a three-digit negative exponent.
+}
+
+bool number_has_multiple(const Bound& lower, const Bound& upper, const std::vector<std::pair<uint64_t, int64_t>>& steps) {
+    if (lower.first.negative && !upper.first.negative && upper.first.digits != "0") return true;
+    // Reflect a non-positive interval about zero, keeping each boundary's open flag.
+    const auto& near_zero = lower.first.negative ? upper : lower;
+    const auto& high = lower.first.negative ? lower : upper;
+    if (near_zero.first.digits == "0" && !near_zero.second) return true;
+    // Exclude numbers that round to zero. The first 128 digits of the binary64 midpoint 2^-1075 suffice for every allowed spelling.
+    static const Bound min_magnitude{Decimal{false, "24703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835", -451}, true};
+    const auto& low = near_zero.first.digits == "0" ? min_magnitude : near_zero;
+    const int64_t bytes = 128 - int64_t(lower.first.negative);
+    const auto low_places = int64_t(low.first.digits.size()) + low.first.exponent;
+    const auto high_places = int64_t(high.first.digits.size()) + high.first.exponent;
+    // Skip finer scales that cannot reach the lower endpoint or satisfy all the normalised divisors.
+    int64_t start = low_places - bytes;
+    for (const auto& step : steps) start = std::max(start, step.second);
+    int64_t min_digits = 1;
+    for (auto scale = start; scale < high_places; ++scale) {
+        const auto budget = coefficient_budget(scale, bytes);
+        if (budget < min_digits || low_places > scale + budget) continue;
+        // In units of 10^scale the coefficient must be divisible by each reduced numerator. Keep the factors of their least common multiple separate to avoid overflow.
+        std::vector<int64_t> factors;
+        for (const auto& [digits, exponent] : steps) {
+            auto factor = reduced_numerator(digits, exponent - scale);
+            for (const auto previous : factors) factor /= std::gcd(factor, previous);
+            if (factor > 1) factors.push_back(factor);
+        }
+        auto [first, low_exact] = step_index(low.first, scale, factors);
+        if (low_exact && !low.second) return true;
+        // The first possible index is one past the whole part of the lower endpoint.
+        size_t i = first.size();
+        while (i && first[i - 1] == '9') first[--i] = '0';
+        if (i) ++first[i - 1];
+        else first.insert(0, 1, '1');
+        const bool clipped = high_places > scale + budget;
+        const auto [last, high_exact] = clipped
+            ? step_index({false, std::string(size_t(budget), '9'), scale}, scale, factors)
+            : step_index(high.first, scale, factors);
+        if (first.size() < last.size() || (first.size() == last.size() && first < last) ||
+            (first == last && (clipped || !high_exact || !high.second))) return true;
+        // Coarser scales can only help if the spelling budget limited this one.
+        if (!clipped) break;
+        // Once coprime to ten, the least common multiple cannot shrink at a coarser scale.
+        if (last.empty() && std::all_of(factors.begin(), factors.end(), [](auto f) { return std::gcd(f, 10) == 1; })) min_digits = budget + 1;
+    }
+    return false;
+}
+
+// Intersect the parent and branch bounds after validating each for the same scalar type. An exclusive endpoint wins a tie.
+void check_bounds(std::string_view type, const Json& schema, const Json::Array& branches) {
+    std::optional<Bound> lower, upper;
+    int64_t step = 1;
+    std::vector<std::pair<uint64_t, int64_t>> decimal_steps;
+    const auto update = [](std::optional<Bound>& bound, const Json& value, int direction, bool exclusive) {
+        auto next = decimal(value);
+        const auto order = bound ? compare(next, bound->first) : direction;
+        if (order == direction || (order == 0 && exclusive)) bound.emplace(std::move(next), exclusive);
+    };
+    const auto include = [&](const Json& part) {
+        for (const auto& [key, value] : part.object()) {
+            if (key == "minimum" || key == "minLength") update(lower, value, 1, false);
+            else if (key == "exclusiveMinimum") update(lower, value, 1, true);
+            else if (key == "maximum" || key == "maxLength") update(upper, value, -1, false);
+            else if (key == "exclusiveMaximum") update(upper, value, -1, true);
+            else if (type == "integer" && key == "multipleOf") step = integer_step(step, value);
+            else if (type == "number" && key == "multipleOf") decimal_steps.push_back(divisor(value));
+        }
+    };
+    include(schema);
+    for (const auto& branch : branches) include(branch);
+    if (type == "integer") {
+        const auto first = lower ? integer_endpoint(lower->first, lower->second, true) : -max_safe_integer;
+        const auto last = upper ? integer_endpoint(upper->first, upper->second, false) : max_safe_integer;
+        // Round the upper bound down to a common multiple, including for negative intervals.
+        const auto end = std::min(last, max_safe_integer);
+        const auto remainder = end % step;
+        require(std::max(first, -max_safe_integer) <= end - (remainder < 0 ? remainder + step : remainder), "inverted schema bounds");
+        return;
+    }
+    if (type == "number" && (!decimal_steps.empty() || lower || upper)) {
+        // Admission compares the rounded double with 1e300. The midpoint between that double and its successor rounds down. Keep its first 128 digits because a numeric lexeme has at most 128 bytes.
+        constexpr auto digits = "10000000000000001268556056790935733886075934886031871614788641984815254107775011615834042331006665413021201686407014076668787127";
+        if (!lower) lower.emplace(Decimal{true, digits, 173}, false);
+        if (!upper) upper.emplace(Decimal{false, digits, 173}, false);
+    }
+    if (lower && upper) {
+        const auto order = compare(lower->first, upper->first);
+        require(order < 0 || (order == 0 && !lower->second && !upper->second), "inverted schema bounds");
+        require(type != "number" || number_has_multiple(*lower, *upper, decimal_steps), "inverted schema bounds");
+    }
+}
 void schema_admit(const Json& schema, size_t depth, size_t& nodes) {
     require(depth <= 16 && ++nodes <= 4096, "tool schema complexity bound");
-    keys(schema, {"type", "anyOf", "title", "default", "examples", "format", "$schema", "description", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "enum", "const", "minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "multipleOf"});
+    keys(schema, {"type", "anyOf", "allOf", "title", "default", "examples", "format", "$schema", "description", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "enum", "const", "minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "multipleOf"});
     const auto type = schema_type(schema);
     if (const auto* dialect = schema.find("$schema")) require(depth == 0 && dialect->string() == "https://json-schema.org/draft/2020-12/schema", "unsupported tool schema dialect");
     if (const auto* p = schema.find("description")) require(p->string().size() <= 16384, "schema description bound");
@@ -649,6 +822,11 @@ void schema_admit(const Json& schema, size_t depth, size_t& nodes) {
         const auto& alternatives = field(schema, "anyOf").array();
         require(!alternatives.empty() && alternatives.size() <= 8, "schema union bound");
         for (const auto& branch : alternatives) schema_admit(branch, depth + 1, nodes);
+        return;
+    }
+    if (type == "untyped") {
+        // Annotations only. A constraint keyword without a type (`enum`, `minimum`, `properties`) stays refused: nothing here would enforce it.
+        keys(schema, {"$schema", "title", "description", "default", "examples", "format"});
         return;
     }
     if (type == "object") {
@@ -714,6 +892,23 @@ void schema_admit(const Json& schema, size_t depth, size_t& nodes) {
         if (schema.find("minimum") && schema.find("maximum")) require(compare(decimal(*schema.find("minimum")), decimal(*schema.find("maximum"))) <= 0, "inverted schema bounds");
         if (const auto* step = schema.find("multipleOf")) { static_cast<void>(number(*step, -1e300, 1e300)); static_cast<void>(divisor(*step)); }
     }
+    if (const auto* all = schema.find("allOf")) {
+        // Each branch narrows the same scalar, as Claude Code does with two `pattern`s on one string. An object or array would need its branches merged, which nothing here does.
+        require(type == "string" || type == "number" || type == "integer" || type == "boolean", "allOf is supported on scalar schemas only");
+        const auto& branches = all->array();
+        require(!branches.empty() && branches.size() <= 8, "schema intersection bound");
+        for (const auto& branch : branches) schema_admit(all_of_branch(type, branch), depth + 1, nodes);
+        check_bounds(type, schema, branches);
+        // Check each branch's enum and const values against the whole intersection once every branch has passed admission.
+        for (const auto& branch : branches) {
+            if (const auto* values = branch.find("enum")) {
+                for (const auto& value : values->array()) validate_tool_value(schema, value);
+            }
+            if (const auto* value = branch.find("const")) validate_tool_value(schema, *value);
+        }
+    } else if (type == "integer" || type == "number") {
+        check_bounds(type, schema, {});
+    }
 }
 ParameterType parameter_type(std::string_view type) {
     if (type == "string") return ParameterType::raw_string;
@@ -721,31 +916,47 @@ ParameterType parameter_type(std::string_view type) {
     if (type == "number" || type == "integer") return ParameterType::number;
     if (type == "object") return ParameterType::object;
     if (type == "array") return ParameterType::array;
-    if (type == "any") return ParameterType::json_value;
+    // An untyped parameter parses like a union: JSON when the value is JSON, the raw string otherwise.
+    if (type == "any" || type == "untyped") return ParameterType::json_value;
     return ParameterType::null_value;
 }
 void validate_executor_string(std::string_view raw) {
     require(raw.find('\0') == std::string_view::npos, "NUL byte inside tool parameter");
 }
-void validate_executor_node(const Json& value, size_t depth, size_t& nodes) {
-    require(depth <= 32 && ++nodes <= 16384, "executor tool argument complexity bound");
+constexpr JsonLimits history_arguments{6 * 65536, 65536, 33};
+// Replay takes whatever a reply can carry, NUL included: JSON may escape one, and nothing here reaches an executor.
+enum class ArgumentUse { executor, replay };
+void validate_argument_node(const Json& value, size_t depth, size_t& nodes, ArgumentUse usage) {
+    ++nodes;
+    const bool replay = usage == ArgumentUse::replay;
+    if (replay) require(depth <= history_arguments.depth && nodes <= history_arguments.nodes, "historical tool argument complexity bound");
+    else require(depth <= 32 && nodes <= 16384, "executor tool argument complexity bound");
     if (value.kind() == Json::Kind::string) {
-        validate_executor_string(value.string());
+        if (!replay) validate_executor_string(value.string());
     } else if (value.kind() == Json::Kind::number) {
-        static_cast<void>(number(value, -1e300, 1e300));
+        const auto limit = replay ? std::numeric_limits<double>::max() : 1e300;
+        static_cast<void>(number(value, -limit, limit));
     } else if (value.kind() == Json::Kind::array) {
-        require(value.array().size() <= 4096, "tool array bound");
-        for (const auto& item : value.array()) validate_executor_node(item, depth + 1, nodes);
+        if (!replay) require(value.array().size() <= 4096, "tool array bound");
+        for (const auto& item : value.array()) validate_argument_node(item, depth + 1, nodes, usage);
     } else if (value.kind() == Json::Kind::object) {
-        require(value.object().size() <= 256, "too many tool parameters");
+        if (depth == 0 || !replay) require(value.object().size() <= 256, "too many tool parameters");
         std::set<std::string_view> seen;
         for (const auto& [key, item] : value.object()) {
             if (depth == 0) safe_name(key, false);
             require(seen.insert(key).second, "duplicate executor tool property");
-            validate_executor_string(key);
-            validate_executor_node(item, depth + 1, nodes);
+            if (!replay) validate_executor_string(key);
+            const auto before = nodes;
+            validate_argument_node(item, depth + 1, nodes, usage);
+            // Generation parses each parameter separately. Only the outer keys name parameters.
+            if (replay && depth == 0) require(nodes - before <= ResponseLimits{}.json_nodes, "historical tool parameter complexity bound");
         }
     }
+}
+void validate_arguments(const Json& value, ArgumentUse usage) {
+    require(value.kind() == Json::Kind::object, "executor tool arguments must be a JSON object");
+    size_t nodes = 0;
+    validate_argument_node(value, 0, nodes, usage);
 }
 void thinking_history(const Json& message, std::string_view role, size_t max_request_bytes) {
     const auto* blocks = message.find("thinking_blocks");
@@ -800,10 +1011,13 @@ void history(const Json& messages, const std::vector<std::string>& tools, const 
                     const auto id = std::string(field(call, "id").string()); require(!id.empty() && id.size() <= 128 && used.insert(id).second, "invalid/duplicate historical tool ID");
                     const auto& function = field(call, "function"); keys(function, {"name", "arguments"});
                     const auto name = field(function, "name").string();
-                    const auto found = std::find(tools.begin(), tools.end(), name); require(found != tools.end(), "historical function absent from admitted tools");
+                    const auto found = std::find(tools.begin(), tools.end(), name);
+                    // A client can stop listing a tool it has already called. There is no schema to check the call against, so only bound what the prompt will carry.
+                    const bool unlisted = found == tools.end(); if (unlisted) safe_name(name, true);
                     const auto& arguments = field(function, "arguments"); require(arguments.kind() == Json::Kind::object || arguments.kind() == Json::Kind::string, "invalid historical tool arguments");
-                    const Json parsed = arguments.kind() == Json::Kind::string ? parse_json(arguments.string(), {6 * 65536, 65536, 33}) : arguments;
-                    if (tool_args == ToolArgValidation::executor) validate_executor_tool_arguments(parsed);
+                    const Json parsed = arguments.kind() == Json::Kind::string ? parse_json(arguments.string(), history_arguments) : arguments;
+                    if (unlisted) validate_arguments(parsed, ArgumentUse::replay);
+                    else if (tool_args == ToolArgValidation::executor) validate_executor_tool_arguments(parsed);
                     else validate_tool_value(schemas.at(size_t(found - tools.begin())), parsed, tool_enums);
                     pending.emplace(id, name);
                 }
@@ -901,9 +1115,7 @@ std::string_view tool_arg_validation_policy(ToolArgValidation value) {
     return tool_arg_validation_name(value) == "executor" ? "executor-deferred-args-v1" : "strict-server-args-v1";
 }
 void validate_executor_tool_arguments(const Json& value) {
-    require(value.kind() == Json::Kind::object, "executor tool arguments must be a JSON object");
-    size_t nodes = 0;
-    validate_executor_node(value, 0, nodes);
+    validate_arguments(value, ArgumentUse::executor);
 }
 void validate_tool_value(const Json& schema, const Json& value, ToolEnumValidation tool_enums) {
     static_cast<void>(tool_enum_validation_name(tool_enums));
@@ -914,6 +1126,11 @@ void validate_tool_value(const Json& schema, const Json& value, ToolEnumValidati
             catch (const FormatError&) {}
         }
         require(false, "tool value matches no schema alternative");
+    }
+    if (type == "untyped") {
+        // Any JSON value satisfies an untyped schema. The executor policy still bounds what it forwards.
+        if (tool_enums == ToolEnumValidation::executor) { size_t nodes = 0; validate_argument_node(value, 1, nodes, ArgumentUse::executor); }
+        return;
     }
     if (type == "string") {
         require(value.kind() == Json::Kind::string, "tool value is not string");
@@ -934,7 +1151,7 @@ void validate_tool_value(const Json& schema, const Json& value, ToolEnumValidati
     else if (type == "null") require(value.is_null(), "tool value is not null");
     else if (type == "number" || type == "integer") {
         static_cast<void>(number(value, -1e300, 1e300)); const auto n = decimal(value);
-        const auto safe = decimal(parse_json("9007199254740991")); auto magnitude = n; magnitude.negative = false;
+        const auto safe = decimal(Json::integer(max_safe_integer)); auto magnitude = n; magnitude.negative = false;
         require(type != "integer" || ((n.digits == "0" || n.exponent >= 0) && compare(magnitude, safe) <= 0 && value.number_lexeme().find_first_of(".eE") == std::string_view::npos), "tool integer must use exact safe-integer syntax");
         if (const auto* minimum = schema.find("minimum")) require(compare(n, decimal(*minimum)) >= 0, "tool value below minimum");
         if (const auto* maximum = schema.find("maximum")) require(compare(n, decimal(*maximum)) <= 0, "tool value above maximum");
@@ -959,6 +1176,7 @@ void validate_tool_value(const Json& schema, const Json& value, ToolEnumValidati
         }
         if (const auto* required = schema.find("required")) for (const auto& name : required->array()) require(value.find(name.string()), "missing required tool property");
     }
+    if (const auto* all = schema.find("allOf")) for (const auto& branch : all->array()) validate_tool_value(all_of_branch(type, branch), value, tool_enums);
     if (const auto* values = schema.find("enum"); values && tool_enums == ToolEnumValidation::strict) {
         bool found = false;
         for (const auto& candidate : values->array()) {
@@ -1129,6 +1347,15 @@ AdmittedChat admit_chat(const Json& request, std::string_view alias, ToolEnumVal
         const std::string instruction = !out.named_tool_choice ? "For this response, call at least one of the declared tools. Do not answer without a tool call." : "For this response, call only the declared function named " + out.tool_choice + ". Do not answer without that tool call.";
         rendered_messages.insert(rendered_messages.begin(), Json(Json::Object{{"role", Json("system")}, {"content", Json(instruction)}}));
     }
+    Json::Object hidden;
+    for (const auto& tool : out.manifest) {
+        if (out.named_tool_choice ? tool.name == out.tool_choice : out.tool_choice != "none") continue;
+        Json::Object properties;
+        for (const auto& param : tool.parameters) {
+            if (param.type == ParameterType::raw_string) properties.emplace_back(param.name, Json(Json::Object{{"type", Json("string")}}));
+        }
+        if (!properties.empty()) hidden.emplace_back(tool.name, Json(std::move(properties)));
+    }
     if (!out.named_tool_choice && out.tool_choice == "none") { declarations.clear(); out.manifest.clear(); out.schemas.clear(); out.names.clear(); }
     else if (out.named_tool_choice) {
         const auto index = size_t(std::find(out.names.begin(), out.names.end(), out.tool_choice) - out.names.begin());
@@ -1136,6 +1363,7 @@ AdmittedChat admit_chat(const Json& request, std::string_view alias, ToolEnumVal
     }
     Json::Object render{{"messages", Json(std::move(rendered_messages))}, {"tools", Json(std::move(declarations))}, {"enable_thinking", Json(out.thinking)}};
     for (const auto name : {"preserve_thinking", "reasoning_effort"}) if (const auto* p = options.find(name)) render.emplace_back(name, *p);
+    if (!hidden.empty()) render.emplace_back("history_properties", Json(std::move(hidden)));
     out.render = Json(std::move(render)); return out;
 }
 
@@ -1341,6 +1569,29 @@ std::optional<std::vector<uint32_t>> ServeSession::respelled_on_committed(
     return respelled;
 }
 
+// A non-string in a raw string slot can render identically to a valid string. Let the executor handle it without reusing the conversation.
+static bool executor_history_replayable(const AdmittedChat& request) {
+    if (request.manifest.empty()) return true;
+    for (const auto& message : field(request.render, "messages").array()) {
+        const auto* calls = message.find("tool_calls");
+        if (!calls || calls->kind() != Json::Kind::array) continue;
+        for (const auto& call : calls->array()) {
+            const auto& function = field(call, "function");
+            const auto name = field(function, "name").string();
+            const auto tool = std::find_if(request.manifest.begin(), request.manifest.end(), [&](const auto& entry) { return entry.name == name; });
+            if (tool == request.manifest.end()) continue;
+            const auto& arguments = field(function, "arguments");
+            const auto parsed = arguments.kind() == Json::Kind::string ? parse_json(arguments.string()) : Json();
+            const auto& values = arguments.kind() == Json::Kind::string ? parsed : arguments;
+            for (const auto& parameter : tool->parameters) {
+                if (parameter.type != ParameterType::raw_string) continue;
+                if (const auto* value = values.find(parameter.name); value && value->kind() != Json::Kind::string) return false;
+            }
+        }
+    }
+    return true;
+}
+
 Json ServeSession::complete(const Json& input, std::string_view response_id, const ServeTarget& target, const ServeSink& sink) {
     const auto request_start = std::chrono::steady_clock::now();
     const auto request = admit_chat(input, alias_, tool_enums_, tool_args_, context_length_);
@@ -1383,6 +1634,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         require(!modes.empty() && modes.size() <= 4 && std::any_of(modes.begin(), modes.end(), [mode](const auto& value) { return value.string() == mode; }), "sampling mode is not calibrated by measured profile");
     }
 #endif
+    const bool replayable = tool_args_ != ToolArgValidation::executor || executor_history_replayable(request);
     const auto policy = request.sampling.dump();
     const bool compatible_sampling = sampling_ == policy && (!request.seed || *request.seed == seed_);
     const auto rendered = codec_.render(request.render);
@@ -1393,7 +1645,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
     std::vector<std::pair<const std::vector<std::pair<size_t, std::string>>*, std::optional<std::vector<uint32_t>>>> cached_by_turns;
     const auto matches_committed = [&](const auto& value) { return value.size() >= committed_.size() && std::equal(committed_.begin(), committed_.end(), value.begin()); };
     // Sampling can commit a token split that re-encoding the same bytes does not reproduce. Reuse requires matching added tokens, reserved padding slots and admission markers, with equal bytes between them. Only the canonical tail after the committed terminal is appended.
-    if (reusable_ && !matches_committed(prompt)) {
+    if (replayable && reusable_ && !matches_committed(prompt)) {
         std::optional<std::vector<uint32_t>> restored;
         if (!saved_reasoning_.empty()) {
             if (auto filled = fill_saved_reasoning(request.render, saved_reasoning_)) {
@@ -1412,7 +1664,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
             }
         }
     }
-    if (lane_parking_ && (!reusable_ || !compatible_sampling || !matches_committed(prompt)) && !parked_reasoning_.empty()) {
+    if (replayable && lane_parking_ && (!reusable_ || !compatible_sampling || !matches_committed(prompt)) && !parked_reasoning_.empty()) {
         std::optional<size_t> best_idx;
         std::vector<uint32_t> best_prompt;
         bool ambiguous_seed = false;
@@ -1469,11 +1721,11 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
     for (const auto id : prompt) require(id < codec_.admission.vocabulary, "rendered token outside vocabulary");
     const auto created_signed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     require(created_signed >= 0, "invalid API clock"); const auto created = uint64_t(created_signed);
-    const bool append = reusable_ && compatible_sampling &&
+    const bool append = replayable && reusable_ && compatible_sampling &&
         prompt.size() >= committed_.size() && std::equal(committed_.begin(), committed_.end(), prompt.begin());
     size_t cached_prefix = append ? committed_.size() : 0;
     size_t common = 0;
-    if (reusable_) while (common < committed_.size() && common < prompt.size() && committed_[common] == prompt[common]) ++common;
+    if (replayable && reusable_) while (common < committed_.size() && common < prompt.size() && committed_[common] == prompt[common]) ++common;
     uint64_t seed = append ? seed_ : request.seed ? *request.seed : sink.new_seed();
     require(!response_id.empty() && response_id.size() <= 96, "response ID bound");
     ResponseParser parser(request.manifest, request.thinking, {}, tool_args_ == ToolArgValidation::executor, true);
@@ -1618,7 +1870,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         bool began = false;
         if (broker_epoch_ && !append && number(field(request.sampling, "temperature"), 0, 100) == 0) {
             Json::Array future; future.reserve(prompt.size()); for (auto id : prompt) future.push_back(Json::integer(id));
-            const bool reuse = reusable_;
+            const bool reuse = replayable && reusable_;
             const auto done = control(Json(Json::Object{{"op", Json("branch_begin")}, {"prompt_ids", Json(std::move(future))},
                 {"generation_requested", Json(true)}, {"allow_restore", Json(reuse)}, {"sampling", request.sampling}, {"seed", Json::integer(seed)}}), "branch_begin", true);
             const auto prefix = field(done, "committed_prefix").unsigned_integer(), lcp = field(done, "common_prefix").unsigned_integer();
@@ -1813,10 +2065,10 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
                 }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (mtp_) {
-                    if (fresh && lane_parking_ && !request.seed) job.emplace_back("lane_inherit_seed", Json(true));
+                    if (fresh && replayable && lane_parking_ && !request.seed) job.emplace_back("lane_inherit_seed", Json(true));
                     const auto* ssd_ready = mtp_ready_.kind() == Json::Kind::object ? mtp_ready_.find("checkpoint_ssd_enabled") : nullptr;
                     const bool ssd_checkpoint = ssd_ready && ssd_ready->kind() == Json::Kind::boolean && ssd_ready->boolean();
-                    const bool lane_prompt = fresh && (lane_parking_ || ssd_checkpoint) && n < prompt.size();
+                    const bool lane_prompt = fresh && replayable && (lane_parking_ || ssd_checkpoint) && n < prompt.size();
                     if (lane_prompt) {
                         Json::Array all; all.reserve(prompt.size());
                         for (const auto id : prompt) all.push_back(Json::integer(id));
@@ -2077,7 +2329,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         }
         const std::string finish = !calls.empty() ? "tool_calls" : stopped ? "stop" : "length";
         emit(Json(Json::Object{}), Json(finish));
-        sampling_ = policy; seed_ = seed; reusable_ = true;
+        sampling_ = policy; seed_ = seed; reusable_ = replayable;
         if (!append) saved_reasoning_ = restored_reasoning ? std::move(*restored_reasoning) : std::vector<std::pair<size_t, std::string>>{};
         if (!thinking.empty()) {
             size_t ordinal = 0;

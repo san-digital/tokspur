@@ -2286,6 +2286,8 @@ fn serve_gives_the_server_an_allowlisted_environment() {
     assert_eq!(env.get("LC_CTYPE"), Some(&"en_GB.UTF-8"));
     assert_eq!(env.get("TZ"), Some(&"Europe/London"));
     assert_eq!(env.get("HF_HUB_OFFLINE"), Some(&"1"));
+    // The ordinary server is told how many requests may wait their turn.
+    assert_eq!(env.get("TOKSPUR_WAITING_REQUESTS"), Some(&"3"));
     let state_tmp = fs::canonicalize(fixture.root.join(".tokspur/state/tmp")).unwrap();
     assert_eq!(env.get("TMPDIR").map(Path::new), Some(state_tmp.as_path()));
     assert!(env.contains_key("PATH"));

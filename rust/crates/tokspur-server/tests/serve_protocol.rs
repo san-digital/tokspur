@@ -19,7 +19,7 @@ use tokspur_server::admission::{
     validate_worker_ready,
 };
 use tokspur_server::session::{ServeCodec, ServeError, ServeSession, ServeSink, SessionOptions};
-use tokspur_text::chat::RenderedChat;
+use tokspur_text::chat::{ChatRenderer, ChatStrings, ModelChatRenderer, RenderedChat};
 use tokspur_text::response_protocol::ResponseAdmission;
 
 static CHECKS: AtomicUsize = AtomicUsize::new(0);
@@ -1420,7 +1420,12 @@ fn main() {
     let mut serving = session("direct", Json::Null).unwrap();
     let fake = RefCell::new(Fake::new());
     fake.borrow_mut().reply("Hello 🌍<|im_end|>");
-    let mut call = |job: &Json, event: Event<'_>| fake.borrow_mut().call(job, event);
+    let mut call = |job: &Json, event: Event<'_>| {
+        let mut worker = fake.borrow_mut();
+        let done = worker.call(job, event)?;
+        let totals = Json::new_object([("packets", Json::integer(worker.prefills as u64))]);
+        Ok(with(&done, "s0_turn_prefill", totals))
+    };
     let result = serving
         .complete(&request("A", true, false), b"first", &mut call, &mut sink)
         .unwrap();
@@ -1468,6 +1473,11 @@ fn main() {
         )
         .unwrap();
     check(fake.borrow().resets == 1 && seeds.get() == 1 && cached_tokens(&result) == old as u64);
+    assert_eq!(
+        serving.apply_request_telemetry(&parse(r#"{"s0_turn_prefill":{"packets":2}}"#)),
+        parse(r#"{"s0_turn_prefill":{"packets":1}}"#)
+    );
+    let mut call = |job: &Json, event: Event<'_>| fake.borrow_mut().call(job, event);
     fake.borrow_mut().reply("Changed<|im_end|>");
     let changed = with(
         &plain("AHello 🌍<|im_end|>BNext<|im_end|>C"),
@@ -1607,7 +1617,7 @@ fn main() {
                 .unwrap()
                 .string()
                 .unwrap()
-                == b"\n\nVisible",
+                == b"Visible",
     );
     let tool_request = with(&request("U", true, false), "tools", tools());
     let tool_response = "<tool_call><function=read_file><parameter=path>\na.rs\n</parameter></function></tool_call><|im_end|>";
@@ -1833,8 +1843,10 @@ fn main() {
     executor_enum_contract();
     executor_arg_contract();
     generator_schema_keywords();
+    replayable_tool_strings();
     tool_schema_patterns();
     thinking_budget_contract();
+    next_turn_after_forced_close_contract();
     println!(
         "PASS owned serving protocol checks={} (model-free; no tools executed)",
         CHECKS.load(Ordering::Relaxed)
@@ -2066,6 +2078,39 @@ fn generator_schema_keywords() {
             "",
         ),
         (
+            r#"{"type":"integer","exclusiveMinimum":0,"exclusiveMaximum":1}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":-0.9,"maximum":-0.1}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":1.0000000000000000001,"exclusiveMaximum":2}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":9007199254740991.1}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","exclusiveMaximum":-9007199254740991}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":1e300}"#,
+            "inverted schema bounds",
+        ),
+        (r#"{"type":"integer","minimum":-1e300,"maximum":1e300}"#, ""),
+        (
+            r#"{"type":"integer","exclusiveMinimum":-1e-100,"exclusiveMaximum":1e-100}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":-9007199254740991,"exclusiveMaximum":-9007199254740990}"#,
+            "",
+        ),
+        (
             r#"{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1}"#,
             "",
         ),
@@ -2252,6 +2297,182 @@ fn generator_schema_keywords() {
             "unsupported API/schema field",
         ),
         (r#"{"type":"integer","multipleOf":5}"#, ""),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,"multipleOf":0.5},{"exclusiveMaximum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,"multipleOf":0.5},{"exclusiveMaximum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000},{"exclusiveMaximum":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001,"multipleOf":0.5},{"exclusiveMaximum":-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002,"multipleOf":0.5},{"exclusiveMaximum":-1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0,"allOf":[{"multipleOf":99999999999999999},{"multipleOf":99999999999999997},{"multipleOf":99999999999999991},{"multipleOf":99999999999999989},{"multipleOf":99999999999999983},{"multipleOf":99999999999999979},{"multipleOf":99999999999999977},{"multipleOf":99999999999999973}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0,"allOf":[{"multipleOf":9999999999999999},{"multipleOf":9999999999999997},{"multipleOf":9999999999999991},{"multipleOf":9999999999999989},{"multipleOf":9999999999999983},{"multipleOf":9999999999999979},{"multipleOf":9999999999999973},{"multipleOf":9999999999999967}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":1e299,"multipleOf":1e289},{"exclusiveMaximum":1.01e299}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":0},{"exclusiveMaximum":4e-324}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":1.00000000000000001e300,"multipleOf":1.00000000000000001e300}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":1e300,"multipleOf":1e300}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","exclusiveMaximum":-1e300,"multipleOf":1e300}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","maximum":-1.00000000000000001e300,"multipleOf":1.00000000000000001e300}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":0.1,"maximum":0.5,"multipleOf":0.6}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"minimum":0.1,"multipleOf":0.2},{"maximum":0.5,"multipleOf":0.3}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"minimum":0.1,"multipleOf":0.2},{"maximum":0.6,"multipleOf":0.3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":-0.6,"exclusiveMaximum":0,"multipleOf":0.2,"allOf":[{"multipleOf":0.3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":-0.6,"exclusiveMaximum":0,"multipleOf":0.2,"allOf":[{"multipleOf":0.3}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0.6,"exclusiveMaximum":1.2,"multipleOf":0.6}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0.6,"exclusiveMaximum":1.2000000000000000001,"multipleOf":0.6}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":0.01,"maximum":1.49,"multipleOf":0.125,"allOf":[{"multipleOf":0.3}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","minimum":1.5,"maximum":1.5,"multipleOf":0.125,"allOf":[{"multipleOf":0.3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":-1e-300,"maximum":1e-300,"multipleOf":1e300}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0,"multipleOf":1e300,"allOf":[{"multipleOf":3e-300}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":0,"multipleOf":1e300,"allOf":[{"multipleOf":5e-300}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","exclusiveMinimum":9e299,"maximum":1e300,"multipleOf":1e-300}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":1e-300,"maximum":1e-300,"multipleOf":3e-301}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","minimum":0,"maximum":0,"multipleOf":3e-301}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":1,"maximum":1e32,"multipleOf":999999999999999999,"allOf":[{"multipleOf":999999999999999998}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","minimum":999999999999999997000000000000000002,"maximum":999999999999999997000000000000000002,"multipleOf":999999999999999999,"allOf":[{"multipleOf":999999999999999998}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":1,"maximum":5,"multipleOf":6}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":1,"multipleOf":2},{"maximum":5,"multipleOf":3}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":1,"multipleOf":2},{"maximum":6,"multipleOf":3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":-14,"maximum":-1,"multipleOf":1.5,"allOf":[{"multipleOf":25e-1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":-15,"maximum":-1,"multipleOf":1.5,"allOf":[{"multipleOf":25e-1}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":6,"maximum":6,"multipleOf":1.2,"allOf":[{"multipleOf":3e-1}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":1,"maximum":1,"multipleOf":0.125}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":1,"exclusiveMaximum":30,"multipleOf":3e1}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","exclusiveMinimum":0,"multipleOf":1e300}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":0,"maximum":0,"multipleOf":1e300}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":1,"multipleOf":9007199254740991,"allOf":[{"multipleOf":9007199254740990}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":-1,"maximum":1,"multipleOf":9007199254740991,"allOf":[{"multipleOf":9007199254740990}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","minimum":9007199254740991,"multipleOf":9007199254740991}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":0.1,"maximum":0.9,"multipleOf":0.5}"#,
+            "",
+        ),
         (r#"{"type":"number","multipleOf":0.01}"#, ""),
         (r#"{"type":"number","multipleOf":1e-7}"#, ""),
         (r#"{"type":"number","multipleOf":0.30000000000000004}"#, ""),
@@ -2837,6 +3058,45 @@ fn generator_schema_keywords() {
     }
 }
 
+fn replayable_tool_strings() {
+    use tokspur_text::response::{ResponseLimits, ResponseParser, ResponseStatus};
+    for schema in [
+        "{}",
+        r#"{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}"#,
+    ] {
+        let tools = parse(&format!(
+            r#"[{{"type":"function","function":{{"name":"f","parameters":{{"type":"object","properties":{{"p":{schema}}}}}}}}}]"#
+        ));
+        let request = admit_chat(&with(&plain("A"), "tools", tools), b"tokspur").unwrap();
+        for (raw, accepted) in [
+            (r#""</parameter>""#, false),
+            (r#""line\n\u003c/parameter>tail""#, false),
+            (r#""\u0000\n</parameter>""#, false),
+            (r#""\u0000""#, true),
+            (r#"["</parameter>"]"#, true),
+            (r#""inline </parameter>""#, true),
+            (r#""ordinary""#, true),
+        ] {
+            let mut parser =
+                ResponseParser::new(request.manifest.clone(), false, ResponseLimits::default())
+                    .unwrap()
+                    .with_control_tokens();
+            parser.feed_control(b"<tool_call>");
+            parser.feed(
+                format!("<function=f><parameter=p>\n{raw}\n</parameter></function>").as_bytes(),
+            );
+            parser.feed_control(b"</tool_call>");
+            if accepted {
+                check(parser.finish() == ResponseStatus::Complete);
+                check(parser.records()[0].arguments == Json::new_object([("p", parse(raw))]));
+            } else {
+                check(parser.finish() == ResponseStatus::Error);
+                check(parser.records().is_empty());
+            }
+        }
+    }
+}
+
 /// The same rows as `tool_schema_patterns` in `native/tests/test_serve_protocol.cpp`, with the same refusal text. Both are written from one table.
 fn tool_schema_patterns() {
     // Tool declarations: each schema is one property of the parameters object. Empty text means admitted.
@@ -3337,6 +3597,133 @@ fn tool_schema_patterns() {
         (
             r#"{"type":"string","pattern":"^b","enum":["abc"],"minLength":3}"#,
             "tool string does not match pattern",
+        ),
+        // A schema with no type is any value; a constraint without a type is refused.
+        (r#"{"description":"Anything."}"#, ""),
+        (r#"{}"#, ""),
+        (r#"{"type":"array","items":{}}"#, ""),
+        (r#"{"enum":["a"]}"#, "unsupported API/schema field"),
+        (r#"{"minimum":1}"#, "unsupported API/schema field"),
+        // allOf narrows one scalar; each branch is checked as a schema of the parent's type.
+        (
+            r#"{"type":"string","allOf":[{"pattern":"^a"},{"maxLength":3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":0},{"type":"integer","maximum":9}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":2},{"maximum":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"exclusiveMinimum":0},{"exclusiveMaximum":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","minimum":0.1,"allOf":[{"maximum":0.9}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":9007199254740992},{"maximum":9007199254740993}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"minimum":-1.1},{"maximum":-0.9}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"integer","allOf":[{"exclusiveMinimum":9007199254740990},{"maximum":9007199254740991}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":0},{"exclusiveMaximum":1}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","maximum":1,"allOf":[{"exclusiveMinimum":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"exclusiveMinimum":1},{"minimum":1},{"maximum":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","minimum":1,"allOf":[{"exclusiveMaximum":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"maximum":1},{"minimum":1.0000000000000000001}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"string","minLength":4,"allOf":[{"maxLength":1}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"maxLength":3},{"minLength":4}]}"#,
+            "inverted schema bounds",
+        ),
+        (
+            r#"{"type":"number","allOf":[{"minimum":1},{"maximum":1.0}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"number","minimum":1,"allOf":[{"exclusiveMaximum":1.0000000000000000001}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"minLength":3},{"maxLength":3}]}"#,
+            "",
+        ),
+        (
+            r#"{"type":"string","allOf":[]}"#,
+            "schema intersection bound",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"type":"integer"}]}"#,
+            "allOf branch changes the type",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"anyOf":[{"type":"string"}]}]}"#,
+            "nested schema combination in allOf",
+        ),
+        (
+            r#"{"type":"object","properties":{},"allOf":[{"required":[]}]}"#,
+            "allOf is supported on scalar schemas only",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"minimum":1}]}"#,
+            "numeric bound on other schema type",
+        ),
+        (
+            r#"{"allOf":[{"type":"string"}]}"#,
+            "unsupported API/schema field",
+        ),
+        (
+            r#"{"anyOf":[{"type":"string"}],"allOf":[{"maxLength":1}]}"#,
+            "unsupported API/schema field",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"pattern":"^a"}],"enum":["ab","b"]}"#,
+            "tool string does not match pattern",
+        ),
+        (
+            r#"{"type":"string","pattern":"^a","allOf":[{"enum":["ab","b"]}]}"#,
+            "tool string does not match pattern",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"enum":["ab","b"]},{"pattern":"^a"}]}"#,
+            "tool string does not match pattern",
+        ),
+        (
+            r#"{"type":"string","allOf":[{"pattern":"^a"},{"const":"b"}]}"#,
+            "tool string does not match pattern",
+        ),
+        (
+            r#"{"type":"string","pattern":"^a","allOf":[{"enum":["ab"]},{"const":"ab"}]}"#,
+            "",
         ),
     ] {
         let declaration = tools().array().unwrap()[0].clone();
@@ -4466,6 +4853,42 @@ fn executor_arg_contract() {
         .unwrap();
     check(finish(&after).string().unwrap() == b"stop");
 
+    // The fixture renders only the final message. Give both histories the same prefix and let the session check the original argument type.
+    let history = |args: &str, text: &str| {
+        let turns = r#"[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":ARGS}}]},{"role":"tool","tool_call_id":"a","content":"ok"},{"role":"user","content":"TEXT"}]"#;
+        with(
+            &job,
+            "messages",
+            parse(&turns.replace("ARGS", args).replace("TEXT", text)),
+        )
+    };
+    let raw = r#"{"path":"true"}"#;
+    let boolean = r#"{"path":true}"#;
+    let encoded = r#""{\"path\":true}""#;
+    for (before, after, expected) in [(raw, raw, 3), (raw, boolean, 0), (encoded, raw, 0)] {
+        let first = history(before, "Q");
+        let second = history(after, "QA[fixture_end]B");
+        accepted.borrow_mut().reply("A<|im_end|>");
+        executor
+            .complete(&first, b"raw-first", &mut accepted_call, &mut sink)
+            .unwrap();
+        accepted.borrow_mut().reply("B<|im_end|>");
+        let result = executor
+            .complete(&second, b"raw-next", &mut accepted_call, &mut sink)
+            .unwrap();
+        let usage = result.find("usage").unwrap().unwrap();
+        let details = usage.find("prompt_tokens_details").unwrap().unwrap();
+        check(
+            details
+                .find("cached_tokens")
+                .unwrap()
+                .unwrap()
+                .unsigned_integer()
+                .unwrap()
+                == expected,
+        );
+    }
+
     for (raw, allowed) in [
         (
             "<tool_call><function=unknown><parameter=path>\na.rs\n</parameter></function></tool_call><|im_end|>",
@@ -4759,7 +5182,7 @@ fn thinking_budget_contract() {
                 .unwrap()
                 .string()
                 .unwrap()
-                == b"\n\nVisible",
+                == b"Visible",
         );
         let mut s_think = Vec::new();
         let mut s_text = Vec::new();
@@ -4775,7 +5198,7 @@ fn thinking_budget_contract() {
                 s_text.extend_from_slice(c.string().unwrap());
             }
         }
-        check(s_think == b"abcdef\n" && s_text == b"\n\nVisible");
+        check(s_think == b"abcdef\n" && s_text == b"Visible");
     }
 
     // Forced cutoff when thinking already ends with '\n' (avoids double newline before </think>).
@@ -4810,7 +5233,7 @@ fn thinking_budget_contract() {
                     .unwrap()
                     .string()
                     .unwrap()
-                    == b"\n\nDone",
+                    == b"Done",
         );
     }
 
@@ -4888,7 +5311,7 @@ fn thinking_budget_contract() {
                     .unwrap()
                     .string()
                     .unwrap()
-                    == b"\n\nYes",
+                    == b"Yes",
         );
     }
 
@@ -4923,7 +5346,7 @@ fn thinking_budget_contract() {
                     .unwrap()
                     .string()
                     .unwrap()
-                    == b"\n\nNatural",
+                    == b"Natural",
         );
     }
 
@@ -4959,7 +5382,7 @@ fn thinking_budget_contract() {
                     .unwrap()
                     .string()
                     .unwrap()
-                    == b"\n\nNatural",
+                    == b"Natural",
         );
         check(
             res.find("usage")
@@ -5007,5 +5430,137 @@ fn thinking_budget_contract() {
                 .unwrap()
                 == 5,
         );
+    }
+}
+
+/// The server's own close is spelled as the model's template spells it, so the next turn reads only what is new. Any other bytes would stay in the conversation and make the next turn read its prompt again.
+fn next_turn_after_forced_close_contract() {
+    let flash = ChatRenderer::new(ChatStrings {
+        reasoning_xhigh: b"XHIGH".to_vec(),
+        reasoning_low: b"LOW".to_vec(),
+        tools_header: b"# Tools\n\n<tools>".to_vec(),
+        tool_instructions: b"\n\nINSTRUCTIONS".to_vec(),
+    })
+    .unwrap();
+    for (renderer, qwen4, close, opener) in [
+        (
+            ModelChatRenderer::FlashNext(flash),
+            false,
+            &b"\n</think>\n\n"[..],
+            "<think>\n",
+        ),
+        (ModelChatRenderer::Qwen4, true, b"</think>", "<think>"),
+    ] {
+        let mut text = codec();
+        text.render = Box::new(move |request| Ok(renderer.render(request).unwrap()));
+        let mut session = ServeSession::new(
+            text,
+            SessionOptions {
+                qwen4,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        let mut fake = Fake::new();
+        // Runs one turn and returns its reply with the text the worker was given to read.
+        let mut turn = |input: &Json, output: &str| {
+            fake.reply(output);
+            let mut read = Vec::new();
+            let mut worker = |job: &Json, event: Event<'_>| {
+                for id in job.find("tokens")?.unwrap().array()? {
+                    read.push(id.unsigned_integer()? as u32);
+                }
+                fake.call(job, event)
+            };
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut || false,
+                new_seed: &mut || 42,
+                prefix_trace: None,
+            };
+            let reply = session
+                .complete(input, b"tb-next", &mut worker, &mut sink)
+                .unwrap();
+            (message(&reply).clone(), decode(&read))
+        };
+
+        let first = request("T", false, true);
+        let (reply, read) = turn(
+            &with(&first, "thinking_budget", Json::integer(6)),
+            "abcdefVisible<|im_end|>",
+        );
+        check(read.ends_with(&[opener.as_bytes(), close].concat()));
+
+        let user = |text: &str| {
+            Json::new_object([("role", Json::from("user")), ("content", Json::from(text))])
+        };
+        let history = Json::Array(vec![user("T"), reply, user("next")]);
+        let (_, read) = turn(
+            &with(&first, "messages", history),
+            "ok</think>Done<|im_end|>",
+        );
+        let suffix = format!("\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n{opener}");
+        check(read == suffix.as_bytes());
+        if qwen4 {
+            let marked = parse(
+                r#"{"role":"assistant","content":"Visible","preserve_reasoning_whitespace":true}"#,
+            );
+            let history = Json::Array(vec![user("T"), marked, user("next")]);
+            refusal_admission(admit_chat(&with(&first, "messages", history), b"tokspur"));
+            for reasoning in [
+                "abcde\n",
+                "abcde ",
+                "abcde\t",
+                "abcde\r",
+                "\u{1c}abcde",
+                "abcde\u{a0}",
+                "\u{3000}abcde",
+            ] {
+                for (echo, answer, reuse) in [
+                    (Some(reasoning), "Visible", true),
+                    (None, "Visible", true),
+                    (Some("abcde"), "Visible", false),
+                    (Some("other\n"), "Visible", false),
+                    (Some(reasoning), "Edited", false),
+                ] {
+                    let (reply, _) = turn(
+                        &with(
+                            &first,
+                            "thinking_budget",
+                            Json::integer(reasoning.len() as u64),
+                        ),
+                        &format!("{reasoning}Visible<|im_end|>"),
+                    );
+                    let reply = without(&without(&reply, "thinking_blocks"), "reasoning_content");
+                    let mut reply = with(&reply, "content", Json::from(answer));
+                    if let Some(text) = echo {
+                        reply = with(&reply, "reasoning_content", Json::from(text));
+                    }
+                    let history = Json::Array(vec![user("T"), reply, user("next")]);
+                    let (_, read) = turn(
+                        &with(&first, "messages", history),
+                        "ok</think>Done<|im_end|>",
+                    );
+                    check((read == suffix.as_bytes()) == reuse);
+                }
+            }
+            // A new seed resets the worker. Its prompt must use the normal template, including trimming.
+            let (reply, _) = turn(
+                &with(&first, "thinking_budget", Json::integer(6)),
+                "abcde\nVisible<|im_end|>",
+            );
+            let history = Json::Array(vec![user("T"), reply, user("next")]);
+            let reset = with(
+                &with(&first, "messages", history),
+                "seed",
+                Json::integer(43),
+            );
+            let (_, read) = turn(&reset, "ok</think>Done<|im_end|>");
+            check(
+                String::from_utf8(read)
+                    .unwrap()
+                    .contains("abcde</think>Visible"),
+            );
+        }
     }
 }

@@ -300,15 +300,40 @@ void check_greedy_cost_isolation() {
         const auto width = a.choose_verify_rows(conf, cap);
         check(width == b.choose_verify_rows(conf, cap), "wall clock changed greedy width");
         const auto accepted = i % width;
-        a.observe(conf, width, accepted, dflash2_observation_ms(1.0, true));
-        b.observe(conf, width, accepted, dflash2_observation_ms(i % 2 ? 1e4 : 0.1, true));
-        sampled.observe(conf, width, accepted, dflash2_observation_ms(12.0, false));
+        a.observe(conf, width, accepted, dflash2_observation_ms(1.0, SamplingPolicy{}));
+        b.observe(conf, width, accepted, dflash2_observation_ms(i % 2 ? 1e4 : 0.1, SamplingPolicy{}));
+        sampled.observe(conf, width, accepted, dflash2_observation_ms(12.0, SamplingPolicy{.temperature = 0.7}));
     }
     check(a.costs() == initial && b.costs() == initial, "greedy cost drift");
     check(a.label_count() && a.cycles() == b.cycles(), "greedy feedback lost");
     check(sampled.costs() != initial, "sampled timing disabled");
     sampled.reset();
     check(sampled.costs() == initial && !sampled.cycles(), "prior generation costs retained");
+}
+
+void check_sampled_cost_history() {
+    const SamplingPolicy sampled{.temperature = 0.7};
+    for (auto profile : {DFlash2VerifyCostProfile::qwen4, DFlash2VerifyCostProfile::flash_next}) {
+        const bool qwen4 = profile == DFlash2VerifyCostProfile::qwen4;
+        DFlash2VerifyRowSelectionOptions options{100, 7, 8, true, qwen4, profile};
+        DFlash2VerifyBudget solo, grouped;
+        std::array<float, 15> conf;
+        for (const auto width : {2u, 8u}) {
+            conf.fill(width == 2 ? 0.20f : 0.99f);
+            check(dflash2_choose_verify_rows(conf, solo, options) == width, "sampled solo history");
+            check(dflash2_choose_verify_rows(conf, grouped, options) == width, "sampled grouped history");
+            const double ms = width == 2 ? 12.0 : 25.0;
+            const auto proposals = std::span(conf).first<7>();
+            solo.observe(proposals, width, 0, ms);
+            grouped.observe(proposals, width, 0, dflash2_observation_ms(ms, sampled));
+            ++options.base_position;
+        }
+        const auto resumed = grouped;
+        check(resumed.costs(profile) == solo.costs(profile), "sampled costs changed on return to solo");
+        conf.fill(qwen4 ? 0.22f : 0.34f);
+        check(dflash2_choose_verify_rows(conf, resumed, options) == dflash2_choose_verify_rows(conf, solo, options),
+              "sampled width changed on return to solo");
+    }
 }
 
 void check_dflash2_verify_budget_save_restore() {
@@ -596,6 +621,7 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "usage: test-dflash2_context_stage METALLIB");
         check_greedy_cost_isolation();
+        check_sampled_cost_history();
         check_dflash2_verify_budget_save_restore();
         check_dflash2_bf16_kernel(argv[1]);
         check_qwen4_causal_rows(argv[1]);

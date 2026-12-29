@@ -17,8 +17,8 @@ template<class F> void refuses(F action) {
 }
 int main() {
     using namespace tokspur;
-    static_assert(dflash2_observation_ms(4.5, false) == 4.5);
-    static_assert(dflash2_observation_ms(4.5, true) == 0.0);
+    static_assert(dflash2_observation_ms(4.5, SamplingPolicy{.temperature = 0.7}) == 4.5);
+    static_assert(dflash2_observation_ms(4.5, SamplingPolicy{}) == 0.0);
     {
         CarrierCostReplay replay;
         if (replay.enabled() || !replay.complete() || replay.observation(3, 9, 4.5) != 4.5) return 1;

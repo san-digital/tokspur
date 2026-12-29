@@ -66,6 +66,8 @@ void prepare_moe_mm_many(MetalGraph&, const MoeWeights&, MoeShape, MoeMmLayouts 
 uint64_t moe_mm_many_dispatches(const MetalGraph&, const MoeWeights&, MoeShape, uint32_t rows);
 bool moe_mm_many_reuses_input_bf16(const MetalGraph&, const MoeWeights&, MoeShape, uint32_t rows);
 bool can_fuse_moe_mixture_hc_write(const MetalGraph&, MoeShape, uint32_t residual_branches, uint32_t residual_channels, uint32_t rows);
+uint32_t qwen4_fp32_layer_mask();
+void set_qwen4_fp32_layer_mask(uint32_t mask);
 // Encode only. The caller owns allocation, command buffers and committed state.
 void encode_moe_mm_many(MetalGraph&, const MoeWeights&, const MoeMmManyScratch&,
     GpuRowsF32 input, GpuRowsF32 output, MoeShape, RouterMode, bool normalize_selected, MoeMmLayouts = {},

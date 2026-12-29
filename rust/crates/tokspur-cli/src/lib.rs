@@ -550,8 +550,8 @@ options:
   --worker-burst-pacing {off,on}            Opt-in pacing between worker packets (default: off)
   --native-verify-cost-profile PATH         Qualified measured controller costs (default: absent)
   --native-dflash2-draft-policy {always,auto} Opt-in DFlash2 drafting decisions (default: always)
-  --dflash2-verify-rows, --native-dflash2-verify-rows {all,auto,budget}
-                                              Opt-in DFlash2 verify row budget (default: all; auto or budget without anchor gate)
+  --dflash2-verify-rows, --native-dflash2-verify-rows {all,auto,budget,auto8,budget8}
+                                              DFlash2 verification rows. Auto uses the anchor gate. Budget skips it. Flash-Next auto8 and budget8 cap verification at eight rows with seven drafts.
   --dflash2-max-drafts <1..15>                Opt-in DFlash2 maximum drafted proposals per round
   --dflash2-vocab-slice <n>                   Opt-in DFlash2 draft vocabulary slice (0 or multiple of 32)
   --dflash2-vocab-gather <spec>               Opt-in DFlash2 gathered draft vocabulary (control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ID ranges)
@@ -598,6 +598,7 @@ options:
   --checkpoint-policy {recompute-cost,lru}    Eviction priority policy (default: recompute-cost; needs a capacity above 0)
   --overlap-prefill                           Enable 16-token overlap background prefill with boundary protection
   --agents {1,4,8}                            Cooperative multi-agent slots (4 or 8 defaults TOKSPUR_KV_MODE=share)
+  --waiting-requests {1..8}                   Requests held behind the running one before a 429 (default: 3; not with --agents 4 or 8)
   --live-forks                               Share an in-progress prompt with up to three other chats (off by default)
                                              Requires --speed-preset --drafter dflash2 --agents 4 --context-length 32768
                                              Chat completions only, temperature 0, thinking off, no tools or custom stops
@@ -657,7 +658,44 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072|262144|524288|1048576] [--native-memory-gib 24..96] [--checkpoint-cap-gib 0..32] [--checkpoint-dir <dir>] [--checkpoint-floor-gib 0..100] [--checkpoint-policy recompute-cost|lru] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--agents 1|4|8] [--live-forks] [--agent-batch off|on|lookup] [--kv-mode auto|off|verify|share] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n\nUse --live-forks with --speed-preset --drafter dflash2 --agents 4 --context-length 32768 for chat completions at temperature 0 with thinking off and no tools or custom stops.\n"
+                concat!(
+                    "usage: tokspur --model qwen4 serve [model-dir]",
+                    " [--speed-preset]",
+                    " [--port PORT]",
+                    " [--raw-gguf]",
+                    " [--pack-v3]",
+                    " [--derived-pack PATH]",
+                    " [--derived-pack-trust-mode full|local-seal]",
+                    " [--context-length 8192|32768|65536|131072|262144|524288|1048576]",
+                    " [--native-memory-gib 24..96]",
+                    " [--checkpoint-cap-gib 0..32]",
+                    " [--checkpoint-dir <dir>]",
+                    " [--checkpoint-floor-gib 0..100]",
+                    " [--checkpoint-policy recompute-cost|lru]",
+                    " [--native-q8-tile64-cache off|on]",
+                    " [--native-verify-early-commit 0|2|4|8]",
+                    " [--drafter off|mtp|dflash2]",
+                    " [--dflash2-variant japanese|default]",
+                    " [--mtp-depth 1|2|3]",
+                    " [--dflash2-max-drafts 1..7]",
+                    " [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>]",
+                    " [--dflash2-vocab-slice 0|<n>]",
+                    " [--native-dflash2-ane off|prime-only|full]",
+                    " [--prefill-swizzle|--no-prefill-swizzle]",
+                    " [--qsa-prefill-fused|--no-qsa-prefill-fused]",
+                    " [--agents 1|4|8]",
+                    " [--waiting-requests 1..8]",
+                    " [--live-forks]",
+                    " [--agent-batch off|on|lookup]",
+                    " [--kv-mode auto|off|verify|share]",
+                    " [--private-prefix-trace]",
+                    " [--diagnostic-errors|--no-diagnostic-errors]",
+                    " [--repetition-guard|--no-repetition-guard]",
+                    " [--prompt-lookup]",
+                    " [--telemetry-stdout]",
+                    "\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).",
+                    "\n\nUse --live-forks with --speed-preset --drafter dflash2 --agents 4 --context-length 32768 for chat completions at temperature 0 with thinking off and no tools or custom stops.\n",
+                )
             }
             Self::Review => REVIEW_HELP_TEXT,
             Self::Mcp => MCP_HELP_TEXT,
@@ -1287,6 +1325,7 @@ where
                             | "--no-shared-prefix-cache"
                             | "--parked-lanes-mib"
                             | "--agents"
+                            | "--waiting-requests"
                             | "--agent-batch"
                             | "--kv-mode"
                             | "--output-packet"
@@ -1577,11 +1616,18 @@ where
                         opts.request_timeout_seconds = seconds;
                     }
                     "--dflash2-verify-rows" | "--native-dflash2-verify-rows" => {
-                        let val =
-                            take_val(flag, inline_val, &mut i, "requires all, auto or budget")?;
-                        if !matches!(val.as_str(), "all" | "auto" | "budget") {
+                        let val = take_val(
+                            flag,
+                            inline_val,
+                            &mut i,
+                            "requires all, auto, budget, auto8 or budget8",
+                        )?;
+                        if !matches!(
+                            val.as_str(),
+                            "all" | "auto" | "budget" | "auto8" | "budget8"
+                        ) {
                             return Err(CliError::Usage(format!(
-                                "invalid {flag} '{val}' (expected all, auto or budget)"
+                                "invalid {flag} '{val}' (expected all, auto, budget, auto8 or budget8)"
                             )));
                         }
                         opts.dflash2_verify_rows = Some(val);
@@ -2036,6 +2082,19 @@ where
                             )));
                         }
                         opts.agents = Some(n);
+                    }
+                    "--waiting-requests" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires 1 to 8")?;
+                        // One digit, as the server reads it: no sign and no leading zero.
+                        let n = (val.len() == 1)
+                            .then(|| val.parse::<u32>().ok())
+                            .flatten()
+                            .filter(|n| (1..=8).contains(n));
+                        opts.waiting_requests = Some(n.ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "invalid --waiting-requests '{val}' (expected 1 to 8)"
+                            ))
+                        })?);
                     }
                     "--agent-batch" => {
                         let val = take_val(flag, inline_val, &mut i, "requires off, on or lookup")?;
@@ -4425,8 +4484,45 @@ mod tests {
     }
 
     #[test]
+    fn capped_dflash2_rows_require_seven_flash_next_drafts() {
+        for mode in ["auto8", "budget8"] {
+            let Command::Serve(mut opts) = parse_args([
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--speed-preset",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+                "--dflash2-verify-rows",
+                mode,
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!("expected serve")
+            };
+            let dir = Path::new("/tmp/dflash2");
+            let root = Path::new("/tmp/state");
+            let flash = SpeculativeAsset::DFlash2Dir(dir);
+            let flags = build_carrier_flags(&opts, flash, root).unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                flags
+                    .windows(2)
+                    .any(|p| p == ["--native-dflash2-verify-rows", mode])
+            );
+            assert!(build_carrier_flags(&opts, SpeculativeAsset::Qwen4DFlash2(dir), root).is_err());
+            for max in [6, 8, 15] {
+                opts.dflash2_max_drafts = Some(max);
+                assert!(
+                    build_carrier_flags(&opts, SpeculativeAsset::DFlash2Dir(dir), root).is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dflash2_verify_rows_are_forwarded_and_refused_for_mtp() {
-        for mode in ["all", "auto", "budget"] {
+        for mode in ["all", "auto", "budget", "auto8", "budget8"] {
             for flag in ["--native-dflash2-verify-rows", "--dflash2-verify-rows"] {
                 let Command::Serve(opts) = parse_args([
                     "serve",
@@ -6438,6 +6534,7 @@ mod tests {
             assert!(text.contains("--agent-batch"), "{text}");
             assert!(text.contains("--live-forks"), "{text}");
             assert!(text.contains("--kv-mode"), "{text}");
+            assert!(text.contains("--waiting-requests"), "{text}");
         }
 
         // 2. `--agents 8 --agent-batch lookup` defaults `TOKSPUR_KV_MODE=share` and sets `TOKSPUR_AGENT_BATCH=lookup`.
@@ -6470,6 +6567,7 @@ mod tests {
         let mut server_env = BTreeMap::from([
             ("TOKSPUR_PERF_BATCH".to_owned(), "lookup".to_owned()),
             ("TOKSPUR_PERF_KV".to_owned(), "share".to_owned()),
+            ("TOKSPUR_WAITING_REQUESTS".to_owned(), "3".to_owned()),
         ]);
         serve::apply_perf_env(&resolved, &mut server_env);
         assert_eq!(
@@ -6496,6 +6594,80 @@ mod tests {
         serve::apply_perf_env(&lease, &mut server_env);
         assert_eq!(server_env["TOKSPUR_WEIGHT_LEASE"], "1");
         assert!(!server_env.contains_key("TOKSPUR_PERF_WEIGHT_LEASE"));
+
+        // The ordinary server holds three requests behind the running one
+        // unless told otherwise. Cooperative agents size their own queue.
+        // The server refuses the variable beside cooperative agents, so it is taken out.
+        assert_eq!(resolved.waiting_to_set, None);
+        assert!(!server_env.contains_key("TOKSPUR_WAITING_REQUESTS"));
+        let waiting = |args: &[&str], env: &[(&str, &str)]| {
+            let mut line = vec!["--model", "qwen4", "serve", "--speed-preset"];
+            line.extend_from_slice(args);
+            let Command::Serve(opts) = parse_args(line).unwrap().command else {
+                panic!("expected Serve");
+            };
+            serve::resolve_perf_env_with(&opts, layout::ModelProfile::Qwen4, env_from(env))
+        };
+        let limit =
+            |args: &[&str], env: &[(&str, &str)]| waiting(args, env).unwrap().waiting_to_set;
+        assert_eq!(serve::DEFAULT_WAITING_REQUESTS, 3);
+        assert_eq!(limit(&[], &[]), Some("3"));
+        assert_eq!(limit(&["--agents", "1"], &[]), Some("3"));
+        assert_eq!(limit(&["--waiting-requests", "1"], &[]), Some("1"));
+        assert_eq!(limit(&["--waiting-requests=8"], &[]), Some("8"));
+        assert_eq!(limit(&[], &[("TOKSPUR_WAITING_REQUESTS", "5")]), Some("5"));
+        assert_eq!(
+            limit(
+                &["--waiting-requests", "5"],
+                &[("TOKSPUR_WAITING_REQUESTS", "5")]
+            ),
+            Some("5")
+        );
+        assert!(
+            waiting(
+                &["--waiting-requests", "2"],
+                &[("TOKSPUR_WAITING_REQUESTS", "5")]
+            )
+            .is_err()
+        );
+        // The server reads one digit, so the flag and the ambient value are held to that.
+        for bad in ["0", "9", "x", "", "03", "+3", " 3"] {
+            assert!(
+                waiting(&[], &[("TOKSPUR_WAITING_REQUESTS", bad)]).is_err(),
+                "{bad}"
+            );
+            assert!(
+                parse_args(["serve", "--waiting-requests", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        let mut both = qwen_agents.clone();
+        both.waiting_requests = Some(3);
+        // The refusal names what was set: the flag, or a variable left in the shell.
+        for (opts, env, source) in [
+            (&both, &[][..], "--waiting-requests applies"),
+            (
+                &qwen_agents,
+                &[("TOKSPUR_WAITING_REQUESTS", "3")][..],
+                "TOKSPUR_WAITING_REQUESTS applies",
+            ),
+        ] {
+            let refused =
+                serve::resolve_perf_env_with(opts, layout::ModelProfile::Qwen4, env_from(env));
+            assert!(
+                matches!(&refused, Err(CliError::Validation(m)) if m.starts_with(source)),
+                "{refused:?}"
+            );
+        }
+        let mut ordinary_env =
+            BTreeMap::from([("TOKSPUR_WAITING_REQUESTS".to_owned(), "7".to_owned())]);
+        serve::apply_perf_env(&waiting(&[], &[]).unwrap(), &mut ordinary_env);
+        assert_eq!(
+            ordinary_env
+                .get("TOKSPUR_WAITING_REQUESTS")
+                .map(String::as_str),
+            Some("3")
+        );
 
         // 3. `--agent-batch on` maps to `TOKSPUR_AGENT_BATCH=1` and accepts `TOKSPUR_AGENTS=4` from ambient env.
         let Command::Serve(mut batch_via_env) = parse_args([

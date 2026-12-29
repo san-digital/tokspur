@@ -461,6 +461,8 @@ pub struct ResponseParser {
     utf8_need: u8,
     thought: bool,
     visible: bool,
+    /// No answer text has followed the reasoning yet. The line breaks there separate the two and belong to neither.
+    separator: bool,
     had_calls: bool,
     executor_parameters: bool,
     token_framing: bool,
@@ -563,6 +565,7 @@ impl ResponseParser {
             utf8_need: 0,
             thought: initial_thinking,
             visible: false,
+            separator: false,
             had_calls: false,
             executor_parameters,
             token_framing: false,
@@ -692,6 +695,17 @@ impl ResponseParser {
             return self.status;
         }
         if let Err(error) = self.accept(bytes) {
+            self.fail(&error.to_string());
+        }
+        self.status
+    }
+
+    /// Releases a lone CR at the end of generation without authorising tool calls on a token limit.
+    pub fn flush_separator(&mut self) -> ResponseStatus {
+        if self.status == ResponseStatus::Incomplete
+            && self.separator
+            && let Err(error) = self.process(true)
+        {
             self.fail(&error.to_string());
         }
         self.status
@@ -874,6 +888,17 @@ impl ResponseParser {
         Ok(())
     }
 
+    fn consume_separator(&mut self, final_input: bool) -> bool {
+        let mut rest = self.pending.as_slice();
+        while let [b'\n', tail @ ..] | [b'\r', b'\n', tail @ ..] = rest {
+            rest = tail;
+        }
+        // Keep a trailing CR until the next byte or end of input distinguishes it from CRLF.
+        self.separator = rest.is_empty() || (!final_input && rest == b"\r");
+        self.pending.drain(..self.pending.len() - rest.len());
+        !self.separator
+    }
+
     fn emit(&mut self, kind: ResponseKind, value: &[u8]) -> Result<(), ResponseError> {
         if value.is_empty() {
             return Ok(());
@@ -1042,6 +1067,14 @@ impl ResponseParser {
                         }
                     }
                 };
+                // History writes string parameters verbatim. JSON escapes can hide a closing delimiter until decoding.
+                if let Json::String(text) = &value {
+                    require(
+                        !text.starts_with(b"</parameter>")
+                            && find(text, b"\n</parameter>").is_none(),
+                        "reserved response marker inside parameter",
+                    )?;
+                }
                 arguments.push((key.to_vec(), value));
                 body = next_body;
             }
@@ -1116,6 +1149,9 @@ impl ResponseParser {
 
     fn process_token_framed(&mut self, final_input: bool) -> Result<(), ResponseError> {
         while !self.pending.is_empty() || self.mode == Mode::PossibleCall {
+            if self.separator && !self.consume_separator(final_input) {
+                break;
+            }
             if self.mode == Mode::PossibleCall {
                 while self.call_search < self.pending.len()
                     && matches!(self.pending[self.call_search], b' ' | b'\t' | b'\r' | b'\n')
@@ -1247,6 +1283,7 @@ impl ResponseParser {
             self.literal = LiteralState::default();
             if token == b"</think>" {
                 self.mode = Mode::Text;
+                self.separator = true;
             } else if token == b"<think>" {
                 self.mode = Mode::Thinking;
                 self.thought = true;
@@ -1276,6 +1313,9 @@ impl ResponseParser {
             return self.process_token_framed(r#final);
         }
         while !self.pending.is_empty() {
+            if self.separator && !self.consume_separator(r#final) {
+                break;
+            }
             if self.mode == Mode::Ended {
                 require(
                     trim(&self.pending).is_empty(),
@@ -1353,6 +1393,7 @@ impl ResponseParser {
                         "unexpected response thinking close",
                     )?;
                     self.mode = Mode::Text;
+                    self.separator = true;
                 }
                 b"<think>" => {
                     require(

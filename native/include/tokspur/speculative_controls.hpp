@@ -102,6 +102,31 @@ inline constexpr uint32_t dflash2_maximum_drafts = 15;
 inline constexpr uint32_t dflash2_width4_max_drafts = 3;
 inline constexpr uint32_t dflash2_default_vocab_slice = 32768;
 
+struct DFlash2VerifyRows {
+    const char* name = "all";
+    bool adaptive = false;
+    bool anchor_gate = false;
+    bool capped = false;
+
+    void validate(uint32_t max_drafts, bool measured) const {
+        if (capped && (max_drafts != 7 || measured))
+            throw FormatError("DFlash2 auto8 and budget8 require seven drafts and no measured cost profile");
+    }
+
+    [[nodiscard]] uint32_t draft_limit(uint32_t configured, uint32_t burst, uint32_t full_accepts) const noexcept {
+        return capped || !full_accepts ? configured : burst;
+    }
+};
+
+inline DFlash2VerifyRows parse_dflash2_verify_rows(std::string_view value) {
+    if (value == "all") return {};
+    if (value == "auto") return {"auto", true, true, false};
+    if (value == "budget") return {"budget", true, false, false};
+    if (value == "auto8") return {"auto8", true, true, true};
+    if (value == "budget8") return {"budget8", true, false, true};
+    throw FormatError("native DFlash2 verify rows must be all, auto, budget, auto8 or budget8");
+}
+
 inline uint32_t parse_dflash2_max_drafts(std::string_view value) {
     if (value.size() == 1 && value[0] >= '1' && value[0] <= '9') return uint32_t(value[0] - '0');
     if (value.size() == 2 && value[0] == '1' && value[1] >= '0' && value[1] <= '5') return 10u + uint32_t(value[1] - '0');
