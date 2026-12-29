@@ -9,9 +9,9 @@
 
 Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
-**[Change the question without re-reading a 26K file in tokspur v1.2.0](https://github.com/san-digital/tokspur/releases/tag/v1.2.0)**
+**[Pack 4 live chats into 16-row verification passes and cut changed 26K edits below 170 ms in tokspur v1.4.0](https://github.com/san-digital/tokspur/releases/tag/v1.4.0)**
 
-Send a contract or codebase once and put your question last. Across up to 4 active chats, Qwen4 and Flash-Next now pick up from a saved 512-token boundary in both standard serving and `--live-forks`, and Qwen4 reads fresh 26K prompts in less than half the time on Metal 4 Macs with at least 64 GB. You can also [ask a side question while Qwen writes](#branch-a-chat). [See both replies](https://tokspur.com/#supplier-agreement)
+Send a contract or codebase once and put your question last. Across solo, 4 standard slots and `--live-forks`, Qwen4 and Flash-Next pick up from a saved 512-token boundary, stream the verified greedy first token immediately from prefill and keep exact final-logit parity across serving modes. With `--live-forks`, up to 4 active chats now pack 16 speculative verification rows (`4×4`) in one pass, and Flash-Next ships an updated WiSE-FT block-8 default DFlash2 drafter. You can also [ask a side question while Qwen writes](#branch-a-chat). [See both replies](https://tokspur.com/#supplier-agreement)
 
 [Install tokspur](#install-tokspur) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
@@ -41,7 +41,7 @@ tokspur serve --drafter dflash2 --shared-prefix-cache
 
 Leave the server running and [send your first request](https://tokspur.com/get-started/#first-request) from another Terminal window. Repeat the `export` line in each new window or add it to `~/.zshrc`. You can check the installed version with `tokspur --version` and verify the files with `tokspur verify-build`.
 
-Already installed? Run `tokspur update` and restart your server to get the latest version now. By default, tokspur checks for updates once a day.
+Already installed? Run `tokspur update` and restart your server to get the latest version now. If you already serve Flash-Next with DFlash2, run `tokspur --model flash-next pull --dflash2` before restarting to upgrade the managed drafter checkpoint in place. By default, tokspur checks for updates once a day.
 
 Once you’ve downloaded the model, you can run it offline. Your editor or agent may use its own online services. [Privacy and update settings](https://tokspur.com/privacy/)
 
@@ -96,14 +96,14 @@ SSD checkpoints are off by default. Keep them in a private directory because the
 
 ## Run Flash-Next
 
-On a Mac with 128 GB or more, these commands start Flash-Next with the [speed preset](https://tokspur.com/docs/configuration/#speed-mode) and a 98,304-token DFlash2 draft vocabulary. The model and its built-in MTP drafter take 118.2 GB. DFlash2 adds 1.21 GB. There’s no extra `adopt`, `configure` or `pack build` step.
+On a Mac with 128 GB or more, these commands start Flash-Next with the [speed preset](https://tokspur.com/docs/configuration/#speed-mode), a 98,304-token DFlash2 draft vocabulary, the WiSE-FT 50/50 block-8 DFlash2 checkpoint and `--dflash2-verify-rows budget8` on Metal 4. The model and its built-in MTP drafter take 118.2 GB. DFlash2 adds 1.21 GB. There’s no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur --model flash-next pull --dflash2
 tokspur --model flash-next serve --speed-preset --drafter dflash2
 ```
 
-For the built-in MTP drafter, leave DFlash2 out. If you’ve already set up Qwen4, add `--model flash-next` after `tokspur` in both commands.
+To select the earlier block-16 DFlash2 checkpoint explicitly, run `tokspur --model flash-next pull --dflash2-variant v0.6.0-block16` and pass `--dflash2-variant v0.6.0-block16` to `serve`. For the built-in MTP drafter, leave DFlash2 out. If you’ve already set up Qwen4, add `--model flash-next` after `tokspur` in both commands.
 
 ```sh
 tokspur pull
@@ -130,9 +130,9 @@ The experimental 1M window includes the prompt, tool results and reply. For shor
 
 With DFlash2 running, set the temperature to zero in your client. Start with the source files or the full contract. Keep that text in the same order and put your question at the end.
 
-When you change the question, tokspur can pick up from a saved 512-token boundary in the text across 1 slot, 4 standard slots or `--live-forks`. If you repeat the whole prompt while it’s still in memory, tokspur can skip reading it again. It generates a fresh reply each time.
+When you change the question, tokspur can pick up from a saved 512-token boundary in the text across 1 slot, 4 standard slots or `--live-forks` and emit the verified greedy first token immediately from prefill. If you repeat the whole prompt while it’s still in memory, tokspur can skip reading it again. It generates a fresh reply each time.
 
-In our [v1.2.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups) on 27th December 2026, we changed the final instruction after 1,024 parcel records. With DFlash2 at temperature zero, both models reused **25,600 tokens** in every serving mode, returning the first text in **179 ms** on Qwen4 and **200 ms** on Flash-Next with `--live-forks` (191 ms and 224 ms across 4 standard slots).
+In our [v1.4.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups) on 29th December 2026 at zero swap, we changed the final instruction after 1,024 parcel records. With DFlash2 at temperature zero, both models reused **25,600 tokens** in every serving mode, returning the first text in **155 ms** on Qwen4 and **169 ms** on Flash-Next with `--live-forks` (155 ms and 178 ms across 4 standard slots, and 5 ms and 6 ms on exact 26K repeats).
 
 ## Branch a chat
 
@@ -161,11 +161,11 @@ The script uses the [local API](https://tokspur.com/docs/api/#live-forks) to sta
 
 This mode accepts text through Chat Completions at temperature zero with thinking off. Leave out tools and custom stops. For editors, MCP, document review or SSD checkpoints, restart with your usual command.
 
-On a 128 GB M5 Max, the signed v1.2.0 release kept **up to 4 replies in progress**, schedules shorter remaining prompts first at packet boundaries and groups compatible decoding rounds. Across 4 shared 9K groups per model, aggregate output reached **51.0 tokens/s** on Qwen4 and **40.3 tokens/s** on Flash-Next (up from 30.6 and 34.2 tokens/s in v1.1.0), with [all 24 shared 9K branches](https://tokspur.com/results/#live-forks) returning text before the original reply finished.
+On a 128 GB M5 Max at zero swap, tokspur v1.4.0 packs up to **16 speculative verification rows across 4 active chats** while preserving each request's solo draft width and exact cross-mode output parity. Across 4 shared 9K groups per model, aggregate output reached **52.1 tokens/s** on Qwen4 and **40.5 tokens/s** on Flash-Next, with [all 24 shared 2K and 9K branches](https://tokspur.com/results/#live-forks) returning text before the original reply finished, and 4 independent 2K chats reached **67.7 tokens/s** on Qwen4 and **49.2 tokens/s** on Flash-Next (20.2% and 21.3% faster than 4 standard slots).
 
 ## Stream tool calls
 
-This branch adds an experimental Qwen4 mode for eight requests. Two independent GPU lanes take turns, with up to six more requests waiting in arrival order. When a new prompt interrupts a reply, the decoder gets priority for as long as the previous prefill packet took. A slow reader can hold that priority for up to 2 ms between packets.
+This mode runs Qwen4 across eight requests. Two independent GPU lanes take turns, with up to six more requests waiting in arrival order. When a new prompt interrupts a reply, the decoder gets priority for as long as the previous prefill packet took. A slow reader can hold that priority for up to 2 ms between packets.
 
 ```sh
 tokspur --model qwen4 serve --speed-preset --drafter dflash2 --agents 8 --context-length 131072 --streamed-tool-arrivals
@@ -189,8 +189,6 @@ The server supports OpenAI Chat Completions and Responses, plus Anthropic Messag
 When thinking is on, Responses and Messages use a default reasoning budget of 1,024 tokens for low effort, 2,048 for medium, 4,096 for high and 8,192 for extra high. The server reduces this budget to at most half the output limit or half the space left in the context window, whichever is smaller.
 
 At that limit, the server closes the reasoning only if the full closing sequence fits and leaves at least one token for the answer. Otherwise the model continues within the remaining output allowance. An explicit `thinking.budget_tokens` in Messages replaces the default. These rules also apply with `--agents 4` or `--agents 8`.
-
-With Claude Code 2.1.346 on tokspur 0.10.1, a text request with tools off worked and a full session returned an unsupported message role.
 
 [Client setup guides](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
 
@@ -219,19 +217,21 @@ tokspur review --resume "$PWD/policy-review" --document revised.docx --corpus ./
 
 ## How fast is it?
 
-### Long prompts, follow-ups and 4 active chats
+### Follow-ups, 16-row live grouping and determinism
 
-We timed the signed [v1.1.0](https://github.com/san-digital/tokspur/releases/tag/v1.1.0) and [v1.2.0](https://github.com/san-digital/tokspur/releases/tag/v1.2.0) releases on the same 128 GB M5 Max with DFlash2, 4 client slots, a 32,768-token context and temperature zero (`--live-forks` enabled on 24th and 27th December 2026). Rates count visible tokens over full client request or group time, including prompt reading.
+We timed [tokspur v1.3.0](https://github.com/san-digital/tokspur/releases/tag/v1.3.0) and [tokspur v1.4.0](https://github.com/san-digital/tokspur/releases/tag/v1.4.0) on a freshly rebooted 128 GB M5 Max at zero swap with DFlash2, 4 client slots, a 32,768-token context and temperature zero on 29th December 2026. Rates count visible tokens over full client request or group time, including prompt reading.
 
-| Workload | Qwen4 v1.1.0 | Qwen4 v1.2.0 | Flash-Next v1.1.0 | Flash-Next v1.2.0 |
+| Workload | Qwen4 4-slot v1.4.0 | Qwen4 live v1.4.0 | Flash-Next 4-slot v1.4.0 | Flash-Next live v1.4.0 |
 | --- | ---: | ---: | ---: | ---: |
-| Fresh 26K prompt, median first text | 26,746 ms | **11,257 ms** | 14,108 ms | **12,982 ms** |
-| Changed 26K question, median first text | 26,824 ms | **179 ms** | 14,221 ms | **200 ms** |
-| Exact 26K repeat, median first text | 26,763 ms | **28 ms** | 14,261 ms | **37 ms** |
-| Shared 9K prompt and 3 branches | 30.6 tokens/s | **51.0 tokens/s** | 34.2 tokens/s | **40.3 tokens/s** |
-| 4 independent 2K prompts | 37.5 tokens/s | **66.2 tokens/s** | 37.1 tokens/s | **54.4 tokens/s** |
+| Changed 26K question, median first text | 155 ms | **155 ms** | 178 ms | **169 ms** |
+| Exact 26K repeat, median first text | 31 ms | **5 ms** | 51 ms | **6 ms** |
+| Serial changed prompts | 113.2 tokens/s | **114.4 tokens/s** | 72.5 tokens/s | **73.6 tokens/s** |
+| Serial exact repeats | 128.5 tokens/s | **129.4 tokens/s** | 79.2 tokens/s | **80.6 tokens/s** |
+| Shared 2K prompt and 3 branches | 72.2 tokens/s | **91.4 tokens/s** | 51.7 tokens/s | **62.1 tokens/s** |
+| Shared 9K prompt and 3 branches | 46.1 tokens/s | **52.1 tokens/s** | 36.1 tokens/s | **40.5 tokens/s** |
+| 4 independent 2K prompts | 56.3 tokens/s | **67.7 tokens/s** | 40.6 tokens/s | **49.2 tokens/s** |
 
-Across 352 graded questions per model, four-slot standard serving and `--live-forks` produced **352/352 identical replies** and **352/352 identical final token score digests** on both Qwen4 (183/352) and Flash-Next (232/352).
+Across all **416 checked requests per model** (352 graded questions, 48 serial timing prompts and 16 independent 2K chat replies), 4-slot standard serving and `--live-forks` produced **416/416 identical replies and identical final-logit digests** on both Qwen4 (183/352 graded) and Flash-Next (232/352 graded), and repeated **16/16 paired runs byte for byte** across server restarts.
 
 ### Flash-Next with a million tokens
 
@@ -259,7 +259,7 @@ On a physical 64 GB M1 Max running Metal 3.2, Qwen4 matched all `3,872/3,872` re
 
 ### Do the answers repeat?
 
-We ran the signed v0.13.0 release twice at temperature zero, starting fresh each time on a 128 GB M5 Max. With the DFlash2 speed preset, [both models repeated all 50 replies](https://tokspur.com/results/#repeatability) byte for byte.
+In our 29th December 2026 zero-swap qualification on a 128 GB M5 Max, both Qwen4 and Flash-Next repeated **16/16 paired runs** byte for byte across solo, 4-slot and `--live-forks` launches, and matched all **100 paired replies** in the 904-reply single-slot suite. [Repeatability details](https://tokspur.com/results/#repeatability)
 
 ## Manage tokspur
 
