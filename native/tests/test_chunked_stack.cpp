@@ -1778,14 +1778,16 @@ void qwen4_chunked_prefill_case(const char* library) {
 }
 
 #if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) && defined(TOKSPUR_PRIVATE_NATIVE_MTP)
-// At offset five, a three-row lane needs four rows of scratch. This rules out 5+3, 2+3+3 and 3+2+3 on an eight-row stack.
+// At offset five on an eight-row stack (or offset thirteen on a sixteen-row stack), a three-row lane needs four rows of GDN scratch.
+// This rules out 5+3, 2+3+3 and 3+2+3 at capacity 8, and 3+5+2+6 (offset 10, 8-row tile -> 18) at capacity 16 while admitting 3+5+6+2.
 static_assert([] {
-    constexpr std::array<uint32_t, 9> limit8{8, 4, 4, 4, 4, 2, 2, 0, 0};
-    constexpr std::array<uint32_t, 9> limit16{8, 7, 6, 5, 4, 3, 2, 0, 0};
-    for (uint32_t offset = 0; offset <= 8; ++offset) {
+    constexpr std::array<uint32_t, 17> limit8{8, 4, 4, 4, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<uint32_t, 17> limit16{8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 2, 2, 0, 0};
+    for (uint32_t offset = 0; offset <= 16; ++offset) {
         for (uint32_t steps = 0; steps <= 9; ++steps) {
             if (live_group_tile_fits(offset, steps, 8) != (steps >= 2 && steps <= limit8[offset])) return false;
             if (live_group_tile_fits(offset, steps, 16) != (steps >= 2 && steps <= limit16[offset])) return false;
+            if (live_group_tile_fits(offset, steps, 12)) return false;
         }
     }
     return !live_group_tile_fits(UINT32_MAX, 2, 8) && !live_group_tile_fits(0, UINT32_MAX, 16);
@@ -1984,7 +1986,7 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
     const auto mix_up = flash_next ? make_q8_bytes(rk, width, 54) : make_bf16_bytes(rk, width, 54);
     const auto head_q8 = make_q8_bytes(c, shape.vocabulary, 55);
 
-    constexpr uint32_t total_tokens = 900u;
+    constexpr uint32_t total_tokens = 1024u;
     std::vector<uint32_t> tokens(total_tokens);
     std::vector<float> rows(uint64_t(total_tokens) * c);
     for (uint32_t t = 0; t < total_tokens; ++t) {
@@ -2035,6 +2037,8 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
         g.configure_verify_nax_m8(true);
         g.configure_verify_hc_gdn_fused(true);
         g.configure_q8_tile64_cache(true);
+        g.configure_verify_canonical(true);
+        if (flash_next) g.configure_verify_flash_native_m16(true);
         const std::array<std::pair<uint32_t, PrefillWeightLayout>, 1> moe_layouts{{{12u, PrefillWeightLayout::gguf}}};
         g.prepare_verify_nax(moe_layouts);
 
@@ -2089,18 +2093,15 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
         st.configure_sampled_logit_views(true);
         st.configure_sampled_logit_topk(true);
         st.prepare_chunked_prefill(GdnChunkMode::fused, 1792ull << 20);
-        st.prepare_final_hc_tap(64ull << 20, flash_next ? 16u : 8u);
+        st.prepare_final_hc_tap(64ull << 20, 16u);
         st.configure_gpu_final_hc_tap(true);
         const std::array<uint32_t, 1> qwen4_taps{0u};
         const std::array<uint32_t, 2> flash_taps{0u, 1u};
         st.prepare_dflash_tap(flash_next ? std::span<const uint32_t>(flash_taps) : std::span<const uint32_t>(qwen4_taps),
-            128ull << 20, flash_next ? 16u : 8u,
+            128ull << 20, 16u,
             flash_next ? DFlash2TapDtype::bf16 : DFlash2TapDtype::fp32);
-        if (flash_next) {
-            st.prepare_sampled_verification16(maximum_stack_verification16_budget, {true, QsaVerifyRowsMode::core_and_q8});
-        } else {
-            st.prepare_sampled_verification2(maximum_stack_verification_budget, {true, QsaVerifyRowsMode::core_and_q8});
-        }
+        st.prepare_sampled_verification16(maximum_stack_verification16_budget, {true, QsaVerifyRowsMode::core_and_q8});
+        require(st.sampled_verification_capacity() == 16u, "expected 16-row sampled verification capacity");
         st.prepare_prefill_point(st.prefill_point_bytes() + (1ull << 20));
         const auto lane_bytes = st.live_lane_bytes(4);
         (void)st.prepare_live_lanes(4, lane_bytes + (4ull << 20));
@@ -2263,6 +2264,37 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
     }
     run_and_compare(std::array<RoundLaneSpec, 4>{{{3u, 610u, 2u, 1u, true, false}, {0u, 620u, 2u, 2u, true, false}, {1u, 630u, 2u, 1u, false, false}, {2u, 640u, 2u, 2u, true, true}}},
         "4-lane 2+2+2+2 mixed rollback");
+
+    // 3b. Sixteen-row 4-lane capacity checks: 3+5+2+6 requires 18 rows of GDN scratch (must reject),
+    // whereas 3+5+6+2, 5+6+3+2, and 4+4+4+4 fit within 16 rows and match isolated verify_sampled8 to 0-ULP!
+    static_assert(!live_group_tile_fits(10u, 6u, 16u), "3+5+2+6 endpoint 18 must be rejected at capacity 16");
+    static_assert(live_group_tile_fits(0u, 3u, 16u) && live_group_tile_fits(3u, 5u, 16u) &&
+        live_group_tile_fits(8u, 6u, 16u) && live_group_tile_fits(14u, 2u, 16u),
+        "3+5+6+2 must fit capacity 16");
+    static_assert(live_group_tile_fits(12u, 4u, 16u), "4+4+4+4 must fit capacity 16");
+    run_and_compare(std::array<RoundLaneSpec, 4>{{{0u, 830u, 4u, 4u, true, true}, {1u, 840u, 4u, 2u, true, false}, {2u, 850u, 4u, 3u, false, false}, {3u, 860u, 4u, 1u, true, true}}},
+        "4-lane 4+4+4+4 mixed rollback (16 rows)");
+    run_and_compare(std::array<RoundLaneSpec, 4>{{{0u, 870u, 3u, 2u, true, false}, {1u, 880u, 5u, 4u, true, true}, {2u, 890u, 6u, 3u, true, false}, {3u, 900u, 2u, 2u, true, false}}},
+        "4-lane 3+5+6+2 irregular 16-row rollback");
+    {
+        // Direct unsorted 3+5+2+6 submission to verify_sampled8_live_group must be safely refused without mutating state.
+        (void)grp.select_live_lane(0u, true);
+        const auto s0_before = grp.accepted_snapshot();
+        const std::array<uint32_t, 4> bad_steps{3u, 5u, 2u, 6u};
+        std::array<StackLiveGroupedVerifyInput, 4> bad_in{};
+        std::array<FixedCommitCtx, 4> bad_ctx{};
+        std::array<std::vector<float>, 4> bad_mem{};
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const uint32_t off = 910u + l * 10u;
+            const auto ids = std::span<const uint32_t>(tokens).subspan(off, bad_steps[l]);
+            bad_mem[l] = fill_memory(grp.live_lane_committed_history(l), ids);
+            bad_ctx[l] = {1u, false, {}, {}};
+            bad_in[l] = {l, ids, std::span<const float>(rows).subspan(uint64_t(off) * c, uint64_t(bad_steps[l]) * c),
+                bad_mem[l], grp.live_lane_position(l), {FixedCommitCtx::choose, &bad_ctx[l], true}};
+        }
+        reject([&] { (void)grp.verify_sampled8_live_group(bad_in); });
+        require(grp.accepted_snapshot() == s0_before, "rejected 3+5+2+6 mutated lane 0");
+    }
 
     // 4. Cancellation before publication leaves every lane's state untouched.
     {

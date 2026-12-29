@@ -2229,7 +2229,7 @@ struct TextStack::Impl {
                 g.rms_rows(in_rows, weights.memory.query_gains, buf0, ple_c, eps, weights.memory.query_gains.bytes == uint64_t(ple_c) * 4);
                 g.ple_gate_rows(buf0.view, buf1.view, val_rows.view, buf2.view, shape.memory.branches, ple_c, total_steps, shape.memory.gate_transform);
                 g.rms_rows(buf2, weights.memory.conv_gains, buf0, ple_c, eps, weights.memory.conv_gains.bytes == uint64_t(ple_c) * 4);
-                dispatches += 6ull + 2ull * total_steps;
+                dispatches += verify_nax_ple_dispatches(g, weights.memory, v.recurrent, shape.memory, total_steps);
                 for (const auto& lane : lanes) {
                     auto previous = *lane.current_memory;
                     for (uint32_t t = 0; t < lane.steps; ++t) {
@@ -2302,13 +2302,30 @@ struct TextStack::Impl {
             }
             const bool gdn_qwen4_fused = verify_nax_gdn_qwen4_fused_supported(g, w->attention, shape.recurrent, total_steps, false);
             if (gdn_qwen4_fused) {
-                g.verify_nax_gdn_gates_decay_bf16(w->attention.alpha.view, w->attention.beta.view,
-                    slice_rows(s.residual.input, shape.recurrent.channels, 0, total_steps),
-                    w->attention.negative_rates, w->attention.dt_bias,
-                    slice_rows(tape.decay, vh, 0, total_steps),
-                    slice_rows(tape.write_gate, vh, 0, total_steps),
-                    shape.recurrent.channels, vh, total_steps);
-                ++dispatches;
+                if (g.verify_canonical() && total_steps > 8u) {
+                    const uint32_t tail = total_steps - 8u;
+                    g.verify_nax_gdn_gates_decay_bf16(w->attention.alpha.view, w->attention.beta.view,
+                        slice_rows(s.residual.input, shape.recurrent.channels, 0, 8u),
+                        w->attention.negative_rates, w->attention.dt_bias,
+                        slice_rows(tape.decay, vh, 0, 8u),
+                        slice_rows(tape.write_gate, vh, 0, 8u),
+                        shape.recurrent.channels, vh, 8u);
+                    g.verify_nax_gdn_gates_decay_bf16(w->attention.alpha.view, w->attention.beta.view,
+                        slice_rows(s.residual.input, shape.recurrent.channels, 8u, tail),
+                        w->attention.negative_rates, w->attention.dt_bias,
+                        slice_rows(tape.decay, vh, 8u, tail),
+                        slice_rows(tape.write_gate, vh, 8u, tail),
+                        shape.recurrent.channels, vh, tail);
+                    dispatches += 2ull;
+                } else {
+                    g.verify_nax_gdn_gates_decay_bf16(w->attention.alpha.view, w->attention.beta.view,
+                        slice_rows(s.residual.input, shape.recurrent.channels, 0, total_steps),
+                        w->attention.negative_rates, w->attention.dt_bias,
+                        slice_rows(tape.decay, vh, 0, total_steps),
+                        slice_rows(tape.write_gate, vh, 0, total_steps),
+                        shape.recurrent.channels, vh, total_steps);
+                    ++dispatches;
+                }
                 for (const auto& lane : lanes) {
                     const auto& r_pair = std::get<RecurrentPair>((*lane.layers)[i]);
                     const StateTile lane_tile{lane.lane_cap, lane.steps};
@@ -3027,7 +3044,7 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
         require(in.tokens.size() >= 2 && in.tokens.size() <= 8, "each grouped verification lane requires 2..8 tokens");
         const uint32_t steps_l = uint32_t(in.tokens.size());
         require(live_group_tile_fits(total_steps, steps_l, v.capacity),
-            "grouped live verification exceeds eight rows or the available GDN scratch");
+            "grouped live verification exceeds verifier capacity or the available GDN scratch");
 
         auto& ctx = ctxs[l];
         ctx.slot = in.slot;
@@ -3191,7 +3208,7 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
             p.g.memory().allocations == allocations,
             "grouped sampled verification dispatch/allocation invariant failed");
 
-        std::array<GpuLogitTopKRow, 8> all_topk{};
+        std::array<GpuLogitTopKRow, 16> all_topk{};
         if (any_topk) {
             p.g.read(p.g.slice(v.topk_rows, 0, uint64_t(total_steps) * sizeof(GpuLogitTopKRow)),
                      std::as_writable_bytes(std::span(all_topk).first(total_steps)));
@@ -5157,6 +5174,10 @@ void TextStack::prepare_sampled_verification16(uint64_t budget
         , 16u, maximum_stack_verification16_budget);
     p.sampled_verification_prepared = true;
 }
+uint32_t TextStack::sampled_verification_capacity() const noexcept {
+    const auto& p = *impl_;
+    return (p.sampled_verification_prepared && p.verification8) ? p.verification8->capacity : 0u;
+}
 std::array<StackVerificationLookup, 16> TextStack::sampled_verification16_lookups(std::span<const uint32_t> tokens) const {
     const auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
     require(p.sampled_verification_prepared && p.verification8->capacity >= 16 && !tokens.empty() && tokens.size() <= 16 &&
@@ -6494,4 +6515,113 @@ uint32_t TextStack::verify_early_commit() const {
     p.check_thread();
     return p.verify_early_commit;
 }
+#ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+void TextStack::score_last_known_chunk_targets(uint32_t steps, std::span<const uint32_t> target_ids,
+                                               std::span<KnownPositionScore> out_scores) const {
+    auto& p = *impl_;
+    p.check_thread();
+    p.check_known_policy();
+    require(steps > 0 && steps <= p.known_capacity && target_ids.size() == steps && out_scores.size() == steps,
+            "known-chunk target scoring shape mismatch");
+    require(p.verification8 && p.sampled_verification_prepared,
+            "known-chunk target scoring requires prepared sampled verification workspace");
+    auto& v = *p.verification8;
+    const uint32_t tile_cap = std::max<uint32_t>(1u, v.capacity);
+    const auto last_streams = p.weights.layers.size() % 2 ? p.known_second : p.known_streams;
+    const uint32_t channels = p.shape.residual.channels;
+    const uint64_t width = uint64_t(p.shape.residual.branches) * channels;
+    const uint32_t vocabulary = p.shape.vocabulary;
+    const auto allocations = p.g.memory().allocations;
+
+    for (uint32_t base = 0; base < steps; base += tile_cap) {
+        const uint32_t n = std::min<uint32_t>(tile_cap, steps - base);
+        const auto stream_slice = p.g.slice(last_streams, uint64_t(base) * width * sizeof(float),
+                                            uint64_t(n) * width * sizeof(float));
+        const bool use_verify_nax =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            p.g.verify_nax() && (n >= 2u || p.g.verify_canonical());
+#else
+            false;
+#endif
+        {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            VerifyNaxScopeGuard scope_guard(p.g, use_verify_nax, true);
+#endif
+            p.g.begin();
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            if (p.g.verify_nax_active() &&
+                verify_nax_final_supported(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual,
+                                           p.shape.residual, vocabulary)) {
+                encode_verify_nax_final_logits(p.g, p.weights.mixer, p.weights.output, v.recurrent.residual,
+                                               stream_slice, v.mixed, v.logits, p.shape.residual, vocabulary, n,
+                                               p.policy.attention.rms_epsilon, false);
+            } else
+#endif
+            {
+                for (uint32_t t = 0; t < n; ++t) {
+                    auto mixer = p.m;
+                    mixer.mixed = p.known_row(v.mixed, channels, t);
+                    encode_mixer(p.g, p.weights.mixer, mixer, p.known_row(stream_slice, width, t),
+                                 p.shape.residual, p.policy.attention.rms_epsilon);
+                }
+                uint32_t at = 0;
+                while (at < n) {
+                    const uint32_t w_q8 = p.g.q8_many_width(n - at);
+                    p.g.q8_matvec_many(p.weights.output.view,
+                                       p.g.slice(v.mixed, uint64_t(at) * channels * 4, uint64_t(w_q8) * channels * 4),
+                                       p.g.slice(v.logits, uint64_t(at) * vocabulary * 4, uint64_t(w_q8) * vocabulary * 4),
+                                       channels, vocabulary, w_q8);
+                    at += w_q8;
+                }
+            }
+            static_cast<void>(p.g.submit());
+        }
+        require(p.g.memory().allocations == allocations, "known-chunk target scoring allocated GPU memory");
+
+        const float* shared_logits = p.sampled_logit_views ? p.g.host_floats(v.logits) : nullptr;
+        if (!shared_logits) {
+            p.g.read(p.g.slice(v.logits, 0, uint64_t(n) * vocabulary * sizeof(float)),
+                     std::as_writable_bytes(std::span(v.host_logits).subspan(vocabulary, uint64_t(n) * vocabulary)));
+        }
+
+        for (uint32_t t = 0; t < n; ++t) {
+            const uint32_t tgt = target_ids[base + t];
+            require(tgt < vocabulary, "target token ID out of vocabulary range");
+            const auto row = shared_logits
+                ? std::span<const float>(shared_logits + uint64_t(t) * vocabulary, vocabulary)
+                : std::span<const float>(v.host_logits).subspan(uint64_t(t + 1u) * vocabulary, vocabulary);
+
+            float top1_val = -std::numeric_limits<float>::infinity();
+            float top2_val = -std::numeric_limits<float>::infinity();
+            uint32_t top1_id = 0;
+            for (uint32_t c = 0; c < vocabulary; ++c) {
+                const float val = row[c];
+                require(std::isfinite(val), "nonfinite logit during known-chunk NLL scoring");
+                if (val > top1_val) {
+                    top2_val = top1_val;
+                    top1_val = val;
+                    top1_id = c;
+                } else if (val > top2_val) {
+                    top2_val = val;
+                }
+            }
+            const double max_d = double(top1_val);
+            const float cutoff = top1_val - 40.0f;
+            double sum_exp = 0.0;
+            for (uint32_t c = 0; c < vocabulary; ++c) {
+                const float val = row[c];
+                if (val > cutoff) {
+                    sum_exp += std::exp(double(val) - max_d);
+                }
+            }
+            const double lse = max_d + std::log(sum_exp);
+            out_scores[base + t] = KnownPositionScore{
+                lse - double(row[tgt]),
+                top1_id,
+                double(top1_val) - double(top2_val),
+            };
+        }
+    }
+}
+#endif
 } // namespace tokspur

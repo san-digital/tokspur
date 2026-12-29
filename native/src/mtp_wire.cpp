@@ -955,7 +955,8 @@ void MtpWireReply::event(const Json& value) {
 
 void MtpWireReply::finish(const Json& done) {
     need(mapped_weight_limit(done) == mapped_weight_limit(ready_), "MTP immutable preparation drift");
-    for (const char* name : {"native_controller_policy_digest", "native_prepared_validation", "native_measured_controller", "native_measured_timing_schema", "native_dflash2_draft_policy", "native_dflash2_verify_rows", "native_dflash2_prepared_rows", "native_dflash2_ane", "native_verify_nax", "native_verify_nax_m8", "native_dflash2_max_drafts", "native_dflash2_burst_max_drafts", "native_target_m8_split_digest", "native_verify_narrow_rows", "native_pack_shared_mapping"}) {
+    for (const char* name : {"native_controller_policy_digest", "native_prepared_validation", "native_measured_controller", "native_measured_timing_schema", "native_dflash2_draft_policy", "native_dflash2_verify_rows", "native_dflash2_prepared_rows", "native_dflash2_ane", "native_verify_nax", "native_verify_nax_m8",
+                             "native_verify_flash_fused_mix_hc", "native_verify_flash_native_m16", "native_dflash2_max_drafts", "native_dflash2_burst_max_drafts", "native_target_m8_split_digest", "native_verify_narrow_rows", "native_pack_shared_mapping"}) {
         const auto* policy = ready_.find(name), *observed = done.find(name);
         need(bool(policy) == bool(observed) && (!policy || policy->dump() == observed->dump()), "controller or validation policy differs from startup negotiation");
     }

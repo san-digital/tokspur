@@ -591,6 +591,7 @@ options:
   --private-prefix-trace                      Opt-in private prefix reuse trace telemetry
   --telemetry-stdout                          Opt-in structured JSONL telemetry on stdout
   --diagnostic-errors, --no-diagnostic-errors Emit diagnostic error details in HTTP/SSE responses (default: off)
+  --codex-tool-discovery                     Render newly declared tools after a verified Codex call (Qwen4 only, off by default)
   --repetition-guard, --no-repetition-guard   Stop repetitive generation (on by default with Qwen4 --speed-preset)
   --checkpoint-cap-gib, --checkpoint-ssd-budget-gib <gib> SSD checkpoint capacity budget in GiB (0.0..32.0, default: 0.0, opt in with 8.0)
   --checkpoint-dir, --checkpoint-ssd-dir <dir> Custom SSD checkpoint directory (default: .tokspur/state/checkpoints; needs a capacity above 0)
@@ -602,6 +603,9 @@ options:
   --live-forks                               Share an in-progress prompt with up to three other chats (off by default)
                                              Requires --speed-preset --drafter dflash2 --agents 4 --context-length 32768
                                              Chat completions only, temperature 0, thinking off, no tools or custom stops
+  --streamed-tool-arrivals                   Interleave two Qwen4 streams and queue up to six more (experimental)
+                                             Requires --speed-preset --drafter dflash2 --agents 8 --context-length 131072 with ANE off
+                                             Streamed chat completions only, temperature 0, thinking off, no custom stops. Tools are optional.
   --agent-batch {off,on,lookup}               Batched multi-agent decode (on or lookup requires 4 or 8 cooperative agents)
   --kv-mode {auto,off,verify,share}           Explicit KV sharing and transient verification mode
   --drain-timeouts-ms <ms,ms,ms,ms>           Graceful drain timeouts in milliseconds
@@ -686,15 +690,18 @@ impl HelpTopic {
                     " [--agents 1|4|8]",
                     " [--waiting-requests 1..8]",
                     " [--live-forks]",
+                    " [--streamed-tool-arrivals]",
                     " [--agent-batch off|on|lookup]",
                     " [--kv-mode auto|off|verify|share]",
                     " [--private-prefix-trace]",
                     " [--diagnostic-errors|--no-diagnostic-errors]",
                     " [--repetition-guard|--no-repetition-guard]",
+                    " [--codex-tool-discovery]",
                     " [--prompt-lookup]",
                     " [--telemetry-stdout]",
                     "\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).",
-                    "\n\nUse --live-forks with --speed-preset --drafter dflash2 --agents 4 --context-length 32768 for chat completions at temperature 0 with thinking off and no tools or custom stops.\n",
+                    "\n\nUse --live-forks with --speed-preset --drafter dflash2 --agents 4 --context-length 32768 for chat completions at temperature 0 with thinking off and no tools or custom stops.",
+                    "\n\nUse --streamed-tool-arrivals with --speed-preset --drafter dflash2 --agents 8 --context-length 131072 --native-dflash2-ane off for streamed chat completions at temperature 0 with thinking off and no custom stops. Tools are optional.\n",
                 )
             }
             Self::Review => REVIEW_HELP_TEXT,
@@ -1235,6 +1242,7 @@ where
             let mut tool_arg_explicit = false;
             let mut drafter_explicit = false;
             let mut repetition_guard_explicit = false;
+            let mut tool_mode = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, inline_val) = split_inline_value(&rest[i]);
@@ -1291,12 +1299,14 @@ where
                             | "--tool-enum-validation"
                             | "--tool-arg-validation"
                             | "--live-forks"
+                            | "--streamed-tool-arrivals"
                             | "--private-prefix-trace"
                             | "--telemetry-stdout"
                             | "--diagnostic-errors"
                             | "--no-diagnostic-errors"
                             | "--repetition-guard"
                             | "--no-repetition-guard"
+                            | "--codex-tool-discovery"
                             | "--prefill-swizzle"
                             | "--no-prefill-swizzle"
                             | "--qsa-prefill-fused"
@@ -1337,6 +1347,16 @@ where
                 {
                     return Err(CliError::Usage(format!(
                         "{flag} is unavailable for the Qwen4 profile"
+                    )));
+                }
+                if matches!(
+                    flag,
+                    "--live-forks" | "--streamed-tool-arrivals" | "--codex-tool-discovery"
+                ) && let Some(previous) = tool_mode.replace(flag)
+                    && previous != flag
+                {
+                    return Err(CliError::Usage(format!(
+                        "{flag} cannot be used with {previous}"
                     )));
                 }
                 match flag {
@@ -1992,6 +2012,10 @@ where
                         opts.tool_arg_validation = val;
                         tool_arg_explicit = true;
                     }
+                    "--streamed-tool-arrivals" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.streamed_tool_arrivals = true;
+                    }
                     "--live-forks" => {
                         forbid_val(flag, inline_val)?;
                         opts.live_forks = true;
@@ -2015,6 +2039,10 @@ where
                     "--no-diagnostic-errors" => {
                         forbid_val(flag, inline_val)?;
                         opts.diagnostic_errors = false;
+                    }
+                    "--codex-tool-discovery" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.codex_tool_discovery = true;
                     }
                     "--repetition-guard" => {
                         forbid_val(flag, inline_val)?;
@@ -2282,7 +2310,21 @@ where
                         }
                     }
                     if model != layout::ModelProfile::Qwen4 && opts.dflash2_verify_rows.is_none() {
-                        opts.dflash2_verify_rows = Some("auto".to_owned());
+                        let budget8_compatible = model == layout::ModelProfile::FlashNext
+                            && opts.dflash2_max_drafts.unwrap_or(7) == 7
+                            && opts.verify_cost_profile.is_none()
+                            && opts.dflash2_draft_policy != "auto"
+                            && opts.verify_nax
+                            && opts.verify_nax_m8
+                            && opts.dflash2_ane.as_deref() != Some("full");
+                        opts.dflash2_verify_rows = Some(
+                            if budget8_compatible {
+                                "budget8"
+                            } else {
+                                "auto"
+                            }
+                            .to_owned(),
+                        );
                     }
                 }
                 if opts.live_forks {
@@ -4272,6 +4314,18 @@ mod tests {
     }
 
     #[test]
+    fn serve_help_distinguishes_live_forks_from_streamed_tool_arrivals() {
+        for help in [HelpTopic::Serve, HelpTopic::ServeQwen4] {
+            let (forks, arrivals) = help.text().rsplit_once("--streamed-tool-arrivals").unwrap();
+            let forks = forks.rsplit_once("--live-forks").unwrap().1;
+            assert!(forks.contains("--agents 4 --context-length 32768"));
+            assert!(forks.contains("no tools or custom stops"));
+            assert!(arrivals.contains("--agents 8 --context-length 131072"));
+            assert!(arrivals.contains("Tools are optional"));
+        }
+    }
+
+    #[test]
     fn subcommand_help_prints_subcommand_flags() {
         let serve_help = parse_args(["serve", "--help"]).unwrap();
         assert_eq!(serve_help.command, Command::PrintHelp(HelpTopic::Serve));
@@ -4878,9 +4932,26 @@ mod tests {
         assert_eq!(preset_df.dflash2_max_drafts, Some(7));
         assert_eq!(preset_df.dflash2_vocab_slice, Some(98_304));
         assert_eq!(preset_df.dflash2_vocab_gather, None);
-        assert_eq!(preset_df.dflash2_verify_rows.as_deref(), Some("auto"));
+        assert_eq!(preset_df.dflash2_verify_rows.as_deref(), Some("budget8"));
         assert_eq!(preset_df.output_packet, 8);
         assert_eq!(preset_df.first_output_packet, Some(1));
+        let Command::Serve(preset_df_m32) = parse_args_with_metal4(
+            [
+                "serve",
+                "--speed-preset",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+            ],
+            false,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        assert_eq!(preset_df_m32.dflash2_verify_rows.as_deref(), Some("auto"));
         let Command::Serve(preset_df_live) = parse_args_with_metal4(
             [
                 "serve",

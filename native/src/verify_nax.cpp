@@ -177,7 +177,7 @@ bool verify_nax_grouped_moe_supported(const MoeWeights& weights, MoeShape shape,
 bool verify_nax_grouped_moe_supported(const MetalGraph& g, const MoeWeights& weights, MoeShape shape, uint32_t steps) {
     if (g.verify_canonical() && steps == 1u) return verify_nax_grouped_moe_supported(weights, shape, 2u);
     if (steps <= 8) return verify_nax_grouped_moe_supported(weights, shape, steps);
-    return steps <= 16 && is_planar_moe(g, weights, shape) &&
+    return steps <= 16 && (is_planar_moe(g, weights, shape) || g.verify_canonical()) &&
         verify_nax_grouped_moe_supported(weights, shape, 8u);
 }
 
@@ -323,7 +323,7 @@ bool verify_nax_fused_hc_down_q8_supported(const MetalGraph& g, const ResidualWe
     const uint32_t width = shape.branches * shape.channels;
     const uint32_t out_cols = shape.rank + shape.branches;
     return g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) &&
         verify_packed_hc_supported(g, weights, shape) &&
         shape.rank >= 32u &&
         verify_nax_dense_q8_supported(g, weights.down_inject, width, out_cols) &&
@@ -334,7 +334,7 @@ bool verify_nax_fused_hc_down_bf16_supported(const MetalGraph& g, const Residual
     const uint32_t width = shape.branches * shape.channels;
     const uint32_t out_cols = shape.rank + shape.branches;
     return g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) &&
         verify_packed_hc_supported(g, weights, shape) &&
         shape.rank >= 32u && (width % 128u) == 0u &&
         verify_nax_bf16_supported(g, weights.down_inject, width, out_cols);
@@ -343,7 +343,7 @@ bool verify_nax_fused_hc_down_bf16_supported(const MetalGraph& g, const Residual
 bool verify_nax_fused_hc_up_mix_bf16_supported(const MetalGraph& g, GpuMatrix up, ResidualShape shape, uint32_t steps) {
     const uint32_t width = shape.branches * shape.channels;
     return g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) &&
         verify_fused_hc_shape_supported(g, shape) &&
         shape.branches == 4u && (shape.channels % 16u) == 0u &&
         shape.rank >= 32u && (shape.rank % 32u) == 0u &&
@@ -390,7 +390,7 @@ uint64_t verify_nax_residual_after_rms_dispatches(const MetalGraph& g, const Res
     if (verify_packed_hc_supported(g, weights, shape)) {
         const uint64_t down_part = (verify_nax_fused_hc_down_q8_supported(g, weights, shape, steps) ||
             verify_nax_fused_hc_down_bf16_supported(g, weights, shape, steps))
-            ? 1ull
+            ? verify_m8_split_tiles(g, steps)
             : (verify_nax_projection_dispatches(g, weights.down_inject, width, shape.rank + shape.branches, steps) + 1ull);
         const uint64_t up_part = (verify_nax_fused_hc_up_mix_bf16_supported(g, weights.up, shape, steps) ||
             verify_nax_fused_hc_up_mix_q8_supported(g, weights.up, shape, steps))
@@ -430,16 +430,62 @@ void encode_verify_nax_residual_after_rms(MetalGraph& g, const ResidualWeights& 
         const auto inject = tight(g, scratch.inject_logits, steps, shape.branches).view;
         const auto scales = tight(g, scratch.scales, steps, shape.branches).view;
         if (verify_nax_fused_hc_down_q8_supported(g, weights, shape, steps)) {
-            g.verify_nax_hc_down_inject_split(weights.down_inject.view, norm_rows, bn_rows.view, inject, scales, shape.rank, shape.branches);
+            if (g.verify_canonical() && steps > 8u) {
+                const uint32_t tail = steps - 8u;
+                g.verify_nax_hc_down_inject_split(weights.down_inject.view,
+                    slice_tight_rows(g, scratch.normalized, 0u, 8u, width),
+                    slice_tight_rows(g, scratch.bottleneck, 0u, 8u, shape.rank).view,
+                    slice_tight_rows(g, scratch.inject_logits, 0u, 8u, shape.branches).view,
+                    slice_tight_rows(g, scratch.scales, 0u, 8u, shape.branches).view,
+                    shape.rank, shape.branches);
+                g.verify_nax_hc_down_inject_split(weights.down_inject.view,
+                    slice_tight_rows(g, scratch.normalized, 8u, tail, width),
+                    slice_tight_rows(g, scratch.bottleneck, 8u, tail, shape.rank).view,
+                    slice_tight_rows(g, scratch.inject_logits, 8u, tail, shape.branches).view,
+                    slice_tight_rows(g, scratch.scales, 8u, tail, shape.branches).view,
+                    shape.rank, shape.branches);
+            } else {
+                g.verify_nax_hc_down_inject_split(weights.down_inject.view, norm_rows, bn_rows.view, inject, scales, shape.rank, shape.branches);
+            }
         } else if (verify_nax_fused_hc_down_bf16_supported(g, weights, shape, steps)) {
-            g.verify_nax_hc_down_inject_split_bf16(weights.down_inject.view, norm_rows, bn_rows.view, inject, scales, shape.rank, shape.branches);
+            if (g.verify_canonical() && steps > 8u) {
+                const uint32_t tail = steps - 8u;
+                g.verify_nax_hc_down_inject_split_bf16(weights.down_inject.view,
+                    slice_tight_rows(g, scratch.normalized, 0u, 8u, width),
+                    slice_tight_rows(g, scratch.bottleneck, 0u, 8u, shape.rank).view,
+                    slice_tight_rows(g, scratch.inject_logits, 0u, 8u, shape.branches).view,
+                    slice_tight_rows(g, scratch.scales, 0u, 8u, shape.branches).view,
+                    shape.rank, shape.branches);
+                g.verify_nax_hc_down_inject_split_bf16(weights.down_inject.view,
+                    slice_tight_rows(g, scratch.normalized, 8u, tail, width),
+                    slice_tight_rows(g, scratch.bottleneck, 8u, tail, shape.rank).view,
+                    slice_tight_rows(g, scratch.inject_logits, 8u, tail, shape.branches).view,
+                    slice_tight_rows(g, scratch.scales, 8u, tail, shape.branches).view,
+                    shape.rank, shape.branches);
+            } else {
+                g.verify_nax_hc_down_inject_split_bf16(weights.down_inject.view, norm_rows, bn_rows.view, inject, scales, shape.rank, shape.branches);
+            }
         } else {
             const auto combined = g.slice(scratch.scores, 0, uint64_t(steps) * combined_width * sizeof(float));
             encode_verify_nax_projection(g, weights.down_inject, scratch.normalized, combined, width, combined_width, steps);
             g.verify_fused_hc_split(combined, bn_rows.view, inject, scales, shape.rank, shape.branches, steps);
         }
         if (verify_nax_fused_hc_up_mix_bf16_supported(g, weights.up, shape, steps)) {
-            g.verify_nax_hc_up_gated_mix_bf16(weights.up.view, bn_rows, norm_rows.view, tight(g, scratch.input, steps, shape.channels), shape.branches);
+            if (g.verify_canonical() && steps > 8u) {
+                const uint32_t tail = steps - 8u;
+                g.verify_nax_hc_up_gated_mix_bf16(weights.up.view,
+                    slice_tight_rows(g, scratch.bottleneck, 0u, 8u, shape.rank),
+                    slice_tight_rows(g, scratch.normalized, 0u, 8u, width).view,
+                    slice_tight_rows(g, scratch.input, 0u, 8u, shape.channels),
+                    shape.branches);
+                g.verify_nax_hc_up_gated_mix_bf16(weights.up.view,
+                    slice_tight_rows(g, scratch.bottleneck, 8u, tail, shape.rank),
+                    slice_tight_rows(g, scratch.normalized, 8u, tail, width).view,
+                    slice_tight_rows(g, scratch.input, 8u, tail, shape.channels),
+                    shape.branches);
+            } else {
+                g.verify_nax_hc_up_gated_mix_bf16(weights.up.view, bn_rows, norm_rows.view, tight(g, scratch.input, steps, shape.channels), shape.branches);
+            }
         } else if (verify_nax_fused_hc_up_mix_q8_supported(g, weights.up, shape, steps)) {
             encode_verify_nax_hc_up_gated_mix_q8_rows(g, weights.up.view, scratch.bottleneck, scratch.normalized,
                 scratch.input, shape.rank, width, shape.channels, shape.branches, steps);
@@ -767,7 +813,8 @@ uint64_t verify_nax_moe_dispatches(const MetalGraph& g, const MoeWeights& weight
             : 3ull;
         if (planar) routed_part *= m8_tiles;
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
-        const uint64_t activation_bytes = uint64_t(steps) * shape.selected * std::max(shape.channels, shape.hidden) * sizeof(float);
+        const uint32_t moe_tile_steps = can ? std::min(steps, 8u) : steps;
+        const uint64_t activation_bytes = uint64_t(moe_tile_steps) * shape.selected * std::max(shape.channels, shape.hidden) * sizeof(float);
         if (g.qwen4_dflash2_verify() && weights.gate.encoding == 12u && !g.planar_matrix_shape(weights.gate.view) &&
             g.prefill_weight_layout(weights.gate.view) == PrefillWeightLayout::gguf &&
             g.use_raw_q4_k_moe(weights.up.encoding, g.prefill_weight_layout(weights.up.view), weights.down.encoding,
@@ -775,6 +822,7 @@ uint64_t verify_nax_moe_dispatches(const MetalGraph& g, const MoeWeights& weight
             routed_part = 2ull;
         }
 #endif
+        if (!planar) routed_part *= verify_m8_split_tiles(g, steps);
     }
     const bool fuse_shared = verify_nax_dense_q8_supported(g, weights.shared_gate, shape.channels, shape.hidden) &&
         verify_nax_dense_q8_supported(g, weights.shared_up, shape.channels, shape.hidden);
@@ -928,17 +976,36 @@ void encode_verify_nax_moe(MetalGraph& g, const MoeWeights& weights, const MoeSc
             const auto gate_layout = g.prefill_weight_layout(weights.gate.view);
             const auto up_layout = g.prefill_weight_layout(weights.up.view);
             const auto down_layout = g.prefill_weight_layout(weights.down.view);
-            if (weights.gate.encoding == weights.up.encoding && gate_layout == up_layout) {
-                g.verify_nax_moe_union(weights.gate.encoding, gate_layout, weights.gate.view, weights.up.view,
-                    weights.down.encoding, down_layout, weights.down.view, ids, in_rows, gate_rows, down_rows,
-                    shape.experts, shape.selected);
+            const auto encode_non_planar_slice = [&](GpuView s_ids, GpuRowsF32 s_in, GpuRowsF32 s_gate, GpuRowsF32 s_down) {
+                if (weights.gate.encoding == weights.up.encoding && gate_layout == up_layout) {
+                    g.verify_nax_moe_union(weights.gate.encoding, gate_layout, weights.gate.view, weights.up.view,
+                        weights.down.encoding, down_layout, weights.down.view, s_ids, s_in, s_gate, s_down,
+                        shape.experts, shape.selected);
+                } else {
+                    g.verify_nax_moe_routed(weights.gate.encoding, gate_layout, weights.gate.view,
+                        s_ids, s_in, s_gate, shape.experts, shape.selected, true, false);
+                    g.verify_nax_moe_routed(weights.up.encoding, up_layout, weights.up.view,
+                        s_ids, s_in, s_gate, shape.experts, shape.selected, true, true);
+                    g.verify_nax_moe_routed(weights.down.encoding, down_layout, weights.down.view,
+                        s_ids, s_gate, s_down, shape.experts, shape.selected, false, false);
+                }
+            };
+            if (can && steps > 8u) {
+                const uint32_t tail = steps - 8u;
+                const uint32_t exp_first = 8u * shape.selected;
+                const uint32_t exp_tail = tail * shape.selected;
+                encode_non_planar_slice(
+                    g.slice(scratch.indices, 0, uint64_t(exp_first) * 4ull),
+                    slice_tight_rows(g, input, 0u, 8u, shape.channels),
+                    slice_tight_rows(g, scratch.gate, 0u, exp_first, shape.hidden),
+                    slice_tight_rows(g, scratch.down, 0u, exp_first, shape.channels));
+                encode_non_planar_slice(
+                    g.slice(scratch.indices, uint64_t(exp_first) * 4ull, uint64_t(exp_tail) * 4ull),
+                    slice_tight_rows(g, input, 8u, tail, shape.channels),
+                    slice_tight_rows(g, scratch.gate, exp_first, exp_tail, shape.hidden),
+                    slice_tight_rows(g, scratch.down, exp_first, exp_tail, shape.channels));
             } else {
-                g.verify_nax_moe_routed(weights.gate.encoding, gate_layout, weights.gate.view,
-                    ids, in_rows, gate_rows, shape.experts, shape.selected, true, false);
-                g.verify_nax_moe_routed(weights.up.encoding, up_layout, weights.up.view,
-                    ids, in_rows, gate_rows, shape.experts, shape.selected, true, true);
-                g.verify_nax_moe_routed(weights.down.encoding, down_layout, weights.down.view,
-                    ids, gate_rows, down_rows, shape.experts, shape.selected, false, false);
+                encode_non_planar_slice(ids, in_rows, gate_rows, down_rows);
             }
         }
     } else {
@@ -1023,7 +1090,7 @@ void encode_verify_nax_moe(MetalGraph& g, const MoeWeights& weights, const MoeSc
 bool verify_nax_gdn_qwen4_fused_supported(const MetalGraph& g, const GdnWeights& weights, GdnShape shape, uint32_t steps, bool ported) {
     return g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
         !ported && verify_gdn_row_batch && gdn_core_batch_elementwise &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) &&
         shape.key_width == 128u && shape.value_width == 128u &&
         shape.value_heads == 2u * shape.key_heads && shape.kernel == 4u &&
         verify_nax_gdn_gates_supported(g, weights, shape) &&
@@ -1039,7 +1106,7 @@ uint64_t verify_nax_gdn_core_dispatches(const MetalGraph& g, const GdnWeights& w
            verify_nax_projection_dispatches(g, weights.gate, shape.channels, value, steps));
     const uint64_t proj_out = verify_nax_projection_dispatches(g, weights.output, value, shape.channels, steps);
     if (verify_nax_gdn_qwen4_fused_supported(g, weights, shape, steps, ported)) {
-        return proj_in + 4ull + proj_out;
+        return proj_in + verify_m8_split_tiles(g, steps) + 3ull + proj_out;
     }
     const bool paired_gates = (g.verify_nax_m8() && verify_nax_gdn_gates_supported(g, weights, shape)) ||
         verify_fused_gdn_gates_supported(g, weights, shape);
@@ -1259,13 +1326,15 @@ uint64_t verify_nax_final_dispatches(const MetalGraph& g, const MixerWeights& mi
     const uint32_t width = shape.branches * shape.channels;
     const uint64_t m8_tiles = verify_m8_subtiles(g, steps);
     const bool bf16_down_silu = g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u && (width % 128u) == 0u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) && (width % 128u) == 0u &&
         verify_nax_bf16_supported(g, mixer.down, width, shape.rank);
     const uint64_t down_and_act = verify_nax_dense_q8_supported(g, mixer.down, width, shape.rank)
         ? verify_dense_q8_subtiles(g, mixer.down.view, width, shape.rank, steps)
-        : ((verify_fused_hc_q8_supported(g, mixer.down, width, shape.rank, steps) || bf16_down_silu)
-            ? 1ull
-            : (verify_nax_projection_dispatches(g, mixer.down, width, shape.rank, steps) + 1ull));
+        : (bf16_down_silu
+            ? verify_m8_split_tiles(g, steps)
+            : (verify_fused_hc_q8_supported(g, mixer.down, width, shape.rank, steps)
+                ? 1ull
+                : (verify_nax_projection_dispatches(g, mixer.down, width, shape.rank, steps) + 1ull)));
     const uint64_t up_and_mix = (verify_nax_fused_hc_up_mix_bf16_supported(g, mixer.up, shape, steps) ||
         verify_nax_fused_hc_up_mix_q8_supported(g, mixer.up, shape, steps))
         ? m8_tiles
@@ -1285,7 +1354,7 @@ void encode_verify_nax_final_logits(MetalGraph& g, const MixerWeights& mixer, Gp
         g.rms_rows(tight(g, streams, steps, width), mixer.gains, tight(g, scratch.normalized, steps, width), shape.channels, epsilon, mixer.gains.bytes == uint64_t(shape.channels) * 4);
     }
     const bool bf16_down_silu = g.qwen4_dflash2_verify() && g.verify_nax() && g.verify_nax_m8() &&
-        steps >= min_verify_nax_steps(g) && steps <= 8u && (width % 128u) == 0u &&
+        steps >= min_verify_nax_steps(g) && steps <= max_verify_m8_steps(g) && (width % 128u) == 0u &&
         verify_nax_bf16_supported(g, mixer.down, width, shape.rank);
     if (verify_nax_dense_q8_supported(g, mixer.down, width, shape.rank)) {
         g.verify_nax_dense_q8(mixer.down.view, tight(g, scratch.normalized, steps, width),
@@ -1302,11 +1371,25 @@ void encode_verify_nax_final_logits(MetalGraph& g, const MixerWeights& mixer, Gp
         g.activate(active_bn, active_bn, Activation::silu, 1.0f / shape.branches);
     }
     if (verify_nax_fused_hc_up_mix_bf16_supported(g, mixer.up, shape, steps)) {
-        g.verify_nax_hc_up_gated_mix_bf16(mixer.up.view,
-            tight(g, scratch.bottleneck, steps, shape.rank),
-            tight(g, scratch.normalized, steps, width).view,
-            tight(g, mixed, steps, shape.channels),
-            shape.branches);
+        if (g.verify_canonical() && steps > 8u) {
+            const uint32_t tail = steps - 8u;
+            g.verify_nax_hc_up_gated_mix_bf16(mixer.up.view,
+                slice_tight_rows(g, scratch.bottleneck, 0u, 8u, shape.rank),
+                slice_tight_rows(g, scratch.normalized, 0u, 8u, width).view,
+                slice_tight_rows(g, mixed, 0u, 8u, shape.channels),
+                shape.branches);
+            g.verify_nax_hc_up_gated_mix_bf16(mixer.up.view,
+                slice_tight_rows(g, scratch.bottleneck, 8u, tail, shape.rank),
+                slice_tight_rows(g, scratch.normalized, 8u, tail, width).view,
+                slice_tight_rows(g, mixed, 8u, tail, shape.channels),
+                shape.branches);
+        } else {
+            g.verify_nax_hc_up_gated_mix_bf16(mixer.up.view,
+                tight(g, scratch.bottleneck, steps, shape.rank),
+                tight(g, scratch.normalized, steps, width).view,
+                tight(g, mixed, steps, shape.channels),
+                shape.branches);
+        }
     } else if (verify_nax_fused_hc_up_mix_q8_supported(g, mixer.up, shape, steps)) {
         encode_verify_nax_hc_up_gated_mix_q8_rows(g, mixer.up.view, scratch.bottleneck, scratch.normalized,
             mixed, shape.rank, width, shape.channels, shape.branches, steps);

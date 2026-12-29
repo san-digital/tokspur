@@ -90,7 +90,10 @@ fn write_content(out: &mut RenderedChat, message: &Json, trim: bool) -> Result<(
     Ok(())
 }
 
-fn tool_block(out: &mut RenderedChat, tools: &[Json]) -> Result<(), ChatError> {
+fn tool_block<'a>(
+    out: &mut RenderedChat,
+    tools: impl IntoIterator<Item = &'a Json>,
+) -> Result<(), ChatError> {
     segment(out, b"# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)?;
     for tool in tools {
         let normalized;
@@ -201,6 +204,15 @@ fn order_results(messages: &mut [Json]) -> Result<(), ChatError> {
 }
 
 pub fn render(request: &Json) -> Result<RenderedChat, ChatError> {
+    render_with_tool_positions(request, &[])
+}
+
+/// Only server state supplies positions. Zero keeps a declaration in the opener.
+/// Other values count messages through the tool result that preceded discovery.
+pub fn render_with_tool_positions(
+    request: &Json,
+    positions: &[usize],
+) -> Result<RenderedChat, ChatError> {
     let mut out = RenderedChat::default();
     let mut messages = request
         .find("messages")?
@@ -248,12 +260,33 @@ pub fn render(request: &Json) -> Result<RenderedChat, ChatError> {
         format!("Reasoning effort is set to {effort}.").as_bytes(),
         true,
     )?;
+    let mut groups = std::collections::BTreeMap::<usize, Vec<&Json>>::new();
     if let Some(tools) = request.find("tools")?.filter(|v| !v.is_null()) {
         let tools = tools.array()?;
+        if !positions.is_empty() {
+            require(
+                positions.len() == tools.len(),
+                "tool position count mismatch",
+            )?;
+            for (&position, tool) in positions.iter().zip(tools) {
+                groups.entry(position).or_default().push(tool);
+            }
+        }
         if !tools.is_empty() {
             segment(&mut out, b"\n\n", false)?;
-            tool_block(&mut out, tools)?;
+            if positions.is_empty() {
+                tool_block(&mut out, tools)?;
+            } else {
+                tool_block(
+                    &mut out,
+                    groups
+                        .remove(&0)
+                        .ok_or(ChatError::Render("missing opening declarations"))?,
+                )?;
+            }
         }
+    } else {
+        require(positions.is_empty(), "tool declarations missing")?;
     }
     segment(&mut out, b"<|im_end|>\n", false)?;
     for (i, message) in messages.iter().enumerate() {
@@ -292,6 +325,11 @@ pub fn render(request: &Json) -> Result<RenderedChat, ChatError> {
                 segment(&mut out, b"<|im_start|>tool\n", false)?;
                 write_content(&mut out, message, false)?;
                 segment(&mut out, b"\n<|im_end|>\n", false)?;
+                if let Some(tools) = groups.remove(&(i + 1)) {
+                    segment(&mut out, b"<|im_start|>system\n", false)?;
+                    tool_block(&mut out, tools)?;
+                    segment(&mut out, b"<|im_end|>\n", false)?;
+                }
             }
             _ => {
                 let prefix = if role == b"user" {
@@ -305,6 +343,7 @@ pub fn render(request: &Json) -> Result<RenderedChat, ChatError> {
             }
         }
     }
+    require(groups.is_empty(), "tool position does not follow a result")?;
     if option(request, "add_generation_prompt", true)? {
         for &part in super::generation_prompt_segments(true, effort != "off") {
             segment(&mut out, part, false)?;

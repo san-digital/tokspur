@@ -105,12 +105,28 @@ void encode_gdn_core_tile(MetalGraph& g, const GdnWeights& w, const GdnScratch& 
                 encode_verify_nax_projection(g, w.gate, input, s.gate, shape.channels, value, tile.steps);
             }
             if (gdn_qwen4_fused) {
-                const auto active_in = g.slice(input, 0, uint64_t(tile.steps) * shape.channels * 4);
-                const auto active_decay = g.slice(s.decay, 0, uint64_t(tile.steps) * shape.value_heads * 4);
-                const auto active_wg = g.slice(s.write_gate, 0, uint64_t(tile.steps) * shape.value_heads * 4);
-                g.verify_nax_gdn_gates_decay_bf16(w.alpha.view, w.beta.view, active_in,
-                    w.negative_rates, w.dt_bias, active_decay, active_wg,
-                    shape.channels, shape.value_heads, tile.steps);
+                if (g.verify_canonical() && tile.steps > 8u) {
+                    const uint32_t tail = tile.steps - 8u;
+                    const uint64_t in_off = uint64_t(8u) * shape.channels * 4ull;
+                    const uint64_t h_off = uint64_t(8u) * shape.value_heads * 4ull;
+                    g.verify_nax_gdn_gates_decay_bf16(w.alpha.view, w.beta.view,
+                        g.slice(input, 0, in_off), w.negative_rates, w.dt_bias,
+                        g.slice(s.decay, 0, h_off), g.slice(s.write_gate, 0, h_off),
+                        shape.channels, shape.value_heads, 8u);
+                    g.verify_nax_gdn_gates_decay_bf16(w.alpha.view, w.beta.view,
+                        g.slice(input, in_off, uint64_t(tail) * shape.channels * 4ull),
+                        w.negative_rates, w.dt_bias,
+                        g.slice(s.decay, h_off, uint64_t(tail) * shape.value_heads * 4ull),
+                        g.slice(s.write_gate, h_off, uint64_t(tail) * shape.value_heads * 4ull),
+                        shape.channels, shape.value_heads, tail);
+                } else {
+                    const auto active_in = g.slice(input, 0, uint64_t(tile.steps) * shape.channels * 4);
+                    const auto active_decay = g.slice(s.decay, 0, uint64_t(tile.steps) * shape.value_heads * 4);
+                    const auto active_wg = g.slice(s.write_gate, 0, uint64_t(tile.steps) * shape.value_heads * 4);
+                    g.verify_nax_gdn_gates_decay_bf16(w.alpha.view, w.beta.view, active_in,
+                        w.negative_rates, w.dt_bias, active_decay, active_wg,
+                        shape.channels, shape.value_heads, tile.steps);
+                }
             } else {
                 encode_verify_nax_gdn_f32_gates(g, w, s, input, shape, policy, tile.steps);
             }

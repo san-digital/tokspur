@@ -557,6 +557,8 @@ fn validate_runtime_policy_identity(ready: &Json, done: &Json) -> Result<()> {
         "native_dflash2_ane",
         "native_verify_nax",
         "native_verify_nax_m8",
+        "native_verify_flash_fused_mix_hc",
+        "native_verify_flash_native_m16",
         "native_dflash2_max_drafts",
         "native_dflash2_burst_max_drafts",
         "native_target_m8_split_digest",
@@ -2475,6 +2477,23 @@ mod tests {
                 let bad = with(&ready, key, Json::integer(15));
                 assert!(validate_mtp_ready(&bad, "split16", true, 7).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn flash_verification_settings_must_match_the_worker() {
+        let ready = parse("{}");
+        validate_runtime_policy_identity(&ready, &ready).unwrap();
+        for field in [
+            "native_verify_flash_fused_mix_hc",
+            "native_verify_flash_native_m16",
+        ] {
+            let enabled = with(&ready, field, Json::Bool(true));
+            let disabled = with(&ready, field, Json::Bool(false));
+            validate_runtime_policy_identity(&enabled, &enabled).unwrap();
+            assert!(validate_runtime_policy_identity(&enabled, &disabled).is_err());
+            assert!(validate_runtime_policy_identity(&enabled, &ready).is_err());
+            assert!(validate_runtime_policy_identity(&ready, &disabled).is_err());
         }
     }
 

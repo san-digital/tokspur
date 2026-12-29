@@ -153,11 +153,13 @@ pub struct ServeOptions {
     pub tool_enum_validation: String,
     pub tool_arg_validation: String,
     pub live_forks: bool,
+    pub streamed_tool_arrivals: bool,
     pub private_prefix_trace: bool,
     pub prompt_lookup: bool,
     pub telemetry_stdout: bool,
     pub diagnostic_errors: bool,
     pub repetition_guard: bool,
+    pub codex_tool_discovery: bool,
     pub request_timeout_seconds: u32,
     pub checkpoint_dir: Option<PathBuf>,
     pub checkpoint_cap_gib: Option<f64>,
@@ -246,11 +248,13 @@ impl Default for ServeOptions {
             tool_enum_validation: "strict".to_owned(),
             tool_arg_validation: "strict".to_owned(),
             live_forks: false,
+            streamed_tool_arrivals: false,
             private_prefix_trace: false,
             prompt_lookup: false,
             telemetry_stdout: false,
             diagnostic_errors: false,
             repetition_guard: false,
+            codex_tool_discovery: false,
             request_timeout_seconds: 3600,
             checkpoint_dir: None,
             checkpoint_cap_gib: None,
@@ -354,11 +358,13 @@ impl fmt::Debug for ServeOptions {
             .field("tool_enum_validation", &self.tool_enum_validation)
             .field("tool_arg_validation", &self.tool_arg_validation)
             .field("live_forks", &self.live_forks)
+            .field("streamed_tool_arrivals", &self.streamed_tool_arrivals)
             .field("private_prefix_trace", &self.private_prefix_trace)
             .field("prompt_lookup", &self.prompt_lookup)
             .field("telemetry_stdout", &self.telemetry_stdout)
             .field("diagnostic_errors", &self.diagnostic_errors)
             .field("repetition_guard", &self.repetition_guard)
+            .field("codex_tool_discovery", &self.codex_tool_discovery)
             .field(
                 "checkpoint_dir",
                 &self.checkpoint_dir.as_ref().map(|_| "[redacted]"),
@@ -787,6 +793,28 @@ where
         ));
     }
 
+    if (opts.live_forks || opts.streamed_tool_arrivals)
+        && opts.dflash2_vocab_gather.as_deref() == Some("fr48k-prompt")
+    {
+        return Err(CliError::Validation(
+            "live lanes cannot use the prompt-dependent draft vocabulary".to_owned(),
+        ));
+    }
+    if opts.streamed_tool_arrivals
+        && (model != crate::layout::ModelProfile::Qwen4
+            || agents != 8
+            || opts.context_length != 131_072
+            || !matches!(opts.dflash2_ane.as_deref(), None | Some("off"))
+            || opts.live_forks
+            || opts.overlap_prefill
+            || agent_batch != "off"
+            || !opts.speed_preset
+            || opts.verify_cost_profile.is_some())
+    {
+        return Err(CliError::Validation(
+            "streamed tool arrivals require Qwen4 --speed-preset --drafter dflash2 --agents 8 --context-length 131072 --native-dflash2-ane off without live forks, overlap prefill, batching or a measured controller".to_owned(),
+        ));
+    }
     if opts.live_forks
         && (agents != 4
             || opts.context_length != 32_768
@@ -860,6 +888,12 @@ pub(crate) fn validate_serve_options_for_model_with_env<F>(
 where
     F: Fn(&str) -> Option<OsString>,
 {
+    if opts.codex_tool_discovery && (model != crate::layout::ModelProfile::Qwen4 || opts.live_forks)
+    {
+        return Err(CliError::Validation(
+            "--codex-tool-discovery requires Qwen4 without live forks".to_owned(),
+        ));
+    }
     if opts.gdn_prefill_only {
         return Err(CliError::Validation(
             "--gdn-prefill-only was removed because its source could not be verified".to_owned(),
@@ -1519,6 +1553,9 @@ pub fn build_carrier_flags_with_metal4(
         if opts.repetition_guard {
             flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
         }
+        if opts.codex_tool_discovery {
+            flags.extend(["--codex-tool-discovery".to_owned(), "on".to_owned()]);
+        }
         checkpoint_flags(opts, state_dir, &mut flags)?;
         return Ok(flags);
     }
@@ -1768,6 +1805,9 @@ pub fn build_carrier_flags_with_metal4(
         }
         if opts.repetition_guard {
             flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
+        }
+        if opts.codex_tool_discovery {
+            flags.extend(["--codex-tool-discovery".to_owned(), "on".to_owned()]);
         }
         checkpoint_flags(opts, state_dir, &mut flags)?;
         return Ok(flags);
@@ -3099,6 +3139,9 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         .unwrap_or("tokspur");
 
     let mut carrier_flags = build_carrier_flags(opts, speculative_asset, &state)?;
+    if opts.streamed_tool_arrivals {
+        carrier_flags.extend(["--streamed-tool-arrivals".to_owned(), "on".to_owned()]);
+    }
     if opts.live_forks {
         carrier_flags.extend(["--live-forks".to_owned(), "on".to_owned()]);
     }
@@ -3248,6 +3291,53 @@ mod live_forks_tests {
     use super::*;
 
     #[test]
+    fn codex_discovery_requires_an_explicit_qwen4_option() {
+        let flags = |opts: &ServeOptions| {
+            build_carrier_flags_with_metal4(
+                opts,
+                SpeculativeAsset::Qwen4Off,
+                Path::new("/tmp"),
+                false,
+            )
+        };
+        let parse = |args: Vec<&str>| {
+            let crate::Command::Serve(opts) =
+                crate::parse_args_with_metal4(args, false).unwrap().command
+            else {
+                panic!("expected Serve")
+            };
+            opts
+        };
+        let off = parse(vec!["--model", "qwen4", "serve", "--drafter", "off"]);
+        assert!(!off.codex_tool_discovery);
+        assert!(
+            !flags(&off)
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--codex-tool-discovery")
+        );
+        let mut on = parse(vec![
+            "--model",
+            "qwen4",
+            "serve",
+            "--drafter",
+            "off",
+            "--codex-tool-discovery",
+        ]);
+        assert!(
+            flags(&on)
+                .unwrap()
+                .windows(2)
+                .any(|args| args == ["--codex-tool-discovery", "on"])
+        );
+        assert!(
+            validate_serve_options_for_model(&on, crate::layout::ModelProfile::FlashNext).is_err()
+        );
+        on.live_forks = true;
+        assert!(flags(&on).is_err());
+    }
+
+    #[test]
     fn live_forks_require_explicit_opt_in_and_four_compatible_slots() {
         for flag in ["--live-forks=on", "--private-qualify-live-forks=on"] {
             assert!(crate::parse_args_with_metal4(["serve", flag], true).is_err());
@@ -3331,6 +3421,72 @@ mod live_forks_tests {
                     .is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn streamed_tool_arrivals_require_eight_qwen4_agents() {
+        let parsed = crate::parse_args_with_metal4(
+            [
+                "--model",
+                "qwen4",
+                "serve",
+                "--speed-preset",
+                "--drafter",
+                "dflash2",
+                "--agents",
+                "8",
+                "--context-length",
+                "131072",
+                "--streamed-tool-arrivals",
+            ],
+            true,
+        )
+        .unwrap();
+        let crate::Command::Serve(opts) = parsed.command else {
+            panic!("expected serve")
+        };
+        let resolve = |opts: &ServeOptions| resolve_perf_env_with(opts, parsed.model, |_| None);
+        assert!(opts.streamed_tool_arrivals && !opts.live_forks);
+        assert_eq!(resolve(&opts).unwrap().agents, 8);
+        for value in ["fr48k", "fr48k-prompt"] {
+            let mut gathered = opts.clone();
+            gathered.dflash2_vocab_gather = Some(value.to_owned());
+            assert_eq!(resolve(&gathered).is_ok(), value == "fr48k");
+        }
+        for other in ["--live-forks", "--codex-tool-discovery"] {
+            for pair in [
+                [other, "--streamed-tool-arrivals"],
+                ["--streamed-tool-arrivals", other],
+            ] {
+                assert!(
+                    crate::parse_args_with_metal4(
+                        ["--model", "qwen4", "serve"].into_iter().chain(pair),
+                        true
+                    )
+                    .is_err()
+                );
+            }
+        }
+        for mode in ["off", "prime-only", "full"] {
+            let mut with_ane = opts.clone();
+            with_ane.dflash2_ane = Some(mode.to_owned());
+            assert_eq!(resolve(&with_ane).is_ok(), mode == "off", "{mode}");
+        }
+        assert!(
+            resolve_perf_env_with(&opts, crate::layout::ModelProfile::FlashNext, |_| None).is_err()
+        );
+        for change in [
+            |o: &mut ServeOptions| o.agents = Some(4),
+            |o: &mut ServeOptions| o.context_length = 32_768,
+            |o: &mut ServeOptions| o.live_forks = true,
+            |o: &mut ServeOptions| o.overlap_prefill = true,
+            |o: &mut ServeOptions| o.speed_preset = false,
+            |o: &mut ServeOptions| o.checkpoint_cap_gib = Some(8.0),
+        ] {
+            let mut invalid = opts.clone();
+            change(&mut invalid);
+            assert!(resolve(&invalid).is_err());
         }
     }
 }

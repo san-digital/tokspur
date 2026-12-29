@@ -22,9 +22,10 @@ use crate::layout::{
 };
 use crate::serve::SignalGuard;
 use crate::state::{
-    StateLock, configure_runtime_locked, finalize_and_write_adoption, json_str, json_u64,
-    preserved_dflash2_group, publish_verified_part, read_json_file, repo_leaf_name,
-    select_dflash2_checkpoint, verify_asset,
+    StateLock, configure_runtime_locked, dflash2_superseded_file_specs,
+    finalize_and_write_adoption, json_str, json_u64, preserved_dflash2_group,
+    publish_verified_part, read_json_file, repo_leaf_name, select_dflash2_checkpoint, verify_asset,
+    verify_superseded_asset,
 };
 
 const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
@@ -335,6 +336,7 @@ fn pull_single_asset(
     revision: &str,
     dest_dir: &Path,
     spec: &Json,
+    superseded_profile: Option<&Json>,
     cache: &mut BTreeMap<PathBuf, Json>,
     out: &mut dyn Write,
 ) -> Result<Json, CliError> {
@@ -363,30 +365,46 @@ fn pull_single_asset(
         .ok_or_else(|| CliError::Validation("asset filename must be UTF-8".to_owned()))?;
     let part_path = parent.join(format!("{file_name_str}.part"));
 
+    let mut replace_existing = None;
     match fs::symlink_metadata(&dest_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(CliError::Validation(format!(
                 "Refusing symlink asset path: {name}"
             )));
         }
-        Ok(_) => {
-            let record = verify_asset(&dest_path, spec)?;
-            if let Ok(part_meta) = fs::symlink_metadata(&part_path)
-                && part_meta.file_type().is_file()
-            {
-                let _ignored = fs::remove_file(&part_path);
+        Ok(_) => match verify_asset(&dest_path, spec) {
+            Ok(record) => {
+                if let Ok(part_meta) = fs::symlink_metadata(&part_path)
+                    && part_meta.file_type().is_file()
+                {
+                    let _ignored = fs::remove_file(&part_path);
+                }
+                writeln!(out, "Already verified: {name}").map_err(|source| CliError::Io {
+                    context: "stdout write failed".to_owned(),
+                    source,
+                })?;
+                out.flush().map_err(|source| CliError::Io {
+                    context: "stdout flush failed".to_owned(),
+                    source,
+                })?;
+                cache.insert(dest_path, record.clone());
+                return Ok(record);
             }
-            writeln!(out, "Already verified: {name}").map_err(|source| CliError::Io {
-                context: "stdout write failed".to_owned(),
-                source,
-            })?;
-            out.flush().map_err(|source| CliError::Io {
-                context: "stdout flush failed".to_owned(),
-                source,
-            })?;
-            cache.insert(dest_path, record.clone());
-            return Ok(record);
-        }
+            Err(primary_err) => {
+                let superseded = match superseded_profile {
+                    Some(profile) => {
+                        dflash2_superseded_file_specs(profile, name, json_str(spec, "sha256")?)?
+                    }
+                    None => Vec::new(),
+                };
+                match verify_superseded_asset(&dest_path, &superseded)? {
+                    Some(old_identity) => {
+                        replace_existing = Some(old_identity);
+                    }
+                    None => return Err(primary_err),
+                }
+            }
+        },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => {
             return Err(CliError::Io {
@@ -511,7 +529,7 @@ fn pull_single_asset(
         source,
     })?;
 
-    let record = publish_verified_part(&part_path, &dest_path, spec)?;
+    let record = publish_verified_part(&part_path, &dest_path, spec, replace_existing.as_ref())?;
     cache.insert(dest_path, record.clone());
     Ok(record)
 }
@@ -550,6 +568,7 @@ fn pull_group(
         json_str(group_obj, "repo")?,
         json_str(group_obj, "revision")?,
         files,
+        None,
         dest_dir,
         base_url,
         allow_http,
@@ -565,6 +584,7 @@ fn pull_files(
     repo: &str,
     revision: &str,
     files: &[Json],
+    superseded_profile: Option<&Json>,
     dest_dir: &Path,
     base_url: &str,
     allow_http: bool,
@@ -584,7 +604,16 @@ fn pull_files(
     let mut verified = Vec::with_capacity(files.len());
     for spec in files {
         verified.push(pull_single_asset(
-            base_url, allow_http, env, repo, revision, dest_dir, spec, cache, out,
+            base_url,
+            allow_http,
+            env,
+            repo,
+            revision,
+            dest_dir,
+            spec,
+            superseded_profile,
+            cache,
+            out,
         )?);
     }
 
@@ -744,11 +773,41 @@ fn query_destination_volume(dest_dir: &Path) -> Result<(u64, u64), CliError> {
 }
 
 fn group_remaining_bytes(specs: &Json, group_key: &str, dest_dir: &Path) -> Result<u64, CliError> {
-    files_remaining_bytes(group_files(specs, group_key)?.1, dest_dir)
+    files_remaining_bytes(group_files(specs, group_key)?.1, dest_dir, None)
+}
+
+fn recorded_digest_differs(
+    existing_adoption: Option<&Json>,
+    final_path: &Path,
+    expected_sha256: &str,
+) -> bool {
+    let Some(assets) = existing_adoption
+        .and_then(|ad| ad.find("dflash2_draft").ok().flatten())
+        .and_then(|g| g.find("assets").ok().flatten())
+        .and_then(|a| a.array().ok())
+    else {
+        return false;
+    };
+    let Ok(resolved) = fs::canonicalize(final_path) else {
+        return false;
+    };
+    let Some(resolved_str) = resolved.to_str() else {
+        return false;
+    };
+    assets.iter().any(|asset| {
+        json_str(asset, "path").ok() == Some(resolved_str)
+            && json_str(asset, "sha256")
+                .ok()
+                .is_some_and(|sha| sha != expected_sha256)
+    })
 }
 
 /// The bytes `files` still lack in `dest_dir`, counting verified-size files as complete and partial downloads as resumable.
-fn files_remaining_bytes(files: &[Json], dest_dir: &Path) -> Result<u64, CliError> {
+fn files_remaining_bytes(
+    files: &[Json],
+    dest_dir: &Path,
+    existing_adoption: Option<&Json>,
+) -> Result<u64, CliError> {
     let mut total: u64 = 0;
     for spec in files {
         let expected_size = json_u64(spec, "size")?;
@@ -759,7 +818,11 @@ fn files_remaining_bytes(files: &[Json], dest_dir: &Path) -> Result<u64, CliErro
             let mut part_os = OsString::from(&final_path);
             part_os.push(".part");
             let part_path = PathBuf::from(part_os);
-            if let Ok(meta) = fs::symlink_metadata(&final_path)
+            let superseded_in_place = json_str(spec, "sha256")
+                .ok()
+                .is_some_and(|sha| recorded_digest_differs(existing_adoption, &final_path, sha));
+            if !superseded_in_place
+                && let Ok(meta) = fs::symlink_metadata(&final_path)
                 && meta.file_type().is_file()
                 && meta.len() == expected_size
             {
@@ -888,7 +951,12 @@ pub fn pull_weights(
         *cur = cur.saturating_add(add);
     }
     if let Some((ref checkpoint, _, ref df_dir)) = dflash2_plan {
-        let add = files_remaining_bytes(checkpoint.files, df_dir)?;
+        let existing_adoption = if opts.dflash2_dir.is_none() && checkpoint.variant.is_none() {
+            read_json_file(&tokspur_base.join("adoption.json")).ok()
+        } else {
+            None
+        };
+        let add = files_remaining_bytes(checkpoint.files, df_dir, existing_adoption.as_ref())?;
         let cur = per_dir_needed.entry(df_dir.clone()).or_insert(0);
         *cur = cur.saturating_add(add);
     }
@@ -977,12 +1045,18 @@ pub fn pull_weights(
         .filter(|_| opts.dflash2_dir.is_none())
         .and_then(|(checkpoint, _, _)| checkpoint.variant);
     if let Some((checkpoint, revision, df_dir)) = dflash2_plan {
+        let allow_superseded = if opts.dflash2_dir.is_none() && checkpoint.variant.is_none() {
+            Some(&specs)
+        } else {
+            None
+        };
         fields.push((
             "dflash2_draft",
             pull_files(
                 checkpoint.repo,
                 revision,
                 checkpoint.files,
+                allow_superseded,
                 &df_dir,
                 &base_url,
                 allow_http,

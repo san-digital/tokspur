@@ -274,9 +274,9 @@ std::runtime_error metal_error(const char* operation, NSError* error) {
 }
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
 constexpr uint32_t kVerifyNaxSplitSlots = 16u;
-constexpr uint64_t kVerifyNaxSplitSlotPartialsBytes = 6'291'456ull;
-constexpr uint64_t kVerifyNaxSplitReferenceBytes = 3'145'728ull;
+constexpr uint64_t kVerifyNaxSplitSlotPartialsBytes = 3ull << 20;
 constexpr uint64_t kVerifyNaxSplitSlotCountersBytes = 4096ull;
+static_assert(kVerifyNaxSplitSlots * kVerifyNaxSplitSlotPartialsBytes <= (48ull << 20));
 
 uint32_t pick_nax_m8_q8_splits(uint32_t columns, uint32_t out_cols, uint32_t cols_per_tile, bool dual_out) {
     const uint32_t tiles_x = (out_cols + cols_per_tile - 1u) / cols_per_tile;
@@ -289,7 +289,7 @@ uint32_t pick_nax_m8_q8_splits(uint32_t columns, uint32_t out_cols, uint32_t col
     for (const uint32_t s : {20u, 16u, 12u, 10u, 8u, 6u, 5u, 4u, 3u, 2u}) {
         if (s <= runs && (runs % s) == 0u &&
             uint64_t(tiles_x) * s <= 960ull &&
-            uint64_t(s) * per_split_bytes <= kVerifyNaxSplitReferenceBytes) {
+            uint64_t(s) * per_split_bytes <= kVerifyNaxSplitSlotPartialsBytes) {
             return s;
         }
     }
@@ -305,11 +305,10 @@ uint32_t pick_nax_m8_q8_t64_splits(uint32_t columns, uint32_t out_cols, uint32_t
     const uint32_t min_blocks_per_split = (tiles_x <= 32u) ? 2u : 4u;
     const uint64_t p_stride = dual_out ? uint64_t((out_cols + 31u) & ~31u) : uint64_t((out_cols + 63u) & ~63u);
     const uint64_t per_split_bytes = (dual_out ? 2ull : 1ull) * uint64_t(rows_cap) * p_stride * sizeof(float);
-    const uint64_t max_bytes = rows_cap <= 8u ? kVerifyNaxSplitReferenceBytes : kVerifyNaxSplitSlotPartialsBytes;
     for (const uint32_t s : {16u, 12u, 10u, 8u, 6u, 5u, 4u, 3u, 2u}) {
         if (s <= blocks && (blocks % s) == 0u && (blocks / s) >= min_blocks_per_split &&
             uint64_t(tiles_x) * s <= 320ull &&
-            uint64_t(s) * per_split_bytes <= max_bytes) {
+            uint64_t(s) * per_split_bytes <= kVerifyNaxSplitSlotPartialsBytes) {
             return s;
         }
     }
@@ -323,11 +322,10 @@ uint32_t pick_nax_m8_bf16_splits(uint32_t columns, uint32_t out_cols, uint32_t r
     }
     const uint32_t units = columns / 128u;
     const uint64_t per_split_bytes = uint64_t(rows_cap) * uint64_t(tiles_x) * 32ull * sizeof(float);
-    const uint64_t max_bytes = rows_cap <= 8u ? kVerifyNaxSplitReferenceBytes : kVerifyNaxSplitSlotPartialsBytes;
     for (const uint32_t s : {10u, 8u, 5u, 4u, 2u}) {
         if (s <= units && (units % s) == 0u &&
             uint64_t(tiles_x) * s <= 320ull &&
-            uint64_t(s) * per_split_bytes <= max_bytes) {
+            uint64_t(s) * per_split_bytes <= kVerifyNaxSplitSlotPartialsBytes) {
             return s;
         }
     }
@@ -697,7 +695,7 @@ struct MetalGraph::Impl {
                           uint32_t tile, bool dual, uint32_t automatic) const {
         return target_m8_splits.choose(target_verification_role && !dflash2_scope && !mtp_priming_scope,
             {family, columns, outputs, tokens, tile, dual}, automatic,
-            verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes ? kVerifyNaxSplitReferenceBytes : 0);
+            verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes ? kVerifyNaxSplitSlotPartialsBytes : 0);
     }
 #endif
     bool fixed_route_profile_allowed() const {
@@ -7492,10 +7490,13 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
     const uint32_t nt2 = has_seg2 ? ((out2.columns + 63u) / 64u) : 0u;
     const uint32_t total_nt = nt0 + nt1 + nt2;
     const uint32_t blocks = input.columns / 32u;
+    // Segmented Q8 bypasses the dense split selectors. Bound its padded tiles at the full 16 rows.
+    constexpr uint32_t four_split_tiles = 80u, two_split_tiles = 192u;
+    static_assert(std::max(4u * four_split_tiles, 2u * two_split_tiles) * 64ull * 16ull * sizeof(float) <= kVerifyNaxSplitSlotPartialsBytes);
     const bool has_split_scratch = p.verify_nax_split_partials.bytes >= uint64_t(kVerifyNaxSplitSlots) * kVerifyNaxSplitSlotPartialsBytes;
-    const uint32_t splits = (has_split_scratch && total_nt > 0u && total_nt <= 80u && input.columns >= 2048u && (blocks % 4u) == 0u)
+    const uint32_t splits = (has_split_scratch && total_nt > 0u && total_nt <= four_split_tiles && input.columns >= 2048u && (blocks % 4u) == 0u)
         ? 4u
-        : ((has_split_scratch && total_nt > 0u && total_nt <= 192u && input.columns >= 2048u && (blocks % 2u) == 0u) ? 2u : 1u);
+        : ((has_split_scratch && total_nt > 0u && total_nt <= two_split_tiles && input.columns >= 2048u && (blocks % 2u) == 0u) ? 2u : 1u);
     const NaxSeg3Q8Args args{
         input.columns, input.rows, out0.columns, out1.columns,
         has_seg2 ? out2.columns : 0u, nt0, nt1, nt2,
@@ -7533,7 +7534,8 @@ void MetalGraph::verify_nax_dense_q8_seg3(GpuView w0, GpuView w1, GpuView w2, Gp
 }
 void MetalGraph::verify_nax_bf16(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output, float silu_scale) {
     auto& p = *impl_; p.active();
-    require(std::isfinite(silu_scale) && (silu_scale == 0.0f || (p.qwen4_dflash2_verify && p.verify_nax_m8 && input.rows <= 8u)),
+    require(std::isfinite(silu_scale) &&
+        (silu_scale == 0.0f || (p.qwen4_dflash2_verify && p.verify_nax_m8 && (input.rows <= 8u || p.canonical_verify_active()))),
         "verify NAX BF16 scaled SiLU epilogue requires Qwen4 m8 verify scope");
     require(p.verify_nax && p.verify_nax_prepared && p.verify_nax_scope && !p.recording && !p.compatible_pipelines,
         "verify NAX BF16 requires prepared active verify scope and direct batches");

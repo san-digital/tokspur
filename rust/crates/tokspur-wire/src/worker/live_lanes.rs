@@ -409,6 +409,7 @@ fn check_ids(tokens: &Json, ids: &[u32]) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LongPlan {
     Disabled,
+    Streamed,
     Repeat,
     RepeatOrEdit,
 }
@@ -433,6 +434,10 @@ impl LivePrefillPlan {
     /// owned worker and the session's in-process target use this contract.
     pub fn parse(ack: &Json, length: usize, packet: usize, retain: bool) -> Result<Self> {
         Self::parse_plan(ack, length, packet, retain, None, None, LongPlan::Disabled)
+    }
+
+    pub fn parse_streamed(ack: &Json, length: usize, packet: usize) -> Result<Self> {
+        Self::parse_plan(ack, length, packet, false, None, None, LongPlan::Streamed)
     }
 
     /// Ordinary, unretained input only. Supply the trusted pre-header cut
@@ -523,13 +528,15 @@ impl LivePrefillPlan {
         long: LongPlan,
     ) -> Result<Self> {
         let slot = worker_integer(ack, "slot")?;
+        let streamed = long == LongPlan::Streamed;
+        let limit = if streamed { 131_070 } else { 32_766 };
         require(
-            (1..=32_766).contains(&length)
+            (1..=limit).contains(&length)
                 && packet > 0
                 && ack.object()?.len() == (if root.is_some() { 7 } else { 5 })
                 && event_is(ack, "live_prefill_plan")?
                 && worker_integer(ack, "length")? == length as u64
-                && slot < 4,
+                && slot < if streamed { 2 } else { 4 },
             "invalid live prefill plan identity",
         )?;
         let restored = worker_integer(ack, "restored")?;
@@ -570,7 +577,7 @@ impl LivePrefillPlan {
         };
         let page = valid_boundary && counts.len() >= 2 && counts[0].unsigned_integer()? == restored;
         require(
-            restored == 0 || (!retain && root.is_none() && (exact || page)),
+            restored == 0 || (!streamed && !retain && root.is_none() && (exact || page)),
             "invalid live prefill restore",
         )?;
         let mut chunks = Vec::with_capacity(counts.len());
@@ -640,11 +647,20 @@ impl OwnedWorker {
                 "invalid live grouped decode capability",
             )?;
         }
+        let profile =
+            if self.ready_value.find("live_stream_arrivals_v1")? == Some(&Json::Bool(true)) {
+                self.options.qwen4
+                    && count == 2
+                    && self.options.context_length == 131_072
+                    && worker_integer(&self.ready_value, "context_length")? == 131_072
+                    && self.ready_value.find("live_prompt_forks_v1")?.is_none()
+            } else {
+                (2..=4).contains(&count) && self.options.context_length == 32_768
+            };
         require(
-            (2..=4).contains(&count)
+            profile
                 && self.live_lanes.is_none()
                 && self.options.live_prompt_marker.is_some()
-                && self.options.context_length == 32_768
                 && !self.options.overlap_prefill
                 && self.broker_epoch == 0
                 && !self.resync_after_pressure
@@ -768,7 +784,13 @@ impl OwnedWorker {
         } else {
             None
         };
-        let long = if edit.is_some() {
+        let long = if self.ready_value.find("live_stream_arrivals_v1")? == Some(&Json::Bool(true)) {
+            require(
+                !retain && root.is_none() && !repeat && !pages,
+                "unexpected streamed prompt binding",
+            )?;
+            LongPlan::Streamed
+        } else if edit.is_some() {
             require(
                 LivePrefillPlan::edit_eligible(length, packet, page_cut),
                 "invalid live edit request",
@@ -1527,6 +1549,29 @@ mod tests {
                 }
             });
             exercise(&mut worker);
+        });
+    }
+
+    #[test]
+    fn streamed_arrivals_require_two_qwen4_banks_and_a_distinct_capability() {
+        let prepare = r#"{"live_switch":0,"live_gpu_lanes":2}"#;
+        let first = ack(0, 0).replace(r#""gpu_lanes":4"#, r#""gpu_lanes":2"#);
+        let planned = HIT.replace(r#""restored":8"#, r#""restored":0"#);
+        conversation(&[(prepare, first), (SHORT, planned)], |worker| {
+            let deadline = Instant::now() + TIMEOUT;
+            worker.options.context_length = 131_072;
+            assert!(worker.prepare_live_lanes(2, deadline).is_err());
+            worker.ready_value = Arc::new(json(
+                r#"{"event":"ready","context_length":131072,"live_prompt_points":true,"live_gpu_lanes_v1":true,"live_prefill_plan_v2":true,"live_stream_arrivals_v1":true,"parked_lane_budget_bytes":4294967296}"#,
+            ));
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            assert!(worker.prepare_live_lanes(2, deadline).is_err());
+            worker.options.qwen4 = true;
+            assert!(worker.prepare_live_lanes(4, deadline).is_err());
+            worker.prepare_live_lanes(2, deadline).unwrap();
+            assert!(worker.select_live_lane(2, deadline).is_err());
+            assert!(worker.plan_live_prefill(&json(PLAN), deadline).is_err());
+            worker.plan_live_prefill(&json(SHORT), deadline).unwrap();
         });
     }
 

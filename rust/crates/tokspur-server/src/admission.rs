@@ -1899,7 +1899,7 @@ pub fn validate_calibrated_sampling(sampling: &Json, ready: &Json) -> Result<()>
 /// What admission ignored, left out of or set on a request, for the request's timing record. Counts and flags only: field and tool names stay out of telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdmissionNotes {
-    /// Codex's `client_metadata` was present and ignored.
+    /// Codex supplied metadata without a recognised compaction or tool turn.
     pub client_metadata_ignored: bool,
     /// Claude Code's `context_management` asked for all thinking to be kept, which needs nothing done.
     pub context_management_ignored: bool,
@@ -1967,6 +1967,7 @@ pub struct AdmittedChat {
     pub stop_sequences: Vec<Vec<u8>>,
     /// Members of Responses `namespace` tools among `names`. Empty on the other routes.
     pub namespaced: Vec<NamespacedTool>,
+    pub(crate) codex: Option<crate::codex::CodexTurn>,
     /// What admission ignored or left out.
     pub notes: AdmissionNotes,
 }
@@ -2227,6 +2228,7 @@ pub(crate) fn admit_chat_with_defaults(
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),
         namespaced: Vec::new(),
+        codex: None,
         notes: AdmissionNotes::default(),
     };
     if let Some(stop) = request.find("stop")? {

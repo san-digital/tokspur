@@ -1011,7 +1011,9 @@ fn agent_turn_preserves_capacity_and_fifo_across_cancellation() {
     shuttle::check_random(
         || {
             let mut queue = AgentQueue::new(4);
-            assert_eq!(queue.waiting(), 3);
+            assert_eq!(queue.agents(), 4);
+            assert_eq!(queue.capacity(false), (1, 3));
+            assert_eq!(queue.capacity(true), (4, 0));
             for id in 1..=3 {
                 queue.admit(id);
             }

@@ -120,8 +120,8 @@ struct StackSampledVerificationResult {
     return steps <= 2u ? 2u : (steps <= 4u ? 4u : 8u);
 }
 [[nodiscard]] constexpr bool live_group_tile_fits(uint32_t offset, uint32_t steps, uint32_t capacity) noexcept {
-    return steps >= 2u && steps <= 8u && offset <= 8u - steps &&
-        offset + live_group_tile_capacity(steps) <= capacity;
+    return (capacity == 8u || capacity == 16u) && steps >= 2u && steps <= 8u &&
+        offset <= capacity - steps && offset + live_group_tile_capacity(steps) <= capacity;
 }
 struct StackLiveGroupedVerifyInput {
     uint32_t slot = 0;
@@ -225,6 +225,13 @@ public:
     [[nodiscard]] bool sampled_logit_topk() const;
     void read_verified_committed_logits(uint32_t committed_1based, std::span<float> destination);
     void read_verified_row_logits(uint32_t row_0based, std::span<float> destination);
+    struct KnownPositionScore {
+        double nll = 0.0;
+        uint32_t top1_id = 0;
+        double top1_minus_top2_margin = 0.0;
+    };
+    void score_last_known_chunk_targets(uint32_t steps, std::span<const uint32_t> target_ids,
+                                        std::span<KnownPositionScore> out_scores) const;
 #endif
     [[nodiscard]] bool known_residual_reuse() const; // Never changes ordinary step.
     void configure_verify_early_commit(uint32_t layers);
@@ -457,6 +464,7 @@ public:
         , QsaVerifyRowsConfig qsa_rows = {}
 #endif
         );
+    [[nodiscard]] uint32_t sampled_verification_capacity() const noexcept;
     [[nodiscard]] std::array<StackVerificationLookup, 16> sampled_verification16_lookups(std::span<const uint32_t> tokens) const;
     StackSampledVerificationResult verify_sampled16(std::span<const uint32_t> tokens, std::span<const float> token_rows,
         std::span<const float> memory_rows, uint32_t committed_prefix, StackSampledVerificationSelector selector,

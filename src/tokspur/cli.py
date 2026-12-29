@@ -1726,6 +1726,7 @@ def main() -> None:
             "--agents",
             "--agent-batch",
             "--live-forks",
+            "--streamed-tool-arrivals",
             "--kv-mode",
         }
         for arg in sys.argv[1:]

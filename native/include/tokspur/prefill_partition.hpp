@@ -74,8 +74,9 @@ class LivePrefillPlan {
     std::vector<uint32_t> prompt_;
 
     void prepare_from(const PrefillPartition& grid, size_t length, size_t packet, size_t checkpoint,
-                      size_t shared_lcp, size_t inherited) {
-        if (inherited >= length || length > 32766 || !packet || !grid.cap || checkpoint >= length || shared_lcp > length)
+                      size_t shared_lcp, size_t inherited, bool streamed = false) {
+        const size_t max_prompt = streamed ? 131070 : 32766;
+        if (inherited >= length || length > max_prompt || !packet || !grid.cap || checkpoint >= length || shared_lcp > length)
             throw std::invalid_argument("invalid live prefill dimensions");
         bound_ = retain_ = restored_ = collapsed_ = false;
         prompt_.clear();
@@ -112,6 +113,13 @@ public:
     void prepare(const PrefillPartition& grid, size_t length, size_t packet, size_t checkpoint,
                  size_t shared_lcp = 0) {
         prepare_from(grid, length, packet, checkpoint, shared_lcp, 0);
+    }
+
+    void prepare_streamed(const PrefillPartition& grid, std::vector<uint32_t> ids, size_t packet,
+                          size_t checkpoint, size_t shared_lcp) {
+        prepare_from(grid, ids.size(), packet, checkpoint, shared_lcp, 0, true);
+        prompt_ = std::move(ids);
+        bound_ = true;
     }
 
     // Bind the control query to all submitted IDs, including the suffix of a

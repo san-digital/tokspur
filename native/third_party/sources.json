@@ -408,7 +408,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "55645fff27c47e07c9f5bc346b1174db6e9659c4e8cbde716839346a0918c1f8",
+      "sha256": "32bde3366ceecdfc558b17fc00cb37e5517773402c8665d40ff0d7908dbb0fed",
       "sources": [
         "Splash"
       ],
@@ -567,7 +567,7 @@
     "file": "third_party/model-licences/Qwen3.8-Flash-Next/LICENSE",
     "sha256": "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08",
     "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/raw/34567a4712bc9766c4449e2e98e4468bfa24d915/LICENSE",
-    "asset_manifest_sha256": "d65097b8874e0d30f3cad6e32afb9c493ec109e06327ac25b934ab5fdc269a92",
+    "asset_manifest_sha256": "de71b6ee1d2f2526f12d3c653a8fada4ebc83875f567975289a2d7956748b5ce",
     "review_status": "runtime-only",
     "distribution_scope": {
       "weights": false,
