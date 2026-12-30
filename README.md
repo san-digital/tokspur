@@ -190,7 +190,7 @@ When thinking is on, Responses and Messages use a default reasoning budget of 1,
 
 At that limit, the server closes the reasoning only if the full closing sequence fits and leaves at least one token for the answer. Otherwise the model continues within the remaining output allowance. An explicit `thinking.budget_tokens` in Messages replaces the default. These rules also apply with `--agents 4` or `--agents 8`.
 
-[Client setup guides](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
+[Client setup guides](https://tokspur.com/docs/integrations/) | [Client packages and launchers](integrations/README.md) | [API reference](https://tokspur.com/docs/api/)
 
 ## Review a contract
 

@@ -1,0 +1,18 @@
+{
+  "name": "tokspur",
+  "displayName": "tokspur",
+  "version": "1.2.0",
+  "description": "Run Qwen locally on Apple silicon in Antigravity: Metal inference, contract review, side-pane controls and a local Gemini /v1beta gateway for agy.",
+  "author": {
+    "name": "San Digital",
+    "url": "https://tokspur.com"
+  },
+  "homepage": "https://tokspur.com",
+  "repository": "https://github.com/san-digital/tokspur",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open tokspur and check local Metal readiness",
+    "Inspect clauses in a local contract with tokspur",
+    "Start the tokspur Gemini gateway for agy"
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "name": "tokspur",
+  "displayName": "tokspur",
+  "description": "Local Apple silicon Metal inference, clause-by-clause contract review and automatic MCP registration for VS Code, GitHub Copilot, Grok Build, Windsurf and VSCodium.",
+  "version": "1.2.0",
+  "publisher": "san-digital",
+  "license": "Apache-2.0",
+  "icon": "icon.png",
+  "homepage": "https://tokspur.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/san-digital/tokspur.git",
+    "directory": "integrations"
+  },
+  "bugs": {
+    "url": "https://github.com/san-digital/tokspur/issues"
+  },
+  "engines": {
+    "vscode": "^1.99.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "keywords": [
+    "tokspur",
+    "mcp",
+    "apple-silicon",
+    "metal",
+    "local-llm",
+    "qwen",
+    "contract-review"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "tokspur",
+        "displayName": "tokspur (Apple silicon Metal)"
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "tokspur.mcp",
+        "label": "tokspur local Metal MCP"
+      }
+    ],
+    "commands": [
+      {
+        "command": "tokspur.openDashboard",
+        "title": "tokspur: Open local Metal status"
+      },
+      {
+        "command": "tokspur.startServer",
+        "title": "tokspur: Start local Metal server (:18081)"
+      },
+      {
+        "command": "tokspur.stopServer",
+        "title": "tokspur: Stop local Metal server"
+      },
+      {
+        "command": "tokspur.copyEndpoint",
+        "title": "tokspur: Copy loopback OpenAI URL"
+      }
+    ],
+    "configuration": {
+      "title": "tokspur",
+      "properties": {
+        "tokspur.port": {
+          "type": "number",
+          "default": 18081,
+          "description": "Loopback TCP port for `tokspur serve` (127.0.0.1)."
+        },
+        "tokspur.model": {
+          "type": "string",
+          "enum": [
+            "qwen4",
+            "flash-next"
+          ],
+          "default": "qwen4",
+          "description": "Default tokspur model (`qwen4` for 32 to 96 GB Macs, `flash-next` from 128 GB)."
+        },
+        "tokspur.drafter": {
+          "type": "string",
+          "enum": [
+            "dflash2",
+            "mtp",
+            "off"
+          ],
+          "default": "dflash2",
+          "description": "Speculative decoding drafter setting."
+        },
+        "tokspur.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python 3.10 or later executable used to run the bundled tokspur MCP server."
+        }
+      }
+    }
+  }
+}

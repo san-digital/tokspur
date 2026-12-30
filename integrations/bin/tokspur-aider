@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Launch Aider (`aider`) backed by 100% local Apple Silicon Metal via tokspur.
+
+Configures `OPENAI_API_BASE=http://127.0.0.1:18081/v1`, resolves tokspur's `0600`
+Bearer key, supplies an offline LiteLLM model-metadata file matching the active
+`tokspur plan` context window, and starts `aider --model openai/tokspur`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+_LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _find_tokspur() -> str | None:
+    for cand in (
+        os.environ.get("TOKSPUR_BIN"),
+        str(Path.home() / ".local" / "bin" / "tokspur"),
+        shutil.which("tokspur"),
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _resolve_key_and_context(tokspur_bin: str | None) -> tuple[str, int]:
+    key = os.environ.get("TOKSPUR_API_KEY", "").strip()
+    ctx_tokens = 65536
+    if tokspur_bin:
+        env = dict(os.environ)
+        env["TOKSPUR_AUTO_UPDATE"] = "0"
+        if not key:
+            k_res = subprocess.run([tokspur_bin, "key"], capture_output=True, text=True, env=env, check=False)
+            if k_res.returncode == 0 and k_res.stdout.strip():
+                first = k_res.stdout.strip().splitlines()[0].strip()
+                if first and " " not in first:
+                    key = first
+        p_res = subprocess.run([tokspur_bin, "plan"], capture_output=True, text=True, env=env, check=False)
+        if p_res.returncode == 0 and p_res.stdout.strip().startswith("{"):
+            try:
+                ctx_tokens = int(json.loads(p_res.stdout).get("context_tokens") or 65536)
+            except Exception:
+                pass
+    if not key:
+        sr_base = Path(os.environ.get("TOKSPUR_STATE_ROOT") or (Path.home() / "Library/Application Support/tokspur/data"))
+        if sr_base.is_dir():
+            for p in [*sorted(sr_base.glob(".tokspur*/state/api-key")), sr_base / "state/api-key"]:
+                if p.is_file():
+                    try:
+                        val = p.read_text(encoding="utf-8").strip()
+                        if val:
+                            key = val
+                            break
+                    except OSError:
+                        pass
+    return (key or "tokspur-local", ctx_tokens)
+
+
+def _server_listening(port: int, key: str) -> bool:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/models",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    try:
+        with _LOOPBACK.open(req, timeout=1.2) as resp:
+            return resp.status == 200
+    except urllib.error.HTTPError as exc:
+        return exc.code in (401, 403)
+    except Exception:
+        return False
+
+
+def _merge_no_proxy(env: dict[str, str]) -> None:
+    for var in ("NO_PROXY", "no_proxy"):
+        existing = [p.strip() for p in env.get(var, "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in existing:
+                existing.append(host)
+        env[var] = ",".join(existing)
+
+
+def main() -> int:
+    port = int(os.environ.get("TOKSPUR_PORT", "18081"))
+    tokspur_bin = _find_tokspur()
+    key, ctx_tokens = _resolve_key_and_context(tokspur_bin)
+    listening = _server_listening(port, key)
+    aider_bin = (
+        os.environ.get("AIDER_BIN")
+        or shutil.which("aider")
+        or (str(Path.home() / ".local/bin/aider") if (Path.home() / ".local/bin/aider").is_file() else None)
+    )
+
+    user_args = list(sys.argv[1:])
+    if "--check" in user_args:
+        print(
+            json.dumps(
+                {
+                    "aider_bin": aider_bin,
+                    "openai_api_base": f"http://127.0.0.1:{port}/v1",
+                    "tokspur_server_listening": listening,
+                    "context_tokens": ctx_tokens,
+                    "has_api_key": key != "tokspur-local",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not aider_bin:
+        sys.stderr.write("tokspur-aider: `aider` CLI was not found (`uv tool install aider-chat`).\n")
+        return 1
+
+    if not listening:
+        sys.stderr.write(
+            f"tokspur-aider: warning: `tokspur serve` is not currently listening on 127.0.0.1:{port}.\n"
+            "Start it first (e.g. `tokspur --model qwen4 serve --speed-preset --drafter dflash2`).\n"
+        )
+
+    env = dict(os.environ)
+    env["OPENAI_API_BASE"] = f"http://127.0.0.1:{port}/v1"
+    env["OPENAI_API_KEY"] = key
+    _merge_no_proxy(env)
+
+    metadata = {
+        "openai/tokspur": {
+            "max_tokens": 16384,
+            "max_input_tokens": ctx_tokens,
+            "max_output_tokens": 16384,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_function_calling": True,
+        }
+    }
+
+    fd, meta_path = tempfile.mkstemp(prefix="tokspur-aider-meta-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(metadata, fh)
+        cmd = [aider_bin]
+        if not any(a in ("--model", "-m") or a.startswith("--model=") for a in user_args):
+            cmd.extend(["--model", "openai/tokspur"])
+        if not any(a == "--model-metadata-file" or a.startswith("--model-metadata-file=") for a in user_args):
+            cmd.extend(["--model-metadata-file", meta_path])
+        cmd.extend(user_args)
+        try:
+            return subprocess.call(cmd, env=env)
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        try:
+            os.unlink(meta_path)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

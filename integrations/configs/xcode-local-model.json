@@ -1,0 +1,11 @@
+{
+  "_comment": "Apple Xcode (Xcode 26+) -> Settings -> Intelligence -> Add a Model Provider -> Locally Hosted. Paste URL http://127.0.0.1:18081, port 18081, and Authorization header `Bearer <output of tokspur key>`.",
+  "displayName": "tokspur Local Metal",
+  "baseURL": "http://127.0.0.1:18081",
+  "chatCompletionsEndpoint": "http://127.0.0.1:18081/v1/chat/completions",
+  "modelsEndpoint": "http://127.0.0.1:18081/v1/models",
+  "modelIdentifier": "tokspur",
+  "apiKeyHeader": "Authorization",
+  "apiKeyPrefix": "Bearer ",
+  "apiKeyCommand": "tokspur key"
+}

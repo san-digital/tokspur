@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Launch Google Gemini CLI (`gemini`) backed by local Apple Silicon Metal via tokspur.
+
+Automatically starts the local tokspur Gemini `/v1beta` gateway (`127.0.0.1:18082`)
+and launches `gemini` with `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:18082`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+_LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _gateway_healthy(port: int) -> bool:
+    try:
+        with _LOOPBACK.open(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _resolve_key() -> str:
+    env_key = os.environ.get("TOKSPUR_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    for cand in (
+        os.environ.get("TOKSPUR_BIN"),
+        str(Path.home() / ".local" / "bin" / "tokspur"),
+        shutil.which("tokspur"),
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            env = dict(os.environ)
+            env["TOKSPUR_AUTO_UPDATE"] = "0"
+            res = subprocess.run([cand, "key"], capture_output=True, text=True, env=env, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                first = res.stdout.strip().splitlines()[0].strip()
+                if first and " " not in first:
+                    return first
+            break
+    sr_base = Path(os.environ.get("TOKSPUR_STATE_ROOT") or (Path.home() / "Library/Application Support/tokspur/data"))
+    if sr_base.is_dir():
+        for p in [*sorted(sr_base.glob(".tokspur*/state/api-key")), sr_base / "state/api-key"]:
+            if p.is_file():
+                try:
+                    val = p.read_text(encoding="utf-8").strip()
+                    if val:
+                        return val
+                except OSError:
+                    pass
+    return "tokspur-local"
+
+
+def _merge_no_proxy(env: dict[str, str]) -> None:
+    for var in ("NO_PROXY", "no_proxy"):
+        existing = [p.strip() for p in env.get(var, "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in existing:
+                existing.append(host)
+        env[var] = ",".join(existing)
+
+
+def main() -> int:
+    gw_port = int(os.environ.get("TOKSPUR_GEMINI_PORT", "18082"))
+    ts_port = int(os.environ.get("TOKSPUR_PORT", "18081"))
+    here = Path(__file__).resolve().parent
+    gw_script = here / "tokspur_gemini_gateway.py"
+    gemini_bin = os.environ.get("GEMINI_BIN") or shutil.which("gemini")
+    key = _resolve_key()
+
+    user_args = list(sys.argv[1:])
+    if "--check" in user_args:
+        print(
+            json.dumps(
+                {
+                    "gemini_bin": gemini_bin,
+                    "gateway_url": f"http://127.0.0.1:{gw_port}",
+                    "gateway_healthy": _gateway_healthy(gw_port),
+                    "tokspur_port": ts_port,
+                    "has_api_key": key != "tokspur-local",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not _gateway_healthy(gw_port):
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(gw_script),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(gw_port),
+                "--tokspur-url",
+                f"http://127.0.0.1:{ts_port}/v1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(25):
+            if _gateway_healthy(gw_port):
+                break
+            time.sleep(0.1)
+
+    if not gemini_bin:
+        sys.stderr.write(
+            f"tokspur-gemini: Gemini /v1beta gateway is live at http://127.0.0.1:{gw_port}\n"
+            "Install Gemini CLI (`npm i -g @google/gemini-cli`), then run `tokspur-gemini`.\n"
+        )
+        return 1
+
+    env = dict(os.environ)
+    env["GEMINI_API_KEY"] = key
+    env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{gw_port}"
+    env["GEMINI_MODEL"] = "tokspur"
+    _merge_no_proxy(env)
+
+    has_model_flag = any(
+        a in ("--model", "-m") or a.startswith("--model=") or a.startswith("-m=")
+        for a in user_args
+    )
+    cmd = [gemini_bin, *(["--model", "tokspur"] if not has_model_flag else []), *user_args]
+    try:
+        return subprocess.call(cmd, env=env)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

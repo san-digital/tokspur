@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Manage the opt-in Streamable HTTP MCP Connector for OpenAI ChatGPT (macOS & Web).
+
+Starts `tokspur_ag_mcp.py --transport streamable-http` strictly on loopback
+`127.0.0.1:18083/mcp` with a cryptographic `0600` Bearer token and default-ON
+`--cloud-redaction` (so raw confidential contract prose never leaves your Mac).
+Optionally launches `cloudflared` or `tailscale` HTTPS tunneling when `--tunnel`
+is requested.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+_LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_TRYCF_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+
+def _default_data_dir() -> Path:
+    return Path(
+        os.environ.get(
+            "TOKSPUR_MCP_DATA_DIR",
+            str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "tokspur"),
+        )
+    ).expanduser()
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _pid_matches(pid: int | None, expected_tokens: tuple[str, ...]) -> bool:
+    if not _pid_alive(pid):
+        return False
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        cmdline = res.stdout.strip().lower()
+        return bool(cmdline) and any(t.lower() in cmdline for t in expected_tokens)
+    except Exception:
+        return False
+
+
+def _write_text_0600_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    tmp.replace(path)
+
+
+def _read_receipt(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _ensure_token(token_file: Path, rotate: bool = False) -> str:
+    if not rotate and token_file.is_file():
+        existing = token_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    tok = "ts_mcp_" + secrets.token_urlsafe(32)
+    _write_text_0600_atomic(token_file, tok + "\n")
+    return tok
+
+
+def _probe_health(port: int) -> dict | None:
+    try:
+        with _LOOPBACK.open(f"http://127.0.0.1:{port}/healthz", timeout=1.2) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="tokspur Streamable HTTP MCP Connector for ChatGPT")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", help="Start the local Streamable HTTP MCP connector")
+    p_start.add_argument("--port", type=int, default=18083, help="Loopback port (default 18083)")
+    p_start.add_argument(
+        "--tunnel",
+        choices=["none", "cloudflared", "tailscale"],
+        default="none",
+        help="Optional HTTPS tunnel helper for ChatGPT cloud connectors",
+    )
+    p_start.add_argument(
+        "--allow-cloud-egress",
+        action="store_true",
+        help="Disable automatic cloud redaction (WARNING: allows raw local text in ChatGPT responses)",
+    )
+
+    p_stop = sub.add_parser("stop", help="Stop the connector and any managed tunnel")
+    p_stop.add_argument("--port", type=int, default=18083)
+
+    p_status = sub.add_parser("status", help="Show connector status JSON")
+    p_status.add_argument("--port", type=int, default=18083)
+
+    sub.add_parser("token", help="Print the 0600 Connector Bearer token (e.g. `| pbcopy`)")
+    sub.add_parser("rotate-token", help="Rotate the 0600 Connector Bearer token")
+
+    args = parser.parse_args()
+    data_dir = _default_data_dir()
+    logs_dir = data_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    token_file = data_dir / "chatgpt-connector-token"
+    receipt_file = data_dir / "chatgpt-connector.json"
+
+    if args.cmd == "token":
+        print(_ensure_token(token_file, rotate=False))
+        return 0
+
+    if args.cmd == "rotate-token":
+        tok = _ensure_token(token_file, rotate=True)
+        print(f"Rotated connector bearer token ({tok[:10]}...{tok[-4:]}) in {token_file}")
+        return 0
+
+    if args.cmd == "stop":
+        if receipt_file.is_file():
+            try:
+                meta = json.loads(receipt_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                meta = {}
+            for k, tokens in (("tunnel_pid", ("cloudflared", "tailscale")), ("pid", ("tokspur_ag_mcp",))):
+                pid = meta.get(k)
+                if _pid_matches(pid, tokens):
+                    try:
+                        os.kill(int(pid), signal.SIGTERM)
+                    except OSError:
+                        pass
+            try:
+                receipt_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print("Stopped tokspur ChatGPT Streamable HTTP connector.")
+        return 0
+
+    if args.cmd == "status":
+        health = _probe_health(args.port)
+        meta = _read_receipt(receipt_file)
+        tok = _ensure_token(token_file, rotate=False)
+        tunnel_alive = _pid_matches(meta.get("tunnel_pid"), ("cloudflared", "tailscale"))
+        out = {
+            "running": health is not None,
+            "local_mcp_url": f"http://127.0.0.1:{args.port}/mcp",
+            "cloud_redaction": health.get("cloud_redaction", True) if health else True,
+            "tunnel_url": meta.get("tunnel_url") if tunnel_alive else None,
+            "token_masked": f"{tok[:10]}...{tok[-4:]}",
+            "token_file": str(token_file),
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    # `start`
+    tok = _ensure_token(token_file, rotate=False)
+    mcp_script = Path(__file__).resolve().parent / "tokspur_ag_mcp.py"
+    existing_meta = _read_receipt(receipt_file)
+    health = _probe_health(args.port)
+    prev_pid = existing_meta.get("pid")
+    pid: int | None = prev_pid if _pid_matches(prev_pid, ("tokspur_ag_mcp",)) else None
+
+    # If connector is running with mismatched cloud-redaction setting, restart it so --allow-cloud-egress / default redaction takes effect!
+    desired_redaction = not args.allow_cloud_egress
+    if health is not None and bool(health.get("cloud_redaction", True)) != desired_redaction and pid is not None:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            time.sleep(0.25)
+        except OSError:
+            pass
+        health = None
+        pid = None
+
+    if health is None:
+        log_path = logs_dir / "chatgpt-connector.log"
+        cmd = [
+            sys.executable,
+            str(mcp_script),
+            "--transport",
+            "streamable-http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(args.port),
+            "--data-dir",
+            str(data_dir),
+            "--allow-tunnel-hosts",
+        ]
+        if args.allow_cloud_egress:
+            cmd.append("--allow-cloud-egress")
+        with log_path.open("a", encoding="utf-8") as fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            pid = proc.pid
+        for _ in range(25):
+            health = _probe_health(args.port)
+            if health is not None:
+                break
+            time.sleep(0.12)
+        if health is None:
+            sys.stderr.write(f"Failed to start Streamable HTTP MCP on 127.0.0.1:{args.port}\n")
+            return 1
+
+    prev_tunnel_pid = existing_meta.get("tunnel_pid")
+    tunnel_pid: int | None = prev_tunnel_pid if _pid_matches(prev_tunnel_pid, ("cloudflared", "tailscale")) else None
+    tunnel_url: str | None = existing_meta.get("tunnel_url") if tunnel_pid else None
+    if args.tunnel == "cloudflared":
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            sys.stderr.write(
+                "Note: `cloudflared` is not installed (`brew install cloudflared`). "
+                f"Connector is live locally at http://127.0.0.1:{args.port}/mcp.\n"
+            )
+        elif not tunnel_url:
+            tlog = logs_dir / "cloudflared-tunnel.log"
+            tlog.write_text("", encoding="utf-8")
+            with tlog.open("a", encoding="utf-8") as tfh:
+                tproc = subprocess.Popen(
+                    [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{args.port}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=tfh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                tunnel_pid = tproc.pid
+            for _ in range(40):
+                txt = tlog.read_text(encoding="utf-8", errors="replace")
+                m = _TRYCF_RE.search(txt)
+                if m:
+                    tunnel_url = m.group(0) + "/mcp"
+                    break
+                time.sleep(0.2)
+    elif args.tunnel == "tailscale":
+        print(f"To expose via Tailscale Funnel, run: tailscale funnel {args.port}")
+
+    receipt_data = {
+        "pid": pid,
+        "port": args.port,
+        "cloud_redaction": not args.allow_cloud_egress,
+        "tunnel_pid": tunnel_pid,
+        "tunnel_url": tunnel_url,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _write_text_0600_atomic(receipt_file, json.dumps(receipt_data, indent=2) + "\n")
+
+    public_hint = tunnel_url or f"https://<your-https-tunnel-domain>/mcp  (forwarding to http://127.0.0.1:{args.port}/mcp)"
+    print(f"tokspur Streamable HTTP MCP Connector is LIVE (Cloud Redaction: {'OFF' if args.allow_cloud_egress else 'ON'})")
+    print(f"  Local endpoint : http://127.0.0.1:{args.port}/mcp")
+    print(f"  ChatGPT URL    : {public_hint}")
+    print(f"  Bearer token   : {tok[:10]}...{tok[-4:]}  (copy full token with: `{Path(__file__).name} token | pbcopy`)")
+    print("\nIn ChatGPT (macOS App or Web) -> Settings -> Connectors -> Create:")
+    print("  1. Paste the HTTPS `/mcp` URL above")
+    print("  2. Select Bearer Authentication and paste the token from `tokspur-chatgpt-connector token`")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

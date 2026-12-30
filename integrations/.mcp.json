@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "tokspur": {
+      "command": "python3",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT:-.}/bin/tokspur_ag_mcp.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0"
+      }
+    }
+  }
+}

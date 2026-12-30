@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/bin/tokspur_ag_mcp.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0"
+      }
+    }
+  }
+}

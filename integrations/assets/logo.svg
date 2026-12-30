@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" role="img" aria-labelledby="tokspur-icon-title">
+  <title id="tokspur-icon-title">tokspur</title>
+  <style>
+    #tokspur-icon-letter { fill: #17140F; }
+    #tokspur-icon-spur { fill: #E8441C; }
+    @media (prefers-color-scheme: dark) {
+      #tokspur-icon-letter { fill: #F5F0E6; }
+      #tokspur-icon-spur { fill: #FF6A3D; }
+    }
+  </style>
+  <g transform="translate(80 80) scale(0.82) translate(-80 -80)">
+    <path id="tokspur-icon-letter" d="M28 68L49 68L49 44L28 44ZM48 111L76 111L76 16L48 16ZM48 110A36 34 0 0 0 84 144L84 120A8 10 0 0 1 76 110ZM83 144L90 144L90 120L83 120Z"/>
+    <path id="tokspur-icon-spur" d="M86 68L120 68L132 44L86 44Z"/>
+  </g>
+</svg>

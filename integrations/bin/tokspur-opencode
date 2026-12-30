@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Launch OpenCode (`opencode`) backed by 100% local Apple Silicon Metal via tokspur.
+
+Injects an ephemeral `OPENCODE_CONFIG_CONTENT` provider (`tokspur/tokspur` on
+`http://127.0.0.1:18081/v1`) and local `stdio` MCP server without modifying the
+user's default cloud OpenCode configuration.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+_LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _find_tokspur() -> str | None:
+    for cand in (
+        os.environ.get("TOKSPUR_BIN"),
+        str(Path.home() / ".local" / "bin" / "tokspur"),
+        shutil.which("tokspur"),
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _resolve_key_and_context(tokspur_bin: str | None) -> tuple[str, int]:
+    key = os.environ.get("TOKSPUR_API_KEY", "").strip()
+    ctx_tokens = 65536
+    if tokspur_bin:
+        env = dict(os.environ)
+        env["TOKSPUR_AUTO_UPDATE"] = "0"
+        if not key:
+            k_res = subprocess.run([tokspur_bin, "key"], capture_output=True, text=True, env=env, check=False)
+            if k_res.returncode == 0 and k_res.stdout.strip():
+                first = k_res.stdout.strip().splitlines()[0].strip()
+                if first and " " not in first:
+                    key = first
+        p_res = subprocess.run([tokspur_bin, "plan"], capture_output=True, text=True, env=env, check=False)
+        if p_res.returncode == 0 and p_res.stdout.strip().startswith("{"):
+            try:
+                ctx_tokens = int(json.loads(p_res.stdout).get("context_tokens") or 65536)
+            except Exception:
+                pass
+    if not key:
+        sr_base = Path(os.environ.get("TOKSPUR_STATE_ROOT") or (Path.home() / "Library/Application Support/tokspur/data"))
+        if sr_base.is_dir():
+            for p in [*sorted(sr_base.glob(".tokspur*/state/api-key")), sr_base / "state/api-key"]:
+                if p.is_file():
+                    try:
+                        val = p.read_text(encoding="utf-8").strip()
+                        if val:
+                            key = val
+                            break
+                    except OSError:
+                        pass
+    return (key or "tokspur-local", ctx_tokens)
+
+
+def _server_listening(port: int, key: str) -> bool:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/models",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    try:
+        with _LOOPBACK.open(req, timeout=1.2) as resp:
+            return resp.status == 200
+    except urllib.error.HTTPError as exc:
+        return exc.code in (401, 403)
+    except Exception:
+        return False
+
+
+def _merge_no_proxy(env: dict[str, str]) -> None:
+    for var in ("NO_PROXY", "no_proxy"):
+        existing = [p.strip() for p in env.get(var, "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in existing:
+                existing.append(host)
+        env[var] = ",".join(existing)
+
+
+def main() -> int:
+    port = int(os.environ.get("TOKSPUR_PORT", "18081"))
+    tokspur_bin = _find_tokspur()
+    key, ctx_tokens = _resolve_key_and_context(tokspur_bin)
+    listening = _server_listening(port, key)
+    opencode_bin = os.environ.get("OPENCODE_BIN") or shutil.which("opencode")
+    mcp_script = Path(__file__).resolve().parent / "tokspur_ag_mcp.py"
+
+    user_args = list(sys.argv[1:])
+    if "--check" in user_args:
+        print(
+            json.dumps(
+                {
+                    "opencode_bin": opencode_bin,
+                    "openai_base_url": f"http://127.0.0.1:{port}/v1",
+                    "tokspur_server_listening": listening,
+                    "context_tokens": ctx_tokens,
+                    "has_api_key": key != "tokspur-local",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not opencode_bin:
+        sys.stderr.write("tokspur-opencode: `opencode` CLI was not found (`npm i -g opencode-ai`).\n")
+        return 1
+
+    env = dict(os.environ)
+    env["TOKSPUR_API_KEY"] = key
+    env["OPENAI_API_KEY"] = key
+    _merge_no_proxy(env)
+
+    inline_cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "tokspur/tokspur",
+        "provider": {
+            "tokspur": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "tokspur Local Metal",
+                "options": {
+                    "baseURL": f"http://127.0.0.1:{port}/v1",
+                    "apiKey": "{env:TOKSPUR_API_KEY}",
+                },
+                "models": {
+                    "tokspur": {
+                        "name": "tokspur (Apple Silicon Metal)",
+                        "limit": {"context": ctx_tokens, "output": 16384},
+                    }
+                },
+            }
+        },
+        "mcp": {
+            "tokspur": {
+                "type": "local",
+                "command": [sys.executable, str(mcp_script)],
+                "enabled": True,
+                "environment": {"PYTHONUNBUFFERED": "1", "TOKSPUR_AUTO_UPDATE": "0"},
+            }
+        },
+    }
+    env.setdefault("OPENCODE_CONFIG_CONTENT", json.dumps(inline_cfg))
+
+    has_model_flag = any(
+        a in ("--model", "-m") or a.startswith("--model=") or a.startswith("-m=")
+        for a in user_args
+    )
+    cmd = [opencode_bin, *(["--model", "tokspur/tokspur"] if not has_model_flag else []), *user_args]
+    try:
+        return subprocess.call(cmd, env=env)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

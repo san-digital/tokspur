@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "tokspur": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@tokspur/mcp"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0"
+      },
+      "disabled": false,
+      "alwaysAllow": [
+        "open_tokspur",
+        "tokspur_status",
+        "inspect_document",
+        "inspect_clause",
+        "search_corpus",
+        "review_status"
+      ]
+    }
+  }
+}

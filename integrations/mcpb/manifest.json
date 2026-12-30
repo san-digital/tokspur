@@ -1,0 +1,60 @@
+{
+  "manifest_version": "0.3",
+  "name": "tokspur",
+  "display_name": "tokspur",
+  "version": "1.2.0",
+  "description": "Local Apple silicon Metal inference, clause-by-clause contract review and tokspur panel.",
+  "long_description": "Connects Claude Desktop to your local Apple silicon tokspur server over stdio MCP. Includes the tokspur panel (SEP-1865 interactive UI), server controls (doctor, plan, serve, stop, pull), local chat requests with file attachments on 127.0.0.1 and contract review tools with Word tracked changes.",
+  "author": {
+    "name": "San Digital",
+    "url": "https://tokspur.com"
+  },
+  "homepage": "https://tokspur.com",
+  "documentation": "https://tokspur.com/docs/integrations/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/san-digital/tokspur"
+  },
+  "license": "Apache-2.0",
+  "icon": "icon.png",
+  "server": {
+    "type": "python",
+    "entry_point": "bin/tokspur_ag_mcp.py",
+    "mcp_config": {
+      "command": "python3",
+      "args": [
+        "${__dirname}/bin/tokspur_ag_mcp.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0",
+        "TOKSPUR_STATE_ROOT": "${user_config.state_root}"
+      }
+    }
+  },
+  "user_config": {
+    "state_root": {
+      "type": "directory",
+      "title": "Custom tokspur state folder (optional)",
+      "description": "Leave empty to use ~/Library/Application Support/tokspur/data.",
+      "required": false
+    }
+  },
+  "tools": [
+    { "name": "open_tokspur", "description": "Open the interactive tokspur panel." },
+    { "name": "tokspur_status", "description": "Check Apple silicon hardware plan, doctor readiness and server status." },
+    { "name": "tokspur_serve", "description": "Start local tokspur serve on 127.0.0.1:18081 with DFlash2 or MTP." },
+    { "name": "tokspur_stop", "description": "Stop tokspur serve and release Metal unified memory." },
+    { "name": "tokspur_pull", "description": "Download and verify pinned model and drafter weights." },
+    { "name": "tokspur_chat", "description": "Send a local Metal prompt with optional local file attachments." },
+    { "name": "inspect_document", "description": "Read a .docx, .pdf, .md or .txt contract and return its SHA-256 digest and clauses." },
+    { "name": "inspect_clause", "description": "Inspect sentence spans, defined terms and cross-references for a clause." },
+    { "name": "search_corpus", "description": "Search local policy folders or files with lexical and CJK BM25 ranking." },
+    { "name": "run_review", "description": "Run or resume a local clause-by-clause contract review session." },
+    { "name": "review_status", "description": "Check review session progress and ranked priorities." },
+    { "name": "export_docx", "description": "Export anchored Word comments, summary priorities and optional tracked changes." }
+  ],
+  "compatibility": {
+    "platforms": ["darwin"]
+  }
+}

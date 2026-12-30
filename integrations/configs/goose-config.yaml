@@ -1,0 +1,19 @@
+# Block Goose (`~/.config/goose/config.yaml`) configuration for tokspur
+GOOSE_PROVIDER: openai
+GOOSE_MODEL: tokspur
+OPENAI_HOST: http://127.0.0.1:18081
+OPENAI_BASE_PATH: v1/chat/completions
+
+extensions:
+  tokspur:
+    name: tokspur
+    type: stdio
+    enabled: true
+    cmd: npx
+    args:
+      - -y
+      - "@tokspur/mcp"
+    envs:
+      PYTHONUNBUFFERED: "1"
+      TOKSPUR_AUTO_UPDATE: "0"
+    timeout: 300

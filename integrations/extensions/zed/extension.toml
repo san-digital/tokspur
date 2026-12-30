@@ -1,0 +1,10 @@
+id = "tokspur"
+name = "tokspur"
+version = "1.2.0"
+schema_version = 1
+authors = ["San Digital <office@sandigital.uk>"]
+description = "Local Apple silicon Metal inference and clause-by-clause contract review MCP context server for Zed."
+repository = "https://github.com/san-digital/tokspur"
+
+[context_servers.tokspur]
+name = "tokspur"
