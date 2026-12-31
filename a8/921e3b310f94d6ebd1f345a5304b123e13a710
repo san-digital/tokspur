@@ -1,0 +1,19 @@
+README.md
+  s_a0b760af3edb76::t_76bfe547d63534 12,14,44,139
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a8921e3b310f94d6ebd1f345a5304b123e13a710",
+  "prompts": {},
+  "sessions": {
+    "s_a0b760af3edb76": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cbd6-af83-74d0-871e-310559c56acc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
