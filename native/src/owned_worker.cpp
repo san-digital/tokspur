@@ -779,6 +779,8 @@ struct OwnedWorker::Impl {
                  "TOKSPUR_DUMP_VERIFY_PROFILE",
                  "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
                  "TOKSPUR_S0_TURN_TIMING",
+                 "TOKSPUR_DIAGNOSTIC_GROUP_ROWS",
+                 "TOKSPUR_DIAGNOSTIC_QWEN4_LANES",
              }) {
             if (const char* val = std::getenv(name)) {
                 if (std::string_view(name) == "TOKSPUR_FORCE_METAL32" && std::string_view(val) != "0" && std::string_view(val) != "1")
@@ -909,6 +911,11 @@ struct OwnedWorker::Impl {
                     , options.mtp_depth.value_or(!options.dflash2_dir.empty() ? 7u : 1u)
 #endif
                     );
+                if (const auto* lanes = ready_value.find("live_group_max_unrelated_lanes"); lanes && options.qwen4.has_value()) {
+                    const auto count = lanes->unsigned_integer();
+                    require(*options.qwen4 ? (worker_integer(ready_value, "live_group_prepared_rows") == 16 || count == 2) : count == 4,
+                        "grouped worker lane limit differs from the model policy");
+                }
                 if (options.dflash2_precision)
                     require(worker_field(ready_value, "native_dflash2_precision").string() == *options.dflash2_precision,
                         "owned DFlash2 precision readiness differs");

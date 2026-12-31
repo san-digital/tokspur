@@ -680,6 +680,20 @@ fn cancellation_cases(executable: &Path) {
         fixture.commands() == 2,
         "cancelled context appended without explicit reset",
     );
+    // The caller's own deadline passes during a step that takes 80 ms.
+    worker
+        .request(&request(true, false), soon(), Some(&mut never()), None)
+        .unwrap();
+    cancellation(worker.request(
+        &request(false, true),
+        Instant::now() + Duration::from_millis(30),
+        Some(&mut never()),
+        None,
+    ));
+    check(
+        worker.alive() && fixture.commands() == 4,
+        "an expired request lost the worker",
+    );
     worker
         .request(&request(true, false), soon(), Some(&mut never()), None)
         .unwrap();
@@ -690,7 +704,7 @@ fn cancellation_cases(executable: &Path) {
         Some(&mut |_: &Json| Err(CallbackFailed)),
     ));
     check(
-        !worker.alive() && fixture.commands() == 4,
+        !worker.alive() && fixture.commands() == 6,
         "failed token callback was hidden as a reusable cancellation",
     );
     worker.close().unwrap();

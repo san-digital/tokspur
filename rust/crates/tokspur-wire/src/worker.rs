@@ -665,6 +665,21 @@ fn confirm_verify_rows(ready: &Json, requested: &str) -> Result<()> {
     )
 }
 
+fn confirm_group_lanes(ready: &Json, qwen4: bool) -> Result<()> {
+    if let Some(lanes) = ready.find("live_group_max_unrelated_lanes")? {
+        let count = lanes.unsigned_integer()?;
+        require(
+            if qwen4 {
+                worker_integer(ready, "live_group_prepared_rows")? == 16 || count == 2
+            } else {
+                count == 4
+            },
+            "grouped worker lane limit differs from the model policy",
+        )?;
+    }
+    Ok(())
+}
+
 fn worker_integer(value: &Json, name: &str) -> Result<u64> {
     Ok(worker_field(value, name)?.unsigned_integer()?)
 }
@@ -2360,6 +2375,7 @@ impl OwnedWorker {
                     self.options.mtp_depth.unwrap_or(default_depth),
                 )
                 .map_err(WorkerError::MtpReady)?;
+                confirm_group_lanes(&self.ready_value, self.options.qwen4)?;
                 if let Some(ref prec) = self.options.dflash2_precision {
                     require(
                         worker_field(&self.ready_value, "native_dflash2_precision")?.string()?
@@ -2726,6 +2742,7 @@ impl OwnedWorker {
             ));
         }
         let pace_work = pacing.is_some();
+        let expiry = deadline;
         let deadline = deadline.min(Instant::now() + self.options.step_timeout);
         require(
             Instant::now() < deadline,
@@ -2835,6 +2852,7 @@ impl OwnedWorker {
             command,
             lease,
             before,
+            expiry,
             deadline,
             mtp_reply: mtp_reply.as_mut(),
             #[cfg(feature = "verify8")]
@@ -3170,6 +3188,9 @@ struct Submission<'s, 'a> {
     command: u64,
     lease: u64,
     before: u32,
+    /// The caller's deadline. Passing it cancels the request.
+    expiry: Instant,
+    /// The earlier of `expiry` and the step timeout. A step that outlasts its timeout loses the worker.
     deadline: Instant,
     mtp_reply: Option<&'s mut crate::mtp_wire::MtpWireReply<'a>>,
     #[cfg(feature = "verify8")]
@@ -3195,6 +3216,7 @@ impl OwnedWorker {
             command,
             lease,
             before,
+            expiry,
             deadline,
             mut mtp_reply,
             #[cfg(feature = "verify8")]
@@ -3212,6 +3234,12 @@ impl OwnedWorker {
         let mut write_deadline = deadline;
         let mut write_cancelled = false;
         while sent < bytes.len() {
+            if sent == 0 && Instant::now() >= expiry {
+                self.lane.needs_reset = true;
+                return Err(CommandError::Cancelled(
+                    "owned request cancelled before submission",
+                ));
+            }
             require(
                 Instant::now() < write_deadline,
                 "owned request submission deadline expired",
@@ -3220,7 +3248,12 @@ impl OwnedWorker {
                 return Err(CommandError::Cause(None));
             };
             match sysfd::send(input.as_fd(), &bytes[sent..], 0) {
-                Ok(n) if n > 0 => sent += n,
+                Ok(n) if n > 0 => {
+                    if sent == 0 {
+                        write_deadline = deadline.max(Instant::now() + self.options.drain_timeout);
+                    }
+                    sent += n;
+                }
                 Ok(_) => return Err(CommandError::Cause(None)),
                 Err(error) => match error.raw_os_error() {
                     Some(EINTR) => continue,
@@ -3283,6 +3316,7 @@ impl OwnedWorker {
                     Some(Err(_)) => consumer_failure = true,
                     None => {}
                 }
+                cancellation |= Instant::now() >= expiry;
                 timed_out = Instant::now() >= deadline;
                 if cancellation || timed_out || consumer_failure {
                     self.lane.needs_reset = true;
@@ -3639,7 +3673,7 @@ fn flash_reference_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool> {
     }
 }
 
-const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 14] = [
+const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 16] = [
     "TOKSPUR_KV_MODE",
     "TOKSPUR_AGENT_BATCH",
     "TOKSPUR_QSA_RANGE",
@@ -3654,6 +3688,8 @@ const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 14] = [
     "TOKSPUR_DUMP_VERIFY_PROFILE",
     "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
     "TOKSPUR_S0_TURN_TIMING",
+    "TOKSPUR_DIAGNOSTIC_GROUP_ROWS",
+    "TOKSPUR_DIAGNOSTIC_QWEN4_LANES",
 ];
 
 const PROFILE_STDERR_LINE_LIMIT: usize = 256 * 1024;
@@ -3744,6 +3780,23 @@ mod tests {
                 assert_eq!(
                     confirm_verify_rows(&ready, requested).is_ok(),
                     requested == actual
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worker_confirms_grouped_lanes_for_the_requested_model() {
+        for prepared in [8, 16] {
+            for lanes in 2..=4 {
+                let ready = Json::new_object([
+                    ("live_group_prepared_rows", Json::integer(prepared)),
+                    ("live_group_max_unrelated_lanes", Json::integer(lanes)),
+                ]);
+                assert_eq!(confirm_group_lanes(&ready, false).is_ok(), lanes == 4);
+                assert_eq!(
+                    confirm_group_lanes(&ready, true).is_ok(),
+                    prepared == 16 || lanes == 2
                 );
             }
         }
@@ -4064,6 +4117,8 @@ mod tests {
         ] {
             env.insert(key, OsString::from("1"));
         }
+        env.insert("TOKSPUR_DIAGNOSTIC_GROUP_ROWS", OsString::from("12"));
+        env.insert("TOKSPUR_DIAGNOSTIC_QWEN4_LANES", OsString::from("3"));
         let populated = worker_environment_from(|name| env.get(name).cloned());
         assert_eq!(
             populated,
@@ -4084,6 +4139,8 @@ mod tests {
                 b"TOKSPUR_DUMP_VERIFY_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_PLANAR_UNION_PROFILE=1".to_vec(),
                 b"TOKSPUR_S0_TURN_TIMING=1".to_vec(),
+                b"TOKSPUR_DIAGNOSTIC_GROUP_ROWS=12".to_vec(),
+                b"TOKSPUR_DIAGNOSTIC_QWEN4_LANES=3".to_vec(),
             ]
         );
     }

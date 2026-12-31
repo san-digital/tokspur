@@ -49,6 +49,13 @@ struct VerifyNaxScopeGuard {
 }
 [[nodiscard]] bool verify_nax_qsa_batch_supported(QsaShape shape);
 
+// The estimator runs before entering the verification scope. Count the same Q8 passes as the encoder.
+[[nodiscard]] inline uint64_t verify_nax_q8_passes(const MetalGraph& g, uint32_t steps, bool tile64 = true) {
+    if (steps <= 8u || !g.verify_canonical()) return 1;
+    const bool wide = g.verify_flash_native_m16() || (g.verify_m5_max() && g.qwen4_dflash2_verify());
+    return tile64 && wide ? 1 : 2;
+}
+
 [[nodiscard]] uint64_t verify_nax_projection_dispatches(const MetalGraph& g, GpuMatrix matrix, uint32_t columns, uint32_t rows, uint32_t steps);
 void encode_verify_nax_projection(MetalGraph& g, GpuMatrix matrix, GpuView input, GpuView output, uint32_t columns, uint32_t rows, uint32_t steps);
 [[nodiscard]] bool verify_nax_dense_q8_seg2_supported(const MetalGraph& g, GpuMatrix w0, GpuMatrix w1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps);

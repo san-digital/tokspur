@@ -87,6 +87,20 @@ pub(super) struct State {
     pub dependencies: BTreeMap<String, Json>,
 }
 impl State {
+    /// The clauses reviewed without all of their related clauses, in clause order.
+    pub fn short_of_evidence(&self) -> Vec<&str> {
+        let mut ids: Vec<_> = self
+            .dependencies
+            .iter()
+            .filter(|(_, refs)| {
+                matches!(refs, Json::Array(refs) if refs.iter().any(|r| get(r, "omitted").is_some()))
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        ids.sort_by_key(|id| parse_positive_clause_number(id));
+        ids
+    }
+
     pub fn json(&self) -> Json {
         let map = |m: &BTreeMap<String, Json>| {
             Json::Object(
@@ -318,12 +332,13 @@ fn mentions(text: &str, reference: &str) -> bool {
             })
     })
 }
+/// The related clauses in document order, and the ids of those that did not fit the evidence budget.
 fn related(
     clauses: &[ClauseInput],
     c: &ClauseInput,
     ja: bool,
     legacy: bool,
-) -> Result<Vec<ClauseRegistry>, CliError> {
+) -> Result<(Vec<ClauseRegistry>, Vec<String>), CliError> {
     let normalise = |text: &str| super::locators::normalise_links(text, legacy).to_lowercase();
     let text = normalise(&c.text);
     let articles: BTreeSet<_> = text
@@ -331,6 +346,7 @@ fn related(
         .filter_map(|(i, _)| super::locators::article(&text[i..]))
         .collect();
     let mut out = Vec::new();
+    let mut omitted = Vec::new();
     let mut used = 0usize;
     for other in clauses {
         if c.id == other.id {
@@ -374,18 +390,17 @@ fn related(
         if !(definitions || explicit) {
             continue;
         }
-        used = used.saturating_add(other.text.len());
-        if used > 32768 || out.len() >= 8 {
-            return Err(CliError::Validation(
-                "related clauses exceed the review evidence budget".into(),
-            ));
+        if out.len() >= 8 || used.saturating_add(other.text.len()) > 32768 {
+            omitted.push(other.id.clone());
+            continue;
         }
+        used += other.text.len();
         out.push(
             clause_evidence(&other.id, &other.title, &other.text, ja)
                 .map_err(CliError::Validation)?,
         );
     }
-    Ok(out)
+    Ok((out, omitted))
 }
 pub(super) fn attach(
     reg: &mut ClauseRegistry,
@@ -404,7 +419,8 @@ pub(super) fn attach_for_restore(
     legacy: bool,
 ) -> Result<Json, CliError> {
     let mut receipts = vec![];
-    for item in related(clauses, c, ja, legacy)? {
+    let (items, omitted) = related(clauses, c, ja, legacy)?;
+    for item in items {
         receipts.push(Json::new_object([
             ("clause_id", Json::from(item.clause_id.as_str())),
             ("text_sha256", Json::from(item.clause_sha256.as_str())),
@@ -432,6 +448,12 @@ pub(super) fn attach_for_restore(
             &item.spans,
         );
     }
+    receipts.extend(omitted.iter().map(|id| {
+        Json::new_object([
+            ("clause_id", Json::from(id.as_str())),
+            ("omitted", Json::Bool(true)),
+        ])
+    }));
     Ok(canonical(Json::Array(receipts)))
 }
 
@@ -855,7 +877,7 @@ mod tests {
             ("第三条の二第一項", "3"),
         ] {
             let c = clause("1", "確認", source);
-            let links = related(&clauses, &c, true, false).unwrap();
+            let (links, _) = related(&clauses, &c, true, false).unwrap();
             assert_eq!(
                 links
                     .iter()
@@ -864,6 +886,51 @@ mod tests {
                 [expected, "4"]
             );
         }
+    }
+
+    #[test]
+    fn related_clauses_past_the_budget_are_left_out_and_recorded() {
+        let clause = |id: &str, title: &str, text: &str| ClauseInput {
+            id: id.into(),
+            title: title.into(),
+            text: text.into(),
+            text_sha256: sha256_hex(text.as_bytes()),
+            provenance: None,
+        };
+        let ids = |clauses: &[ClauseInput], c: &ClauseInput, ja: bool| {
+            let (links, omitted) = related(clauses, c, ja, false).unwrap();
+            let links: Vec<_> = links.into_iter().map(|r| r.clause_id).collect();
+            (links, omitted)
+        };
+
+        // Definitions of 33,000 bytes do not fit, and the short clause named after them still does.
+        let definitions = "A term means what it says. ".repeat(1223);
+        let clauses = [
+            clause("1", "Definitions", &definitions),
+            clause("2", "Fees", "The Customer shall pay the Fees."),
+            clause("3", "Survival", "Clause 2 survives."),
+        ];
+        let expected = (vec!["2".to_owned()], vec!["1".to_owned()]);
+        assert_eq!(ids(&clauses, &clauses[2], false), expected);
+
+        // Eight named articles fill the set, so the definitions after them are left out.
+        let mut clauses: Vec<_> = (2..=9)
+            .map(|n| clause(&n.to_string(), &format!("第{n}条（条項）"), "本文。"))
+            .collect();
+        clauses.push(clause("1", "第1条（定義）", "用語を定める。"));
+        let named = (2..=9).map(|n| format!("第{n}条")).collect::<String>();
+        let c = clause("20", "第20条（存続）", &named);
+        let (links, omitted) = ids(&clauses, &c, true);
+        assert_eq!((links.len(), omitted), (8, vec!["1".to_owned()]));
+
+        let mut reg = clause_evidence(&c.id, &c.title, &c.text, true).unwrap();
+        let Json::Array(receipts) = attach(&mut reg, &clauses, &c, true).unwrap() else {
+            panic!("receipts are an array");
+        };
+        assert_eq!(receipts.len(), 9);
+        assert_eq!(string(&receipts[8], "clause_id"), Some("1"));
+        assert_eq!(get(&receipts[8], "omitted"), Some(&Json::Bool(true)));
+        assert!(receipts[..8].iter().all(|r| get(r, "omitted").is_none()));
     }
 
     #[test]

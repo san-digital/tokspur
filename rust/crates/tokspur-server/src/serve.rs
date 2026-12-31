@@ -42,6 +42,7 @@ use crate::http::{Connection, HttpError, JSON_RESPONSE_BYTES, Limits, Listener};
 use crate::native_text::{NativeText, TextError};
 use crate::protocols::{
     ApiProtocol, admit_messages_for_model, admit_responses_for_model, anthropic_error_json,
+    responses_failed_event,
 };
 use crate::request_timing::{
     DeltaKinds, Outcome, PhaseStamps, RequestTiming, delta_kinds, emits_record,
@@ -3113,6 +3114,8 @@ fn run_job(
         )
     });
     let timed_id = RefCell::new(None::<String>);
+    // The response a `/v1/responses` stream opened with, and the events sent since. Sequence numbers start at zero.
+    let responses_started = RefCell::new(None::<(Json, u64)>);
     let mut publication_delay = matches!(worker, live::Dispatch::Live(_)).then_some(Duration::ZERO);
     let cancelled = || {
         shutdown.load(Ordering::SeqCst)
@@ -3175,6 +3178,14 @@ fn run_job(
                 deadline.min(Instant::now() + Duration::from_secs(5)),
                 publication_delay.as_mut(),
             )?;
+            if protocol == ApiProtocol::OpenAiResponses {
+                let mut started = responses_started.borrow_mut();
+                if let Some((_, events)) = started.as_mut() {
+                    *events += 1;
+                } else if let Some(response) = event.find("response")? {
+                    *started = Some((response.clone(), 1));
+                }
+            }
             if timing.is_some() || stream_open.is_some() {
                 let written = Instant::now();
                 let kinds = delta_kinds(event);
@@ -3375,14 +3386,28 @@ fn run_job(
     {
         let reply_deadline = Instant::now() + Duration::from_secs(2);
         let kind = failure_kind(&error, target_started.get());
-        let Ok(payload) =
-            format_endpoint_error(is_anthropic, client_msg.as_bytes(), kind).dump_limited(8192)
+        let failed = responses_started
+            .borrow()
+            .as_ref()
+            .map(|(response, events)| {
+                responses_failed_event(response, *events, client_msg.as_bytes(), kind)
+            });
+        let Ok(payload) = failed
+            .as_ref()
+            .unwrap_or(&format_endpoint_error(
+                is_anthropic,
+                client_msg.as_bytes(),
+                kind,
+            ))
+            .dump_limited(16_384)
         else {
             // The C++ builds this payload outside its inner try: std::terminate.
             std::process::abort();
         };
         let sent = if streaming.get() {
-            let err_event = if is_anthropic {
+            let err_event = if failed.is_some() {
+                Some(b"response.failed".as_slice())
+            } else if is_anthropic {
                 Some(b"error".as_slice())
             } else {
                 None
@@ -7206,7 +7231,8 @@ for raw in sys.stdin:
             continue
         if MODE == "crash":
             sys.exit(1)
-        time.sleep(0.25)
+        # The deadline scenario needs its deadlines to pass while this command runs.
+        time.sleep(1.1 if MODE == "deadline" else 0.25)
         committed += len(toks)
         prime_calls += len(toks)
         batch = req["agent_batch"]
@@ -7261,7 +7287,7 @@ for raw in sys.stdin:
     gscope = req["mtp_generation"]
     if gscope["begin"]:
         gen_id += 1
-    out_ids = [1]
+    out_ids = [ord("H") + 4] if MODE == "stream_crash" else [1]
     for tid in out_ids:
         committed += 1
         prime_calls += 1
@@ -7271,6 +7297,8 @@ for raw in sys.stdin:
             "entropy_words": 0,
             "committed_prefix": committed,
         }}), flush=True)
+    if MODE == "stream_crash":
+        sys.exit(1)
     print(json.dumps(make_done(
         status="stopped",
         finish_reason="stop",
@@ -7306,7 +7334,7 @@ for raw in sys.stdin:
                 known_token_capacity: Some(512),
                 startup_timeout: Duration::from_secs(3),
                 step_timeout: Duration::from_secs(3),
-                drain_timeout: Duration::from_millis(200),
+                drain_timeout: Duration::from_secs(2),
                 ..WorkerOptions::default()
             };
 
@@ -7655,6 +7683,99 @@ for raw in sys.stdin:
             wait_idle(pending, condition);
             assert!(!available.load(Ordering::SeqCst));
         });
+
+        // Scenario 4: every deadline in a wave passes while the worker is busy with it. The jobs expire and the
+        // worker stays available for the next one.
+        run_scenario("deadline", &|pending,
+                                   condition,
+                                   available,
+                                   _state_dir,
+                                   cmd_log| {
+            let now = Instant::now();
+            // Shorter than the worker takes over the wave, and long enough for a slow machine to submit it.
+            let (j1, p1) = build_job("A", Some(7), 0.95, now + Duration::from_secs(1));
+            let (j2, p2) = build_job("B", Some(7), 0.95, now + Duration::from_secs(1));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(j1);
+                q.admit(j2);
+            }
+            condition.notify_all();
+            for resp in [answered(p1), answered(p2)] {
+                assert!(resp.starts_with("HTTP/1.1 408 "), "{resp}");
+            }
+            wait_idle(pending, condition);
+            assert!(
+                std::fs::read_to_string(cmd_log)
+                    .unwrap()
+                    .contains(r#""has_batch": true"#),
+                "the wave never reached the worker"
+            );
+            assert!(available.load(Ordering::SeqCst));
+            let (next, peer) =
+                build_job("C", Some(7), 0.95, Instant::now() + Duration::from_secs(3));
+            pending.lock().unwrap().admit(next);
+            condition.notify_all();
+            let resp = answered(peer);
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+            wait_idle(pending, condition);
+        });
+
+        // Scenario 5: the worker fails once a `/v1/responses` stream has begun. The stream ends with
+        // `response.failed`, carrying a code that Codex does not retry.
+        run_scenario(
+            "stream_crash",
+            &|pending, condition, available, _state_dir, _cmd_log| {
+                let (mut job, peer) =
+                    build_job("A", Some(7), 0.95, Instant::now() + Duration::from_secs(3));
+                job.protocol = ApiProtocol::OpenAiResponses;
+                job.agent = None;
+                job.admitted = admit_responses_for_model(
+                &tokspur_json::parse_json(
+                    br#"{"model":"tokspur","input":"hello codex","max_output_tokens":64,"stream":true}"#,
+                )
+                .unwrap(),
+                b"tokspur",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                65_536,
+                true,
+            )
+            .unwrap();
+                pending.lock().unwrap().admit(job);
+                condition.notify_all();
+                let resp = answered(peer);
+                wait_idle(pending, condition);
+                assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+                assert!(!available.load(Ordering::SeqCst));
+                let events: Vec<Json> = resp
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| tokspur_json::parse_json(data.as_bytes()).unwrap())
+                    .collect();
+                let field = |value: &Json, key: &str| value.find(key).unwrap().unwrap().clone();
+                for (index, event) in events.iter().enumerate() {
+                    assert_eq!(field(event, "sequence_number"), Json::integer(index as u64));
+                }
+                let (first, last) = (events.first().unwrap(), events.last().unwrap());
+                assert_eq!(field(first, "type"), Json::from("response.created"));
+                assert_eq!(field(last, "type"), Json::from("response.failed"));
+                assert!(resp.contains("event: response.failed\n"), "{resp}");
+                let response = field(last, "response");
+                assert_eq!(
+                    field(&response, "id"),
+                    field(&field(first, "response"), "id")
+                );
+                assert_eq!(field(&response, "status"), Json::from("failed"));
+                let error = field(&response, "error");
+                assert_eq!(field(&error, "code"), Json::from("invalid_prompt"));
+                assert_eq!(
+                    field(&error, "type"),
+                    Json::from("generation_failed_no_retry")
+                );
+                assert!(!field(&error, "message").string().unwrap().is_empty());
+            },
+        );
     }
 }
 

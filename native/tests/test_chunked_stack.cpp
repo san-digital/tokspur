@@ -145,10 +145,30 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, b
             for(uint32_t j=0;j<256;++j)rows[uint64_t(t)*256+j]=float(int((t*13+j*7)%131)-65)/997;
             for(uint32_t j=0;j<4;++j)memory[uint64_t(t)*4+j]=float(int(ids.rows[j]%17)-8)/32;}
         std::optional<CommandTiming> timing;
-        const auto run = [&](uint32_t at, uint32_t n) {
+        const auto run = [&](uint32_t at, uint32_t n, bool emit_logits = true) {
             return candidate.step_known(std::span(tokens).subspan(at, n), std::span(rows).subspan(uint64_t(at) * 256, uint64_t(n) * 256),
-                std::span(memory).subspan(uint64_t(at) * 4, uint64_t(n) * 4), true, &timing);
+                std::span(memory).subspan(uint64_t(at) * 4, uint64_t(n) * 4), emit_logits, &timing);
         };
+#if defined(TOKSPUR_PRIVATE_HTTP_PREFILL512) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+        if (!point) {
+            // Leave unrelated rows in prefill scratch before scoring a scalar tail.
+            static_cast<void>(run(0, 8));
+            const auto tail = run(8, 1);
+            const auto best = std::max_element(tail.logits.begin(), tail.logits.end());
+            double sum = 0.0;
+            for (float value : tail.logits) sum += std::exp(double(value) - double(*best));
+            const double expected = std::log(sum) + double(*best) - double(tail.logits[tokens[9]]);
+            const auto expected_top = uint32_t(best - tail.logits.begin());
+            candidate.reset();
+            static_cast<void>(run(0, 8, false));
+            static_cast<void>(run(8, 1, false));
+            std::array<TextStack::KnownPositionScore, 1> scores{};
+            candidate.score_last_known_chunk_targets(1, std::span(tokens).subspan(9, 1), scores);
+            require(scores[0].top1_id == expected_top &&
+                    std::abs(scores[0].nll - expected) < 1e-4, "single-row score differs from ordinary logits");
+            candidate.reset();
+        }
+#endif
         const auto original_head=g.read(f.weights.output.view);auto bad=original_head;
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
         const uint16_t inf=0x7c00;std::memcpy(bad.data(),&inf,2);
@@ -1782,12 +1802,13 @@ void qwen4_chunked_prefill_case(const char* library) {
 // This rules out 5+3, 2+3+3 and 3+2+3 at capacity 8, and 3+5+2+6 (offset 10, 8-row tile -> 18) at capacity 16 while admitting 3+5+6+2.
 static_assert([] {
     constexpr std::array<uint32_t, 17> limit8{8, 4, 4, 4, 4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<uint32_t, 17> limit12{8, 8, 8, 8, 8, 4, 4, 4, 4, 2, 2, 0, 0, 0, 0, 0, 0};
     constexpr std::array<uint32_t, 17> limit16{8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 2, 2, 0, 0};
     for (uint32_t offset = 0; offset <= 16; ++offset) {
         for (uint32_t steps = 0; steps <= 9; ++steps) {
             if (live_group_tile_fits(offset, steps, 8) != (steps >= 2 && steps <= limit8[offset])) return false;
             if (live_group_tile_fits(offset, steps, 16) != (steps >= 2 && steps <= limit16[offset])) return false;
-            if (live_group_tile_fits(offset, steps, 12)) return false;
+            if (live_group_tile_fits(offset, steps, 12) != (steps >= 2 && steps <= limit12[offset])) return false;
         }
     }
     return !live_group_tile_fits(UINT32_MAX, 2, 8) && !live_group_tile_fits(0, UINT32_MAX, 16);
@@ -2254,6 +2275,12 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
     run_and_compare(std::array<RoundLaneSpec, 2>{{{0u, 560u, 4u, 4u, true, false}, {2u, 570u, 2u, 1u, true, true}}},
         "2-lane 4+2 single rollback");
 
+    // The first tile spans eight rows but the second lane starts after the actual first width.
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{1u, 670u, 5u, 1u, true, true}, {3u, 680u, 2u, 2u, true, true}}},
+        "2-lane 5+2 padded tile with fallback logits");
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{3u, 690u, 6u, 5u, true, false}, {1u, 700u, 2u, 1u, false, false}}},
+        "2-lane 6+2 dual rollback");
+
     // 3. Three lanes and four lanes with mixed partial rollback.
     if (flash_next) {
         run_and_compare(std::array<RoundLaneSpec, 3>{{{0u, 580u, 3u, 2u, true, false}, {1u, 590u, 3u, 1u, true, false}, {2u, 600u, 2u, 2u, true, false}}},
@@ -2264,6 +2291,22 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
     }
     run_and_compare(std::array<RoundLaneSpec, 4>{{{3u, 610u, 2u, 1u, true, false}, {0u, 620u, 2u, 2u, true, false}, {1u, 630u, 2u, 1u, false, false}, {2u, 640u, 2u, 2u, true, true}}},
         "4-lane 2+2+2+2 mixed rollback");
+
+    // Cover every tail following the first eight rows, including mixed rollback and full logit reads.
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{0u, 910u, 5u, 2u, true, true}, {1u, 920u, 4u, 4u, false, false}}},
+        "9 rows with a single-row tail");
+    run_and_compare(std::array<RoundLaneSpec, 2>{{{2u, 910u, 6u, 5u, true, false}, {1u, 920u, 4u, 1u, true, true}}},
+        "10 rows with rollback in both lanes");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{1u, 910u, 5u, 5u, true, true}, {0u, 920u, 4u, 3u, false, false}, {3u, 930u, 2u, 1u, true, true}}},
+        "11 rows with a partial last lane");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{2u, 910u, 4u, 1u, true, true}, {0u, 920u, 4u, 4u, true, false}, {1u, 930u, 4u, 3u, true, true}}},
+        "12 rows with a complete last tile");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{3u, 910u, 5u, 3u, true, true}, {1u, 920u, 4u, 4u, true, false}, {0u, 930u, 4u, 2u, false, false}}},
+        "13 rows with a padded first tile");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{0u, 910u, 6u, 6u, true, false}, {2u, 920u, 4u, 3u, false, false}, {3u, 930u, 4u, 1u, true, true}}},
+        "14 rows with a partial last lane");
+    run_and_compare(std::array<RoundLaneSpec, 3>{{{1u, 910u, 5u, 1u, true, false}, {2u, 920u, 6u, 6u, true, true}, {0u, 930u, 4u, 3u, true, true}}},
+        "15 rows with two padded tiles");
 
     // 3b. Sixteen-row 4-lane capacity checks: 3+5+2+6 requires 18 rows of GDN scratch (must reject),
     // whereas 3+5+6+2, 5+6+3+2, and 4+4+4+4 fit within 16 rows and match isolated verify_sampled8 to 0-ULP!
@@ -2316,6 +2359,18 @@ void grouped_live_verify_model_case(const char* library, bool flash_next) {
         reject([&] {
             (void)grp.verify_sampled8_live_group(cin, {[](void* p) noexcept { return *static_cast<bool*>(p); }, &cancel_now});
         });
+        require(c0.seen_logits.empty() && c1.seen_logits.empty(), "early cancel reached a selector");
+        c1.commit = 5;
+        reject([&] { (void)grp.verify_sampled8_live_group(cin); });
+        require(c1.seen_logits.size() == 4, "invalid commit must fail at the second selector");
+        c1.commit = 2;
+        c1.seen_logits.clear();
+        reject([&] {
+            (void)grp.verify_sampled8_live_group(cin, {[](void* p) noexcept {
+                return !static_cast<FixedCommitCtx*>(p)->seen_logits.empty();
+            }, &c1});
+        });
+        require(c1.seen_logits.size() == 4, "late cancel must reach both selectors");
         require(grp.accepted_snapshot() == s0_before, "cancelled grouped verify mutated lane 0");
         (void)grp.select_live_lane(1u, true);
         require(grp.accepted_snapshot() == s1_before, "cancelled grouped verify mutated lane 1");

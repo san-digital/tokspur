@@ -55,16 +55,15 @@ uint64_t verify_m8_subtiles(const MetalGraph& g, uint32_t steps) {
 }
 
 uint64_t verify_dense_q8_subtiles(const MetalGraph& g, GpuView view, uint32_t columns, uint32_t rows, uint32_t steps) {
-    const bool native_m16 = g.verify_flash_native_m16() && g.verify_nax_m8() && g.has_q8_tile64_entry(view, columns, rows);
-    return (g.verify_canonical() && !native_m16 && steps > 8u) ? 2ull : 1ull;
+    if (steps <= 8u) return 1;
+    return verify_nax_q8_passes(g, steps, g.verify_nax_m8() && g.has_q8_tile64_entry(view, columns, rows));
 }
 
 uint64_t verify_dense_q8_swiglu_subtiles(const MetalGraph& g, GpuView gate_view, GpuView up_view, uint32_t columns, uint32_t rows, uint32_t steps) {
     const bool has_sw_t64 = g.verify_nax_m8() &&
         g.has_q8_tile64_entry(gate_view, columns, rows) &&
         g.has_q8_tile64_entry(up_view, columns, rows);
-    const bool native_m16 = g.verify_flash_native_m16() && has_sw_t64;
-    return (g.verify_canonical() && g.verify_nax_m8() && !native_m16 && steps > 8u) ? 2ull : 1ull;
+    return verify_nax_q8_passes(g, steps, has_sw_t64);
 }
 
 bool verify_fused_hc_q8_supported(const MetalGraph& g, GpuMatrix matrix, uint32_t columns, uint32_t rows, uint32_t steps) {
@@ -237,7 +236,7 @@ bool verify_nax_dense_q8_seg2_supported(const MetalGraph& g, GpuMatrix w0, GpuMa
 
 void encode_verify_nax_dense_q8_seg2(MetalGraph& g, GpuMatrix w0, GpuMatrix w1,
     GpuView input, GpuView out0, GpuView out1, uint32_t columns, uint32_t r0, uint32_t r1, uint32_t steps) {
-    if (g.verify_canonical() && !g.verify_flash_native_m16() && steps > 8u) {
+    if (verify_nax_q8_passes(g, steps) == 2) {
         const uint32_t tail = steps - 8u;
         g.verify_nax_dense_q8_seg3(w0.view, w1.view, GpuView{},
             slice_tight_rows(g, input, 0u, 8u, columns),
@@ -268,7 +267,7 @@ bool verify_nax_dense_q8_seg3_supported(const MetalGraph& g, GpuMatrix w0, GpuMa
 void encode_verify_nax_dense_q8_seg3(MetalGraph& g, GpuMatrix w0, GpuMatrix w1, GpuMatrix w2,
     GpuView input, GpuView out0, GpuView out1, GpuView out2,
     uint32_t columns, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t steps) {
-    if (g.verify_canonical() && !g.verify_flash_native_m16() && steps > 8u) {
+    if (verify_nax_q8_passes(g, steps) == 2) {
         const uint32_t tail = steps - 8u;
         g.verify_nax_dense_q8_seg3(w0.view, w1.view, w2.view,
             slice_tight_rows(g, input, 0u, 8u, columns),
@@ -1101,7 +1100,7 @@ uint64_t verify_nax_gdn_core_dispatches(const MetalGraph& g, const GdnWeights& w
     const uint32_t raw = static_cast<uint32_t>(gdn_qkv_count(shape));
     const uint32_t value = shape.value_heads * shape.value_width;
     const uint64_t proj_in = verify_nax_dense_q8_seg2_supported(g, weights.qkv, weights.gate, shape.channels, raw, value, steps)
-        ? verify_m8_subtiles(g, steps)
+        ? verify_nax_q8_passes(g, steps)
         : (verify_nax_projection_dispatches(g, weights.qkv, shape.channels, raw, steps) +
            verify_nax_projection_dispatches(g, weights.gate, shape.channels, value, steps));
     const uint64_t proj_out = verify_nax_projection_dispatches(g, weights.output, value, shape.channels, steps);
@@ -1203,9 +1202,8 @@ uint64_t verify_nax_attention_layer_dispatches(const MetalGraph& g, const Attent
     const auto& a = shape.attention;
     const uint32_t c = a.channels, q = a.query_heads * a.head_width, k = a.kv_heads * a.head_width;
     const uint32_t iq = a.index_heads * a.index_width, ik = a.index_width;
-    const uint64_t m8_tiles = verify_m8_subtiles(g, steps);
     const uint64_t qkv_q8_dispatches = verify_nax_dense_q8_seg3_supported(g, weights.attention.query_gate, weights.attention.key, weights.attention.value, c, 2 * q, k, k, steps)
-        ? m8_tiles
+        ? verify_nax_q8_passes(g, steps)
         : (verify_nax_projection_dispatches(g, weights.attention.query_gate, c, 2 * q, steps) +
            verify_nax_projection_dispatches(g, weights.attention.key, c, k, steps) +
            verify_nax_projection_dispatches(g, weights.attention.value, c, k, steps));

@@ -1052,7 +1052,10 @@ fn verify_staged_package(staged: &StagedLayout, targets: &LaunchTargets) -> Resu
             .file_name()
             .into_string()
             .map_err(|_| CliError::Validation("non-UTF-8 file in staged package".to_owned()))?;
-        actual_names.insert(name);
+        // Finder adds this when someone opens the folder.
+        if name != ".DS_Store" {
+            actual_names.insert(name);
+        }
     }
     let mut expected_all = declared_names.clone();
     expected_all.insert("provenance.json".to_owned());

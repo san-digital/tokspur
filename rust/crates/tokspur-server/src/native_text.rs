@@ -442,7 +442,8 @@ impl AppleProcessor {
         let mut last = 0;
         let mut exceeded = false;
         let mut failure = None;
-        self.regex
+        let complete = self
+            .regex
             .enumerate_matches(&normalized, &mut |location, length| {
                 if output.len() >= tokspur_text::tokenizer::SEQUENCE_LIMIT {
                     exceeded = true;
@@ -468,6 +469,10 @@ impl AppleProcessor {
             return Err(error);
         }
         require(!exceeded, "pretokenizer piece limit exceeded")?;
+        require(
+            complete,
+            "pretokenizer could not split the text; shorten its longest run of whitespace",
+        )?;
         if last < units.len() {
             output.push(utf8(&units[last..])?);
         }
@@ -1119,6 +1124,20 @@ mod tests {
             b"Hi", b",", b" it", b"'s", b" ", b"4", b"2", b" ok", b"\n\n", b" ", b" end",
         ];
         assert_eq!(pieces, expected);
+    }
+
+    #[test]
+    fn split_refuses_a_whitespace_run_the_regex_engine_cannot_match() {
+        let processor = AppleProcessor::new(SUPPORTED_PATTERN.as_bytes()).unwrap();
+        let text = |spaces: usize| format!("one two{}three four", " ".repeat(spaces));
+        let pieces = processor.split(text(100_000).as_bytes()).unwrap();
+        assert_eq!(pieces.last().unwrap(), b" four");
+        assert_eq!(pieces.concat(), text(100_000).as_bytes());
+        // The engine used to stop here and leave the rest of the text as one piece.
+        assert!(matches!(
+            processor.split(text(1_000_000).as_bytes()),
+            Err(TextError::Refused(reason)) if reason.contains("run of whitespace")
+        ));
     }
 
     #[test]

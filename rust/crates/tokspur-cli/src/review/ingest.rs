@@ -3912,6 +3912,9 @@ fn detect_japanese_article_heading(
             }
         }
         if !branch.is_empty() {
+            if continues_japanese_reference(&after_no[b_len..]) {
+                return None;
+            }
             (
                 None,
                 format!("第{num_chars}条の{branch}"),
@@ -3923,24 +3926,7 @@ fn detect_japanese_article_heading(
         }
     } else {
         // Reject cross-references at start of a sentence (`第1条に定める...`, `第1条は...`, `第1条及び...`).
-        if let Some(first_after) = after_jo.chars().next()
-            && matches!(
-                first_after,
-                'に' | 'の'
-                    | 'は'
-                    | 'が'
-                    | 'を'
-                    | 'と'
-                    | 'で'
-                    | 'よ'
-                    | '及'
-                    | '並'
-                    | '又'
-                    | 'ま'
-                    | 'か'
-                    | '、'
-            )
-        {
+        if continues_japanese_reference(after_jo) {
             return None;
         }
         (
@@ -3968,6 +3954,10 @@ fn detect_japanese_article_heading(
         {
             let sub = after_open[..close_pos].trim();
             let tail = after_open[close_pos + close.len_utf8()..].trim();
+            // `第2条（秘密保持）及び本条の規定は...` cites an article by its title.
+            if continues_japanese_reference(tail) {
+                return None;
+            }
             let subtitle = if sub.is_empty() {
                 None
             } else {
@@ -4024,6 +4014,23 @@ fn detect_japanese_article_heading(
             markdown_level,
         })
     }
+}
+
+/// Whether the text after `第N条` or its bracketed title carries on a sentence that cites the article.
+fn continues_japanese_reference(text: &str) -> bool {
+    // A cited paragraph or item (`第2条（秘密保持）第1項の...`) comes before the particle.
+    let after = text
+        .strip_prefix('第')
+        .and_then(|s| {
+            s.trim_start_matches(is_japanese_heading_numeral)
+                .strip_prefix(['項', '号'])
+        })
+        .unwrap_or(text);
+    after.starts_with([
+        'に', 'の', 'は', 'が', 'を', 'と', 'で', 'よ', '及', '並', '又', 'ま', 'か', '、', '，',
+    ]) || ["および", "ならびに", "若しくは", "もしくは"]
+        .iter()
+        .any(|word| after.starts_with(word))
 }
 
 fn is_japanese_heading_numeral(ch: char) -> bool {
@@ -4197,6 +4204,19 @@ fn detect_english_keyword_heading(text: &str, markdown_level: Option<u8>) -> Opt
         .trim_start()
         .trim_start_matches(['.', ':', '-', '–', '—', ' '])
         .trim();
+
+    // `Clause 2 (Fees) shall survive...` cites a clause by its title. An inline body starts a new sentence.
+    if markdown_level.is_none()
+        && let Some((_, tail)) = after_num
+            .trim_start()
+            .strip_prefix('(')
+            .and_then(|s| s.split_once(')'))
+        && tail
+            .trim_start_matches([')', ' ', '\t'])
+            .starts_with(|c: char| c.is_lowercase() || matches!(c, ',' | ';'))
+    {
+        return None;
+    }
 
     if !has_punct_sep && markdown_level.is_none() {
         // Guard against prose cross-references at the start of a wrapped line (`Section 1 of this Agreement...`).
@@ -4485,6 +4505,56 @@ This Agreement is made between Customer and Supplier.\r\n\r\n\
         assert!(txt_doc.clauses[0].text.contains("1.1 Confidential"));
         assert_eq!(txt_doc.clauses[1].id, "2");
         assert_eq!(txt_doc.clauses[1].title, "Term");
+    }
+
+    #[test]
+    fn a_reference_with_a_bracketed_title_is_not_a_heading() {
+        let clauses = |text: &str| {
+            ingest_document_bytes(DocumentFormat::Text, text.as_bytes())
+                .unwrap()
+                .clauses
+                .into_iter()
+                .map(|c| (c.id, c.title, c.text))
+                .collect::<Vec<_>>()
+        };
+        for last in [
+            "Clause 2 (Fees) shall survive termination of this Agreement.",
+            "Clause 2 (Fees), Clause 1 (Scope) and this clause survive termination.",
+            "Clause 2(a) and this clause survive termination.",
+            "Section 2 (Fees (including VAT)) applies after termination.",
+        ] {
+            let found = clauses(&format!(
+                "1. Scope\nThe Supplier shall provide the Services.\n2. Fees\nThe Customer shall pay.\n3. Survival\n{last}\n"
+            ));
+            assert_eq!(found.len(), 3, "{last}");
+            assert_eq!(found[2], ("3".into(), "Survival".into(), last.into()));
+        }
+        for last in [
+            "第2条（秘密保持）及び本条の規定は、本契約終了後もなお有効に存続する。",
+            "第2条（秘密保持）、第1条（目的）及び本条の規定は、なお有効に存続する。",
+            "第2条（秘密保持）第1項の規定は、本契約終了後もなお有効に存続する。",
+            "第2条および本条の規定は、本契約終了後もなお有効に存続する。",
+            "第2条の2に定める義務は、本契約終了後もなお有効に存続する。",
+        ] {
+            let found = clauses(&format!(
+                "第1条（目的）\n本契約は業務委託の条件を定める。\n第2条（秘密保持）\n甲及び乙は秘密を保持する。\n第3条（存続条項）\n{last}\n"
+            ));
+            assert_eq!(found.len(), 3, "{last}");
+            assert_eq!(found[2], ("3".into(), "存続条項".into(), last.into()));
+        }
+
+        // A title with its body on the same line is still a heading.
+        let found = clauses(
+            "Clause 1 (Scope) The Supplier shall provide the Services.\nClause 2 (Fees): The Customer shall pay.\n",
+        );
+        assert_eq!(found.len(), 2);
+        let found = clauses(
+            "第1条（目的）本契約は業務委託の条件を定める。\n第2条（検査）　甲は検査を行う。\n",
+        );
+        assert_eq!(
+            found.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+            ["目的", "検査"]
+        );
     }
 
     #[test]

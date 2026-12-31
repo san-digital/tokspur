@@ -502,6 +502,88 @@ fn codex_can_compact_with_an_empty_tool_list() {
     }
 }
 
+/// Codex asks the user a question through its own namespace, then compacts. The call is replayed with no current declaration.
+const ASK_CALL: &str = r#",
+    {"type":"function_call","status":"completed","id":"fc_3_0","name":"request_user_input","namespace":"message_user","arguments":"{\"questions\": [{\"id\": \"branch\", \"question\": \"Which branch should I use?\"}]}","call_id":"call_3_0"},
+    {"type":"function_call_output","id":"fco_3","call_id":"call_3_0","output":"{\"answers\":{\"branch\":{\"answers\":[\"main\"]}}}"}"#;
+
+#[test]
+fn codex_can_compact_after_asking_the_user() {
+    let ask = NAMESPACE_TOOL.replace(
+        r#""properties":{}"#,
+        r#""properties":{"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"question":{"type":"string"}}}}}"#,
+    );
+    let tools = format!("{EXEC_TOOL},{ask}");
+    let session = format!("{CODEX_FIRST_INPUT}{CODEX_SECOND_INPUT}{ASK_CALL}");
+    let compact = format!("{session}{CODEX_COMPACT_INPUT}");
+    // Codex sends an empty list. Other Responses clients leave the member out.
+    let empty = codex(&compact, "", "");
+    let absent = empty.replace(r#""tools":[],"#, "");
+    assert!(!absent.contains(r#""tools""#));
+    for qwen4 in [true, false] {
+        let before = responses(&codex(&session, &tools, ""), qwen4).unwrap();
+        assert_eq!(
+            names(&before),
+            ["exec_command", "message_user__request_user_input"]
+        );
+        assert_eq!(before.notes.unlisted_tool_calls, 0);
+        for body in [&empty, &absent] {
+            let chat = responses(body, qwen4).unwrap();
+            // The question stays in the history. Nothing can be called.
+            assert!(
+                chat.names.is_empty() && chat.manifest.is_empty() && chat.namespaced.is_empty()
+            );
+            assert_eq!(chat.notes.unlisted_tool_calls, 2);
+            let (listed, unlisted) = (rendered_messages(&before), rendered_messages(&chat));
+            assert_eq!(unlisted[..listed.len()], listed[..]);
+            let text = prompt(&chat, qwen4);
+            let call = position(
+                &text,
+                b"<function=message_user__request_user_input>\n<parameter=questions>\n",
+            );
+            assert!(call < position(&text, b"Which branch should I use?"));
+            position(&text, b"CONTEXT CHECKPOINT COMPACTION");
+        }
+    }
+}
+
+#[test]
+fn unlisted_pairs_with_one_flattened_name_are_replayed_but_not_callable() {
+    // mcp__probe/echo and mcp/probe__echo both flatten to mcp__probe__echo.
+    let twin = MCP_CALL
+        .replace(
+            r#""name":"echo","namespace":"mcp__probe""#,
+            r#""name":"probe__echo","namespace":"mcp""#,
+        )
+        .replace("_2", "_3")
+        .replace("hello", "again");
+    let session = format!("{CODEX_FIRST_INPUT}{MCP_CALL}{twin}{CODEX_COMPACT_INPUT}");
+    for qwen4 in [true, false] {
+        let chat = responses(&codex(&session, "", ""), qwen4).unwrap();
+        assert!(chat.names.is_empty() && chat.manifest.is_empty() && chat.namespaced.is_empty());
+        assert_eq!(chat.notes.unlisted_tool_calls, 2);
+        // Each call keeps its own arguments and result, in order.
+        let text = prompt(&chat, qwen4);
+        let first = position(
+            &text,
+            b"<function=mcp__probe__echo>\n<parameter=text>\nhello\n",
+        );
+        let second = position(
+            &text,
+            b"<function=mcp__probe__echo>\n<parameter=text>\nagain\n",
+        );
+        assert!(first < position(&text, b"probe: hello"));
+        assert!(position(&text, b"probe: hello") < second);
+        assert!(second < position(&text, b"probe: again"));
+        // Listing one pair again does not adopt the other pair's call.
+        let tools = format!("{EXEC_TOOL},{MCP_NAMESPACE}");
+        assert_eq!(
+            refusal(responses(&codex(&session, &tools, ""), qwen4)),
+            "input[6].namespace: unknown namespace member"
+        );
+    }
+}
+
 #[test]
 fn a_codex_session_outlives_a_tool_it_has_called() {
     let session = format!("{CODEX_FIRST_INPUT}{CODEX_SECOND_INPUT}{MCP_CALL}");

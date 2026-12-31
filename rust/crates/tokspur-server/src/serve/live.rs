@@ -30,6 +30,31 @@ struct GroupPolicy {
 }
 
 impl GroupPolicy {
+    fn from_ready(ready: &Json, qwen4: bool) -> Self {
+        if !matches!(
+            ready.find("live_grouped_decode_v1"),
+            Ok(Some(Json::Bool(true)))
+        ) {
+            return Self::default();
+        }
+        let count = |key| ready.find(key).ok()??.unsigned_integer().ok();
+        // Older workers have no capacity receipt. Keep the two-lane Qwen4 control in that case.
+        let max_unrelated_lanes = match (
+            qwen4,
+            count("live_group_prepared_rows"),
+            count("live_group_allowed_rows"),
+            count("live_group_max_unrelated_lanes"),
+        ) {
+            (false, ..) => 4,
+            (true, Some(16), Some(8 | 12 | 16), Some(lanes @ 2..=4)) => lanes as usize,
+            _ => 2,
+        };
+        Self {
+            max_unrelated_lanes,
+            max_fork_lanes: 2,
+        }
+    }
+
     const fn enabled(self) -> bool {
         self.max_unrelated_lanes >= 2 || self.max_fork_lanes >= 2
     }
@@ -2896,17 +2921,7 @@ pub(super) fn generation_loop(
 ) {
     let arrivals = sessions.len() == super::STREAM_LANES;
     debug_assert!(arrivals || sessions.len() == LIVE_SLOTS);
-    let group_policy = if matches!(
-        worker.ready().find("live_grouped_decode_v1"),
-        Ok(Some(Json::Bool(true)))
-    ) {
-        GroupPolicy {
-            max_unrelated_lanes: 4,
-            max_fork_lanes: 2,
-        }
-    } else {
-        GroupPolicy::default()
-    };
+    let group_policy = GroupPolicy::from_ready(worker.ready(), worker.options().qwen4);
     let pool = Pool {
         pending,
         condition,
@@ -3178,6 +3193,43 @@ mod tests {
     const BG: Packet = Packet::new(Priority::Background, Kind::Decode);
     const UNBUFFERED: Packet = Packet::new(Priority::Foreground, Kind::UnbufferedDecode);
     const PUBLISH: Packet = Packet::new(Priority::Foreground, Kind::Publish);
+
+    #[test]
+    fn grouped_rows_and_unrelated_lanes_are_independent() {
+        let ready = |prepared, allowed, lanes| {
+            Json::new_object([
+                ("live_grouped_decode_v1", Json::Bool(true)),
+                ("live_group_prepared_rows", Json::integer(prepared)),
+                ("live_group_allowed_rows", Json::integer(allowed)),
+                ("live_group_max_unrelated_lanes", Json::integer(lanes)),
+            ])
+        };
+        for allowed in [8, 12, 16] {
+            for lanes in 2..=4 {
+                let value = ready(16, allowed, lanes);
+                let qwen = GroupPolicy::from_ready(&value, true);
+                let flash = GroupPolicy::from_ready(&value, false);
+                assert_eq!(qwen.limit_for(false), lanes as usize);
+                assert_eq!(flash.limit_for(false), 4);
+                assert_eq!(qwen.limit_for(true), 2);
+                assert_eq!(flash.limit_for(true), 2);
+            }
+        }
+        let old = Json::new_object([("live_grouped_decode_v1", Json::Bool(true))]);
+        assert_eq!(GroupPolicy::from_ready(&old, false).limit_for(false), 4);
+        for value in [
+            old,
+            ready(8, 8, 4),
+            ready(8, 16, 4),
+            ready(16, 10, 4),
+            ready(16, 16, 5),
+            ready(12, 12, 4),
+        ] {
+            assert_eq!(GroupPolicy::from_ready(&value, true).limit_for(false), 2);
+        }
+        let off = Json::new_object([("live_grouped_decode_v1", Json::Bool(false))]);
+        assert_eq!(GroupPolicy::from_ready(&off, true), GroupPolicy::default());
+    }
 
     #[test]
     fn changing_the_shared_page_wakes_the_new_slot_owner() {
@@ -5254,7 +5306,7 @@ read -r line
         let dummy = Json::new_object([("generate", Json::integer(1))]);
         let fg_pkt = Packet::with_decode(Priority::Foreground, Kind::Decode, false);
 
-        // Qwen4 policy (max_unrelated_lanes = 2): 4 active foreground slots rotate as [0, 1] -> [2, 3].
+        // With two unrelated lanes the four active foreground slots rotate in pairs.
         let mut qwen = Schedule {
             policy: GroupPolicy {
                 max_unrelated_lanes: 2,

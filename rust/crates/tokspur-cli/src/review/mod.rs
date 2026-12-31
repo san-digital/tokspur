@@ -900,6 +900,18 @@ pub fn run_review(
         context: "stdout write failed".to_owned(),
         source,
     })?;
+    let short = session.typed.short_of_evidence();
+    if !short.is_empty() {
+        writeln!(
+            out,
+            "Some related clauses did not fit the evidence budget when reviewing clause {}. Check those notes against the full agreement.",
+            short.join(", ")
+        )
+        .map_err(|source| CliError::Io {
+            context: "stdout write failed".to_owned(),
+            source,
+        })?;
+    }
     if let Some((_, ref output_docx)) = resolved_docx_export {
         writeln!(out, "Exported reviewed .docx to {}.", output_docx.display()).map_err(
             |source| CliError::Io {

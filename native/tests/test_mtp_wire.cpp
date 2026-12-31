@@ -1340,6 +1340,23 @@ void dflash2_capped_rows() {
         capped = with(capped, "native_dflash2_ane", Json("off"));
         capped = with(capped, "native_dflash2_prepared_rows", Json::integer(16));
         validate_mtp_ready(capped, "split16", true, 7);
+        auto grouped = with(capped, "live_grouped_decode_v1", Json(true));
+        grouped = with(grouped, "live_group_prepared_rows", Json::integer(16));
+        grouped = with(grouped, "live_group_allowed_rows", Json::integer(12));
+        grouped = with(grouped, "live_group_max_unrelated_lanes", Json::integer(4));
+        validate_mtp_ready(grouped, "split16", true, 7);
+        const auto uncapped = with(without(grouped, "native_dflash2_prepared_rows"), "native_dflash2_verify_rows", Json("all"));
+        validate_mtp_ready(uncapped, "split16", true, 7);
+        for (const auto& bad : {
+                 without(grouped, "live_grouped_decode_v1"),
+                 without(grouped, "live_group_max_unrelated_lanes"),
+                 with(grouped, "live_group_allowed_rows", Json::integer(9)),
+                 with(grouped, "live_group_max_unrelated_lanes", Json::integer(2)),
+                 with(grouped, "live_group_prepared_rows", Json::integer(8)),
+                 with(uncapped, "live_group_prepared_rows", Json::integer(8)),
+                 with(uncapped, "verification_gpu_bytes", Json::integer(256ull << 20)),
+             })
+            refuses([&] { validate_mtp_ready(bad, "split16", true, 7); });
         for (const auto* name : {"native_verify_flash_fused_mix_hc", "native_verify_flash_native_m16"}) {
             const auto prepared = with(capped, name, Json(true));
             Fake fake; fake.prepared = prepared;

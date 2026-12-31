@@ -245,8 +245,8 @@ const auto live_command = [&](const Json& body) -> Json {
                 mtp_spare && mtp_spare->logits.size() == shape.vocabulary,
                 "grouped live decode requires prepared independent DFlash2 GPU lanes");
         const auto& items = group_round->array();
-        require(items.size() >= 2 && items.size() <= 4 && items.size() <= live_gpu_lanes,
-                "grouped live decode requires two to four live slots");
+        require(items.size() >= 2 && items.size() <= group_policy.unrelated_lanes && items.size() <= live_gpu_lanes,
+                "grouped live decode exceeds the negotiated slot limit");
         files.assert_unchanged();
         if (mtp_binding) mtp_binding->assert_unchanged();
         own_memory_guard();
@@ -863,13 +863,10 @@ const auto live_command = [&](const Json& body) -> Json {
             uint32_t packed_group_cnt = 0;
             std::array<uint32_t, 4> solo_verify_order{};
             uint32_t solo_verify_cnt = 0;
-            // A paused suffix owns the scratch shared by the grouped verifier.
-            // Pack untrimmed <= 8-row logical drafts by descending GDN tile padding into
-            // the prepared aggregate verifier capacity (16 rows on canonical NAX M8, 8 otherwise),
-            // overflowing unpairable or > 8-row solo burst lanes to isolated verification.
+            // A paused suffix owns the shared scratch. The admitted group limit can be smaller than the solo store.
             if (verify_cnt >= 2 && live_grouped_decode && !live_suffix.group) {
-                const uint32_t scratch_cap = stack.sampled_verification_capacity();
-                constexpr uint32_t max_lane_steps = 8u;
+                const uint32_t scratch_cap = group_policy.rows;
+                constexpr uint32_t max_lane_steps = live_group_lane_limit;
                 std::stable_sort(verify_order.begin(), verify_order.begin() + verify_cnt,
                     [&](uint32_t a, uint32_t b) {
                         const uint32_t sa = 1u + preps[a].k, sb = 1u + preps[b].k;
@@ -986,7 +983,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     };
                 }
 
-                const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(grouped_cnt));
+                const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(grouped_cnt), {}, group_policy.rows);
                 const double packed_subpass_wall = milliseconds(group_verify_started);
                 if (s0_timing) {
                     auto& leader = (*s0_jobs)[0];
@@ -1993,8 +1990,7 @@ const auto live_command = [&](const Json& body) -> Json {
             checked_add(metadata, checked_add(extra, checked_add(repeat, ids)))));
         const auto banks = checked_add(target, draft);
         const auto before = gpu.memory();
-        require(checked_add(banks, host) <= parked_lane_budget_bytes &&
-                banks <= before.budget - before.live_bytes &&
+        require(live_group_bank_fits(banks, host, parked_lane_budget_bytes, before.live_bytes, before.budget) &&
                 cache_allocation_admitted(memory(), checked_add(banks, host)),
                 "independent GPU lanes exceed the worker or lane budget");
         const auto budget = parked_lane_budget_bytes - host;
