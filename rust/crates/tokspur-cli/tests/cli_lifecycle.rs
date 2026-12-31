@@ -2447,6 +2447,8 @@ fn staged_layout_invoked_from_unrelated_working_directory() {
     fs::remove_file(pkg_dir.join("stray.txt")).unwrap();
 
     // 4. `doctor`, `plan`, `verify-build`, `adopt`, `configure` and `serve` from `ext_cwd` all pass!
+    //    The file Finder leaves behind in an opened folder does not change that.
+    write_mode(&pkg_dir.join(".DS_Store"), b"Bud1", 0o600);
     let doc_out = Command::new(&staged_cli)
         .current_dir(&ext_cwd)
         .env("TOKSPUR_STATE_ROOT", &ext_state)

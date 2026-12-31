@@ -50,7 +50,8 @@ Json ready_fixture(std::string_view execution = "direct", bool broker = false, u
     }
     for (const auto* env_name : {"TOKSPUR_KV_MODE", "TOKSPUR_AGENT_BATCH", "TOKSPUR_QSA_RANGE",
                                  "TOKSPUR_PERF_KV", "TOKSPUR_PERF_BATCH", "TOKSPUR_PERF_QSA_RANGE",
-                                 "TOKSPUR_WEIGHT_LEASE", "TOKSPUR_PERF_WEIGHT_LEASE", "TOKSPUR_S0_TURN_TIMING", "HF_TOKEN"}) {
+                                 "TOKSPUR_WEIGHT_LEASE", "TOKSPUR_PERF_WEIGHT_LEASE", "TOKSPUR_S0_TURN_TIMING",
+                                 "TOKSPUR_DIAGNOSTIC_GROUP_ROWS", "TOKSPUR_DIAGNOSTIC_QWEN4_LANES", "HF_TOKEN"}) {
         if (const char* v = std::getenv(env_name)) ready.emplace_back(std::string("env_") + env_name, Json(std::string(v)));
     }
     if (execution == "recurrent-replay") {
@@ -389,6 +390,8 @@ void extended_startup_and_large_write_cases(const std::filesystem::path& executa
         setenv("TOKSPUR_QSA_RANGE", "2", 1);
         setenv("TOKSPUR_PERF_WEIGHT_LEASE", "1", 1);
         setenv("TOKSPUR_S0_TURN_TIMING", "1", 1);
+        setenv("TOKSPUR_DIAGNOSTIC_GROUP_ROWS", "12", 1);
+        setenv("TOKSPUR_DIAGNOSTIC_QWEN4_LANES", "3", 1);
         setenv("HF_TOKEN", "secret-must-not-leak", 1);
         struct EnvGuard {
             ~EnvGuard() {
@@ -397,6 +400,8 @@ void extended_startup_and_large_write_cases(const std::filesystem::path& executa
                 unsetenv("TOKSPUR_QSA_RANGE");
                 unsetenv("TOKSPUR_PERF_WEIGHT_LEASE");
                 unsetenv("TOKSPUR_S0_TURN_TIMING");
+                unsetenv("TOKSPUR_DIAGNOSTIC_GROUP_ROWS");
+                unsetenv("TOKSPUR_DIAGNOSTIC_QWEN4_LANES");
                 unsetenv("HF_TOKEN");
             }
         } env_guard;
@@ -415,6 +420,10 @@ void extended_startup_and_large_write_cases(const std::filesystem::path& executa
         check(r.find("env_TOKSPUR_PERF_WEIGHT_LEASE") && r.find("env_TOKSPUR_PERF_WEIGHT_LEASE")->string() == "1",
               "optional residency flag was stripped");
         check(r.find("env_TOKSPUR_S0_TURN_TIMING") && r.find("env_TOKSPUR_S0_TURN_TIMING")->string() == "1", "TOKSPUR_S0_TURN_TIMING was stripped");
+        check(r.find("env_TOKSPUR_DIAGNOSTIC_GROUP_ROWS") && r.find("env_TOKSPUR_DIAGNOSTIC_GROUP_ROWS")->string() == "12",
+              "grouped row control was stripped");
+        check(r.find("env_TOKSPUR_DIAGNOSTIC_QWEN4_LANES") && r.find("env_TOKSPUR_DIAGNOSTIC_QWEN4_LANES")->string() == "3",
+              "Qwen4 lane control was stripped");
         check(!r.find("env_HF_TOKEN"), "non-allowlisted secret env leaked to child");
         worker.close();
 

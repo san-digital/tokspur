@@ -509,6 +509,17 @@ def test_noop_preserves_rollback_and_explicit_downgrade_disables_auto_update(hos
     assert Releases.latest_checks == before
 
 
+def test_a_finder_file_in_the_installed_release_does_not_block_updates(host):
+    assert host.install().returncode == 0
+    release = host.base / "releases" / "v0.1.0"
+    for folder in (release, release / "package"):
+        (folder / ".DS_Store").write_bytes(b"Bud1")
+    result = host.install("--update")
+    assert result.returncode == 0, result.stderr
+    (release / "package" / "extra.txt").write_text("extra")
+    assert host.install("--update").returncode == 1
+
+
 def test_a_download_that_stops_part_way_runs_nothing(host):
     """`curl | sh` runs whatever arrived, so only the last line may start the install."""
     lines = installer_text(TEAM).splitlines(keepends=True)

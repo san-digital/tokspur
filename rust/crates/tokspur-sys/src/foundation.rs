@@ -90,7 +90,7 @@ fn selector(name: &CStr) -> Sel {
     unsafe { ffi::sel_registerName(name.as_ptr()) }
 }
 
-/// The block `-enumerateMatchesInString:options:range:usingBlock:` calls: a stack literal in the clang block ABI with no copy or dispose helpers. Its captures, the `range` selector and the caller's visitor, are plain words, so a heap copy made by `Block_copy` works unchanged.
+/// The block `-enumerateMatchesInString:options:range:usingBlock:` calls: a stack literal in the clang block ABI with no copy or dispose helpers. Its captures, the `range` selector, the caller's visitor and the failure flag, are plain words, so a heap copy made by `Block_copy` works unchanged.
 #[repr(C)]
 struct MatchBlock<'a> {
     isa: *const c_void,
@@ -100,20 +100,30 @@ struct MatchBlock<'a> {
     descriptor: *const BlockDescriptor,
     range: Sel,
     visit: *mut (dyn FnMut(usize, usize) -> bool + 'a),
+    failed: *mut bool,
 }
+
+/// `NSMatchingReportCompletion`: calls the block once more, without a result, when enumeration ends.
+const REPORT_COMPLETION: usize = 1 << 1;
+/// `NSMatchingInternalError`: the engine gave up, for example when a long run exhausts its backtracking stack.
+const INTERNAL_ERROR: usize = 1 << 4;
 
 static MATCH_BLOCK: BlockDescriptor = BlockDescriptor {
     reserved: 0,
     size: size_of::<MatchBlock<'static>>() as c_ulong,
 };
 
-/// The block's invoke function: reads the match range and sets `*stop` when the visitor declines to go on.
+/// The block's invoke function: notes an engine failure, reads the match range and sets `*stop` when the visitor declines to go on.
 unsafe extern "C" fn visit_match(
     block: *mut MatchBlock<'_>,
     result: Id,
-    _flags: usize,
+    flags: usize,
     stop: *mut bool,
 ) {
+    if flags & INTERNAL_ERROR != 0 {
+        // SAFETY: `failed` points at a local of the `enumerate_matches` call that runs this enumeration.
+        unsafe { *(*block).failed = true };
+    }
     if result.is_null() {
         return;
     }
@@ -176,12 +186,14 @@ impl Regex {
         })
     }
 
-    /// Visits every match in `text` in order, as an (offset, length) pair in UTF-16 units, through `-enumerateMatchesInString:options:range:usingBlock:` with options 0. Enumeration stops once `visit` returns false.
+    /// Visits every match in `text` in order, as an (offset, length) pair in UTF-16 units, through `-enumerateMatchesInString:options:range:usingBlock:`. Enumeration stops once `visit` returns false. Returns false if the engine gave up part way, leaving later matches unvisited.
+    #[must_use]
     pub fn enumerate_matches(
         &self,
         text: &Utf16String,
         visit: &mut dyn FnMut(usize, usize) -> bool,
-    ) {
+    ) -> bool {
+        let mut failed = false;
         let mut block = MatchBlock {
             isa: (&raw const ffi::_NSConcreteStackBlock).cast(),
             flags: 0,
@@ -190,6 +202,7 @@ impl Regex {
             descriptor: &MATCH_BLOCK,
             range: selector(c"range"),
             visit,
+            failed: &raw mut failed,
         };
         let range = NsRange {
             location: 0,
@@ -205,12 +218,13 @@ impl Regex {
                     self.object,
                     selector(c"enumerateMatchesInString:options:range:usingBlock:"),
                     text.object,
-                    0,
+                    REPORT_COMPLETION,
                     range,
                     (&raw mut block).cast(),
                 );
             }
         });
+        !failed
     }
 }
 
@@ -231,10 +245,10 @@ mod tests {
 
     fn matches(regex: &Regex, text: &Utf16String) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
-        regex.enumerate_matches(text, &mut |location, length| {
+        assert!(regex.enumerate_matches(text, &mut |location, length| {
             found.push((location, length));
             true
-        });
+        }));
         found
     }
 
@@ -284,10 +298,10 @@ mod tests {
         let regex = Regex::new(&pattern).unwrap();
         let text = Utf16String::new(&units("ab cd ef")).unwrap();
         let mut visited = Vec::new();
-        regex.enumerate_matches(&text, &mut |location, length| {
+        assert!(regex.enumerate_matches(&text, &mut |location, length| {
             visited.push((location, length));
             visited.len() < 2
-        });
+        }));
         assert_eq!(visited, [(0, 2), (3, 2)]);
     }
 
@@ -314,6 +328,16 @@ mod tests {
         }
         assert_eq!(expected.len(), 6200);
         assert_eq!(matches(&regex, &text), expected);
+    }
+
+    #[test]
+    fn an_engine_failure_is_reported() {
+        let regex = Regex::new(&Utf16String::new(&units(r"\s+(?!\S)|\S")).unwrap()).unwrap();
+        for (spaces, complete) in [(1_000, true), (1_000_000, false)] {
+            let text = format!("a{}b", " ".repeat(spaces));
+            let text = Utf16String::new(&units(&text)).unwrap();
+            assert_eq!(regex.enumerate_matches(&text, &mut |_, _| true), complete);
+        }
     }
 
     #[test]

@@ -965,6 +965,26 @@ pub fn validate_mtp_ready(
         capped == ready.find("native_dflash2_prepared_rows")?.is_some(),
         "DFlash2 verifier capacity does not match row policy",
     )?;
+    // Older grouped workers advertise no capacity fields. A new report must describe one complete, consistent allocation.
+    let mut workspace = None;
+    if ready.find("live_group_prepared_rows")?.is_some()
+        || ready.find("live_group_allowed_rows")?.is_some()
+        || ready.find("live_group_max_unrelated_lanes")?.is_some()
+    {
+        let prepared = integer(ready, "live_group_prepared_rows")?;
+        let allowed = integer(ready, "live_group_allowed_rows")?;
+        let lanes = integer(ready, "live_group_max_unrelated_lanes")?;
+        need(
+            grouped.is_some()
+                && matches!(prepared, 8 | 16)
+                && matches!(allowed, 8 | 12 | 16)
+                && allowed <= prepared
+                && (2..=4).contains(&lanes)
+                && (!capped || lanes == 4),
+            "inconsistent live grouped verifier capacity",
+        )?;
+        workspace = Some(prepared);
+    }
     if capped {
         need(
             expected_depth == 7
@@ -985,9 +1005,20 @@ pub fn validate_mtp_ready(
         let prepared = integer(ready, "native_dflash2_prepared_rows")?;
         need(!m8 || nax, "DFlash2 M8 verification requires NAX")?;
         need(
-            prepared == 8 || (prepared == 16 && m8 && !full_ane),
+            (prepared == 8 || (prepared == 16 && m8 && !full_ane))
+                && workspace.is_none_or(|rows| rows == prepared),
             "inconsistent DFlash2 verifier capacity",
         )?;
+        workspace = Some(prepared);
+    }
+    if expected_depth == 7 {
+        let drafts = dflash2_max_proposals(ready)?;
+        need(
+            workspace.is_none_or(|rows| u64::from(drafts) < rows),
+            "DFlash2 proposals exceed prepared verifier capacity",
+        )?;
+    }
+    if let Some(prepared) = workspace {
         let cap = if prepared == 16 { 256 << 20 } else { 128 << 20 };
         let host = integer(ready, "verification_host_bytes")?;
         let gpu = integer(ready, "verification_gpu_bytes")?;
@@ -996,9 +1027,6 @@ pub fn validate_mtp_ready(
             host > 0 && host <= cap && gpu <= cap - host && tape > 0 && tape <= gpu,
             "MTP verifier workspace/tape budget",
         )?;
-    }
-    if expected_depth == 7 {
-        let _ = dflash2_max_proposals(ready)?;
     }
     need(
         mtp_draft_attention(ready)? == expected_draft_attention,
@@ -3032,6 +3060,85 @@ mod tests {
         let mut fields = value.object().unwrap().to_vec();
         fields.retain(|(key, _)| key != name.as_bytes());
         Json::Object(fields)
+    }
+
+    #[test]
+    fn grouped_capacity_matches_the_verifier_and_workspace() {
+        let (legacy, _, _) = child_prefill();
+        let validate = |ready: &Json| validate_mtp_ready(ready, "split16", true, 7);
+        let mut ready = with(&legacy, "live_grouped_decode_v1", Json::Bool(true));
+        validate(&ready).unwrap();
+        for (key, n) in [
+            ("live_group_prepared_rows", 16),
+            ("live_group_allowed_rows", 12),
+            ("live_group_max_unrelated_lanes", 4),
+            ("verification_max_tokens", 8),
+            ("verification_gpu_bytes", 160 << 20),
+            ("verification_host_bytes", 1 << 20),
+            ("verification_tape_payload_bytes", 4096),
+            ("native_dflash2_max_drafts", 7),
+        ] {
+            ready = with(&ready, key, Json::integer(n));
+        }
+        for rows in [8, 12, 16] {
+            validate(&with(
+                &ready,
+                "live_group_allowed_rows",
+                Json::integer(rows),
+            ))
+            .unwrap();
+        }
+        for key in [
+            "live_grouped_decode_v1",
+            "live_group_prepared_rows",
+            "live_group_allowed_rows",
+            "live_group_max_unrelated_lanes",
+            "verification_tape_payload_bytes",
+        ] {
+            assert!(validate(&without(&ready, key)).is_err(), "{key}");
+        }
+        for (key, n) in [
+            ("live_group_allowed_rows", 9),
+            ("live_group_prepared_rows", 12),
+            ("live_group_max_unrelated_lanes", 1),
+            ("live_group_max_unrelated_lanes", 5),
+            ("verification_gpu_bytes", 256 << 20),
+        ] {
+            assert!(
+                validate(&with(&ready, key, Json::integer(n))).is_err(),
+                "{key}"
+            );
+        }
+        let narrow = with(&ready, "live_group_prepared_rows", Json::integer(8));
+        let narrow = with(&narrow, "verification_gpu_bytes", Json::integer(100 << 20));
+        assert!(validate(&narrow).is_err());
+        let narrow = with(&narrow, "live_group_allowed_rows", Json::integer(8));
+        validate(&narrow).unwrap();
+        assert!(
+            validate(&with(
+                &narrow,
+                "native_dflash2_burst_max_drafts",
+                Json::integer(15)
+            ))
+            .is_err()
+        );
+
+        let mut capped = with(&narrow, "native_dflash2_verify_rows", Json::from("budget8"));
+        capped = with(&capped, "native_verify_nax", Json::Bool(true));
+        capped = with(&capped, "native_verify_nax_m8", Json::Bool(true));
+        capped = with(&capped, "native_dflash2_ane", Json::from("off"));
+        capped = with(&capped, "native_dflash2_prepared_rows", Json::integer(16));
+        assert!(validate(&capped).is_err());
+        let matched = with(&capped, "live_group_prepared_rows", Json::integer(16));
+        validate(&matched).unwrap();
+        assert!(
+            validate(&with(
+                &matched,
+                "live_group_max_unrelated_lanes",
+                Json::integer(3)
+            ))
+            .is_err()
+        );
     }
 
     #[test]

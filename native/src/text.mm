@@ -145,9 +145,12 @@ public:
             auto* target = &output;
             __block NSUInteger last = 0;
             __block bool exceeded = false;
-            [regex_ enumerateMatchesInString:normalized options:0 range:NSMakeRange(0, normalized.length)
-                usingBlock:^(NSTextCheckingResult* match, NSMatchingFlags, BOOL* stop) {
+            __block bool failed = false;
+            [regex_ enumerateMatchesInString:normalized options:NSMatchingReportCompletion range:NSMakeRange(0, normalized.length)
+                usingBlock:^(NSTextCheckingResult* match, NSMatchingFlags flags, BOOL* stop) {
                     @autoreleasepool {
+                        // The engine gives up when a long run of whitespace exhausts its backtracking stack.
+                        if (flags & NSMatchingInternalError) failed = true;
                         if (!match) return;
                         if (target->size() >= 1'048'576) { exceeded = true; *stop = YES; return; }
                         if (match.range.location > last) target->push_back(utf8([normalized substringWithRange:NSMakeRange(last, match.range.location - last)]));
@@ -156,6 +159,7 @@ public:
                     }
                 }];
             require(!exceeded, "pretokenizer piece limit exceeded");
+            require(!failed, "pretokenizer could not split the text; shorten its longest run of whitespace");
             if (last < normalized.length) output.push_back(utf8([normalized substringFromIndex:last]));
             return output;
         }

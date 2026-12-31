@@ -878,6 +878,7 @@ public:
     void configure_verify_nax_m8(bool enabled);
     void configure_verify_canonical(bool enabled);
     [[nodiscard]] bool verify_canonical() const;
+    [[nodiscard]] bool verify_m5_max() const;
     void configure_verify_flash_fused_mix_hc(bool enabled);
     [[nodiscard]] bool verify_flash_fused_mix_hc() const;
     void configure_verify_flash_native_m16(bool enabled);

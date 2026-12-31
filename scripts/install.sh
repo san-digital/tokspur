@@ -135,7 +135,8 @@ check_release() {
     [ "$expected_manifest" = "$actual_manifest" ] || fail "release manifest authentication failed"
     [ -z "$(find "$root" -type l -print)" ] || fail "release refuses symlinks"
     (cd "$root" && shasum -a 256 -c RELEASE.sha256 >/dev/null 2>&1) || fail "authenticated release file checksum failed"
-    (cd "$root" && find . -type f | grep -v -x -e './release-trust' -e './RELEASE.sha256' | LC_ALL=C sort) >"$home_dir/release-files-$$.actual"
+    # Finder adds .DS_Store when someone opens a folder.
+    (cd "$root" && find . -type f ! -name .DS_Store | grep -v -x -e './release-trust' -e './RELEASE.sha256' | LC_ALL=C sort) >"$home_dir/release-files-$$.actual"
     cut -c 67- "$root/RELEASE.sha256" | LC_ALL=C sort >"$home_dir/release-files-$$.expected"
     if ! cmp -s "$home_dir/release-files-$$.actual" "$home_dir/release-files-$$.expected"; then
         rm -f "$home_dir/release-files-$$.actual" "$home_dir/release-files-$$.expected"

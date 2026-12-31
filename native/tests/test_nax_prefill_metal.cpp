@@ -12,6 +12,7 @@
 #include "tokspur/qsa_prefill.hpp"
 #include "tokspur/qsa_prefill_ops.hpp"
 #include "tokspur/stack.hpp"
+#include "tokspur/verify_nax.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -111,7 +112,52 @@ double nmse_f32(std::span<const float> got, std::span<const float> ref) {
     return err / sig;
 }
 
+// Compare one canonical call at every supported width with the full sixteen-row call on the same inputs.
+void test_canonical_q8_widths(const char* metallib) {
+    if (!q8_tile64_cache_enabled) return;
+    constexpr uint32_t cols = 2048, out = 512, stride = out + 8;
+    const grouped_fixture::Shape shape{8, cols, out, 1, 1, 1, true, PrefillWeightLayout::gguf};
+    const auto raw = grouped_fixture::weights(shape);
+    std::vector<float> x(16 * cols), poison(17 * stride, -123.0f);
+    for (uint32_t j = 0; j < x.size(); ++j) x[j] = std::sin(float(j) * 0.013f);
+    for (bool qwen : {true, false}) {
+        MetalGraph g(metallib, 512ull << 20);
+        g.configure_q8_tile64_cache(true);
+        g.configure_verify_nax(true, qwen);
+        g.configure_verify_nax_m8(true);
+        g.configure_verify_hc_gdn_fused(true);
+        g.configure_verify_canonical(true);
+        g.configure_verify_flash_native_m16(!qwen);
+        Arena arena{g, {}};
+        const auto weight = arena.upload(raw);
+        g.register_q8_matrix(weight, cols, out);
+        g.prepare_verify_nax({});
+        const auto input = arena.floats(x);
+        const auto encode = [&](uint32_t rows) {
+            const auto y = arena.floats(poison, false);
+            VerifyNaxScopeGuard scope(g, true, true);
+            g.begin();
+            g.verify_nax_dense_q8(weight, {input, rows, cols, cols * sizeof(float)}, {y, rows, out, stride * sizeof(float)}, false);
+            const auto batch = g.submit();
+            need(batch.dispatches == verify_nax_q8_passes(g, rows), "canonical Q8 pass estimate differs from dispatches");
+            need(verify_nax_q8_passes(g, rows, false) == (rows > 8 ? 2u : 1u), "canonical Q8 missing tile fallback");
+            auto result = poison;
+            g.read(y, std::as_writable_bytes(std::span(result)));
+            for (uint32_t i = 0; i < result.size(); ++i)
+                if (i >= rows * stride || i % stride >= out) need(result[i] == poison[i], "canonical Q8 overrun");
+            return result;
+        };
+        const auto reference = encode(16);
+        for (uint32_t rows = 1; rows <= 16; ++rows) {
+            const auto values = encode(rows);
+            need(std::memcmp(reference.data(), values.data(), rows * stride * sizeof(float)) == 0, "canonical Q8 changes bits with batch width");
+        }
+    }
+}
+
+
 void test_qwen4_q8_verify(const char* metallib) {
+    test_canonical_q8_widths(metallib);
     constexpr uint32_t columns = 2048, outputs = 512, x_stride = columns + 8, y_stride = outputs + 8;
     for (const bool runtime_t64 : {q8_tile64_cache_enabled, false}) {
         MetalGraph g(metallib, 512ull << 20);

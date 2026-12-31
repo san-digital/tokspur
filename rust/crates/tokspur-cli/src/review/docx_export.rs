@@ -1312,6 +1312,7 @@ enum RunPiece {
     },
     Other {
         raw_xml: String,
+        para_byte_start: usize,
     },
 }
 
@@ -1741,6 +1742,7 @@ fn parse_document_paragraphs(xml: &str) -> Result<Vec<ParsedParagraph>, CliError
                         {
                             rb.pieces.push(RunPiece::Other {
                                 raw_xml: xml[s..tag_end].to_owned(),
+                                para_byte_start: pb.decoded_text.len(),
                             });
                         }
                     } else if !is_self_closing {
@@ -1847,6 +1849,7 @@ fn parse_document_paragraphs(xml: &str) -> Result<Vec<ParsedParagraph>, CliError
                 if is_self_closing {
                     rb.pieces.push(RunPiece::Other {
                         raw_xml: xml[tag_start..tag_end].to_owned(),
+                        para_byte_start: pb.decoded_text.len(),
                     });
                 } else if !is_closing {
                     rb.other_start = Some(tag_start);
@@ -2364,10 +2367,6 @@ fn split_run_at_points(
     orig_xml: &str,
     split_points: &BTreeSet<usize>,
 ) -> Result<Vec<AtomicRun>, CliError> {
-    let has_other_pieces = run
-        .pieces
-        .iter()
-        .any(|p| matches!(p, RunPiece::Other { .. }));
     let internal: Vec<usize> = split_points
         .iter()
         .copied()
@@ -2381,7 +2380,7 @@ fn split_run_at_points(
                 CliError::Validation("run byte offsets out of bounds in document.xml".to_owned())
             })?
             .to_owned();
-        let deleted_xml = render_run_from_pieces(run, run.text_start, run.text_end, true, true)?;
+        let deleted_xml = render_run_from_pieces(run, run.text_start, run.text_end, true)?;
         return Ok(vec![AtomicRun {
             orig_run_idx,
             text_start: run.text_start,
@@ -2390,7 +2389,7 @@ fn split_run_at_points(
             deleted_xml,
             rpr_xml: run.rpr_xml.clone(),
             in_container: run.in_container,
-            has_other_pieces,
+            has_other_pieces: segment_has_other(run, run.text_start, run.text_end),
         }]);
     }
 
@@ -2400,12 +2399,11 @@ fn split_run_at_points(
     boundaries.push(run.text_end);
 
     let mut out = Vec::with_capacity(boundaries.len() - 1);
-    for (seg_idx, pair) in boundaries.windows(2).enumerate() {
+    for pair in boundaries.windows(2) {
         let seg_start = pair[0];
         let seg_end = pair[1];
-        let include_other = seg_idx == 0;
-        let normal_xml = render_run_from_pieces(run, seg_start, seg_end, false, include_other)?;
-        let deleted_xml = render_run_from_pieces(run, seg_start, seg_end, true, include_other)?;
+        let normal_xml = render_run_from_pieces(run, seg_start, seg_end, false)?;
+        let deleted_xml = render_run_from_pieces(run, seg_start, seg_end, true)?;
         out.push(AtomicRun {
             orig_run_idx,
             text_start: seg_start,
@@ -2414,10 +2412,22 @@ fn split_run_at_points(
             deleted_xml,
             rpr_xml: run.rpr_xml.clone(),
             in_container: run.in_container,
-            has_other_pieces: include_other && has_other_pieces,
+            has_other_pieces: segment_has_other(run, seg_start, seg_end),
         });
     }
     Ok(out)
+}
+
+/// Whether a zero-width element at `at` belongs to this segment. One at the end of the run belongs to the last segment.
+fn in_segment(run: &ParsedRun, at: usize, seg_start: usize, seg_end: usize) -> bool {
+    seg_start <= at && (at < seg_end || (at == seg_end && seg_end == run.text_end))
+}
+
+fn segment_has_other(run: &ParsedRun, seg_start: usize, seg_end: usize) -> bool {
+    run.pieces.iter().any(|p| {
+        matches!(p, RunPiece::Other { para_byte_start, .. }
+            if in_segment(run, *para_byte_start, seg_start, seg_end))
+    })
 }
 
 fn render_run_from_pieces(
@@ -2425,7 +2435,6 @@ fn render_run_from_pieces(
     seg_start: usize,
     seg_end: usize,
     as_deleted: bool,
-    include_other: bool,
 ) -> Result<String, CliError> {
     let mut xml = String::new();
     xml.push_str(&run.open_tag);
@@ -2478,8 +2487,11 @@ fn render_run_from_pieces(
                     xml.push_str(raw_xml);
                 }
             }
-            RunPiece::Other { raw_xml } => {
-                if include_other {
+            RunPiece::Other {
+                raw_xml,
+                para_byte_start,
+            } => {
+                if in_segment(run, *para_byte_start, seg_start, seg_end) {
                     xml.push_str(raw_xml);
                 }
             }
@@ -3294,4 +3306,54 @@ fn assemble_output_docx_zip(
     zip.extend_from_slice(&0u16.to_le_bytes()); // archive comment len = 0
 
     Ok(zip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_that_splits_a_run_keeps_other_elements_in_place() {
+        let run = |inner: &str| {
+            format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{inner}</w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let xml = run(
+            r#"<w:t xml:space="preserve">Term. This is a non</w:t><w:noBreakHyphen/><w:t>binding agreement.</w:t><w:footnoteReference w:id="2"/>"#,
+        );
+        let paras = parse_document_paragraphs(&xml).unwrap();
+        let end = paras[0].runs[0].text_end;
+        for (byte_start, byte_end) in [(6, end), (0, 10), (19, end), (0, 19), (24, 30)] {
+            let out = rebuild_annotated_paragraph(
+                &paras[0],
+                &xml,
+                &[ParagraphAnnotation {
+                    comment_id: 1,
+                    byte_start,
+                    byte_end,
+                    is_fallback: false,
+                    is_unique_in_clause: true,
+                    redline: None,
+                    eligible_for_redline: false,
+                    proposed_replacement: String::new(),
+                }],
+            )
+            .unwrap();
+            let at = |needle: &str| {
+                assert_eq!(out.matches(needle).count(), 1, "{needle} in {out}");
+                out.find(needle).unwrap()
+            };
+            let hyphen = at("<w:noBreakHyphen/>");
+            // Everything before the hyphen is still "...non" and everything after it "binding...".
+            let text = |xml: &str| {
+                xml.split("</w:t>")
+                    .filter_map(|s| s.rsplit_once('>').map(|(_, t)| t))
+                    .collect::<String>()
+            };
+            assert_eq!(text(&out[..hyphen]), "Term. This is a non", "{out}");
+            assert_eq!(text(&out[hyphen..]), "binding agreement.", "{out}");
+            assert!(at("<w:footnoteReference w:id=\"2\"/>") > out.rfind("</w:t>").unwrap());
+        }
+    }
 }

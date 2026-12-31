@@ -8,7 +8,9 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace tokspur {
@@ -58,6 +60,12 @@ struct StackDFlashCapture {
     uint32_t count = 0, slot_count = 0, slot_width = 0;
     uint64_t stride_bytes = 0;
 };
+#endif
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+[[nodiscard]] constexpr bool live_group_bank_fits(uint64_t banks, uint64_t host, uint64_t allowance,
+                                                   uint64_t gpu_live, uint64_t gpu_budget) noexcept {
+    return host <= allowance && banks <= allowance - host && gpu_live <= gpu_budget && banks <= gpu_budget - gpu_live;
+}
 #endif
 inline constexpr uint64_t maximum_stack_verification_budget = 128ull << 20;
 inline constexpr uint64_t maximum_stack_verification16_budget = 256ull << 20;
@@ -115,13 +123,57 @@ struct StackSampledVerificationResult {
     double wall_ms = 0;
 };
 #if defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
-// Lanes advance by their actual rows, but each GDN view must fit the whole tile.
+inline constexpr uint32_t live_group_lane_limit = 8;
+inline constexpr uint32_t live_group_row_limit = 16;
+
+struct LiveGroupPolicy {
+    uint32_t rows = live_group_row_limit, unrelated_lanes = 4;
+};
+
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+[[nodiscard]] inline LiveGroupPolicy live_group_controls(const char* rows, const char* qwen4_lanes) {
+    const std::string_view limit = rows ? rows : "16", lanes = qwen4_lanes ? qwen4_lanes : "4";
+    if (limit != "8" && limit != "12" && limit != "16") throw FormatError("diagnostic grouped rows must be 8, 12 or 16");
+    if (lanes != "2" && lanes != "3" && lanes != "4") throw FormatError("diagnostic Qwen4 lanes must be 2, 3 or 4");
+    return {limit == "8" ? 8u : limit == "12" ? 12u : 16u, uint32_t(lanes.front() - '0')};
+}
+#endif
+
+struct LiveGroupAdmission {
+    bool requested, nax, m8, canonical, budget = false;
+
+    [[nodiscard]] constexpr bool eligible() const noexcept { return requested && nax && m8 && canonical; }
+    [[nodiscard]] constexpr bool prepare16(bool solo_burst) const noexcept { return solo_burst || (eligible() && budget); }
+};
+
+[[nodiscard]] constexpr LiveGroupPolicy live_group_policy(LiveGroupPolicy requested, bool qwen4,
+        LiveGroupAdmission admission, uint32_t prepared) noexcept {
+    const LiveGroupPolicy fallback{8, qwen4 ? 2u : 4u};
+    if (!admission.eligible() || !admission.budget || prepared != 16)
+        return fallback;
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    if ((requested.rows != 8 && requested.rows != 12 && requested.rows != 16) ||
+        requested.unrelated_lanes < 2 || requested.unrelated_lanes > 4) return fallback;
+    return {requested.rows, qwen4 ? requested.unrelated_lanes : 4u};
+#else
+    return requested.rows == 16 ? LiveGroupPolicy{} : fallback;
+#endif
+}
+
+// Lanes advance by their actual rows. Each GDN view must fit its whole tile in the prepared scratch.
 [[nodiscard]] constexpr uint32_t live_group_tile_capacity(uint32_t steps) noexcept {
     return steps <= 2u ? 2u : (steps <= 4u ? 4u : 8u);
 }
-[[nodiscard]] constexpr bool live_group_tile_fits(uint32_t offset, uint32_t steps, uint32_t capacity) noexcept {
-    return (capacity == 8u || capacity == 16u) && steps >= 2u && steps <= 8u &&
-        offset <= capacity - steps && offset + live_group_tile_capacity(steps) <= capacity;
+struct LiveGroupCapacity {
+    uint32_t rows, scratch;
+    [[nodiscard]] constexpr bool fits(uint32_t offset, size_t steps) const noexcept {
+        if ((rows != 8 && rows != 12 && rows != 16) || steps < 2 || steps > live_group_lane_limit) return false;
+        const uint32_t tile = live_group_tile_capacity(uint32_t(steps));
+        return offset <= rows - steps && tile <= scratch && offset <= scratch - tile;
+    }
+};
+[[nodiscard]] constexpr bool live_group_tile_fits(uint32_t offset, uint32_t steps, uint32_t scratch) noexcept {
+    return LiveGroupCapacity{scratch, scratch}.fits(offset, steps);
 }
 struct StackLiveGroupedVerifyInput {
     uint32_t slot = 0;
@@ -131,6 +183,35 @@ struct StackLiveGroupedVerifyInput {
     uint32_t committed_prefix = 0;
     StackSampledVerificationSelector selector{};
 };
+struct LiveGroupLayout {
+    struct Lane {
+        uint32_t row_offset, prefix_offset, steps;
+        [[nodiscard]] constexpr bool accepts(uint32_t committed) const noexcept {
+            return committed && committed <= steps;
+        }
+    };
+    std::array<Lane, 4> lanes{};
+    uint32_t total_steps = 0, slot_mask = 0;
+};
+
+// Validate every slot and row range before touching shared lookup rows or encoding GPU work.
+[[nodiscard]] inline std::optional<LiveGroupLayout> live_group_layout(std::span<const StackLiveGroupedVerifyInput> inputs,
+        uint32_t slots, uint32_t active, LiveGroupCapacity capacity) noexcept {
+    LiveGroupLayout layout;
+    if (inputs.size() < 2 || inputs.size() > slots || slots > layout.lanes.size() || inputs.front().slot != active)
+        return std::nullopt;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& lane = inputs[i];
+        if (lane.slot >= slots || (layout.slot_mask & (1u << lane.slot)) || !capacity.fits(layout.total_steps, lane.tokens.size()))
+            return std::nullopt;
+        layout.slot_mask |= 1u << lane.slot;
+        const uint32_t steps = uint32_t(lane.tokens.size());
+        // The final row goes straight to next state, so each preceding lane occupies steps - 1 prefix rows.
+        layout.lanes[i] = {layout.total_steps, layout.total_steps - uint32_t(i), steps};
+        layout.total_steps += steps;
+    }
+    return layout;
+}
 struct StackLiveGroupedVerifyLaneResult {
     uint32_t slot = 0, position = 0, row_offset = 0, evaluated_count = 0, committed = 0;
     std::span<const float> logits{};
@@ -330,7 +411,7 @@ public:
         uint32_t slot, std::span<const uint32_t> tokens) const;
     StackLiveGroupedVerifyResult verify_sampled8_live_group(
         std::span<const StackLiveGroupedVerifyInput> lanes,
-        StackVerificationCancellation cancellation = {});
+        StackVerificationCancellation cancellation = {}, uint32_t row_limit = live_group_row_limit);
 #endif
     // Drop the active branch after its final packet. Report private KV
     // bytes transferred back to the parent before relinquishing the lease.

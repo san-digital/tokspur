@@ -690,6 +690,17 @@ void validate_mtp_ready(const Json& value, std::string_view expected_draft_atten
         need(prepared == 8 || (prepared == 16 && m8 && ane != DFlash2AneMode::full), "inconsistent DFlash2 verifier capacity");
         wide = prepared == 16;
     }
+    if (value.find("live_group_prepared_rows") || value.find("live_group_allowed_rows") || value.find("live_group_max_unrelated_lanes")) {
+        const auto prepared = integer(value, "live_group_prepared_rows"), allowed = integer(value, "live_group_allowed_rows");
+        const auto lanes = integer(value, "live_group_max_unrelated_lanes");
+        need(expected_depth == 7 && get(value, "live_grouped_decode_v1").boolean() &&
+            (prepared == 8 || prepared == 16) && (allowed == 8 || allowed == 12 || allowed == 16) && allowed <= prepared &&
+            lanes >= 2 && lanes <= 4 && (!wide || prepared == 16) &&
+            (!capped || (prepared == integer(value, "native_dflash2_prepared_rows") && lanes == 4)),
+            "inconsistent live grouped verifier capacity");
+        // A seven-draft worker can prepare the wider store solely for grouped verification.
+        wide = prepared == 16;
+    }
     const uint64_t verify_budget_cap = wide ? (256ull << 20) : (128ull << 20);
     need(host && gpu && host <= verify_budget_cap && gpu <= verify_budget_cap - host &&
         integer(value, "verification_tape_payload_bytes") && integer(value, "verification_tape_payload_bytes") <= gpu,

@@ -213,6 +213,16 @@ void check_s0_diagnostics() {
     for (const char* opt_in : {"1", "0", ""}) {
         refuses([&] { s0_layer_mask_control(true, nullptr, opt_in); }, "persistent prefix accepted with a runtime mask control");
     }
+    for (const size_t capacity : {8, 512, 4096}) {
+        for (size_t total = 1; total <= 3 * capacity + 2; ++total) {
+            for (size_t off = 0; off < total; off += capacity) {
+                require(known_score_rows(capacity, total - off) == std::min(capacity, total - off),
+                        "scoring changed the serving chunk boundary");
+            }
+        }
+    }
+    refuses([&] { known_score_rows(4096, 0); }, "empty prefill score accepted");
+    refuses([&] { known_score_rows(0, 1); }, "zero scoring capacity accepted");
     const auto solo = parse_json(R"({"s0_width_audit":true})");
     const auto short_plan = s0_width_plan(solo, 2, 18, 0, 10, false);
     require(!short_plan.slots && short_plan.reference_steps == 16 && !short_plan.run_boundary && !short_plan.only_boundary,

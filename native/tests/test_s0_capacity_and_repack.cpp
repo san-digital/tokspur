@@ -16,12 +16,129 @@ void need(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-// Proposed 16-row generalisation of live_group_tile_fits (held until S0.5 blockers are lifted).
-[[nodiscard]] constexpr bool live_group_tile_fits_general(uint32_t offset, uint32_t steps, uint32_t capacity) noexcept {
-    return (capacity == 8u || capacity == 16u) &&
-        steps >= 2u && steps <= 8u &&
-        offset <= capacity - steps &&
-        offset + live_group_tile_capacity(steps) <= capacity;
+void test_limits() {
+    static_assert(live_group_row_limit == 16 && live_group_lane_limit == 8);
+    for (uint32_t cap : {8u, 12u, 16u}) {
+        for (uint32_t scratch = 0; scratch <= 16; ++scratch) {
+            const LiveGroupCapacity limits{cap, scratch};
+            for (uint32_t offset = 0; offset <= 17; ++offset) {
+                for (uint32_t steps = 0; steps <= 17; ++steps) {
+                    const uint32_t tile = steps < 3 ? 2 : steps < 5 ? 4 : 8;
+                    const bool ok = steps >= 2 && steps <= 8 && offset + steps <= cap && offset + tile <= scratch;
+                    need(limits.fits(offset, steps) == ok, "logical capacity and padded scratch disagree");
+                    if (cap == scratch) need(live_group_tile_fits(offset, steps, scratch) == ok, "live row policy changed");
+                }
+            }
+            need(!limits.fits(UINT32_MAX, 2) && !limits.fits(0, SIZE_MAX), "row bounds must reject wraparound");
+        }
+    }
+    for (uint32_t cap : {0u, 7u, 9u, 13u, 17u, UINT32_MAX})
+        need(!LiveGroupCapacity{cap, 16}.fits(0, 2), "unknown aggregate limit");
+    need(live_group_tile_fits(2, 5, 16) && !live_group_tile_fits(2, 5, 8), "logical rows and prepared scratch differ");
+    need(!LiveGroupCapacity{8, 16}.fits(4, 5), "solo scratch cannot raise the live aggregate limit");
+    need(live_group_bank_fits(8, 4, 12, 12, 20), "exact host and GPU fit");
+    need(!live_group_bank_fits(8, 5, 12, 12, 20) && !live_group_bank_fits(8, 4, 12, 13, 20), "one byte over");
+    need(!live_group_bank_fits(1, UINT64_MAX, UINT64_MAX, 1, 2) &&
+         !live_group_bank_fits(1, 1, 2, UINT64_MAX, 1), "admission must reject arithmetic wraparound");
+}
+
+void test_policy() {
+    constexpr LiveGroupAdmission qualified{true, true, true, true, true};
+    for (bool qwen4 : {true, false}) {
+        for (uint32_t flags = 0; flags <= 31; ++flags) {
+            const LiveGroupAdmission admission{bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8), bool(flags & 16)};
+            need(admission.prepare16(false) == (flags == 31), "optional scratch requires each group gate");
+            need(admission.prepare16(true), "group eligibility changed solo burst capacity");
+            for (uint32_t prepared : {0u, 8u, 12u, 16u}) {
+                const auto policy = live_group_policy({}, qwen4, admission, prepared);
+                const bool wide = flags == 31 && prepared == 16;
+                need(policy.rows == (wide ? 16u : 8u), "a solo burst cannot widen an unqualified group");
+                need(policy.unrelated_lanes == (wide || !qwen4 ? 4u : 2u), "incorrect cohort on fallback");
+            }
+        }
+    }
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    const auto defaults = live_group_controls(nullptr, nullptr);
+    need(defaults.rows == 16 && defaults.unrelated_lanes == 4, "diagnostic and carrier defaults differ");
+    for (const char* rows : {"8", "12", "16"}) {
+        for (const char* lanes : {"2", "3", "4"}) {
+            const auto request = live_group_controls(rows, lanes);
+            const auto qwen = live_group_policy(request, true, qualified, 16);
+            const auto flash = live_group_policy(request, false, qualified, 16);
+            need(std::to_string(qwen.rows) == rows && std::to_string(qwen.unrelated_lanes) == lanes,
+                "grouped rows and unrelated Qwen4 lanes must be independent");
+            need(qualified.prepare16(false), "the eight-row control also prepares sixteen rows");
+            need(live_group_tile_fits(2, 5, qwen.rows) == (qwen.rows > 8),
+                "prepared solo storage leaked into the grouped scratch limit");
+            need(qwen.rows == flash.rows && flash.unrelated_lanes == 4, "Qwen4 cohort affected Flash-Next");
+        }
+    }
+    auto refused = [](const char* rows, const char* lanes) {
+        try { (void)live_group_controls(rows, lanes); }
+        catch (const FormatError&) { return true; }
+        return false;
+    };
+    for (const char* bad : {"", "4", "9", "012", "16 ", "16x"}) need(refused(bad, nullptr), "invalid row override");
+    for (const char* bad : {"", "1", "5", "03", "4 ", "4x"}) need(refused(nullptr, bad), "invalid lane override");
+#else
+    need(live_group_policy({12, 3}, true, qualified, 16).rows == 8, "diagnostic limit leaked into carrier");
+#endif
+}
+
+void test_layout() {
+    std::array<uint32_t, 9> tokens{};
+    std::array<StackLiveGroupedVerifyInput, 4> inputs{};
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+        inputs[i].slot = 3 - i;
+        inputs[i].tokens = std::span(tokens).first(2);
+    }
+    const auto pair = std::span(inputs).first(2);
+    need(!live_group_layout({}, 4, 3, {8, 8}) && !live_group_layout(pair.first(1), 4, 3, {8, 8}) &&
+         !live_group_layout(pair, 4, 2, {8, 8}) && !live_group_layout(pair, 3, 3, {8, 8}),
+         "require at least two live lanes with the active slot first");
+    inputs[1].slot = 3;
+    need(!live_group_layout(pair, 4, 3, {8, 8}), "duplicate slot");
+    inputs[1].slot = UINT32_MAX;
+    need(!live_group_layout(pair, 4, 3, {8, 8}), "out-of-range slot");
+    inputs[1].slot = 2;
+    inputs[0].tokens = tokens;
+    need(!live_group_layout(pair, 4, 3, {16, 16}), "a nine-row solo draft must stay solo");
+
+    // Every ordered layout, including the padded endpoint of the last lane and all partial commits.
+    for (uint32_t cap : {8u, 12u, 16u}) {
+        for (size_t count = 2; count <= 4; ++count) {
+            for (size_t combination = 0, limit = count == 2 ? 49 : count == 3 ? 343 : 2401; combination < limit; ++combination) {
+                size_t code = combination;
+                uint32_t offset = 0;
+                bool fits = true;
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t width = 2 + uint32_t(code % 7);
+                    code /= 7;
+                    inputs[i].tokens = std::span(tokens).first(width);
+                    if (offset + (width < 3 ? 2 : width < 5 ? 4 : 8) > cap) fits = false;
+                    offset += width;
+                }
+                const auto layout = live_group_layout(std::span(inputs).first(count), 4, 3, {cap, cap});
+                need(layout.has_value() == fits, "layout must respect every padded endpoint");
+                if (!layout) continue;
+                need(layout->total_steps == offset, "padding must not consume a logical row");
+                need(layout->slot_mask == (0xfu & (0xfu << (4 - count))), "wrong suspended banks");
+                uint32_t rows = 0, prefixes = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& lane = layout->lanes[i];
+                    need(lane.row_offset == rows && lane.prefix_offset == prefixes &&
+                         lane.steps == inputs[i].tokens.size(), "logical and recovery rows must be contiguous");
+                    for (uint32_t k = 0; k <= lane.steps + 1; ++k) {
+                        need(lane.accepts(k) == (k && k <= lane.steps), "invalid consumed prefix");
+                        if (k && k < lane.steps)
+                            need(lane.prefix_offset + k - 1 < layout->total_steps - count, "recovery row out of range");
+                    }
+                    rows += lane.steps;
+                    prefixes += lane.steps - 1;
+                }
+            }
+        }
+    }
 }
 
 struct PackedGroup {
@@ -37,9 +154,7 @@ bool sequence_fits(const std::vector<uint32_t>& steps_seq, uint32_t capacity, ui
     for (uint32_t s : steps_seq) {
         const uint32_t ep = offset + live_group_tile_capacity(s);
         max_ep = std::max(max_ep, ep);
-        const bool ok = capacity == 8u
-            ? live_group_tile_fits(offset, s, 8u)
-            : live_group_tile_fits_general(offset, s, capacity);
+        const bool ok = LiveGroupCapacity{capacity, capacity}.fits(offset, s);
         if (!ok) {
             if (out_max_endpoint) *out_max_endpoint = max_ep;
             return false;
@@ -77,9 +192,7 @@ std::vector<PackedGroup> schedule_invariant_pack(const std::vector<uint32_t>& lo
             if (assigned[idx]) continue;
             const uint32_t s = logical_steps[idx];
             need(s >= 2u && s <= 8u, "logical verify step width out of 2..8 range");
-            const bool fits = capacity == 8u
-                ? live_group_tile_fits(offset, s, 8u)
-                : live_group_tile_fits_general(offset, s, capacity);
+            const bool fits = LiveGroupCapacity{capacity, capacity}.fits(offset, s);
             if (fits) {
                 g.lane_indices.push_back(idx);
                 g.lane_steps.push_back(s);
@@ -149,7 +262,10 @@ void test_group_timing() {
 
 int main() {
     test_group_timing();
-    // 1. Existing 8-row production contract checks.
+    test_limits();
+    test_policy();
+    test_layout();
+    // Eight-row controls.
     need(live_group_tile_capacity(2) == 2u, "tile capacity for 2");
     need(live_group_tile_capacity(3) == 4u && live_group_tile_capacity(4) == 4u, "tile capacity for 3..4");
     need(live_group_tile_capacity(5) == 8u && live_group_tile_capacity(8) == 8u, "tile capacity for 5..8");
@@ -157,6 +273,8 @@ int main() {
     need(sequence_fits({4, 4}, 8u), "4+4 must fit 8-row capacity");
     need(sequence_fits({2, 2, 2, 2}, 8u), "2+2+2+2 must fit 8-row capacity");
     need(sequence_fits({5, 2}, 8u), "5+2 (endpoints 8, 7) must fit 8-row capacity");
+    need(sequence_fits({6, 2}, 8u), "6+2 reaches the final row twice and remains legal");
+    need(sequence_fits({8, 4}, 12u) && !sequence_fits({8, 5}, 12u), "12-row boundary");
     need(!sequence_fits({2, 5}, 8u), "2+5 (endpoint 2+8=10 > 8) must be rejected in 8-row capacity");
     need(!sequence_fits({3, 5}, 8u), "3+5 (endpoint 3+8=11 > 8) must be rejected in 8-row capacity");
 
@@ -179,26 +297,23 @@ int main() {
          four_eights[1].total_steps == 16u && four_eights[1].max_gdn_endpoint == 16u,
          "8+8+8+8 must split into two exact 16-row groups without shortening any request's draft");
 
-    // 3. Exhaustive check over all 7^4 = 2,401 4-lane combinations in {2..8}^4 for both cap=8 and cap=16.
     size_t checked_combos = 0;
-    size_t single_group_16 = 0;
-    size_t exhaustive_single_group_16 = 0;
+    std::array<size_t, 17> single_group{};
     for (uint32_t a = 2; a <= 8; ++a) {
         for (uint32_t b = 2; b <= 8; ++b) {
             for (uint32_t c = 2; c <= 8; ++c) {
                 for (uint32_t d = 2; d <= 8; ++d) {
                     const std::vector<uint32_t> reqs{a, b, c, d};
-                    std::array<uint32_t, 4> perm{0, 1, 2, 3};
-                    bool any_perm_fits_16 = false;
-                    do {
-                        if (sequence_fits({reqs[perm[0]], reqs[perm[1]], reqs[perm[2]], reqs[perm[3]]}, 16u)) {
-                            any_perm_fits_16 = true;
-                            break;
-                        }
-                    } while (std::next_permutation(perm.begin(), perm.end()));
-                    if (any_perm_fits_16) ++exhaustive_single_group_16;
-
-                    for (uint32_t cap : {8u, 16u}) {
+                    for (uint32_t cap : {8u, 12u, 16u}) {
+                        auto permutation = reqs;
+                        std::sort(permutation.begin(), permutation.end());
+                        bool any_fit = false;
+                        do {
+                            if (sequence_fits(permutation, cap)) {
+                                any_fit = true;
+                                break;
+                            }
+                        } while (std::next_permutation(permutation.begin(), permutation.end()));
                         const auto groups = schedule_invariant_pack(reqs, cap);
                         std::array<uint32_t, 4> seen_steps{};
                         std::array<uint32_t, 4> seen_count{};
@@ -216,7 +331,8 @@ int main() {
                             need(seen_count[lane] == 1u && seen_steps[lane] == reqs[lane],
                                  "packer truncated or duplicated a lane's logical draft width");
                         }
-                        if (cap == 16u && groups.size() == 1u) ++single_group_16;
+                        need((groups.size() == 1u) == any_fit, "greedy and exhaustive one-pass checks differ");
+                        if (any_fit) ++single_group[cap];
                     }
                     ++checked_combos;
                 }
@@ -224,11 +340,11 @@ int main() {
         }
     }
     need(checked_combos == 2401u, "expected 2,401 exhaustive 4-lane combinations");
-    need(exhaustive_single_group_16 == 465u && single_group_16 == 465u,
-         "descending padding sort must match all 465/2,401 exhaustive single-group 16-row fits");
+    need(single_group[8] == 1 && single_group[12] == 69 && single_group[16] == 465,
+         "unexpected number of legal single-group layouts");
     std::cout << "PASS S0 capacity & schedule-invariant repacking checks: " << checked_combos
               << " 4-lane combinations verified (3+5+2+6 rejected at endpoint=" << ep_bad
               << ", 3+5+6+2 admitted at endpoint=" << ep_good
-              << ", " << single_group_16 << "/2401 fit a single 16-row group)\n";
+              << ", single groups at 8/12/16 rows=" << single_group[8] << "/" << single_group[12] << "/" << single_group[16] << ")\n";
     return 0;
 }

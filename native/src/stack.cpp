@@ -2293,7 +2293,7 @@ struct TextStack::Impl {
                 "grouped live verification requires standard row-batched GDN core");
             if (verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)) {
                 encode_verify_nax_dense_q8_seg2(g, w->attention.qkv, w->attention.gate, s.residual.input, tape.projected, s.gdn.gate, shape.recurrent.channels, raw, value, total_steps);
-                dispatches += (g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull;
+                dispatches += verify_nax_q8_passes(g, total_steps);
             } else {
                 encode_verify_nax_projection(g, w->attention.qkv, s.residual.input, tape.projected, shape.recurrent.channels, raw, total_steps);
                 encode_verify_nax_projection(g, w->attention.gate, s.residual.input, s.gdn.gate, shape.recurrent.channels, value, total_steps);
@@ -2345,7 +2345,7 @@ struct TextStack::Impl {
             } else {
                 const uint64_t core_single = verify_nax_gdn_core_dispatches(g, w->attention, shape.recurrent, total_steps, false);
                 const uint64_t proj_in = verify_nax_dense_q8_seg2_supported(g, w->attention.qkv, w->attention.gate, shape.recurrent.channels, raw, value, total_steps)
-                    ? ((g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull)
+                    ? verify_nax_q8_passes(g, total_steps)
                     : (verify_nax_projection_dispatches(g, w->attention.qkv, shape.recurrent.channels, raw, total_steps) +
                        verify_nax_projection_dispatches(g, w->attention.gate, shape.recurrent.channels, value, total_steps));
                 const uint64_t proj_out = verify_nax_projection_dispatches(g, w->attention.output, value, shape.recurrent.channels, total_steps);
@@ -2430,7 +2430,7 @@ struct TextStack::Impl {
         if (verify_nax_dense_q8_seg3_supported(g, aw.attention.query_gate, aw.attention.key, aw.attention.value, c, 2 * q, k, k, total_steps)) {
             encode_verify_nax_dense_q8_seg3(g, aw.attention.query_gate, aw.attention.key, aw.attention.value,
                 s.residual.input, ar.packed, ar.raw_key, ar.raw_value, c, 2 * q, k, k, total_steps);
-            dispatches += (g.verify_canonical() && !g.verify_flash_native_m16() && total_steps > 8u) ? 2ull : 1ull;
+            dispatches += verify_nax_q8_passes(g, total_steps);
         } else {
             encode_verify_nax_projection(g, aw.attention.query_gate, s.residual.input, ar.packed, c, 2 * q, total_steps);
             encode_verify_nax_projection(g, aw.attention.key, s.residual.input, ar.raw_key, c, k, total_steps);
@@ -2866,8 +2866,9 @@ uint64_t TextStack::prepare_live_lanes(uint32_t count, uint64_t budget) {
     require(!p.chunked->live && !p.prefix && p.chunked->point.empty(),
             "live lane preparation requires an empty stack");
     const auto before = p.g.memory();
-    require(plan.total <= budget && std::max({plan.bank_bytes, plan.snapshot_bytes, plan.latest_bytes}) <= before.max_buffer_bytes &&
-            plan.total - plan.host_bytes <= before.budget - before.live_bytes, "live target lanes exceed budget");
+    require(std::max({plan.bank_bytes, plan.snapshot_bytes, plan.latest_bytes}) <= before.max_buffer_bytes &&
+            live_group_bank_fits(plan.total - plan.host_bytes, plan.host_bytes, budget, before.live_bytes, before.budget),
+            "live target lanes exceed budget");
     // Keep all allocations private until even the last slot has passed the
     // actual Metal charge check. A refusal leaves lane zero untouched.
     using Lanes = ChunkedPrefillStore::LiveLanes;
@@ -3005,14 +3006,12 @@ std::array<StackVerificationLookup, 8> TextStack::sampled_verification8_live_loo
 
 StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
         std::span<const StackLiveGroupedVerifyInput> inputs,
-        StackVerificationCancellation cancellation) {
+        StackVerificationCancellation cancellation, uint32_t row_limit) {
     const auto started = std::chrono::steady_clock::now();
     auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
     require(p.chunked && p.chunked->live && !p.chunked->live->suffix.steps && !p.chunked->point.capturing,
         "grouped live verification requires idle prepared live lanes without paused suffix");
     auto& live = *p.chunked->live;
-    require(inputs.size() >= 2 && inputs.size() <= 4 && inputs.size() <= live.count,
-        "grouped live verification requires two to four prepared live slots");
     const bool has_verify_tap = bool(p.final_hc_tap)
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         || bool(p.dflash_tap)
@@ -3020,38 +3019,36 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
         ;
     require(has_verify_tap && p.sampled_verification_prepared && !p.checkpoints,
         "grouped live verification requires prepared sampled verification8 and output tap");
+    auto& v = *p.verification8;
+    LiveGroupAdmission admission{};
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
     require(p.g.verify_nax(), "grouped live verification requires active verify NAX capability");
+    admission = {true, true, p.g.verify_nax_m8(),
+        p.g.verify_canonical() && p.g.target_m8_split_digest().empty() && live_group_gdn_supported(p.g), true};
 #else
     throw FormatError("grouped live verification requires verify NAX build");
 #endif
-    require(inputs.front().slot == live.active,
-        "grouped live verification requires the first lane to be the currently selected live slot");
-
-    auto& v = *p.verification8;
+    const auto admitted = live_group_policy({row_limit, 4}, false, admission, v.capacity);
+    const auto layout = live_group_layout(inputs, live.count, live.active, {admitted.rows, admitted.rows});
+    require(layout && layout->total_steps <= v.lookup_rows.size(),
+        "grouped live verification requires 2..4 distinct slots, active first, with 2..8 rows each within grouped scratch");
     const uint32_t channels = p.shape.residual.channels, vocabulary = p.shape.vocabulary;
     const uint64_t width = uint64_t(p.shape.residual.branches) * channels;
     const uint32_t emb_width = p.shape.memory.embedding;
 
     std::array<Impl::GroupedVerifyLaneContext, 4> ctxs{};
-    std::array<std::array<NgramHistory, 8>, 4> next_histories{};
-    uint32_t seen_mask = 0, total_steps = 0;
+    std::array<std::array<NgramHistory, live_group_lane_limit>, 4> next_histories{};
+    const uint32_t total_steps = layout->total_steps;
     for (size_t l = 0; l < inputs.size(); ++l) {
         const auto& in = inputs[l];
-        require(in.slot < live.count && (seen_mask & (1u << in.slot)) == 0u,
-            "grouped live verification requires distinct valid live slots");
-        seen_mask |= (1u << in.slot);
-        require(in.tokens.size() >= 2 && in.tokens.size() <= 8, "each grouped verification lane requires 2..8 tokens");
-        const uint32_t steps_l = uint32_t(in.tokens.size());
-        require(live_group_tile_fits(total_steps, steps_l, v.capacity),
-            "grouped live verification exceeds verifier capacity or the available GDN scratch");
-
+        const auto& lane = layout->lanes[l];
+        const uint32_t steps_l = lane.steps;
         auto& ctx = ctxs[l];
         ctx.slot = in.slot;
         ctx.steps = steps_l;
         ctx.lane_cap = live_group_tile_capacity(steps_l);
-        ctx.row_offset = total_steps;
-        ctx.prefix_offset = total_steps - uint32_t(l);
+        ctx.row_offset = lane.row_offset;
+        ctx.prefix_offset = lane.prefix_offset;
         if (in.slot == live.active) {
             ctx.layers = &p.states;
             ctx.current_memory = &p.current_memory;
@@ -3094,10 +3091,9 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
         auto hist = *ctx.history;
         for (uint32_t t = 0; t < steps_l; ++t) {
             require(in.tokens[t] < vocabulary, "grouped verification token outside vocabulary");
-            hist = ngram_step(p.spec, p.policy.ngram, hist, in.tokens[t], v.lookup_rows[total_steps + t]);
+            hist = ngram_step(p.spec, p.policy.ngram, hist, in.tokens[t], v.lookup_rows[lane.row_offset + t]);
             next_histories[l][t] = hist;
         }
-        total_steps += steps_l;
     }
 
     StackLiveGroupedVerifyResult result;
@@ -3164,7 +3160,7 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
             VerifyNaxScopeGuard scope_guard(p.g, true, true);
 #endif
             p.g.begin();
-            live.use_suspended_banks(seen_mask);
+            live.use_suspended_banks(layout->slot_mask);
             for (size_t i = 0; i < p.weights.layers.size(); ++i) {
                 expected_dispatches += p.encode_grouped_verification8_layer(i, active_ctx_span, total_steps);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -3208,8 +3204,9 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
             p.g.memory().allocations == allocations,
             "grouped sampled verification dispatch/allocation invariant failed");
 
-        std::array<GpuLogitTopKRow, 16> all_topk{};
+        std::array<GpuLogitTopKRow, live_group_row_limit> all_topk{};
         if (any_topk) {
+            require(total_steps <= all_topk.size(), "grouped verification top-k host capacity exceeded");
             p.g.read(p.g.slice(v.topk_rows, 0, uint64_t(total_steps) * sizeof(GpuLogitTopKRow)),
                      std::as_writable_bytes(std::span(all_topk).first(total_steps)));
             for (uint32_t t = 0; t < total_steps; ++t) {
@@ -3253,8 +3250,8 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
             uint32_t row_offset;
             uint32_t steps;
             uint32_t vocabulary;
-            std::array<bool, 8> loaded{};
-            std::array<std::span<const float>, 8> cached{};
+            std::array<bool, live_group_lane_limit> loaded{};
+            std::array<std::span<const float>, live_group_lane_limit> cached{};
             static std::span<const float> read(void* raw, uint32_t local_row) {
                 auto& self = *static_cast<GroupedTopkFallbackReader*>(raw);
                 require(local_row < self.steps, "out-of-bounds grouped verification logit row fallback");
@@ -3327,7 +3324,7 @@ StackLiveGroupedVerifyResult TextStack::verify_sampled8_live_group(
             }
             poll();
             lr.committed = in.selector.choose(in.selector.context, lr.evaluated);
-            require(lr.committed && lr.committed <= ctx.steps,
+            require(layout->lanes[l].accepts(lr.committed),
                 "grouped sampled selector returned an invalid consumed prefix");
             lr.logits = lr.evaluated.logits[lr.committed - 1u];
         }
@@ -6527,7 +6524,11 @@ void TextStack::score_last_known_chunk_targets(uint32_t steps, std::span<const u
             "known-chunk target scoring requires prepared sampled verification workspace");
     auto& v = *p.verification8;
     const uint32_t tile_cap = std::max<uint32_t>(1u, v.capacity);
-    const auto last_streams = p.weights.layers.size() % 2 ? p.known_second : p.known_streams;
+    auto last_streams = p.weights.layers.size() % 2 ? p.known_second : p.known_streams;
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+    // step_known_range sends a single row through step_with_logits, leaving the prefill rows untouched.
+    if (p.chunked && steps == 1) last_streams = p.layer_output(p.weights.layers.size() - 1);
+#endif
     const uint32_t channels = p.shape.residual.channels;
     const uint64_t width = uint64_t(p.shape.residual.branches) * channels;
     const uint32_t vocabulary = p.shape.vocabulary;

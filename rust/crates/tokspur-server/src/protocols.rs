@@ -2613,6 +2613,43 @@ enum OpenResponsesItem {
     Message(usize),
 }
 
+/// The `response.failed` event that ends a stream. `started` is the response its `response.created` event carried.
+///
+/// Codex retries a failed stream unless it knows the code. `invalid_prompt` is the documented code it does not retry.
+pub(crate) fn responses_failed_event(
+    started: &Json,
+    sequence_number: u64,
+    message: &[u8],
+    kind: &str,
+) -> Json {
+    let code = if kind == "generation_failed_no_retry" {
+        "invalid_prompt"
+    } else {
+        "server_error"
+    };
+    let mut response = started.clone();
+    if let Json::Object(fields) = &mut response {
+        for (key, value) in fields.iter_mut() {
+            match key.as_slice() {
+                b"status" => *value = Json::from("failed"),
+                b"error" => {
+                    *value = Json::new_object([
+                        ("code", Json::from(code)),
+                        ("message", Json::from(&message[..message.len().min(2048)])),
+                        ("type", Json::from(kind)),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+    }
+    Json::new_object([
+        ("type", Json::from("response.failed")),
+        ("sequence_number", Json::integer(sequence_number)),
+        ("response", response),
+    ])
+}
+
 /// Stateful named-SSE emitter for OpenAI `/v1/responses` with monotonic `sequence_number`.
 pub struct ResponsesStreamEmitter {
     response_id: Vec<u8>,

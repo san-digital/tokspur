@@ -1422,6 +1422,11 @@ struct ParkedUsage {
     require(!checkpoint_ssd || (!initial_mask && !allow_changes), "S0 Qwen4 layer mask experiments require --checkpoint-ssd off");
     return allow_changes != nullptr;
 }
+// Keep the same chunk boundaries as serving, even when only one prediction remains.
+[[maybe_unused]] size_t known_score_rows(size_t capacity, size_t left) {
+    require(capacity && left, "empty prefill scoring chunk");
+    return std::min(capacity, left);
+}
 using S0GroupPrompts = std::array<std::vector<uint32_t>, 4>;
 struct S0WidthPlan {
     std::optional<S0GroupPrompts> slots;
@@ -5404,11 +5409,24 @@ int target_cli(int argc, char** argv) {
             ); own_memory_guard();
     }
 #endif
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    bool agent_batch = false, agent_lookup = false;
+    if (const char* batch_env = read_env_with_alias("TOKSPUR_AGENT_BATCH", "TOKSPUR_PERF_BATCH")) {
+        const std::string_view batch_mode(batch_env);
+        require(batch_mode == "0" || batch_mode == "off" || batch_mode == "1" || batch_mode == "on" || batch_mode == "lookup",
+            "TOKSPUR_AGENT_BATCH requires 0, off, 1, on or lookup");
+        agent_lookup = batch_mode == "lookup";
+        agent_batch = agent_lookup || batch_mode == "1" || batch_mode == "on";
+    }
+#endif
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
     std::unique_ptr<MtpSharedBinding> mtp_binding;
     std::unique_ptr<MtpHead> mtp;
     std::unique_ptr<DFlash2Drafter> dflash2;
     bool dflash2_verify16 = false;
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    LiveGroupPolicy group_policy{8, geometry.fused_projections ? 2u : 4u};
+#endif
     std::unique_ptr<PromptLookup> mtp_lookup;
     bool mtp_lookup_valid = false;
     uint64_t mtp_head_calls = 0, mtp_proposed = 0, mtp_prime_calls = 0, mtp_rounds = 0, mtp_accepted = 0, mtp_recoveries = 0;
@@ -5525,9 +5543,33 @@ int target_cli(int argc, char** argv) {
             mtp_lookup_match = *dflash2_lookup_match;
         }
         dflash2_verify16 = !verify_cost_profile && dflash2->burst_max_drafts() > 7u;
-        const bool verify16_workspace = dflash2_verify16 ||
-            (!verify_cost_profile && mtp_depth == 7 && gpu.verify_nax() && gpu.verify_nax_m8() &&
-             gpu.verify_canonical() && live_group_gdn_supported(gpu));
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        const auto requested_group = live_group_controls(std::getenv("TOKSPUR_DIAGNOSTIC_GROUP_ROWS"),
+            std::getenv("TOKSPUR_DIAGNOSTIC_QWEN4_LANES"));
+#else
+        constexpr LiveGroupPolicy requested_group{};
+#endif
+        // Group trials use identical workspace at all three limits. Ordinary solo requests only pay for the drafter's burst policy.
+        const bool live_requested = live_prompt_marker && target_context_length == 32768 && mtp_request_carry &&
+            !agent_batch && dflash2_vocab_gather != "fr48k-prompt" && parked_lane_budget_bytes && !checkpoint_ssd &&
+            !overlap_prefill && native_prefill_final_logits && shared_prefix_cache_enabled;
+        const bool group_audit = !live_prompt_marker && std::getenv("TOKSPUR_S0_WIDTH_AUDIT");
+        LiveGroupAdmission admission{live_requested || group_audit, gpu.verify_nax(), gpu.verify_nax_m8(),
+            !verify_cost_profile && mtp_depth == 7 && gpu.verify_canonical() && gpu.target_m8_split_digest().empty() &&
+            live_group_gdn_supported(gpu) && dflash2_ane.value_or(DFlash2AneMode::off) == DFlash2AneMode::off};
+        if (admission.eligible()) {
+            const auto before = gpu.memory();
+            const auto mem = memory();
+            const auto needed = checked_add(maximum_stack_verification16_budget,
+                dflash2_tap_budget(mtp_chunked_prefill ? stack_known_cap : 8u, 16u));
+            admission.budget = live_group_bank_fits(needed, 0, native_limit, before.live_bytes, before.budget) &&
+                memory_work_admitted({charged_footprint(checked_add(mem.current, needed)), mem.pressure}, native_limit);
+        }
+        const bool verify16_workspace = admission.prepare16(dflash2_verify16);
+#else
+        const bool verify16_workspace = dflash2_verify16;
+#endif
         const uint32_t dflash_tap_verify_rows = verify16_workspace ? 16u : 8u;
         stack.prepare_dflash_tap(dflash2->target_layer_ids(), dflash2_tap_budget(
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
@@ -5539,6 +5581,10 @@ int target_cli(int argc, char** argv) {
         } else {
             stack.prepare_sampled_verification2(maximum_stack_verification_budget, {true, QsaVerifyRowsMode::core_and_q8});
         }
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        group_policy = live_group_policy(requested_group, geometry.fused_projections, admission,
+            stack.sampled_verification_capacity());
+#endif
         own_memory_guard();
     }
 #ifdef TOKSPUR_DFLASH2_TAP_DUMP_ENABLED
@@ -6259,14 +6305,6 @@ int target_cli(int argc, char** argv) {
             : known_token_capacity;
 #endif
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
-    bool agent_batch = false, agent_lookup = false;
-    if (const char* batch_env = read_env_with_alias("TOKSPUR_AGENT_BATCH", "TOKSPUR_PERF_BATCH")) {
-        const std::string_view batch_mode(batch_env);
-        require(batch_mode == "0" || batch_mode == "off" || batch_mode == "1" || batch_mode == "on" || batch_mode == "lookup",
-            "TOKSPUR_AGENT_BATCH requires 0, off, 1, on or lookup");
-        agent_lookup = batch_mode == "lookup";
-        agent_batch = agent_lookup || batch_mode == "1" || batch_mode == "on";
-    }
     require(!agent_batch || (explicit_share_rows && native_prefill_chunks == GdnChunkMode::fused &&
             known_token_capacity >= 512), "batched agents require shared KV and fused chunked prefill");
 #else
@@ -6745,6 +6783,7 @@ int target_cli(int argc, char** argv) {
                 if (native_verify_hc_gdn_fused.has_value()) fields.emplace_back("native_verify_hc_gdn_fused", Json(gpu.verify_hc_gdn_fused_enabled()));
                 if (gpu.verify_canonical() || native_verify_canonical.has_value())
                     fields.emplace_back("native_verify_canonical", Json(gpu.verify_canonical()));
+                if (gpu.verify_m5_max()) fields.emplace_back("native_verify_m5_max", Json(true));
                 if (dflash2) {
                     fields.emplace_back("native_verify_flash_fused_mix_hc", Json(gpu.verify_flash_fused_mix_hc()));
                     fields.emplace_back("native_verify_flash_native_m16", Json(gpu.verify_flash_native_m16()));
@@ -6759,7 +6798,7 @@ int target_cli(int argc, char** argv) {
                     fields.emplace_back("native_dflash2_verify_rows", Json(dflash2_rows.name));
                     if (dflash2_rows.capped) {
                         // The proposal cap stays at seven even when the stack prepared a wider verifier.
-                        fields.emplace_back("native_dflash2_prepared_rows", Json::integer(dflash2_verify16 ? 16u : 8u));
+                        fields.emplace_back("native_dflash2_prepared_rows", Json::integer(stack.sampled_verification_capacity()));
                         fields.emplace_back("native_verify_nax", Json(gpu.verify_nax()));
                         fields.emplace_back("native_verify_nax_m8", Json(gpu.verify_nax_m8()));
                     }
@@ -7358,8 +7397,14 @@ int target_cli(int argc, char** argv) {
                         fields.emplace_back("live_page_reservations_v1", Json(true));
                         if (ple_overlap && stack_known_cap >= 32)
                             fields.emplace_back("live_suffix_stages_v1", Json(true));
-                        if (live_grouped_decode)
+#if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+                        if (live_grouped_decode) {
                             fields.emplace_back("live_grouped_decode_v1", Json(true));
+                            fields.emplace_back("live_group_prepared_rows", Json::integer(stack.sampled_verification_capacity()));
+                            fields.emplace_back("live_group_allowed_rows", Json::integer(group_policy.rows));
+                            fields.emplace_back("live_group_max_unrelated_lanes", Json::integer(group_policy.unrelated_lanes));
+                        }
+#endif
                     }
                 }
             }
@@ -9336,17 +9381,8 @@ int target_cli(int argc, char** argv) {
                 continue;
             }
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
-            if (const auto* mask_cmd = body.find("s0_set_qwen4_fp32_layer_mask")) {
-                require(s0_allow_layer_mask, "TOKSPUR_ALLOW_S0_LAYER_MASK not enabled");
-                require(geometry.fused_projections && !checkpoint_slots && !worker_broker && !prompt_lookup && !live_gpu_lanes && !transient_lane,
-                    "S0 layer mask changes require an isolated Qwen4 target");
-#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                require(!mtp && !mtp_generation.active() && !mtp_generation.pending_overflow(), "S0 layer mask changes require an idle target or DFlash2 worker");
-#endif
-                const uint64_t mval = mask_cmd->unsigned_integer();
-                require(mval <= 0xffull, "S0 Qwen4 layer mask out of 8-bit range");
-                s0_mutating = true;
-                set_qwen4_fp32_layer_mask(uint32_t(mval));
+            // The S0 commands rewrite the rows that earlier prompts left behind, so nothing saved from them can be reused.
+            const auto forget_prompts = [&] {
                 prestaged_park = {};
                 cross_packet_ple_prefetch.clear();
                 ordinary_multi_packet_prompt.clear();
@@ -9369,6 +9405,19 @@ int target_cli(int argc, char** argv) {
                 if (dflash2) dflash2->reset();
                 if (mtp_lookup) { static_cast<void>(mtp_lookup->reset()); mtp_lookup_valid = true; }
 #endif
+            };
+            if (const auto* mask_cmd = body.find("s0_set_qwen4_fp32_layer_mask")) {
+                require(s0_allow_layer_mask, "TOKSPUR_ALLOW_S0_LAYER_MASK not enabled");
+                require(geometry.fused_projections && !checkpoint_slots && !worker_broker && !prompt_lookup && !live_gpu_lanes && !transient_lane,
+                    "S0 layer mask changes require an isolated Qwen4 target");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                require(!mtp && !mtp_generation.active() && !mtp_generation.pending_overflow(), "S0 layer mask changes require an idle target or DFlash2 worker");
+#endif
+                const uint64_t mval = mask_cmd->unsigned_integer();
+                require(mval <= 0xffull, "S0 Qwen4 layer mask out of 8-bit range");
+                s0_mutating = true;
+                set_qwen4_fp32_layer_mask(uint32_t(mval));
+                forget_prompts();
                 reply.finish(std::cout, Json(Json::Object{
                     {"event", Json("s0_layer_mask_done")},
                     {"qwen4_fp32_layer_mask", Json::integer(qwen4_fp32_layer_mask())},
@@ -9396,15 +9445,7 @@ int target_cli(int argc, char** argv) {
                     seq_ids.push_back(uint32_t(tid));
                 }
                 s0_mutating = true;
-                stack.reset();
-                retained.clear();
-                sampler.invalidate();
-#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                prefill_anchor = {};
-                static_cast<void>(mtp_generation.clear());
-                if (dflash2) dflash2->reset();
-                if (mtp_lookup) { static_cast<void>(mtp_lookup->reset()); mtp_lookup_valid = true; }
-#endif
+                forget_prompts();
                 const size_t total_preds = seq_ids.size() - 1;
                 std::vector<TextStack::KnownPositionScore> all_scores(total_preds);
                 double prefill_wall_ms = 0.0;
@@ -9412,8 +9453,8 @@ int target_cli(int argc, char** argv) {
                 double score_head_wall_ms = 0.0;
                 uint32_t chunks_count = 0;
 
-                for (size_t off = 0; off < total_preds; off += stack_known_cap) {
-                    const size_t cnt = std::min<size_t>(stack_known_cap, total_preds - off);
+                for (size_t off = 0, cnt = 0; off < total_preds; off += cnt) {
+                    cnt = known_score_rows(stack_known_cap, total_preds - off);
                     const auto sub_in = std::span<const uint32_t>(seq_ids).subspan(off, cnt);
                     const auto sub_tgt = std::span<const uint32_t>(seq_ids).subspan(off + 1, cnt);
                     const auto steps_lkp = stack.lookups(sub_in);
@@ -10030,7 +10071,16 @@ int target_cli(int argc, char** argv) {
                         specs.push_back({"4+4_partial_1_and_3", {{0, 4, 1}, {1, 4, 3}}});
                         specs.push_back({"2+2+2+2_partial_1_1_1_1", {{0, 2, 1}, {1, 2, 1}, {2, 2, 1}, {3, 2, 1}}});
                     }
-                    if (audit_verify16) {
+                    if (group_policy.rows >= 12) {
+                        specs.push_back({"5+4_partial", {{0, 5, 2}, {1, 4, 4}}});
+                        specs.push_back({"6+4_partial", {{2, 6, 5}, {1, 4, 1}}});
+                        specs.push_back({"5+4+2_partial", {{1, 5, 5}, {0, 4, 3}, {3, 2, 1}}});
+                        specs.push_back({"4+4+4_partial", {{2, 4, 1}, {0, 4, 4}, {1, 4, 3}}});
+                    }
+                    if (group_policy.rows == 16) {
+                        specs.push_back({"5+4+4_partial", {{3, 5, 3}, {1, 4, 4}, {0, 4, 2}}});
+                        specs.push_back({"6+4+4_partial", {{0, 6, 6}, {2, 4, 3}, {3, 4, 1}}});
+                        specs.push_back({"5+6+4_partial", {{1, 5, 1}, {2, 6, 6}, {0, 4, 3}}});
                         require(!live_group_tile_fits(10u, 6u, 16u), "3+5+2+6 (offset 10, steps 6) must not fit 16-row GDN scratch");
                         require(live_group_tile_fits(14u, 2u, 16u), "3+5+6+2 (offset 14, steps 2) must fit 16-row GDN scratch");
                         specs.push_back({"3+5_slots_0_1_cap16", {{0, 3, 3}, {1, 5, 5}}});
@@ -10076,7 +10126,7 @@ int target_cli(int argc, char** argv) {
                             };
                         }
                         static_cast<void>(stack.select_live_lane(sp.lanes[0].slot));
-                        const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(sp.lanes.size()));
+                        const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(sp.lanes.size()), {}, group_policy.rows);
                         require(gres.lane_count == sp.lanes.size(), "grouped verify lane count mismatch");
 
                         Json::Array lanes_out;
@@ -10230,7 +10280,7 @@ int target_cli(int argc, char** argv) {
                             {0u, g_t0, g_r0, g_m0, b0, {AuditCapture::choose, &g_cap0, false}},
                             {1u, g_t1, g_r1, g_m1, b1, {AuditCapture::choose, &g_cap1, false}},
                         }};
-                        static_cast<void>(stack.verify_sampled8_live_group(gin2));
+                        static_cast<void>(stack.verify_sampled8_live_group(gin2, {}, group_policy.rows));
                         static_cast<void>(stack.select_live_lane(0));
                         const std::string grp_pertA_commit_sha = hash_stack_now();
                         stage_one(slot_traj[0][2], audit_rows.data(), audit_mem.data());
@@ -10680,6 +10730,8 @@ int target_cli(int argc, char** argv) {
 
                 reply.finish(std::cout, Json(Json::Object{
                     {"event", Json("s0_width_audit_done")},
+                    {"live_group_prepared_rows", Json::integer(stack.sampled_verification_capacity())},
+                    {"live_group_allowed_rows", Json::integer(group_policy.rows)},
                     {"native_verify_canonical", Json(gpu.verify_canonical())},
                     {"native_verify_flash_fused_mix_hc", Json(gpu.verify_flash_fused_mix_hc())},
                     {"native_verify_flash_native_m16", Json(gpu.verify_flash_native_m16())},

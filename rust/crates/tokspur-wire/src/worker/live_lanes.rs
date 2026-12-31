@@ -1103,6 +1103,12 @@ impl OwnedWorker {
                 (2..=4).contains(&members.len()) && members.len() <= count,
                 "grouped live decode requires two to four prepared GPU slots",
             )?;
+            if let Some(limit) = self.ready_value.find("live_group_max_unrelated_lanes")? {
+                require(
+                    members.len() as u64 <= limit.unsigned_integer()?,
+                    "grouped live decode exceeds the negotiated slot limit",
+                )?;
+            }
             let output_limit = u64::from(crate::mtp_wire::mtp_output_packet(&self.ready_value)?);
             let mut seen_slots = 0u8;
             let mut prev_snapshots = Vec::with_capacity(members.len());
@@ -1289,7 +1295,7 @@ impl OwnedWorker {
         bytes.push(b'\n');
         let result = self
             .io
-            .exchange_live_control(&bytes, deadline)
+            .exchange_live_control(&bytes, deadline, self.options.drain_timeout)
             .and_then(|ack| {
                 if event_is(&ack, "error")?
                     && host_pressure_refusal(&ack, self.options.context_length)?
@@ -1435,7 +1441,12 @@ fn validate_switch(
 }
 
 impl Io {
-    fn exchange_live_control(&mut self, bytes: &[u8], deadline: Instant) -> Result<Json> {
+    fn exchange_live_control(
+        &mut self,
+        bytes: &[u8],
+        mut deadline: Instant,
+        drain_timeout: Duration,
+    ) -> Result<Json> {
         self.idle_check()?;
         let mut sent = 0;
         while sent < bytes.len() {
@@ -1452,7 +1463,13 @@ impl Io {
                 .ok_or(WorkerError::Refused("missing worker input"))?;
             match sysfd::send(input.as_fd(), &bytes[sent..], 0) {
                 Ok(0) => return Err(WorkerError::Refused("live control write failed")),
-                Ok(n) => sent += n,
+                Ok(n) => {
+                    // The caller's deadline stops at the first byte. The worker then gets time to answer.
+                    if sent == 0 {
+                        deadline = deadline.max(Instant::now() + drain_timeout);
+                    }
+                    sent += n;
+                }
                 Err(error) => match error.raw_os_error() {
                     Some(EINTR) => continue,
                     Some(EAGAIN) => self.pump_channels(deadline, false, POLL_SLICE_MS, true)?,
@@ -1482,6 +1499,8 @@ mod tests {
     const FIRST: &str = r#"{"live_switch":0}"#;
     const LAST: &str = r#"{"live_switch":3}"#;
     const TIMEOUT: Duration = Duration::from_secs(3);
+    /// Marks a scripted reply that the worker takes 400 ms to send.
+    const LATE: &str = "LATE ";
 
     fn ack(slot: usize, position: u64) -> String {
         format!(
@@ -1545,6 +1564,13 @@ mod tests {
                         parse_json(line.as_bytes()).unwrap(),
                         parse_json(expected.as_bytes()).unwrap()
                     );
+                    let reply = match reply.strip_prefix(LATE) {
+                        Some(reply) => {
+                            std::thread::sleep(Duration::from_millis(400));
+                            reply
+                        }
+                        None => reply,
+                    };
                     writer.write_all(format!("{reply}\n").as_bytes()).unwrap();
                 }
             });
@@ -3293,6 +3319,34 @@ mod tests {
         });
         conversation(&script[..1], |worker| {
             let deadline = Instant::now() + TIMEOUT;
+            let mut ready = grouped_ready();
+            if let Json::Object(fields) = &mut ready {
+                fields.push((b"live_group_prepared_rows".to_vec(), Json::integer(16)));
+                fields.push((b"live_group_allowed_rows".to_vec(), Json::integer(12)));
+                fields.push((b"live_group_max_unrelated_lanes".to_vec(), Json::integer(2)));
+            }
+            worker.options.qwen4 = true;
+            worker.ready_value = Arc::new(ready);
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker.prepare_live_lanes(4, deadline).unwrap();
+            let oversized = [
+                members[0],
+                members[1],
+                LiveGroupMember {
+                    slot: 3,
+                    ..members[1]
+                },
+            ];
+            assert!(matches!(
+                worker.request_live_group(&oversized, deadline),
+                Err(WorkerError::Refused(
+                    "grouped live decode exceeds the negotiated slot limit"
+                ))
+            ));
+            assert!(worker.alive());
+        });
+        conversation(&script[..1], |worker| {
+            let deadline = Instant::now() + TIMEOUT;
             worker.ready_value = Arc::new(grouped_ready());
             worker.lane.last_response = Arc::clone(&worker.ready_value);
             worker.prepare_live_lanes(4, deadline).unwrap();
@@ -3465,5 +3519,53 @@ mod tests {
                 assert_eq!(worker.last_response(), &Json::Null);
             });
         }
+    }
+
+    #[test]
+    fn a_deadline_inside_a_grouped_round_keeps_every_slot() {
+        let request = |id: u32| {
+            json(&format!(
+                r#"{{"tokens":[],"generate":1,"reset":false,"stop_ids":[248046],"mtp_generation":{{"id":{id},"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8}}}}"#
+            ))
+        };
+        let requests = [request(10), request(11)];
+        let members = [0, 1].map(|slot| LiveGroupMember {
+            slot,
+            request: &requests[slot],
+            max_verify_rows: None,
+            preserve_solo_width: None,
+        });
+        let wire = r#"{"live_group_round":[{"slot":0,"generate":1,"mtp_generation":{"id":10,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046]},{"slot":1,"generate":1,"mtp_generation":{"id":11,"begin":true,"remaining":8,"committed":0,"emitted":0,"pending":0,"remaining_compute":8,"total_budget":8},"stop_ids":[248046]}]}"#;
+        let reply = Json::new_object([
+            ("event", Json::from("live_group_round")),
+            ("active_slot", Json::integer(1)),
+            ("wall_ms", json("12.0")),
+            (
+                "lanes",
+                Json::Array(vec![
+                    grouped_lane_reply(0, 16, 10, 50, 51),
+                    grouped_lane_reply(1, 16, 11, 60, 61),
+                ]),
+            ),
+        ]);
+        let late = format!(
+            "{LATE}{}",
+            String::from_utf8(reply.dump().unwrap()).unwrap()
+        );
+        conversation(&[(PREPARE, ack(0, 0)), (wire, late)], |worker| {
+            worker.ready_value = Arc::new(grouped_ready());
+            worker.lane.last_response = Arc::clone(&worker.ready_value);
+            worker
+                .prepare_live_lanes(4, Instant::now() + TIMEOUT)
+                .unwrap();
+            worker.lane.last_response = Arc::new(prefilled_slot_done(16));
+            worker.live_lanes.as_mut().unwrap().suspended[1].last_response =
+                Arc::new(prefilled_slot_done(16));
+            let replies = worker
+                .request_live_group(&members, Instant::now() + Duration::from_millis(150))
+                .unwrap();
+            assert_eq!(replies.len(), 2);
+            assert!(worker.alive() && worker.live_lanes.is_some());
+        });
     }
 }
