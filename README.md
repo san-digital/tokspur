@@ -9,9 +9,9 @@
 
 Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
-**[Pack 4 live chats into 16-row verification passes and cut changed 26K edits below 170 ms in tokspur v1.4.0](https://github.com/san-digital/tokspur/releases/tag/v1.4.0)**
+**[tokspur v1.4.1](https://github.com/san-digital/tokspur/releases/tag/v1.4.1)** keeps footnote marks and hyphens intact when adding comments in Word. Contract reviews now list any references that didn’t fit. If a reply fails after streaming starts, the [Responses API](https://tokspur.com/docs/api/#errors) sends `response.failed` so your app can flag the incomplete text.
 
-Send a contract or codebase once and put your question last. Across solo, 4 standard slots and `--live-forks`, Qwen4 and Flash-Next pick up from a saved 512-token boundary, stream the verified greedy first token immediately from prefill and keep exact final-logit parity across serving modes. With `--live-forks`, up to 4 active chats now pack 16 speculative verification rows (`4×4`) in one pass, and Flash-Next ships an updated WiSE-FT block-8 default DFlash2 drafter. You can also [ask a side question while Qwen writes](#branch-a-chat). [See both replies](https://tokspur.com/#supplier-agreement)
+While Qwen summarises a contract, [ask whether email counts as written notice](#branch-a-chat). The answer appears separately while the summary continues. [See both replies](https://tokspur.com/#supplier-agreement).
 
 [Install tokspur](#install-tokspur) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
@@ -41,7 +41,7 @@ tokspur serve --drafter dflash2 --shared-prefix-cache
 
 Leave the server running and [send your first request](https://tokspur.com/get-started/#first-request) from another Terminal window. Repeat the `export` line in each new window or add it to `~/.zshrc`. You can check the installed version with `tokspur --version` and verify the files with `tokspur verify-build`.
 
-Already installed? Run `tokspur update` and restart your server to get the latest version now. If you already serve Flash-Next with DFlash2, run `tokspur --model flash-next pull --dflash2` before restarting to upgrade the managed drafter checkpoint in place. By default, tokspur checks for updates once a day.
+To update, stop the server and run `tokspur update`. If you use Flash-Next with DFlash2 and are upgrading from v1.3.0 or earlier, run `tokspur --model flash-next pull --dflash2` to update the drafter. Run `tokspur verify-build`, then restart the server with your usual settings. By default, tokspur checks for updates once a day.
 
 Once you’ve downloaded the model, you can run it offline. Your editor or agent may use its own online services. [Privacy and update settings](https://tokspur.com/privacy/)
 
@@ -136,7 +136,7 @@ In our [v1.4.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups)
 
 ## Branch a chat
 
-With live KV forking, your app can start up to 3 more replies from the same point in the original chat. Start from the prompt or include the answer so far. Each reply stays separate.
+With live KV forking, your app can start up to 3 more replies from the same point in the original chat. Start from the prompt or include the answer so far. When 3 chats run in the background, one can pause until the foreground reply finishes.
 
 Live forks are off by default. This mode needs DFlash2, the speed preset, 4 agents and a 32,768-token context. With DFlash2 installed, stop your usual server and run the command for your model.
 
