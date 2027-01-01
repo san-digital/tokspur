@@ -1,0 +1,43 @@
+site/src/pages/consulting.html
+  s_a1732ff6812cf4::t_7f2bc0ae1654f4 1-5
+site/src/assets/site.js
+  s_a1732ff6812cf4::t_11767272450dbb 1-51
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_d8a282bc02ec29 9,60,234-235
+  s_a1732ff6812cf4::t_1f558bf06d9194 219
+site/build.mjs
+  s_a1732ff6812cf4::t_7f2bc0ae1654f4 15,165,231-235,257,280-286,301,336,342,367,385
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_11767272450dbb 109,119,130,136-138,143-151,154-155,159-165,167,169,171-177,179,181,185-200,202-207,639,895-897,954-958,1005,1007
+  s_a1732ff6812cf4::t_d955a33d809e4a 129,166,178,180,182,184,1006
+  s_a1732ff6812cf4::t_1f558bf06d9194 168,183
+  s_a1732ff6812cf4::t_14e639d76d1a3f 170,201
+site/src/layout.html
+  s_a1732ff6812cf4::t_7f2bc0ae1654f4 33
+site/src/index.html
+  s_a1732ff6812cf4::t_7f2bc0ae1654f4 219
+site/src/pages.json
+  s_a1732ff6812cf4::t_7f2bc0ae1654f4 96-102
+  s_a1732ff6812cf4::t_b8c818b25a721b 95
+site/tools/navigation-checks.mjs
+  s_a1732ff6812cf4::t_14e639d76d1a3f 44-48
+  s_a1732ff6812cf4::t_d8a282bc02ec29 1-43,49-59
+site/README.md
+  s_a1732ff6812cf4::t_1f558bf06d9194 18-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9e4b1c4592aaf7fbc72e715992f38febc965f0ba",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

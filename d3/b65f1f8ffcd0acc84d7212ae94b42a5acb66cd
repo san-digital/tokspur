@@ -1,0 +1,39 @@
+brand/social/og.html
+  s_d86f18f23009ee::t_7b1965bb27039c 37
+brand/src/social.mjs
+  s_d86f18f23009ee::t_b920a96b9719c6 19
+site/build.mjs
+  s_d86f18f23009ee::t_c8dec201153e10 11,196,316,344
+site/check.mjs
+  s_d86f18f23009ee::t_ee9742298cb372 16,95,98
+site/src/index.html
+  s_d86f18f23009ee::t_d952823d86c3b7 3,5-9,69,80,96
+site/src/layout.html
+  s_d86f18f23009ee::t_c509f249533c5a 16
+site/src/pages.json
+  s_d86f18f23009ee::t_28bb303962e7fe 4-5,8-9
+site/src/pages/docs-integrations.html
+  s_d86f18f23009ee::t_a20ebb3e27dd66 2
+site/src/pages/get-started.html
+  s_d86f18f23009ee::t_ed634dc3fc6bbe 2
+site/src/pages/releases.html
+  s_d86f18f23009ee::t_53776a72b934fd 2
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_fc57615b72ef81 104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d3b65f1f8ffcd0acc84d7212ae94b42a5acb66cd",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "unknown"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

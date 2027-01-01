@@ -1,0 +1,59 @@
+site/src/assets/clients/NOTICE.txt
+  s_a1732ff6812cf4::t_e6b060c7b7f8d6 36-45
+site/src/assets/clients/emacs-LICENSE.txt
+  s_a1732ff6812cf4::t_f61a349533eb35 1-674
+site/src/assets/clients/emacs.svg
+  s_a1732ff6812cf4::t_9546b684b345e5 1-286
+site/src/assets/clients/jetbrains.svg
+  s_a1732ff6812cf4::t_c183c16b85e74f 1-12
+site/src/assets/clients/kilo.svg
+  s_a1732ff6812cf4::t_af990622dac4bc 1-13
+site/src/assets/clients/neovim-LICENSE.txt
+  s_a1732ff6812cf4::t_b10a453b9adf9e 1-18
+site/src/assets/clients/neovim.svg
+  s_a1732ff6812cf4::t_3233f90386cf42 1-27
+site/src/assets/clients/opencode-LICENSE.txt
+  s_a1732ff6812cf4::t_0782473a449753 1-21
+site/src/assets/clients/opencode.svg
+  s_a1732ff6812cf4::t_090f9ecab3bf3c 1-18
+site/src/assets/clients/roo-LICENSE.txt
+  s_a1732ff6812cf4::t_01af7931a15804 1-201
+site/src/assets/clients/roo.svg
+  s_a1732ff6812cf4::t_132eb70e32c77c 1-12
+site/src/assets/clients/sources.json
+  s_a1732ff6812cf4::t_9a01eea5878592 1-86
+site/src/assets/clients/vim-LICENSE.txt
+  s_a1732ff6812cf4::t_1722e4ad07572b 1-78
+site/src/assets/clients/vim.svg
+  s_a1732ff6812cf4::t_60ceb17c009ef6 1-32
+site/src/assets/clients/vscode-NOTICE.txt
+  s_a1732ff6812cf4::t_b7680eb91e8dd5 1-23
+site/src/assets/clients/vscode.svg
+  s_a1732ff6812cf4::t_167b1161128e13 1-41
+site/src/assets/clients/vscodium-LICENSE.txt
+  s_a1732ff6812cf4::t_39d428efbb41a0 1-21
+site/src/assets/clients/vscodium.svg
+  s_a1732ff6812cf4::t_4524581599dcf4 1-13
+site/src/assets/clients/zed.svg
+  s_a1732ff6812cf4::t_664593c29b4a26 1-3
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_a02464042de1cc 667-668,670,672,674-679
+site/src/index.html
+  s_a1732ff6812cf4::t_c9f492b1e18e67 73,76-93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fe9c9fdb5a0ac9cc023a2ef0335c09a6e851de86",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

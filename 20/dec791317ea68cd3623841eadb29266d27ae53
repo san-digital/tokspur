@@ -1,0 +1,20 @@
+rust/crates/tokspur-cli/src/pull.rs
+  s_8c2e41816a3f9d::t_f4db1e4f56cb04 1003,1006,1041-1053,1058-1085
+  s_8c2e41816a3f9d::t_7423ec0249961f 1086
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "20dec791317ea68cd3623841eadb29266d27ae53",
+  "prompts": {},
+  "sessions": {
+    "s_8c2e41816a3f9d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "48b1ba66-3cdd-4211-8f7e-5969345b2872",
+        "model": "claude-mythos-5-2"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

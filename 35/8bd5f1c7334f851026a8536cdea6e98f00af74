@@ -1,0 +1,241 @@
+site/src/index.html
+  s_a1732ff6812cf4::t_d8acdd0ea569e4 1,7-8,63,68,70,73,78,86,88,94-95,116,126,132,138,145,157,172,181
+site/src/layout.html
+  s_a1732ff6812cf4::t_8872b4881493bb 1-37
+site/src/assets/site.js
+  s_a1732ff6812cf4::t_8872b4881493bb 206-230
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_8872b4881493bb 395,759-873
+site/build.mjs
+  s_a1732ff6812cf4::t_8872b4881493bb 11,13,15,90,111-123,125-126,130,133-213,216-252,254-270,284,288,292-293
+site/check.mjs
+  s_a1732ff6812cf4::t_8509f912cb260e 32,35-36,51,55-72,76,81,90-91,93,107,133-177
+.claude/skills/check-ai-writing/scripts/check-docs
+  s_a1732ff6812cf4::t_20cb57c93b7c2d 35,40-44
+.github/workflows/pages.yml
+  s_a1732ff6812cf4::t_33f39ad485a529 33-34
+.github/workflows/site.yml
+  s_a1732ff6812cf4::t_d6036b4d5550ad 25-26,45,47
+brand/illustrations/vector/01-commit-point.svg
+  s_a1732ff6812cf4::t_5873ce0bf86733 1
+brand/illustrations/vector/02-laptop-on-the-grid.svg
+  s_a1732ff6812cf4::t_c419da6020ed13 1
+brand/illustrations/vector/03-exploded-laptop.svg
+  s_a1732ff6812cf4::t_50b7f05a54ac10 1
+brand/illustrations/vector/04-the-chip.svg
+  s_a1732ff6812cf4::t_3ced25b455638f 1
+brand/illustrations/vector/05-voxel-t.svg
+  s_a1732ff6812cf4::t_f710ba70dfd2ae 1
+brand/illustrations/vector/06-read.svg
+  s_a1732ff6812cf4::t_e098eeef9c6cf2 1
+brand/illustrations/vector/07-edit.svg
+  s_a1732ff6812cf4::t_5c32a1ca77bc49 1
+brand/illustrations/vector/08-test.svg
+  s_a1732ff6812cf4::t_93e895321f3771 1
+brand/illustrations/vector/09-again.svg
+  s_a1732ff6812cf4::t_e01324e0317aa8 1
+brand/illustrations/vector/10-saved-state.svg
+  s_a1732ff6812cf4::t_f661a8b424ff65 1
+brand/illustrations/vector/11-memory-split.svg
+  s_a1732ff6812cf4::t_66f838341ef245 1
+brand/illustrations/vector/12-layer-stack.svg
+  s_a1732ff6812cf4::t_c17e70ef38da0d 1
+brand/illustrations/vector/13-block-city.svg
+  s_a1732ff6812cf4::t_0fb7d084259428 1
+brand/illustrations/vector/14-tokenizer.svg
+  s_a1732ff6812cf4::t_186720139fe44d 1
+brand/illustrations/vector/15-context-cache.svg
+  s_a1732ff6812cf4::t_f3a6056ee76258 1
+brand/illustrations/vector/16-verified-speculation.svg
+  s_a1732ff6812cf4::t_10d4f6429e1eee 1
+brand/illustrations/vector/17-cores.svg
+  s_a1732ff6812cf4::t_dd59f73b0af2b4 1
+brand/illustrations/vector/18-tile-multiply.svg
+  s_a1732ff6812cf4::t_96e8ddda3d5d6a 1
+brand/illustrations/vector/19-file-reader.svg
+  s_a1732ff6812cf4::t_441db1f5f87f3f 1
+brand/illustrations/vector/20-local-api.svg
+  s_a1732ff6812cf4::t_1f8a3d0442de5b 1
+brand/illustrations/vector/21-readout-panel.svg
+  s_a1732ff6812cf4::t_6aef5597795484 1
+brand/illustrations/vector/22-timing-rig.svg
+  s_a1732ff6812cf4::t_8e1e9c0159794c 1
+brand/illustrations/vector/23-balance.svg
+  s_a1732ff6812cf4::t_550d01babdf81f 1
+brand/illustrations/vector/24-report-sheets.svg
+  s_a1732ff6812cf4::t_c4f05462668dd9 1
+brand/illustrations/vector/25-crate.svg
+  s_a1732ff6812cf4::t_3c75c3a22562a5 1
+brand/illustrations/vector/26-milestone-track.svg
+  s_a1732ff6812cf4::t_848aa3875dd6a2 1
+brand/illustrations/vector/27-cube-and-wedge.svg
+  s_a1732ff6812cf4::t_d430aef757edde 1
+brand/illustrations/vector/28-cube-steps.svg
+  s_a1732ff6812cf4::t_48c5baca554c77 1
+brand/illustrations/vector/29-terminal.svg
+  s_a1732ff6812cf4::t_d90db6a55d737b 1
+brand/illustrations/vector/30-chip-spot.svg
+  s_a1732ff6812cf4::t_f6e1217aa95e36 1
+brand/illustrations/vector/31-memory-packages.svg
+  s_a1732ff6812cf4::t_ee42ba08c2e72a 1
+brand/illustrations/vector/32-gate.svg
+  s_a1732ff6812cf4::t_a0d749cddc202c 1
+brand/illustrations/vector/33-loop-spot.svg
+  s_a1732ff6812cf4::t_202d4395093435 1
+brand/illustrations/vector/34-ruler.svg
+  s_a1732ff6812cf4::t_78b8784873d31c 1
+brand/illustrations/vector/35-dot-tile.svg
+  s_a1732ff6812cf4::t_028d87279fff06 1
+brand/illustrations/vector/36-box.svg
+  s_a1732ff6812cf4::t_a9e3b2f22da139 1
+brand/illustrations/vector/37-pegboard.svg
+  s_a1732ff6812cf4::t_f53ab2388b88d0 1
+brand/illustrations/vector/38-desk-spread.svg
+  s_a1732ff6812cf4::t_f22764d0c40bf4 1
+brand/illustrations/vector/39-grid-floor-tile.svg
+  s_a1732ff6812cf4::t_3ad4738ea45501 1
+brand/illustrations/vector/40-pegboard-tile.svg
+  s_a1732ff6812cf4::t_d739f935579ce4 1
+brand/illustrations/vector/README.md
+  s_a1732ff6812cf4::t_0791f83042da2a 1-55
+brand/illustrations/vector/animated/01-commit-point.svg
+  s_a1732ff6812cf4::t_9597d63d31ee1b 1
+brand/illustrations/vector/animated/03-exploded-laptop.svg
+  s_a1732ff6812cf4::t_33ae5b010f9f78 1
+brand/illustrations/vector/animated/05-voxel-t.svg
+  s_a1732ff6812cf4::t_ac558c5bbb8b07 1
+brand/illustrations/vector/animated/06-read.svg
+  s_a1732ff6812cf4::t_14286e85ba3268 1
+brand/illustrations/vector/animated/07-edit.svg
+  s_a1732ff6812cf4::t_c68067bd507be8 1
+brand/illustrations/vector/animated/09-again.svg
+  s_a1732ff6812cf4::t_82a7925e006f61 1
+brand/illustrations/vector/animated/10-saved-state.svg
+  s_a1732ff6812cf4::t_6f2715e4e88bc0 1
+brand/illustrations/vector/animated/14-tokenizer.svg
+  s_a1732ff6812cf4::t_9d3a6cac8acea2 1
+brand/illustrations/vector/animated/15-context-cache.svg
+  s_a1732ff6812cf4::t_57d7f47aa342c3 1
+brand/illustrations/vector/animated/16-verified-speculation.svg
+  s_a1732ff6812cf4::t_3869494221467e 1
+brand/illustrations/vector/animated/19-file-reader.svg
+  s_a1732ff6812cf4::t_dd806c9efe67e2 1
+brand/illustrations/vector/animated/20-local-api.svg
+  s_a1732ff6812cf4::t_db33765eb932f2 1
+brand/illustrations/vector/animated/22-timing-rig.svg
+  s_a1732ff6812cf4::t_620e1e69531e1e 1
+brand/illustrations/vector/animated/26-milestone-track.svg
+  s_a1732ff6812cf4::t_09979707c2b63d 1
+brand/illustrations/vector/animated/27-cube-and-wedge.svg
+  s_a1732ff6812cf4::t_f466dc2ac76a15 1
+brand/illustrations/vector/animated/29-terminal.svg
+  s_a1732ff6812cf4::t_35ab3af2766a7c 1
+brand/illustrations/vector/animated/32-gate.svg
+  s_a1732ff6812cf4::t_6f10af70c455dd 1
+brand/illustrations/vector/animated/33-loop-spot.svg
+  s_a1732ff6812cf4::t_e61505fd5873f1 1
+brand/illustrations/vector/animated/34-ruler.svg
+  s_a1732ff6812cf4::t_5932a099b6bf4e 1
+brand/illustrations/vector/index.html
+  s_a1732ff6812cf4::t_b088744b220fd4 1-67
+brand/illustrations/vector/manifest.json
+  s_a1732ff6812cf4::t_1e6fd58ebeb7fe 1-825
+brand/illustrations/vector/patterns/39-grid-repeat.svg
+  s_a1732ff6812cf4::t_7c84de8765eadd 1
+brand/illustrations/vector/patterns/40-dot-repeat.svg
+  s_a1732ff6812cf4::t_f98f6f5d1f0831 1
+brand/src/illustrations/build.mjs
+  s_8a88b3db1a5626::t_613188e37c3135 1-44
+brand/src/illustrations/catalogue.mjs
+  s_8a88b3db1a5626::t_19a794ecee96a7 1-44
+brand/src/illustrations/core.mjs
+  s_a1732ff6812cf4::t_8e4ed4a2c898ed 1-106
+brand/src/illustrations/gallery.mjs
+  s_a1732ff6812cf4::t_84acab438ba03c 1-34
+brand/src/illustrations/scenes-01-13.mjs
+  s_d86f18f23009ee::t_c3926cc7a589b6 1-307
+brand/src/illustrations/scenes-14-26.mjs
+  s_8a88b3db1a5626::t_c540c4888517a1 1-312
+brand/src/illustrations/scenes-27-40.mjs
+  s_a1732ff6812cf4::t_3415d9fb80facc 1-96
+site/README.md
+  s_a1732ff6812cf4::t_e51febe9b761c1 3,8-9,12,14,16,18,20,22,25,29,31,33,35,37,39,42,45,49-55,57,59,61,63,65,67,69-76,78
+site/docs/site-structure-review.md
+  s_8a88b3db1a5626::t_6b83b7ce8a391a 1-139
+site/site.config.json
+  s_a1732ff6812cf4::t_d8b5c8290fbe61 10
+site/src/pages.json
+  s_a1732ff6812cf4::t_0d3f86562a6cb9 1-116
+site/src/pages/404.html
+  s_a1732ff6812cf4::t_60abaceb9383e3 1-2
+site/src/pages/docs-api.html
+  s_a1732ff6812cf4::t_9e26139ceeec17 1-6
+site/src/pages/docs-configuration.html
+  s_a1732ff6812cf4::t_26d4a8e5856481 1-6
+site/src/pages/docs-integrations.html
+  s_a1732ff6812cf4::t_e57336d92374b1 1-4
+site/src/pages/docs-models.html
+  s_a1732ff6812cf4::t_c3abde88200205 1-5
+site/src/pages/docs-requirements.html
+  s_a1732ff6812cf4::t_e5855814af61d4 1-4
+site/src/pages/docs-troubleshooting.html
+  s_a1732ff6812cf4::t_72a838f8d91e64 1-8
+site/src/pages/docs.html
+  s_a1732ff6812cf4::t_aad8fb738803c2 1-2
+site/src/pages/engine.html
+  s_a1732ff6812cf4::t_0809c7a5d7f613 1-6
+site/src/pages/get-started.html
+  s_a1732ff6812cf4::t_a5ddbe8aaad531 1-5
+site/src/pages/licence.html
+  s_a1732ff6812cf4::t_82c8b23b2d2200 1-5
+site/src/pages/privacy.html
+  s_a1732ff6812cf4::t_cfbe8a9bf109ac 1-5
+site/src/pages/releases.html
+  s_a1732ff6812cf4::t_8aa55bc73fbd30 1-3
+site/src/pages/results-methodology.html
+  s_a1732ff6812cf4::t_ff3b5e3eed6524 1-6
+site/src/pages/results.html
+  s_a1732ff6812cf4::t_717c827deb086d 1-4
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_fa15b65d86baa5 1-4,8-15,21-61,64-84,86-100,102-162,164-165,167-168,170
+site/tools/browser-checks.mjs
+  s_a1732ff6812cf4::t_050202c2a57b29 1-78
+site/tools/screenshots.mjs
+  s_a1732ff6812cf4::t_975b7e6a312c58 1-2
+site/tools/serve.py
+  s_a1732ff6812cf4::t_6bd4d635205b28 1-55
+site/tools/webkit-check.mjs
+  s_a1732ff6812cf4::t_f4f62fa4bc3584 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "358bd5f1c7334f851026a8536cdea6e98f00af74",
+  "prompts": {},
+  "sessions": {
+    "s_8a88b3db1a5626": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17091-c9ad-7b61-b31e-49ab0c326f4d",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    },
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    },
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "unknown"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

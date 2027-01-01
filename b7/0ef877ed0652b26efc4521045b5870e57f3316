@@ -1,0 +1,31 @@
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_3370fb782b18e8 113
+site/src/pages/consulting.html
+  s_a1732ff6812cf4::t_a9b0cc216afdb2 2-5
+site/src/index.html
+  s_a1732ff6812cf4::t_d1d9d7903f6594 3,5,89,95,100,105,110,158,164,170,201,217
+site/src/pages.json
+  s_a1732ff6812cf4::t_4e21cf184091bb 4,9,99
+site/src/pages/docs-configuration.html
+  s_a1732ff6812cf4::t_2eb944438e86d4 2
+site/src/pages/engine.html
+  s_a1732ff6812cf4::t_431a2c416be8d6 2,4-5
+site/src/pages/results-methodology.html
+  s_a1732ff6812cf4::t_c8c6325d5e18c3 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b70ef877ed0652b26efc4521045b5870e57f3316",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

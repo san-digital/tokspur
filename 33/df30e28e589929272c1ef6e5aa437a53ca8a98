@@ -1,0 +1,37 @@
+site/src/pages/docs-troubleshooting.html
+  s_d86f18f23009ee::t_a8d3663b295cba 2
+site/src/pages/get-started.html
+  s_d86f18f23009ee::t_a8d3663b295cba 2
+site/src/index.html
+  s_d86f18f23009ee::t_a8d3663b295cba 70,86,172
+site/src/pages/releases.html
+  s_d86f18f23009ee::t_a35e41b62be230 2
+site/src/pages.json
+  s_d86f18f23009ee::t_a8d3663b295cba 14,21,28,35,42,49,56,63,70,77,84,91,98,105,112
+site/build.mjs
+  s_d86f18f23009ee::t_a8d3663b295cba 300
+site/src/pages/results.html
+  s_d86f18f23009ee::t_a8d3663b295cba 2-3
+site/src/pages/docs-models.html
+  s_d86f18f23009ee::t_a8d3663b295cba 2,5
+site/src/pages/engine.html
+  s_d86f18f23009ee::t_a8d3663b295cba 3-6
+site/src/pages/licence.html
+  s_d86f18f23009ee::t_a8d3663b295cba 2,5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "33df30e28e589929272c1ef6e5aa437a53ca8a98",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

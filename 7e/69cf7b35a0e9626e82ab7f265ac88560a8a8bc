@@ -1,0 +1,49 @@
+brand/src/illustrations/scenes-01-13.mjs
+  s_d86f18f23009ee::t_af93ece4a0f1e0 132-139,141-144,148-154,158-163,167-171
+brand/illustrations/vector/06-read.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+site/src/index.html
+  s_d86f18f23009ee::t_169d302b0526a2 112,117,122,127
+brand/illustrations/vector/animated/07-edit.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+brand/illustrations/vector/09-again.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+brand/illustrations/vector/animated/08-test.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+brand/src/illustrations/catalogue.mjs
+  s_d86f18f23009ee::t_af93ece4a0f1e0 7-10
+site/src/assets/site.css
+  s_d86f18f23009ee::t_169d302b0526a2 747-748
+brand/illustrations/vector/animated/09-again.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+brand/illustrations/vector/manifest.json
+  s_d86f18f23009ee::t_af93ece4a0f1e0 161-162,166-168,172,174,179,188-189,193-196,199-202,207,216-217,221-224,228,230,232,235,243-245,249-252,255-258,263
+  s_d86f18f23009ee::t_3f355fa90767fc 206,208-210,236,262,264-266
+brand/illustrations/vector/08-test.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+site/build.mjs
+  s_d86f18f23009ee::t_169d302b0526a2 182,312
+brand/illustrations/vector/index.html
+  s_d86f18f23009ee::t_af93ece4a0f1e0 14,64
+  s_d86f18f23009ee::t_8e05d88fb69635 21-24
+brand/illustrations/vector/animated/06-read.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+brand/illustrations/vector/07-edit.svg
+  s_d86f18f23009ee::t_af93ece4a0f1e0 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7e69cf7b35a0e9626e82ab7f265ac88560a8a8bc",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

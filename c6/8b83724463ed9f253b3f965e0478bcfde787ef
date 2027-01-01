@@ -1,0 +1,46 @@
+site/src/assets/site.css
+  s_d86f18f23009ee::t_93091e0293b705 601
+site/src/index.html
+  s_d86f18f23009ee::t_27739e16d72a82 6-7,14-16,18-19,24-25
+site/src/sitemap.xml
+  s_d86f18f23009ee::t_27739e16d72a82 1-7
+site/src/robots.txt
+  s_d86f18f23009ee::t_27739e16d72a82 1-3
+site/src/assets/site.js
+  s_d86f18f23009ee::t_93091e0293b705 1,7,15,24,26-31,35,37
+brand/social/og.html
+  s_d86f18f23009ee::t_22e1627b329857 15-17,36,46
+site/README.md
+  s_d86f18f23009ee::t_2f7a515c0df381 75
+site/tools/webkit-check.mjs
+  s_d86f18f23009ee::t_93091e0293b705 81-83,85-88,96-97,104
+site/build.mjs
+  s_d86f18f23009ee::t_27739e16d72a82 161-171,174,193,201-206
+site/src/llms.txt
+  s_d86f18f23009ee::t_27739e16d72a82 1-16
+site/check.mjs
+  s_d86f18f23009ee::t_27739e16d72a82 42
+brand/src/social.mjs
+  s_d86f18f23009ee::t_22e1627b329857 6,14-15,17,31-33,47,52
+  s_d86f18f23009ee::t_16f8920aed9e03 16
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_93091e0293b705 205-210,216-217,226-227
+house-style.config.json
+  s_d86f18f23009ee::t_f39ea46d7aef3a 11-12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c68b83724463ed9f253b3f965e0478bcfde787ef",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

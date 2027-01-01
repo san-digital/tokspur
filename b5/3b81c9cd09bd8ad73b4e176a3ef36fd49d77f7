@@ -1,0 +1,72 @@
+site/check.mjs
+  s_a1732ff6812cf4::t_23838fc568165a 184,186-187
+  s_a1732ff6812cf4::t_e3036393c38c2a 95,98
+  s_a1732ff6812cf4::t_66c87701faa3a1 16,183,185
+site/build.mjs
+  s_a1732ff6812cf4::t_8505769956b49a 65,380
+  s_a1732ff6812cf4::t_23838fc568165a 11,129,131-132,134-135,138,143,352
+  s_a1732ff6812cf4::t_41ef1aedf9881c 386
+  s_a1732ff6812cf4::t_41b639caa93c1c 113-128,130,133,136-137,139-142,144,229,324-326
+site/src/pages/docs-integrations.html
+  s_a1732ff6812cf4::t_41ef1aedf9881c 2-6
+site/src/pages/get-started.html
+  s_a1732ff6812cf4::t_41b639caa93c1c 2
+site/src/index.html
+  s_a1732ff6812cf4::t_6b4ed69f328efe 6-12,85,96,112
+  s_a1732ff6812cf4::t_41ef1aedf9881c 3,5,13-15,213
+  s_a1732ff6812cf4::t_f6dcf2fc4ef205 67-76
+site/src/pages/licence.html
+  s_a1732ff6812cf4::t_41ef1aedf9881c 6
+site/src/pages.json
+  s_a1732ff6812cf4::t_64b5a606ee92c9 4-5,8-9
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_64b5a606ee92c9 104
+site/docs/site-structure-review.md
+  s_a1732ff6812cf4::t_64b5a606ee92c9 140-155
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_6e4d80d814ef91 593-594,615
+  s_a1732ff6812cf4::t_41ef1aedf9881c 603-614,621
+  s_a1732ff6812cf4::t_6b4ed69f328efe 592,595-602,616-620,622
+brand/src/social.mjs
+  s_a1732ff6812cf4::t_64b5a606ee92c9 19
+site/README.md
+  s_a1732ff6812cf4::t_64b5a606ee92c9 79-86
+site/src/pages/releases.html
+  s_a1732ff6812cf4::t_41b639caa93c1c 2
+site/src/layout.html
+  s_a1732ff6812cf4::t_64b5a606ee92c9 16
+brand/social/og.html
+  s_a1732ff6812cf4::t_7dee0122d13cbe 37
+site/src/assets/clients/NOTICE.txt
+  s_a1732ff6812cf4::t_a49d1883e808a3 1-35
+site/src/assets/clients/aider-LICENSE.txt
+  s_a1732ff6812cf4::t_ef928dd03305ec 1-202
+site/src/assets/clients/aider.svg
+  s_a1732ff6812cf4::t_649eb4097531fe 1-26
+site/src/assets/clients/cline-LICENSE.txt
+  s_a1732ff6812cf4::t_b90bc5af82ee30 1-201
+site/src/assets/clients/cline.svg
+  s_a1732ff6812cf4::t_3739018b52d476 1-5
+site/src/assets/clients/continue-LICENSE.txt
+  s_a1732ff6812cf4::t_a169e99cab9513 1-201
+site/src/assets/clients/continue.svg
+  s_a1732ff6812cf4::t_d32a5bf601a629 1-3
+site/src/assets/clients/cursor.svg
+  s_a1732ff6812cf4::t_812fe9f609db4c 1-10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b53b81c9cd09bd8ad73b4e176a3ef36fd49d77f7",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

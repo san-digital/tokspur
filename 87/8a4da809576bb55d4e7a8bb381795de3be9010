@@ -1,0 +1,23 @@
+docs/INTEGRATION-CONTROL-PLAN.md
+  s_309e2aaae15535::t_81efd9aa8a0924 194-241,244-254,256-275,277-285,287-292,294-296
+  s_309e2aaae15535::t_eeac528bbf6afa 242-243,255,276,286,293
+docs/PLAN.md
+  s_309e2aaae15535::t_eeac528bbf6afa 356,362
+  s_309e2aaae15535::t_c31e02a8d20256 348-355,357-361,363-369
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "878a4da809576bb55d4e7a8bb381795de3be9010",
+  "prompts": {},
+  "sessions": {
+    "s_309e2aaae15535": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ba6879b0-7c5a-4b53-952f-37804f416271",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+site/src/index.html
+  s_a1732ff6812cf4::t_4bef73312048e8 18,30
+site/tools/audit.mjs
+  s_a1732ff6812cf4::t_86d8beec5b696c 39,58-60,62,133-163,171-173,178
+  s_a1732ff6812cf4::t_095e2c4ab8e442 61
+site/src/assets/site.css
+  s_a1732ff6812cf4::t_449b30712d2bbb 474,614
+  s_a1732ff6812cf4::t_4bef73312048e8 473,475
+site/src/assets/site.js
+  s_a1732ff6812cf4::t_4bef73312048e8 1,6-11,15-17,24,30,35,39,44,57-77,99,112
+  s_a1732ff6812cf4::t_449b30712d2bbb 12-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4d7762a0f92536baf8351a9d5acb672b950853d9",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": null
+    }
+  }
+}

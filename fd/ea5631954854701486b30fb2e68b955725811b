@@ -1,0 +1,29 @@
+COMMUNITY.md
+  s_821fe6aa08036d::t_a86842a4bbca80 9,11,15,19,26,29
+  s_821fe6aa08036d::t_1bb4b17ef3aeea 13
+  s_821fe6aa08036d::t_796b5e87bcbeae 7,12,14
+README.md
+  s_821fe6aa08036d::t_3811877381fba2 14
+  s_821fe6aa08036d::t_1bb4b17ef3aeea 31
+  s_821fe6aa08036d::t_1e121d67fb5392 16,22,24-25,27,29,32-33,38-39,42,52,55,57,66-67,81,86,97,137-138,141,146-149,153-158,162,166
+  s_821fe6aa08036d::t_a86842a4bbca80 145
+  s_821fe6aa08036d::t_4d135c1d7a9611 30,139,167-168
+pyproject.toml
+  s_821fe6aa08036d::t_593d642681fb44 8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fdea5631954854701486b30fb2e68b955725811b",
+  "prompts": {},
+  "sessions": {
+    "s_821fe6aa08036d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29cbc-ea51-7f42-9e46-eb98ed4b30ea",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}

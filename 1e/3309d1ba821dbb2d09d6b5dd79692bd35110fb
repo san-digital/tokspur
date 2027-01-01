@@ -1,0 +1,140 @@
+brand/fonts/InstrumentSans-OFL.txt
+  s_d86f18f23009ee::t_2b241da010b433 1-93
+brand/logo/svg/tokspur-wordmark-reversed.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+site/src/index.html
+  s_d86f18f23009ee::t_ac087cc9c9d7be 52-198
+  s_d86f18f23009ee::t_61f2c37eba9102 1-51,199-389
+brand/social/og.html
+  s_d86f18f23009ee::t_0e66ed25a0999c 7-36
+  s_d86f18f23009ee::t_b8b617285db147 1-6,37-49
+site/tools/screenshots.mjs
+  s_d86f18f23009ee::t_ccef449bbf54bc 11-66
+  s_d86f18f23009ee::t_97fe56b5e19b8e 1-4
+  s_d86f18f23009ee::t_1ac0b9920cbedf 5-10,67-85
+brand/favicons/site.webmanifest
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-25
+brand/logo/svg/tokspur-symbol.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+site/tools/webkit-check.mjs
+  s_d86f18f23009ee::t_2a9efa9ecd9ecf 50,71-72,74
+  s_d86f18f23009ee::t_c0eb18684d1ea1 1-49,51-70,73,75-135
+site/tools/stitch.py
+  s_d86f18f23009ee::t_97fe56b5e19b8e 1
+  s_d86f18f23009ee::t_f1d2f694e0994e 2-15
+brand/logo/svg/tokspur-app-icon-maskable.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-8
+brand/fonts/MartianMono-OFL.txt
+  s_d86f18f23009ee::t_2b241da010b433 1-93
+brand/logo/svg/tokspur-wordmark-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-4
+brand/src/export.mjs
+  s_d86f18f23009ee::t_fdf7c3f4e8f9f7 1-13
+brand/src/guide.mjs
+  s_d86f18f23009ee::t_2f15755de37a16 1-2,4-5,11-15,63,65-70,79,87,96,197,274,279,292,355-362,371,374-381,383-385
+  s_d86f18f23009ee::t_ca0b33b9078349 132,138,159,173,175-176,213-215,231,238-242,300,347
+  s_d86f18f23009ee::t_3590cb70616270 108-109,188,280-282
+  s_d86f18f23009ee::t_ccef449bbf54bc 3,6-10,16-62,64,71-78,80-86,88-95,97-107,112-131,133-137,139-158,160-172,174,177-187,189-196,198-212,216-230,232-237,243-273,275-278,283-291,293-299,301-346,348-354,363-370,372-373,382
+  s_d86f18f23009ee::t_38fa0d8540c3f6 110-111
+brand/src/chrome.mjs
+  s_d86f18f23009ee::t_696d67a8cbb216 90-105,108-109,111,113,120,127,132,136,155
+  s_d86f18f23009ee::t_2d357f205c4614 21
+  s_d86f18f23009ee::t_0c044565e68310 18-20
+  s_d86f18f23009ee::t_6ff8a9d40ec7aa 22-24,87-89
+  s_d86f18f23009ee::t_80b7388bc4d7d8 106-107
+  s_d86f18f23009ee::t_e844834ca4a311 110
+  s_d86f18f23009ee::t_84345ea5cced9e 112
+  s_d86f18f23009ee::t_7cefdad8259c3d 114-119
+  s_d86f18f23009ee::t_390b8fb3cbd88f 121-126
+  s_d86f18f23009ee::t_bf622c9278d58a 128-131
+  s_d86f18f23009ee::t_cf0c527d9e6331 133-135
+  s_d86f18f23009ee::t_0243cf123165e9 137-139,152-154
+  s_d86f18f23009ee::t_43d48632db154b 156-158
+  s_d86f18f23009ee::t_72353a7bf1ed94 1-17,25-86,140-151,159-169
+brand/logo/svg/tokspur-symbol-reversed-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-4
+brand/logo/svg/tokspur-wordmark-reversed-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-4
+brand/src/concepts.mjs
+  s_d86f18f23009ee::t_2d357f205c4614 7,97,125
+  s_d86f18f23009ee::t_ccef449bbf54bc 1-6,8-96,98-124,126-191
+brand/src/prepare_pdf.py
+  s_d86f18f23009ee::t_4c16067b7e6b8e 1-177
+brand/src/social.mjs
+  s_d86f18f23009ee::t_ccef449bbf54bc 1-7,9-19,21-28,30-42,44-56,60-62
+  s_d86f18f23009ee::t_2d357f205c4614 8,20,29,43,57-59
+brand/src/fonts.mjs
+  s_d86f18f23009ee::t_50f95214bc8da9 1-6
+site/build.mjs
+  s_d86f18f23009ee::t_4a7e51af24b06f 1-85,87,89-90,92-198
+  s_d86f18f23009ee::t_2d069b4625b29b 86,88,91
+brand/src/export-png.mjs
+  s_d86f18f23009ee::t_ccef449bbf54bc 2-8
+  s_d86f18f23009ee::t_ba282df35eee1c 1,9-102
+brand/guide/index.html
+  s_d86f18f23009ee::t_38fa0d8540c3f6 21-24,106,127,227,278-281
+  s_d86f18f23009ee::t_ca0b33b9078349 45-89,136-225,298-350
+  s_d86f18f23009ee::t_0e66ed25a0999c 8-9,120,272-277,290,358-365
+  s_d86f18f23009ee::t_e537b7c864dc66 1-7,10-20,25-44,90-105,107-119,121-126,128-135,226,228-271,282-289,291-297,351-357,366-370
+brand/logo/svg/tokspur-symbol-small-reversed-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+site/check.mjs
+  s_d86f18f23009ee::t_a55ae268ef1f82 1-126
+brand/favicons/favicon.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-6
+brand/logo/svg/tokspur-symbol-small-reversed.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+brand/concepts/index.html
+  s_d86f18f23009ee::t_0e66ed25a0999c 8-37
+  s_d86f18f23009ee::t_c097bb7dc9f045 1-7,38-175
+brand/logo/svg/tokspur-symbol-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-4
+site/src/assets/site.css
+  s_d86f18f23009ee::t_876224693bc0be 1-811
+brand/logo/svg/tokspur-symbol-small.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+brand/logo/svg/README.md
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-16
+brand/logo/svg/tokspur-symbol-reversed.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+brand/logo/svg/tokspur-symbol-small-mono.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+brand/logo/svg/tokspur-wordmark.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-5
+brand/logo/svg/tokspur-app-icon.svg
+  s_d86f18f23009ee::t_0e66ed25a0999c 1-8
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_755d453d73b76f 11-258,267-272
+  s_d86f18f23009ee::t_4bf5c9a41d0e93 3
+  s_d86f18f23009ee::t_97fe56b5e19b8e 4
+  s_d86f18f23009ee::t_ccef449bbf54bc 8-10,277-278
+  s_d86f18f23009ee::t_b5ff9431dcb2e3 1-2,5-7,259-266,273-276,279-281
+brand/fonts/README.md
+  s_d86f18f23009ee::t_bf04ef0e7da7e1 1-12
+brand/src/build.mjs
+  s_d86f18f23009ee::t_b18a8a7253eb86 1-80
+brand/src/geometry.mjs
+  s_d86f18f23009ee::t_0a907e395bd202 1-289
+brand/src/logo.mjs
+  s_d86f18f23009ee::t_f6d189bdc9e6f6 1-146
+site/site.config.json
+  s_d86f18f23009ee::t_cda1a5732c5cfe 1-27
+site/src/assets/site.js
+  s_d86f18f23009ee::t_00b08399907e1f 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1e3309d1ba821dbb2d09d6b5dd79692bd35110fb",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

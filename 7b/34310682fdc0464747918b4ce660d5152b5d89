@@ -1,0 +1,36 @@
+brand/src/chrome.mjs
+  s_d86f18f23009ee::t_73b1b3d16ae8c0 2-3,23
+brand/README.md
+  s_d86f18f23009ee::t_b0acd9c9a49e92 1-11,13-34
+  s_d86f18f23009ee::t_15624ca850c1e5 12,35
+docs/brand-name-screen.md
+  s_d86f18f23009ee::t_5e0795f6ab01c2 23
+  s_d86f18f23009ee::t_c8c4e40907e63d 1-22,24-59
+site/README.md
+  s_d86f18f23009ee::t_9b59b98ba4a9e2 1-66
+NOTICE
+  s_d86f18f23009ee::t_5700efc851e073 24-27
+.github/workflows/site.yml
+  s_d86f18f23009ee::t_73b1b3d16ae8c0 1-43
+README.md
+  s_d86f18f23009ee::t_5700efc851e073 129-132
+site/src/index.html
+  s_d86f18f23009ee::t_688e530489def8 275
+  s_d86f18f23009ee::t_2eddb73c980723 65,140,154-155,157-159,176,179,182,185,244,309,315-316,326-330,333-334,337-339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7b34310682fdc0464747918b4ce660d5152b5d89",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

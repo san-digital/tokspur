@@ -1,0 +1,23 @@
+brand/illustrations/2026-10-25/README.md
+  s_d86f18f23009ee::t_aa390e898f80e8 1-58
+brand/illustrations/2026-10-25/index.html
+  s_d86f18f23009ee::t_428c12c6c7ee6e 1-95
+brand/illustrations/2026-10-25/manifest.json
+  s_d86f18f23009ee::t_7321a86621a545 1-482
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e8c225f036a37dcf6e74a480250b68c40b3a6e43",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

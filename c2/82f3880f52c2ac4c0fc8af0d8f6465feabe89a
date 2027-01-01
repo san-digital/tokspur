@@ -1,0 +1,34 @@
+site/src/pages/docs-models.html
+  s_d86f18f23009ee::t_d02d96367533a3 2
+site/build.mjs
+  s_d86f18f23009ee::t_b0765d87168adc 145
+  s_d86f18f23009ee::t_b2bed32727ffad 134,143-144
+site/src/pages/releases.html
+  s_d86f18f23009ee::t_d02d96367533a3 3
+house-style.config.json
+  s_d86f18f23009ee::t_965fb0e017ccb2 12-13
+site/check.mjs
+  s_d86f18f23009ee::t_5deb1dc6e323a8 186
+site/src/index.html
+  s_d86f18f23009ee::t_580a0029b02955 75
+site/src/pages/docs-integrations.html
+  s_d86f18f23009ee::t_1550fd99ea15f0 2
+site/src/pages/get-started.html
+  s_d86f18f23009ee::t_0127239d745536 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c282f3880f52c2ac4c0fc8af0d8f6465feabe89a",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

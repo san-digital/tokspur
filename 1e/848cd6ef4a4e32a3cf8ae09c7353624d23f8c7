@@ -1,0 +1,21 @@
+site/check.mjs
+  s_d86f18f23009ee::t_1caf0d76431060 163,165
+site/build.mjs
+  s_d86f18f23009ee::t_1caf0d76431060 259,264-265,292-308,319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1e848cd6ef4a4e32a3cf8ae09c7353624d23f8c7",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

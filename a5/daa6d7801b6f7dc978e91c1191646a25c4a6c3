@@ -1,0 +1,77 @@
+site/build.mjs
+  s_a1732ff6812cf4::t_8872b4881493bb 229,324,380,386
+  s_d86f18f23009ee::t_fc7c7a7c8b1274 352
+  s_d86f18f23009ee::t_b0765d87168adc 134-144
+  s_d86f18f23009ee::t_53f264576b5ab7 11,65,113-133,325-326
+site/src/index.html
+  s_d86f18f23009ee::t_b0765d87168adc 75
+  s_d86f18f23009ee::t_f65783bfc54510 3,5-15,67-74,76,85,96,112,213
+site/check.mjs
+  s_d86f18f23009ee::t_965fb0e017ccb2 186
+  s_d86f18f23009ee::t_a8f6964751ef8e 16,95,98,183-185,187
+site/src/pages/get-started.html
+  s_d86f18f23009ee::t_d02d96367533a3 2
+site/src/pages/docs-integrations.html
+  s_d86f18f23009ee::t_b0765d87168adc 2
+  s_d86f18f23009ee::t_e01579965ecd4b 3-6
+brand/social/og.html
+  s_d86f18f23009ee::t_9f963b6df701fe 37
+brand/src/social.mjs
+  s_d86f18f23009ee::t_a4ddc4b7ad3611 19
+site/README.md
+  s_d86f18f23009ee::t_a948e976c6983a 79-86
+site/docs/site-structure-review.md
+  s_d86f18f23009ee::t_830b55f5823b7d 140-155
+site/src/assets/clients/NOTICE.txt
+  s_d86f18f23009ee::t_b48a65acdcda33 1-35
+site/src/assets/clients/aider-LICENSE.txt
+  s_d86f18f23009ee::t_42f08ff0ae4fb8 1-202
+site/src/assets/clients/aider.svg
+  s_d86f18f23009ee::t_caf3644a078925 1-26
+site/src/assets/clients/cline-LICENSE.txt
+  s_d86f18f23009ee::t_4bfee48fc85c4a 1-201
+site/src/assets/clients/cline.svg
+  s_d86f18f23009ee::t_a6a4fc32fd15be 1-5
+site/src/assets/clients/continue-LICENSE.txt
+  s_d86f18f23009ee::t_5556c8170b95ce 1-201
+site/src/assets/clients/continue.svg
+  s_d86f18f23009ee::t_0d6f8131f67ea9 1-3
+site/src/assets/clients/cursor.svg
+  s_d86f18f23009ee::t_358830fb25b547 1-10
+site/src/assets/site.css
+  s_d86f18f23009ee::t_685bc62e656955 592-622
+site/src/layout.html
+  s_d86f18f23009ee::t_d3a3219a785105 16
+site/src/pages.json
+  s_d86f18f23009ee::t_5def8d9bb4d428 4-5,8-9
+site/src/pages/licence.html
+  s_d86f18f23009ee::t_5989a988889712 6
+site/src/pages/releases.html
+  s_d86f18f23009ee::t_5cc8bc71bea7df 2
+site/tools/audit.mjs
+  s_d86f18f23009ee::t_7c6dddd049b949 104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a5daa6d7801b6f7dc978e91c1191646a25c4a6c3",
+  "prompts": {},
+  "sessions": {
+    "s_a1732ff6812cf4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a17257-5039-7d32-8e8d-b9c0fbf995f9",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    },
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

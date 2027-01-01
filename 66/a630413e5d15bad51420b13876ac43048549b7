@@ -1,0 +1,123 @@
+.claude/skills/check-ai-writing/references/exceptions.json
+  s_d86f18f23009ee::t_2dff93fbebd93e 2-5,9-16
+  s_d86f18f23009ee::t_e79ac54dd03168 1,6-8,17
+site/src/index.html
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 52,179,244
+docs/brand-site-verification.md
+  s_d86f18f23009ee::t_0331c262522809 3
+brand/src/guide.mjs
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 188,298
+brand/guide/index.html
+  s_d86f18f23009ee::t_834755f57ab7c7 106,296
+.claude/skills/invisible-text-forensics/UPSTREAM.md
+  s_d86f18f23009ee::t_75ef4650f4910d 3-11
+  s_be66af70ee02eb::t_8defa56e26c478 1-2
+docs/brand-name-screen.md
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 3
+site/build.mjs
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 154-157
+.claude/skills/invisible-text-forensics/scripts/clean-code
+  s_d86f18f23009ee::t_c097e5cb2fb1fe 2,4,6-11,17,23-25,44,51
+  s_d86f18f23009ee::t_1bbf9c6e386086 1,3,5,12-16,18-22,26-43,45-50,52
+.githooks/pre-commit
+  s_d86f18f23009ee::t_401b62c15a4b7d 3-5,16,32-36
+  s_d86f18f23009ee::t_d2dd96696fcc08 2,6-14,17-31,38-48,50
+  s_d86f18f23009ee::t_9714269a9e70e3 1,15,37,49,51
+NOTICE
+  s_d86f18f23009ee::t_133fb85c6a8390 28-29
+brand/logo/svg/README.md
+  s_d86f18f23009ee::t_a235d8a51c8f3b 8
+.claude/skills/check-ai-writing/scripts/check.ts
+  s_d86f18f23009ee::t_343db4f017ae41 1-596
+house-style.config.json
+  s_d86f18f23009ee::t_c91caf69a821cd 5
+  s_d86f18f23009ee::t_1794ea06b3c411 1-4,6-13
+.claude/skills/check-ai-writing/scripts/check-docs
+  s_d86f18f23009ee::t_aad4444ce4aaf1 6,15,20,39-42
+  s_d86f18f23009ee::t_c097e5cb2fb1fe 2,5,8
+  s_d86f18f23009ee::t_19904253ba107f 3-4,7,14,16-19,21-38,43-83
+  s_d86f18f23009ee::t_e480f218c9a715 1,9-13,84
+brand/fonts/README.md
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 3
+site/check.mjs
+  s_d86f18f23009ee::t_a938e58485d7f2 3-5,19-20
+brand/src/build.mjs
+  s_d86f18f23009ee::t_ce67ad54dd6278 69
+.github/workflows/pages.yml
+  s_d86f18f23009ee::t_6ccae65c904a08 1-48
+AGENTS.md
+  s_d86f18f23009ee::t_dfdbd70cc94bae 3,7,12
+  s_d86f18f23009ee::t_8a8706a1fc44f6 22-31,34
+  s_d86f18f23009ee::t_401b62c15a4b7d 32-33
+.claude/skills/check-ai-writing/SKILL.md
+  s_d86f18f23009ee::t_4e26ad9a361d48 5-10,16-31,33-51
+  s_d86f18f23009ee::t_401b62c15a4b7d 32
+  s_d86f18f23009ee::t_362a95c4d48bbf 1-4,11-15
+site/README.md
+  s_d86f18f23009ee::t_a5fc0cbfff9120 15,23,25,28,31-47,69,81
+.github/workflows/site.yml
+  s_d86f18f23009ee::t_5c25ae29c5ecec 19-22,28,46
+brand/src/concepts.mjs
+  s_d86f18f23009ee::t_0ac6ad67b6c0b2 146
+  s_d86f18f23009ee::t_7f9a54d65df98c 159-160
+site/site.config.json
+  s_d86f18f23009ee::t_a938e58485d7f2 2-3
+brand/concepts/index.html
+  s_d86f18f23009ee::t_834755f57ab7c7 58,153-154
+.agents/skills
+  s_d86f18f23009ee::t_4f2935d6f406cc 1
+.claude/skills/check-ai-writing/package.json
+  s_d86f18f23009ee::t_93d12df00bf669 1-3
+.claude/skills/check-ai-writing/references/lexicon.json
+  s_d86f18f23009ee::t_a77b142bfc5b0b 1-530
+.claude/skills/check-ai-writing/references/tropes.md
+  s_d86f18f23009ee::t_dbedbfcd52e731 1-327
+.claude/skills/check-ai-writing/scripts/check
+  s_d86f18f23009ee::t_a067b54fddf116 1-4
+.claude/skills/check-ai-writing/scripts/check-dates.py
+  s_d86f18f23009ee::t_5f26cd230753c8 1-87
+.claude/skills/check-ai-writing/scripts/check-wrap.py
+  s_d86f18f23009ee::t_0faffd8e92980c 1-128
+.claude/skills/invisible-text-forensics/LICENSE
+  s_d86f18f23009ee::t_b9c6e1cc9c193c 1-21
+.claude/skills/invisible-text-forensics/README.md
+  s_d86f18f23009ee::t_7f346e7d39716f 1-149
+.claude/skills/invisible-text-forensics/SKILL.md
+  s_d86f18f23009ee::t_8b7bb47ed588a1 1-91
+.claude/skills/invisible-text-forensics/references/attack-patterns.md
+  s_d86f18f23009ee::t_6baa01e308d229 1-100
+.claude/skills/invisible-text-forensics/references/character-catalog.md
+  s_d86f18f23009ee::t_8df0653de0513a 1-158
+.claude/skills/invisible-text-forensics/scripts/itf.py
+  s_d86f18f23009ee::t_da8b37121b839e 1-438
+.claude/skills/invisible-text-forensics/tests/test_itf.py
+  s_d86f18f23009ee::t_6873cfdb75ae4e 1-86
+.codex/skills
+  s_d86f18f23009ee::t_f288e10af53a36 1
+.cursor/skills
+  s_d86f18f23009ee::t_e144d2318a1873 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66a630413e5d15bad51420b13876ac43048549b7",
+  "prompts": {},
+  "sessions": {
+    "s_be66af70ee02eb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a168d7-aef2-7bd3-8ab2-0a2b80a9853f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    },
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}

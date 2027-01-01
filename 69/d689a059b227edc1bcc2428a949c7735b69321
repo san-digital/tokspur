@@ -1,0 +1,38 @@
+brand/src/guide.mjs
+  s_d86f18f23009ee::t_07cfd3a8b9c177 252
+  s_d86f18f23009ee::t_2912624127c59c 348
+  s_d86f18f23009ee::t_9b8e4c047f2972 46,49,96,259,268-269,288-290,320,358,382,408-409,423,427
+brand/src/concepts.mjs
+  s_d86f18f23009ee::t_9b8e4c047f2972 41,50-51,74,151,157,166
+.claude/skills/check-ai-writing/references/tropes.md
+  s_d86f18f23009ee::t_4b104f615acd94 328-335
+.claude/skills/check-ai-writing/scripts/check.ts
+  s_d86f18f23009ee::t_b337ac140abecf 214,217
+  s_d86f18f23009ee::t_715d7c16578c63 40-43,159-179,419-421,576-580
+  s_d86f18f23009ee::t_cc80ed91497825 581
+brand/concepts/index.html
+  s_d86f18f23009ee::t_e91431d4dbb3aa 60,64,83,89,106-107,112,148,157
+AGENTS.md
+  s_d86f18f23009ee::t_4b104f615acd94 29
+brand/guide/index.html
+  s_d86f18f23009ee::t_59e23f5e42672c 160
+  s_d86f18f23009ee::t_e91431d4dbb3aa 182,191-192,203,247-249,266,269,300,328,338,362,388-389,408,412
+.claude/skills/check-ai-writing/scripts/check-docs
+  s_d86f18f23009ee::t_4b104f615acd94 35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "69d689a059b227edc1bcc2428a949c7735b69321",
+  "prompts": {},
+  "sessions": {
+    "s_d86f18f23009ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "decb97ae-b064-4e6a-ab35-06cf93ddfeda",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "leecrossley <leecrossley@users.noreply.github.com>"
+    }
+  }
+}
