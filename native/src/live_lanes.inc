@@ -40,6 +40,8 @@ struct LivePacketImage {
     uint32_t planned_cut = 0;
     LiveEditWidths planned_widths{};
     bool edit_hit = false;
+    LiveEditWidths earlier_widths{}, proposed_earlier{};
+    bool earlier_valid = false, earlier_hit = false, plan_earlier = false;
     bool child(uint32_t slot) const { return binding && binding->slot != slot; }
     // The owner's binding retains the pre-header cut. Only a successful
     // seal extends its immutable ID prefix beyond the original input.
@@ -98,6 +100,8 @@ FlashReferenceRows live_reference{};
 std::vector<uint32_t> live_test_prompt;
 #endif
 uint64_t live_target_bytes = 0, live_draft_bytes = 0;
+uint32_t live_earlier_slots = 0;
+uint64_t live_lane_host_bytes = 0;
 // These banks are preallocated. Retaining a prompt and any children must
 // leave the same Metal charge after the last reference drains.
 std::optional<uint64_t> live_before_roots;
@@ -112,13 +116,14 @@ const auto live_points_compatible = [&](const LiveRoot& point, bool allow_siblin
     return true;
 };
 // One physical prefill packet owns the shared known-input buffers. Each
-// stage drains its command buffer. Only the ordinary inherited reset packet
-// may finish the sixth group, publish taps, prime DFlash2 and advance IDs.
+// stage drains its command buffer. Only the ordinary reset packet
+// may finish the final group, publish taps, prime DFlash2 and advance IDs.
 constexpr uint32_t live_suffix_groups = 6;
 struct LiveSuffix {
     uint32_t slot = 0, group = 0, marker = 0;
     uint64_t target_bytes = 0, draft_bytes = 0, dispatches = 0;
     double setup_ms = 0, advance_ms = 0, inherit_ms = 0;
+    uint32_t fresh_groups = 0;
 } live_suffix;
 // The worker owns one immutable document image, including the attention
 // rows. A matching plan pins it until the reset packet drains. After that
@@ -233,6 +238,7 @@ const auto live_command = [&](const Json& body) -> Json {
                 "no pending live page reservation");
         image.prefill = {};
         image.page_hit = false;
+        image.earlier_hit = image.plan_earlier = false;
         image.edit_hit = false;
         image.planned_cut = 0;
         image.page_cut = 0;
@@ -865,7 +871,7 @@ const auto live_command = [&](const Json& body) -> Json {
             std::array<uint32_t, 4> solo_verify_order{};
             uint32_t solo_verify_cnt = 0;
             // A paused suffix owns the shared scratch. The admitted group limit can be smaller than the solo store.
-            if (verify_cnt >= 2 && live_grouped_decode && !live_suffix.group) {
+            if (verify_cnt >= 2 && live_grouped_decode && (!live_suffix.group || live_suffix.fresh_groups)) {
                 const uint32_t scratch_cap = group_policy.rows;
                 constexpr uint32_t max_lane_steps = live_group_lane_limit;
                 std::stable_sort(verify_order.begin(), verify_order.begin() + verify_cnt,
@@ -942,7 +948,7 @@ const auto live_command = [&](const Json& body) -> Json {
             if (s0_timing) {
                 const uint32_t passes = packed_group_cnt + solo_verify_cnt + single_cnt;
                 auto& leader = (*s0_jobs)[0];
-                leader.record_round(passes, milliseconds(round_started), live_grouped_decode && !live_suffix.group);
+                leader.record_round(passes, milliseconds(round_started), live_grouped_decode && (!live_suffix.group || live_suffix.fresh_groups));
                 for (uint32_t a = 0; a < active_cnt; ++a) {
                     const auto& pr = preps[a];
                     const uint32_t lw = pr.is_ordinary ? 1u : 1u + pr.k;
@@ -1617,6 +1623,64 @@ const auto live_command = [&](const Json& body) -> Json {
         throw FormatError("grouped live decode is not compiled in this target build");
 #endif
     }
+    if (stage && root && root->find("fresh_input")) {
+        const auto cuts = fresh_turns::ends(geometry.layers);
+        require(geometry.fused_projections && gpu.supports_metal4() && !cuts.empty() && root->object().size() == 1 &&
+                root->find("fresh_input")->boolean(), "invalid independent prefill turn");
+        const auto started = Clock::now();
+        const auto group = stage->unsigned_integer();
+        const auto dispatches = gpu.lifetime_dispatches();
+        require(live_index && live_gpu_lanes && field(body, "slot").unsigned_integer() == *live_index &&
+                !stack.position() && !dflash2->context_len() && !mtp_generation.active() && !overlap_prefill && native_prefill_final_logits &&
+                shared_prefix_cache_enabled && ple_overlap && !references && !dflash2->deferred_context_rows() &&
+                (!live_suffix.group || (live_suffix.fresh_groups && live_suffix.slot == *live_index)), "expected empty independent lane");
+        const auto slot = uint32_t(*live_index);
+        auto& image = *live_images[slot];
+        const auto& plan = image.prefill;
+        require(!image.binding && !image.page_hit && !image.edit_hit && !image.long_repeat &&
+                plan.pending() && !plan.restored() && plan.chunks().size() == 1 &&
+                !plan.inherited() && !stack.live_prompt_children(slot) && plan.length() == 2048 && plan.length() <= ple_host_cap, "invalid independent packet");
+        if (!group && live_suffix.group) {
+            stack.reset();
+            dflash2->reset();
+            live_suffix = {};
+            image.prefill = {};
+            return Json(Json::Object{{"event", Json("input_cancelled")}, {"slot", Json::integer(slot)}, {"position", Json::integer(stack.position())}});
+        }
+        require(group == live_suffix.group + 1 && group < cuts.size(), "invalid independent order");
+        const auto ids = plan.next_chunk_tokens();
+        require(ids.size() == 2048, "invalid independent length");
+        files.assert_unchanged();
+        own_memory_guard();
+        if (parked_weight_residency) gpu.note_weight_activity();
+        if (!live_suffix.group) {
+            const auto marker = std::find(ids.rbegin(), ids.rend(), *live_prompt_marker);
+            require(marker != ids.rend() && marker.base() - ids.begin() > 1, "invalid marker");
+            live_suffix.fresh_groups = uint32_t(cuts.size());
+            live_suffix.slot = slot;
+            live_suffix.marker = uint32_t(marker.base() - ids.begin() - 1);
+            gpu.reset_prefill_top10_mixture_telemetry();
+            stack.reset();
+            dflash2->reset();
+            const auto history = stack.committed_history();
+            static_cast<void>(gather_known_dedup(ids, history, ple_chunk_ids, ple_gather_scratch, known_rows, known_embeddings, true, true));
+            require(history == stack.committed_history(), "paused gather moved token history");
+            if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(ids.size() * channels));
+            stateless_prefill_ple_rows += ids.size() * 16;
+        }
+        const size_t elements = live_suffix.group ? 0 : ids.size() * channels;
+        const auto advance = Clock::now();
+        const auto result = stack.step_live_suffix(ids, std::span(known_rows).first(elements),
+                std::span(known_embeddings).first(elements), live_suffix.fresh_groups, live_suffix.marker);
+        require(!result && !stack.position() && !stack.prefill_point_position() && !dflash2->context_len(), "early publication");
+        live_suffix.setup_ms += milliseconds_between(started, advance);
+        live_suffix.advance_ms += milliseconds(advance);
+        live_suffix.dispatches += gpu.lifetime_dispatches() - dispatches;
+        ++live_suffix.group;
+        return Json(Json::Object{{"event", Json("input_paused")}, {"slot", Json::integer(slot)},
+                         {"group", Json::integer(group)}, {"end_layer", Json::integer(cuts[group - 1])},
+                         {"position", Json::integer(stack.position())}});
+    }
     if (stage) {
         const auto started = Clock::now();
         const auto dispatches = gpu.lifetime_dispatches();
@@ -1709,6 +1773,7 @@ const auto live_command = [&](const Json& body) -> Json {
         cross_packet_ple_prefetch.clear_live_slot(uint32_t(*live_index));
         prefill_anchor = {};
         image.page_hit = false;
+        image.earlier_hit = image.plan_earlier = false;
         image.edit_hit = false;
         image.planned_cut = 0;
         if (!live_page.published && live_page.slot == *live_index) discard_live_page();
@@ -1751,6 +1816,9 @@ const auto live_command = [&](const Json& body) -> Json {
         const bool candidate = boundary && (!edit || checkpoint == ideal) &&
             checkpoint <= mtp_input_packet_max && checkpoint <= TextStack::live_page_capacity(target_context_length);
         const bool owner = boundary && (edit || length <= mtp_input_packet_max);
+        const bool same_prefix = *live_index < live_earlier_slots && owner && edit && compatible && image.earlier_valid &&
+            ids.size() > 24576 && image.repeat_ids.size() > 24576 &&
+            std::equal(ids.begin(), ids.begin() + 24576, image.repeat_ids.begin());
         const bool local = owner && compatible && image.edit_cut == checkpoint &&
             image.repeat_ids.size() > checkpoint &&
             std::equal(ids.begin(), ids.begin() + checkpoint, image.repeat_ids.begin()) &&
@@ -1799,14 +1867,28 @@ const auto live_command = [&](const Json& body) -> Json {
             }
         }
         if (!hit) {
+            const auto spare = (*live_index < live_earlier_slots && owner && edit &&
+                                checkpoint == ideal && checkpoint > 24576 && checkpoint < 28672)
+                ? plan.earlier_widths() : std::nullopt;
+            const bool saved = spare && same_prefix &&
+                image.earlier_widths == *spare && stack.live_edit_point_position(true) == 24576 &&
+                dflash2->live_edit_point_position(true) == 24576;
             image.edit_hit = local && plan.restore_edit(checkpoint, image.edit_widths);
+            if (spare && (!image.edit_hit || saved)) {
+                image.plan_earlier = true;
+                image.proposed_earlier = *spare;
+                if (!image.edit_hit && saved) {
+                    image.earlier_hit = plan.restore_earlier(image.earlier_widths);
+                    image.edit_hit = image.earlier_hit;
+                }
+            }
             image.page_hit = !image.edit_hit && match && plan.restore_page(checkpoint, live_page.widths);
         }
         Json::Array chunks;
         for (const auto& chunk : plan.chunks()) chunks.emplace_back(Json::integer(chunk.rows));
         Json::Object reply{{"event", Json("live_prefill_plan")}, {"slot", Json::integer(*live_index)},
             {"length", Json::integer(length)}, {"chunks", Json(std::move(chunks))},
-            {"restored", Json::integer(hit ? length : image.edit_hit ? image.planned_cut :
+            {"restored", Json::integer(hit ? length : image.earlier_hit ? 24576 : image.edit_hit ? image.planned_cut :
                                        image.page_hit ? image.page_cut : 0)}};
         if (root) {
             reply.emplace_back("live_root", *root);
@@ -1938,6 +2020,7 @@ const auto live_command = [&](const Json& body) -> Json {
         image.attached = image.sealed = image.aborted = false;
         image.prefill = {};
         image.long_repeat = false;
+        image.earlier_hit = image.plan_earlier = image.earlier_valid = false;
         image.edit_cut = image.planned_cut = image.page_cut = 0;
         image.page_hit = image.edit_hit = false;
         image.repeat_ids.clear();
@@ -1979,8 +2062,6 @@ const auto live_command = [&](const Json& body) -> Json {
                 parked.lanes.empty() && shared_prefix_cache.anchors.empty(),
                 "expected an empty private worker and 2-4 independent GPU lanes");
         const auto count = uint32_t(n);
-        const auto draft = dflash2->live_lane_bytes(count);
-        const auto target = stack.live_lane_bytes(count);
         // Each extra lane retains its own lookup, sampler, history and logits.
         const auto extra = checked_add(mtp_lookup ? mtp_lookup->charged_bytes() : 0, 4ull << 20);
         const auto repeat = checked_add(checked_mul(shape.vocabulary, sizeof(float)),
@@ -1992,11 +2073,18 @@ const auto live_command = [&](const Json& body) -> Json {
         const auto metadata = checked_add(sizeof(LivePacketImage), checked_mul(2, ids));
         const auto host = checked_add(checked_add(recent, page), checked_mul(count,
             checked_add(metadata, checked_add(extra, checked_add(repeat, ids)))));
-        const auto banks = checked_add(target, draft);
         const auto before = gpu.memory();
-        require(live_group_bank_fits(banks, host, parked_lane_budget_bytes, before.live_bytes, before.budget) &&
-                cache_allocation_admitted(memory(), checked_add(banks, host)),
-                "independent GPU lanes exceed the worker or lane budget");
+        // Each earlier cut owns both snapshots. Keep the existing slot count even if only some fit.
+        uint32_t earlier = use_prefill_nax_4k && !streamed_arrivals && target_context_length == 32768 ? count : 0;
+        uint64_t draft = 0;
+        for (;;) {
+            draft = dflash2->live_lane_bytes(count, earlier);
+            const auto banks = checked_add(stack.live_lane_bytes(count, earlier), draft);
+            if (live_group_bank_fits(banks, host, parked_lane_budget_bytes, before.live_bytes, before.budget) &&
+                cache_allocation_admitted(memory(), checked_add(banks, host))) break;
+            require(earlier != 0, "independent GPU lanes exceed the worker or lane budget");
+            --earlier;
+        }
         const auto budget = parked_lane_budget_bytes - host;
         live_page.ids.reserve(mtp_input_packet_max);
         for (uint32_t i = 0; i < count; ++i) {
@@ -2006,8 +2094,10 @@ const auto live_command = [&](const Json& body) -> Json {
             live_images[i]->repeat_ids.reserve(target_context_length);
             live_images[i]->repeat_logits.reserve(shape.vocabulary);
         }
-        live_target_bytes = stack.prepare_live_lanes(count, budget - draft);
-        live_draft_bytes = dflash2->prepare_live_lanes(count, budget - live_target_bytes);
+        live_target_bytes = stack.prepare_live_lanes(count, budget - draft, earlier);
+        live_draft_bytes = dflash2->prepare_live_lanes(count, budget - live_target_bytes, earlier);
+        live_earlier_slots = earlier;
+        live_lane_host_bytes = host;
         own_memory_guard();
         live_gpu_lanes = count;
     }
@@ -2050,6 +2140,8 @@ const auto live_command = [&](const Json& body) -> Json {
                 "resident switch lost its position or unaccounted GPU work");
         return Json(Json::Object{{"event", Json("live_switch")}, {"slot", Json::integer(index)},
             {"restored", Json(restore)}, {"position", Json::integer(stack.position())},
+            {"earlier_slots", Json::integer(live_earlier_slots)}, {"lane_host_bytes", Json::integer(live_lane_host_bytes)},
+            {"lane_budget_bytes", Json::integer(parked_lane_budget_bytes)},
             {"gpu_lanes", Json::integer(live_gpu_lanes)}, {"target_bytes", Json::integer(live_target_bytes)},
             {"draft_bytes", Json::integer(live_draft_bytes)}, {"copied_state_bytes", Json::integer(copied)},
             {"drain_ns", Json::integer(std::chrono::duration_cast<std::chrono::nanoseconds>(drained-start).count())},

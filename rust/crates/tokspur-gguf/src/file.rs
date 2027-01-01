@@ -53,6 +53,10 @@ impl MappedFile {
             .custom_flags(O_NONBLOCK)
             .open(path)
             .map_err(GgufError::Open)?;
+        Self::from_file(file)
+    }
+
+    pub(crate) fn from_file(file: File) -> Result<Self, GgufError> {
         let info = file
             .metadata()
             .map_err(|error| GgufError::Inspect(Some(error)))?;

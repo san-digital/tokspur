@@ -8,6 +8,9 @@ pub mod build;
 pub mod header;
 pub mod lanes;
 pub mod plan;
+mod receipt;
+
+pub use receipt::verify_v3_receipt;
 
 use std::fmt;
 use std::io;
@@ -32,7 +35,7 @@ pub use plan::{
     is_gpu_pack_tensor, plan_derived_pack, plan_static_pack, verify_budget, verify_gpu_pack_census,
 };
 
-/// Errors produced while planning or building a `tokspur-pack-v2` derived weight pack.
+/// Errors produced while planning, building or checking a derived weight pack.
 pub enum PackError {
     /// Underlying GGUF shard or tensor validation failed.
     Gguf(GgufError),

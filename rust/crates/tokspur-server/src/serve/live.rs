@@ -81,6 +81,7 @@ enum Kind {
     Seal,
     TrySeal,
     ChildPlan,
+    FreshStage,
     SuffixStage(u64),
     SuffixFinish,
     ChildStart,
@@ -97,7 +98,14 @@ enum Kind {
 }
 
 impl Kind {
+    fn fresh_stage(self) -> bool {
+        self == Self::FreshStage
+    }
+
     fn needs_prefill(self) -> bool {
+        if self.fresh_stage() {
+            return true;
+        }
         matches!(
             self,
             Self::Plan
@@ -247,6 +255,7 @@ impl Packet {
         // A plan is read-only control traffic. It competes for the same
         // turn as prefill but does not advance MTP or earn decode credit.
         let kind = match kind {
+            Kind::FreshStage => Kind::Prefill,
             Kind::Plan => Kind::Prefill,
             Kind::Tail | Kind::LateDecode | Kind::UnbufferedDecode
                 if matches!(priority, Priority::Background) =>
@@ -392,6 +401,7 @@ struct Schedule {
     // Mirrors the worker's acknowledgement, even after a cancelled HTTP
     // request. Release or final publication relinquishes prefill scratch.
     suffix_owner: Option<usize>,
+    fresh_owner: Option<usize>,
     // Several child plans can finish in one publication window. Only the slot that owns a handoff can clear it.
     suffix_handoff: [Option<Instant>; LIVE_SLOTS],
     charge_return: bool,
@@ -425,9 +435,29 @@ struct Schedule {
     child_active: [bool; LIVE_SLOTS],
     // A charged first packet used the preview and left no overflow. Only a stream that published it can borrow credit for the next decode.
     post_preview_catchup: [bool; LIVE_SLOTS],
+    // Set once a background slot receives a charged output turn in the active foreground window,
+    // so post-preview catch-up preempts a peer's extra turn without starving an uncharged stream.
+    charged_in_fg: [bool; LIVE_SLOTS],
+    #[cfg(test)]
+    normal_post_preview_rotation: bool,
 }
 
 impl Schedule {
+    fn can_catch_up(&self, slot: usize) -> bool {
+        self.post_preview_catchup[slot] && self.first_content_published[slot]
+    }
+
+    const fn use_normal_post_preview_rotation(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.normal_post_preview_rotation
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     fn published_first_content(&mut self, slot: usize, now: Instant) {
         self.first_content_published[slot] = true;
         if !self.busy && self.foregrounds(now) == 0 {
@@ -605,12 +635,62 @@ impl Schedule {
                 p.priority == Priority::Background && p.kind == Kind::Decode
             })?;
         }
-        let can_catch_up =
-            |slot: usize| self.post_preview_catchup[slot] && self.first_content_published[slot];
+        let is_bg_decode = |sl: usize| {
+            self.waiting[sl].is_some_and(|w| {
+                w.packet.priority == Priority::Background
+                    && w.packet.kind == Kind::Decode
+                    && self.runnable(sl, Kind::Decode)
+            })
+        };
+        let full_threshold_for = |sl: usize| -> Option<i128> {
+            let est = self.bg_decode_estimate_ns(sl);
+            if est <= 0 {
+                return None;
+            }
+            let c = FG_PER_BG * est;
+            match foreground {
+                Kind::Publish | Kind::Decode => Some(c),
+                Kind::UnbufferedDecode => Some(c + c / 2),
+                _ => None,
+            }
+        };
+        if !self.use_normal_post_preview_rotation() && self.charged_in_fg[background] {
+            // Serve an affordable waiting decoder that still has zero charges in this
+            // foreground window before granting a second full-cost turn to an already-charged peer.
+            for offset in 0..LIVE_SLOTS {
+                let sl = (self.next_bg + offset) % LIVE_SLOTS;
+                if !self.charged_in_fg[sl]
+                    && is_bg_decode(sl)
+                    && full_threshold_for(sl).is_some_and(|req| self.balance >= req)
+                {
+                    return Some(sl);
+                }
+            }
+        }
+        let find_catch_up = || {
+            for offset in 0..LIVE_SLOTS {
+                let sl = (self.next_bg + offset) % LIVE_SLOTS;
+                if self.can_catch_up(sl) && is_bg_decode(sl) {
+                    let est = self.bg_decode_estimate_ns(sl);
+                    if est > 0 && self.balance >= (FG_PER_BG * est) / 2 {
+                        return Some(sl);
+                    }
+                }
+            }
+            None
+        };
+        if foreground == Kind::Publish
+            && !self.use_normal_post_preview_rotation()
+            && self.charged_in_fg[background]
+            && !self.can_catch_up(background)
+            && let Some(sl) = find_catch_up()
+        {
+            return Some(sl);
+        }
         let estimate = self.bg_decode_estimate_ns(background);
         let cost = FG_PER_BG * estimate;
         let threshold = match foreground {
-            Kind::Publish if can_catch_up(background) => cost / 2,
+            Kind::Publish if self.can_catch_up(background) => cost / 2,
             Kind::Publish | Kind::Decode => cost,
             Kind::UnbufferedDecode => cost + cost / 2,
             _ => return None,
@@ -619,21 +699,7 @@ impl Schedule {
             return Some(background);
         }
         if foreground == Kind::Publish {
-            for offset in 0..LIVE_SLOTS {
-                let sl = (self.next_bg + offset) % LIVE_SLOTS;
-                if can_catch_up(sl)
-                    && self.waiting[sl].is_some_and(|w| {
-                        w.packet.priority == Priority::Background
-                            && w.packet.kind == Kind::Decode
-                            && self.runnable(sl, Kind::Decode)
-                    })
-                {
-                    let est = self.bg_decode_estimate_ns(sl);
-                    if est > 0 && self.balance >= (FG_PER_BG * est) / 2 {
-                        return Some(sl);
-                    }
-                }
-            }
+            return find_catch_up();
         }
         None
     }
@@ -841,10 +907,17 @@ impl Schedule {
         }
     }
 
+    fn scratch_available_for_group(&self) -> bool {
+        if self.suffix_owner == self.fresh_owner {
+            return true;
+        }
+        self.suffix_owner.is_none()
+    }
+
     fn pick_action(&self, now: Instant) -> Option<Picked> {
         let slot = self.pick(now)?;
         // Grouped verification needs the scratch space held by a paused suffix.
-        if !self.policy.enabled() || self.suffix_owner.is_some() {
+        if !self.policy.enabled() || !self.scratch_available_for_group() {
             return Some(Picked::Solo(slot));
         }
         let waiter = self.waiting[slot]?;
@@ -1021,6 +1094,11 @@ impl Schedule {
         if packet.priority != Priority::Background || !packet.kind.output() {
             self.post_preview_catchup[slot] = false;
         }
+        if packet.priority != Priority::Background
+            || (!packet.kind.output() && packet.kind != Kind::Drain)
+        {
+            self.charged_in_fg[slot] = false;
+        }
         if packet.priority == Priority::Background && packet.kind == Kind::ChildDecode {
             self.child_started[slot] = true;
         } else if packet.priority != Priority::Background
@@ -1056,6 +1134,23 @@ impl Schedule {
         let charged = packet.priority == Priority::Background
             && packet.kind.metered()
             && (self.foregrounds(now) == 1 || self.blocked_input());
+        let bypassed_decode = (packet.priority == Priority::Background
+            && packet.kind == Kind::Decode
+            && (self.can_catch_up(slot) || (charged && !self.charged_in_fg[slot])))
+            .then(|| {
+                self.next(self.next_bg, |p| {
+                    p.priority == Priority::Background && p.kind == Kind::Decode
+                })
+            })
+            .flatten()
+            .filter(|&normal| normal != slot);
+        if packet.priority == Priority::Background && packet.kind.metered() && packet.kind.output()
+        {
+            self.post_preview_catchup[slot] = false;
+            if charged {
+                self.charged_in_fg[slot] = true;
+            }
+        }
         let Some(waiter) = self.waiting[slot].take() else {
             std::process::abort()
         };
@@ -1070,7 +1165,15 @@ impl Schedule {
         }
         match packet.priority {
             Priority::Foreground => self.next_fg = (slot + 1) % LIVE_SLOTS,
-            Priority::Background => self.next_bg = (slot + 1) % LIVE_SLOTS,
+            Priority::Background => {
+                self.next_bg = if !self.use_normal_post_preview_rotation()
+                    && let Some(normal) = bypassed_decode
+                {
+                    normal
+                } else {
+                    (slot + 1) % LIVE_SLOTS
+                };
+            }
         }
         Grant {
             charged,
@@ -1082,6 +1185,18 @@ impl Schedule {
         debug_assert!(slots.len() >= 2 && slots.contains(&exec_slot));
         let fg_before = self.foregrounds(now);
         let blocked = self.blocked_input();
+        let bypassed_decode = (self.waiting[slots[0]].is_some_and(|w| {
+            w.packet.priority == Priority::Background
+                && w.packet.kind == Kind::Decode
+                && self.can_catch_up(slots[0])
+        }))
+        .then(|| {
+            self.next(self.next_bg, |p| {
+                p.priority == Priority::Background && p.kind == Kind::Decode
+            })
+        })
+        .flatten()
+        .filter(|normal| !slots.contains(normal));
         self.group_epoch = self.group_epoch.wrapping_add(1).max(1);
         let epoch = self.group_epoch;
         let mut members = Vec::with_capacity(slots.len());
@@ -1099,6 +1214,15 @@ impl Schedule {
             let charged = waiter.packet.priority == Priority::Background
                 && waiter.packet.kind.metered()
                 && (fg_before == 1 || blocked);
+            if waiter.packet.priority == Priority::Background
+                && waiter.packet.kind.metered()
+                && waiter.packet.kind.output()
+            {
+                self.post_preview_catchup[s] = false;
+                if charged {
+                    self.charged_in_fg[s] = true;
+                }
+            }
             any_charged |= charged;
             if s != exec_slot {
                 self.in_flight_group[s] = Some(epoch);
@@ -1124,7 +1248,15 @@ impl Schedule {
             .unwrap_or_else(|| (slots[slots.len() - 1] + 1) % LIVE_SLOTS);
         match priority {
             Priority::Foreground => self.next_fg = next,
-            Priority::Background => self.next_bg = next,
+            Priority::Background => {
+                self.next_bg = if !self.use_normal_post_preview_rotation()
+                    && let Some(normal) = bypassed_decode
+                {
+                    normal
+                } else {
+                    next
+                };
+            }
         }
         GroupGrant {
             epoch,
@@ -1210,6 +1342,9 @@ impl Schedule {
                     self.balance -= FG_PER_BG * ns;
                 } else {
                     self.balance = self.balance.min(0);
+                    if self.foregrounds(now) == 0 {
+                        self.charged_in_fg = [false; LIVE_SLOTS];
+                    }
                 }
                 self.fresh_fg = false;
             }
@@ -1283,6 +1418,9 @@ impl Schedule {
             } else {
                 // Any old credit predates this unopposed background round.
                 self.balance = self.balance.min(0);
+                if self.foregrounds(now) == 0 {
+                    self.charged_in_fg = [false; LIVE_SLOTS];
+                }
             }
             if packet.kind == Kind::ChildPlan {
                 // A read-only child plan dispatches zero GPU work. Keep the
@@ -1316,6 +1454,9 @@ impl Schedule {
         self.claiming_child_startup[slot] = false;
         self.child_active[slot] = false;
         self.post_preview_catchup[slot] = false;
+        if priority == Priority::Background {
+            self.charged_in_fg[slot] = false;
+        }
         if self.stream_open.is_some_and(|(owner, _)| owner == slot) {
             self.stream_open = None;
         }
@@ -1325,6 +1466,9 @@ impl Schedule {
             // An unrelated request must earn its own budget.
             self.balance = self.balance.min(0);
             self.fresh_fg = false;
+            if self.foregrounds(now) == 0 {
+                self.charged_in_fg = [false; LIVE_SLOTS];
+            }
         } else {
             self.last_bg_ns[slot] = 0;
             if !self.has_background_demand(now) {
@@ -1486,6 +1630,7 @@ struct Pool<'w> {
     condition: &'w Condvar,
     gate: Gate<'w>,
     drain_timeout: Duration,
+    stream_prefill: bool,
     bank_bytes: (u64, u64),
 }
 
@@ -1561,6 +1706,7 @@ struct Stats {
     answer_seal_ns: u64,
     suffix_stages: u64,
     suffix_stages_ns: u64,
+    fresh_turns: u32,
     charged_suffix_quanta: u64,
     prefill_packets: u64,
     background_quanta: u64,
@@ -1837,6 +1983,9 @@ impl Stats {
             // Only an acknowledged capture counts as a seal.
             return;
         }
+        if kind.fresh_stage() {
+            return;
+        }
         if matches!(kind, Kind::Plan | Kind::ChildPlan) {
             self.prefill_plans += 1;
         } else if matches!(kind, Kind::SuffixStage(_)) {
@@ -2029,6 +2178,35 @@ impl Lane<'_, '_> {
                 }
             },
         )?;
+        if can_stage
+            && self.pool.stream_prefill
+            && !self.fork_bound
+            && request.find("live_root")?.is_none()
+            && request.find("retain_live_prompt")? == Some(&Json::Bool(false))
+            && plan.find("restored")? == Some(&Json::integer(0))
+            && let Some(chunks) = plan.find("chunks")?
+            && let [rows] = chunks.array()?.as_slice()
+            && rows.unsigned_integer()? == 2048
+        {
+            let mut group = 1;
+            loop {
+                let turn = self.execute(Kind::FreshStage, deadline, cancelled, |worker| {
+                    if group == 1 && !worker.fresh_eligible() {
+                        return Ok(None);
+                    }
+                    worker.stage_fresh_input(group, deadline)?;
+                    Ok(Some(worker.fresh_turns()))
+                })?;
+                let Some(last) = turn else {
+                    break;
+                };
+                self.stats.fresh_turns += 1;
+                if group == last {
+                    break;
+                }
+                group += 1;
+            }
+        }
         // The worker has validated the exact child IDs and the original
         // partition. Never combine chunks to make a short suffix eligible.
         if let Some(root) = root
@@ -2127,10 +2305,12 @@ impl Lane<'_, '_> {
             if kind.output() {
                 self.stats.output_command_ns += elapsed_ns;
             }
-            if matches!(
-                kind,
-                Kind::Prefill | Kind::SuffixStage(_) | Kind::SuffixFinish
-            ) {
+            if kind.fresh_stage()
+                || matches!(
+                    kind,
+                    Kind::Prefill | Kind::SuffixStage(_) | Kind::SuffixFinish
+                )
+            {
                 prefill = Some((command_start, command_end));
             }
             if matches!(result, Err(WorkerError::HostMemoryPressure)) || !worker.alive() {
@@ -2139,10 +2319,14 @@ impl Lane<'_, '_> {
             result
         };
         let finished = Instant::now();
+        let fresh_owner = worker.fresh_owner();
         let suffix_owner = worker.live_staging_slot();
         drop(worker);
         let mut schedule = lock(&gate.schedule);
         schedule.suffix_owner = suffix_owner;
+        {
+            schedule.fresh_owner = fresh_owner;
+        }
         match &result {
             Ok(val) => {
                 on_ok(val, self.stats, &mut schedule);
@@ -2724,6 +2908,21 @@ impl<'a, 'w> Dispatch<'a, 'w> {
                 drop(worker.abort_mtp_generation(started + worker.options().drain_timeout));
             }
             Self::Live(lane) => {
+                {
+                    let active = lock(&lane.pool.gate.schedule).fresh_owner == Some(lane.slot);
+                    if active {
+                        let deadline = started + lane.pool.drain_timeout;
+                        if lane
+                            .execute(Kind::Abort, deadline, &|| false, |worker| {
+                                worker.stage_fresh_input(0, deadline)
+                            })
+                            .is_err()
+                        {
+                            lane.pool.gate.fail();
+                        }
+                        return;
+                    }
+                }
                 // Planning and input-only packets cannot start generation.
                 // This includes an attempted reset cancelled before its first
                 // byte. Reconcile the host reservation without a GPU switch.
@@ -2781,6 +2980,12 @@ impl<'a, 'w> Dispatch<'a, 'w> {
                 Priority::Foreground => "foreground",
                 Priority::Background => "background",
             };
+            if stats.fresh_turns != 0 {
+                fields.push((
+                    b"fresh_turns".to_vec(),
+                    Json::integer(u64::from(stats.fresh_turns)),
+                ));
+            }
             fields.push((
                 b"live_dispatch".to_vec(),
                 Json::new_object([
@@ -2943,11 +3148,16 @@ pub(super) fn generation_loop(
 ) {
     let arrivals = sessions.len() == super::STREAM_LANES;
     debug_assert!(arrivals || sessions.len() == LIVE_SLOTS);
+    lock(pending).set_earlier_slots(worker.live_earlier_slots());
     let group_policy = GroupPolicy::from_ready(worker.ready(), worker.options().qwen4);
     let pool = Pool {
         pending,
         condition,
         drain_timeout: worker.options().drain_timeout,
+        stream_prefill: worker.options().qwen4
+            && worker.ready().find("live_fresh_turns_v1").ok().flatten() == Some(&Json::Bool(true))
+            && std::env::var_os("TOKSPUR_STREAMING_PREFILL").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         bank_bytes: worker.live_bank_bytes(),
         worker: Mutex::new(worker),
         gate: Gate {
@@ -3748,6 +3958,223 @@ mod tests {
             s.balance = cost / 2 - 1;
             assert_eq!(s.affordable_background(Kind::Publish, now), None);
         }
+    }
+
+    #[test]
+    fn post_preview_catchup_wins_the_54_token_choice_and_charges_full_time() {
+        let now = Instant::now();
+        let pub_pkt = |rem| Packet::new(Priority::Foreground, Kind::publication(rem));
+        let step_fg = |s: &mut Schedule, dur_ns: u64| {
+            s.register(0, FG, now);
+            assert_eq!(s.pick(now), Some(0));
+            let charged = s.grant(0, FG, now).charged;
+            assert!(!charged);
+            s.complete(0, FG, false, Duration::from_nanos(dur_ns), now);
+        };
+        let step_bg = |s: &mut Schedule, slot: usize, dur_ns: u64| {
+            assert_eq!(s.pick(now), Some(slot));
+            let charged = s.grant(slot, BG, now).charged;
+            assert!(charged);
+            s.complete(slot, BG, true, Duration::from_nanos(dur_ns), now);
+            s.register(slot, BG, now);
+        };
+
+        let simulate = |normal_rotation: bool| {
+            let mut s = Schedule {
+                normal_post_preview_rotation: normal_rotation,
+                ..Schedule::default()
+            };
+            let dummy = Json::new_object([("generate", Json::integer(1))]);
+            for sl in [1, 2, 3] {
+                s.published_first_content(sl, now);
+            }
+            // Foreground starts; slots 1 and 2 first run a charged 2-lane group
+            // (23.69 ms -> 17.7675 ms grouped estimate -> 213.21 ms full 12x cost),
+            // emitting visible overflow while slot 3 runs solo on packet 0 (29.993334 ms,
+            // overflow 0 -> catch-up threshold 179.96 ms, leaving next_bg == 1).
+            s.register(3, BG, now);
+            for _ in 0..10 {
+                step_fg(&mut s, 30_000_000);
+                s.fresh_fg = false;
+            }
+            s.register_decode(1, BG, dummy.clone(), now, now + Duration::from_secs(5));
+            s.register_decode(2, BG, dummy, now, now + Duration::from_secs(5));
+            let grp = s.grant_group(&[1, 2], 1, now);
+            assert!(grp.members.iter().all(|m| m.charged));
+            s.complete_group(&grp, &[true, true], Duration::from_nanos(23_690_000), now);
+            s.register(1, BG, now);
+            s.register(2, BG, now);
+
+            for _ in 0..12 {
+                step_fg(&mut s, 30_000_000);
+                s.fresh_fg = false;
+            }
+            s.fresh_fg = true;
+            s.register(0, FG, now);
+            s.next_bg = 3;
+            step_bg(&mut s, 3, 29_993_334);
+            assert!(!run(&mut s, now, 0, FG, 30));
+            s.post_preview_catchup[3] = true;
+            assert_eq!(s.next_bg, 0);
+            assert_eq!(s.background_work(now), Some(1));
+            assert_eq!((FG_PER_BG * s.bg_decode_estimate_ns(3)) / 2, 179_960_004);
+            assert_eq!(FG_PER_BG * s.bg_decode_estimate_ns(1), 213_210_000);
+
+            // Track charged turns and visible post-preview turns per background stream.
+            // Slots 1 and 2 already emitted visible overflow on their grouped first turn;
+            // slot 3 had overflow == 0 on packet 0 and has zero visible text so far.
+            let mut charges = [0usize, 1, 1, 1];
+            let mut visible_turns = [0usize, 1, 1, 0];
+
+            // 59 tokens remaining: balance = 178.83 ms (< 179.96 ms catch-up threshold).
+            s.balance = 178_830_000 - 1;
+            step_fg(&mut s, 1);
+            assert_eq!(s.balance, 178_830_000);
+            assert!(!s.can_publish(0, Priority::Foreground, now, Kind::publication(59)));
+            s.register(0, pub_pkt(59), now);
+            assert!(!run(&mut s, now, 0, pub_pkt(59), 1));
+
+            // 54 tokens remaining: balance = 213.24 ms. Both slot 1 (213.21 ms) and
+            // slot 3 (179.96 ms catch-up) qualify individually.
+            step_fg(&mut s, 34_410_000);
+            assert_eq!(s.balance, 213_240_000);
+            assert!(s.can_publish(0, Priority::Foreground, now, Kind::publication(54)));
+            s.register(0, pub_pkt(54), now);
+            let winner = s.pick(now).unwrap();
+            assert_ne!(winner, 0);
+            step_bg(&mut s, winner, 29_993_334);
+            // Actual 29.993334 ms turn is charged in full (12x = 359.920008 ms).
+            assert_eq!(s.balance, 213_240_000 - 12 * 29_993_334);
+            charges[winner] += 1;
+            visible_turns[winner] += 1;
+            assert!(!run(&mut s, now, 0, pub_pkt(54), 1));
+
+            // 18 and 17 tokens remaining (last legal ordinary publications before <= 16):
+            // balance recovers only to 150.02 ms (< 179.96 ms and < 213.21 ms).
+            let recover = 150_020_000 - s.balance;
+            assert!(recover > 0);
+            step_fg(&mut s, recover as u64);
+            assert_eq!(s.balance, 150_020_000);
+            for rem in [18, 17] {
+                assert_eq!(Kind::publication(rem), Kind::Publish);
+                assert!(!s.can_publish(0, Priority::Foreground, now, Kind::publication(rem)));
+                s.register(0, pub_pkt(rem), now);
+                assert!(!run(&mut s, now, 0, pub_pkt(rem), 1));
+            }
+
+            // Protected tail (16, 15 and PROTECTED_TAIL): even with overflowing credit,
+            // unrelated background streams cannot run on LatePublish or Drain.
+            step_fg(&mut s, 500_000_000);
+            for rem in [16, 15, PROTECTED_TAIL] {
+                assert_ne!(Kind::publication(rem), Kind::Publish);
+                assert!(!s.can_publish(0, Priority::Foreground, now, Kind::publication(rem)));
+            }
+
+            (winner, charges, visible_turns, s.next_bg)
+        };
+
+        let (stock_winner, stock_charges, stock_visible, _) = simulate(true);
+        let (cand_winner, cand_charges, cand_visible, cand_next_bg) = simulate(false);
+
+        // Normal rotation picks already-visible slot 1 at 54 tokens, leaving slot 3 silent.
+        assert_eq!(stock_winner, 1);
+        assert_eq!(stock_charges, [0, 2, 1, 1]);
+        assert_eq!(stock_visible, [0, 2, 1, 0]);
+
+        // Prioritised catch-up picks silent slot 3 at 54 tokens, preserves next_bg == 1
+        // without skipping slot 1 behind slot 2, displaces slot 1 by one extra turn (2 -> 1)
+        // and slot 2 by zero turns (1 -> 1), and leaves all three background streams visible.
+        assert_eq!(cand_winner, 3);
+        assert_eq!(cand_charges, [0, 1, 1, 2]);
+        assert_eq!(cand_visible, [0, 1, 1, 1]);
+        assert_eq!(cand_next_bg, 1);
+    }
+
+    #[test]
+    fn post_preview_catchup_preserves_rotation_and_never_preempts_uncharged_peers() {
+        let now = Instant::now();
+        let pub_pkt = |rem| Packet::new(Priority::Foreground, Kind::publication(rem));
+
+        // 1. An uncharged peer keeps its mandatory first foreground-window turn ahead of a
+        // post-preview catch-up peer's second charge — both at full cost and against an early
+        // half-cost borrow that would plunge balance negative before the uncharged peer runs.
+        let mut s = earn_one_grant(now);
+        s.register(1, BG, now);
+        s.published_first_content(1, now);
+        s.published_first_content(2, now);
+        // Slot 2 already had one charged turn with overflow == 0; slot 1 is still uncharged.
+        s.register(0, FG, now);
+        s.next_bg = 2;
+        assert!(run(&mut s, now, 2, BG, 20));
+        assert!(!run(&mut s, now, 0, FG, 20));
+        s.register(2, BG, now);
+        s.post_preview_catchup[2] = true;
+        assert_eq!(s.next_bg, 3);
+        assert_eq!(s.background_work(now), Some(1));
+        assert!(!s.charged_in_fg[1] && s.charged_in_fg[2]);
+
+        let full_cost_1 = FG_PER_BG * s.bg_decode_estimate_ns(1);
+        // Below full cost, only slot 2's half-cost catch-up qualifies (never wasting trailing credit);
+        // once full cost is reached, uncharged slot 1 wins its mandatory first charge ahead of slot 2.
+        s.balance = full_cost_1 / 2;
+        s.fresh_fg = true;
+        assert_eq!(s.affordable_background(Kind::Publish, now), Some(2));
+
+        s.balance = full_cost_1 - 1;
+        s.register(0, FG, now);
+        let fg_charged = s.grant(0, FG, now).charged;
+        assert!(!fg_charged);
+        s.complete(0, FG, false, Duration::from_nanos(1), now);
+        assert_eq!(s.affordable_background(Kind::Publish, now), Some(1));
+
+        // Once slot 1 has received its first charged turn (and slot 3 has also received one),
+        // slot 2's out-of-order catch-up preempts slot 1's second turn while keeping next_bg == 1
+        // so slot 1 still wins the last legal publication (remaining == 17) ahead of slot 3.
+        s.register(0, pub_pkt(80), now);
+        assert!(run(&mut s, now, 1, BG, 20));
+        s.register(1, BG, now);
+        assert!(!run(&mut s, now, 0, pub_pkt(80), 1));
+
+        s.register(3, BG, now);
+        s.published_first_content(3, now);
+        s.next_bg = 3;
+        s.balance = full_cost_1;
+        s.fresh_fg = true;
+        s.register(0, pub_pkt(70), now);
+        assert!(run(&mut s, now, 3, BG, 20));
+        s.register(3, BG, now);
+        assert!(!run(&mut s, now, 0, pub_pkt(70), 1));
+        assert_eq!(s.next_bg, 0);
+        assert_eq!(s.background_work(now), Some(1));
+        assert!(s.charged_in_fg[1] && s.charged_in_fg[2] && s.charged_in_fg[3]);
+
+        // At 54 remaining, both slot 1 (full cost) and slot 2 (catch-up) qualify: slot 2 wins,
+        // consumes post_preview_catchup[2], and preserves next_bg == 1 (does not jump to 3).
+        s.balance = full_cost_1;
+        s.fresh_fg = true;
+        s.register(0, pub_pkt(54), now);
+        assert!(run(&mut s, now, 2, BG, 20));
+        s.register(2, BG, now);
+        assert!(!s.post_preview_catchup[2]);
+        assert_eq!(s.next_bg, 1);
+        assert!(!run(&mut s, now, 0, pub_pkt(54), 1));
+
+        // If credit recovers by the last legal ordinary publication (17 remaining), bypassed
+        // slot 1 runs ahead of slot 3; at 16 remaining (LatePublish), the protected tail holds.
+        s.balance = full_cost_1;
+        s.fresh_fg = true;
+        assert_eq!(Kind::publication(17), Kind::Publish);
+        s.register(0, pub_pkt(17), now);
+        assert!(run(&mut s, now, 1, BG, 20));
+        s.register(1, BG, now);
+        assert_eq!(s.next_bg, 2);
+        assert!(!run(&mut s, now, 0, pub_pkt(17), 1));
+
+        s.balance = full_cost_1 * 4;
+        s.fresh_fg = true;
+        s.post_preview_catchup[3] = true;
+        assert_eq!(Kind::publication(16), Kind::LatePublish);
+        assert_eq!(s.affordable_background(Kind::publication(16), now), None);
     }
 
     #[test]
@@ -4689,6 +5116,11 @@ read -r line
                 pending: &Mutex::new(AgentQueue::new(LIVE_SLOTS)),
                 condition: &Condvar::new(),
                 drain_timeout: worker.options().drain_timeout,
+                stream_prefill: worker.options().qwen4
+                    && worker.ready().find("live_fresh_turns_v1").ok().flatten()
+                        == Some(&Json::Bool(true))
+                    && std::env::var_os("TOKSPUR_STREAMING_PREFILL").as_deref()
+                        == Some(std::ffi::OsStr::new("1")),
                 bank_bytes: worker.live_bank_bytes(),
                 worker: Mutex::new(&mut worker),
                 gate: Gate {
@@ -5320,6 +5752,53 @@ read -r line
                 assert_eq!(s.pick_action(now), Some(next));
             }
         }
+    }
+
+    #[test]
+    fn fresh_turns_never_become_a_child_or_start_generation() {
+        let mut stats = Stats::default();
+        for _ in 0..10 {
+            stats.submitted(Kind::FreshStage);
+            assert_eq!(stats.suffix_stages, 0);
+            assert!(!stats.may_have_generation());
+        }
+        let packet = Packet::new(Priority::Foreground, Kind::FreshStage);
+        assert_eq!(packet.kind, Kind::Prefill);
+        assert!(!packet.is_plan);
+        assert!(!packet.kind.starts_child());
+        assert!(!Kind::FreshStage.output());
+    }
+
+    #[test]
+    fn only_independent_turns_allow_the_other_owners_to_group() {
+        let now = Instant::now();
+        let mut s = Schedule {
+            policy: GroupPolicy {
+                max_unrelated_lanes: 2,
+                max_fork_lanes: 2,
+            },
+            suffix_owner: Some(3),
+            ..Schedule::default()
+        };
+        for slot in 0..2 {
+            s.register_decode(
+                slot,
+                Packet::with_decode(Priority::Foreground, Kind::Decode, false),
+                Json::new_object([("generate", Json::integer(1))]),
+                now,
+                now + Duration::from_secs(5),
+            );
+        }
+        assert_eq!(s.pick_action(now), Some(Picked::Solo(0)));
+        s.fresh_owner = Some(2);
+        assert_eq!(s.pick_action(now), Some(Picked::Solo(0)));
+        s.fresh_owner = Some(3);
+        assert_eq!(s.pick_action(now), Some(Picked::Group(vec![0, 1])));
+        assert!(!s.runnable(0, Kind::Prefill));
+        assert!(s.runnable(3, Kind::Abort));
+        s.suffix_owner = None;
+        s.fresh_owner = None;
+        assert!(s.runnable(0, Kind::Prefill));
     }
 
     #[test]

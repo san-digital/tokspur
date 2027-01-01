@@ -61,6 +61,7 @@ struct MoeHcWriteFusion {
     GpuView next_gains{}, next_inject_weights{}, next_normalized{}, next_inject_out{};
     float next_epsilon = 0.0f;
     bool next_bf16_only_norm = false;
+    bool next_fuse_inject = true;
 };
 void prepare_moe_mm_many(MetalGraph&, const MoeWeights&, MoeShape, MoeMmLayouts = {});
 uint64_t moe_mm_many_dispatches(const MetalGraph&, const MoeWeights&, MoeShape, uint32_t rows);

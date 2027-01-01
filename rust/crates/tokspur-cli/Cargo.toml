@@ -16,6 +16,7 @@ tokspur-json.workspace = true
 tokspur-pack.workspace = true
 tokspur-sys.workspace = true
 tokspur-text.workspace = true
+tokspur-wire.workspace = true
 
 [lints]
 workspace = true

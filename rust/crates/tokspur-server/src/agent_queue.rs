@@ -86,6 +86,7 @@ pub(crate) struct AgentQueue<T> {
     // dispatch boundary. It never enters the legacy cooperative wave.
     live: [Option<Priority>; LIVE_SLOTS],
     live_slots: usize,
+    earlier_slots: usize,
     // Completed parents retain a physical bank until the matching native
     // release has drained. Active parents already count as running jobs.
     pinned: [bool; LIVE_SLOTS],
@@ -125,6 +126,7 @@ impl<T> AgentQueue<T> {
             running_priority: Priority::Foreground,
             live: [None; LIVE_SLOTS],
             live_slots: LIVE_SLOTS,
+            earlier_slots: 0,
             pinned: [false; LIVE_SLOTS],
             route,
             owners: [const { None }; LIVE_SLOTS],
@@ -301,8 +303,11 @@ impl<T> AgentQueue<T> {
         changed
     }
 
-    // Always consider just the priority FIFO head. Recompute after each
-    // wake under the same queue lock. A handoff never extends its deadline.
+    pub(crate) fn set_earlier_slots(&mut self, count: usize) {
+        self.earlier_slots = count.min(self.live_slots);
+    }
+
+    // Reconsider only the priority FIFO head after each wake under the queue lock.
     pub(crate) fn live_choice(&self, now: Instant) -> (Option<usize>, Option<Duration>) {
         debug_assert!(self.agents >= self.live_slots);
         debug_assert_eq!(self.running, 0);
@@ -342,6 +347,7 @@ impl<T> AgentQueue<T> {
             let mut same_document = false;
             let mut same_layout = false;
             let mut sibling = false;
+            let mut fallback = false;
             if let (Some(request), Some(owner)) = (route, owner) {
                 let exact = request.ids() == owner.route.ids();
                 if exact && !busy {
@@ -360,6 +366,19 @@ impl<T> AgentQueue<T> {
                     && (!has_owner || same_key)
                     && displaced.is_some()
                     && displaced == owner.route.edit_page();
+                // Never wait for this weaker hint. The worker checks the tokens, physical grid and both saved states again.
+                fallback = slot < self.earlier_slots
+                    && request.ids.len() == owner.route.ids.len()
+                    && !busy
+                    && eligible
+                    && !sibling
+                    && (!has_owner || same_key)
+                    && (25_152..28_736).contains(&request.ids.len())
+                    && (25_152..28_736).contains(&owner.route.ids.len())
+                    && request.ids[..24_576] == owner.route.ids[..24_576]
+                    && !self.ready.iter().chain(&self.background).any(|job| {
+                        (self.route)(job).is_some_and(|next| next.ids() == owner.route.ids())
+                    });
                 if busy {
                     // A later slot might hold this exact question or another copy of the page.
                     exact_handoff |= exact;
@@ -375,12 +394,13 @@ impl<T> AgentQueue<T> {
                 _ if same_layout && sibling => 0,
                 _ if sibling => 1,
                 _ if same_layout => 2,
-                None => 3,
-                _ if same_document => 4,
-                Some(o) if spare && (!background || o.priority == Priority::Background) => 5,
-                Some(o) if o.priority == Priority::Background => 6,
-                Some(_) if spare => 7,
-                Some(_) => 8,
+                _ if fallback => 3,
+                None => 4,
+                _ if same_document => 5,
+                Some(o) if spare && (!background || o.priority == Priority::Background) => 6,
+                Some(o) if o.priority == Priority::Background => 7,
+                Some(_) if spare => 8,
+                Some(_) => 9,
             };
             let tie = if background {
                 LIVE_SLOTS - 1 - slot
@@ -388,7 +408,7 @@ impl<T> AgentQueue<T> {
                 slot
             };
             // For equally useful siblings prefer background, then spare owners, before LRU.
-            let protect = sibling.then(|| {
+            let protect = (sibling || fallback).then(|| {
                 (
                     owner.is_some_and(|o| o.priority == Priority::Foreground),
                     !spare,
@@ -1281,6 +1301,96 @@ mod tests {
         assert_eq!(q.live_choice(now), (None, Some(Duration::from_millis(5))));
         q.finish_live(0);
         assert_eq!(q.live_choice(now), (Some(0), None));
+    }
+
+    #[test]
+    fn same_length_only_reuses_the_idle_owner_for_interior_edits() {
+        for (width, changed) in [(25_692, 25_032), (25_691, 25_231)] {
+            for length in [width - 1, width, width + 1] {
+                let mut q = Routes::with_routes(4, Option::as_ref);
+                let mut prime = long_route(2, 10, 1);
+                Arc::get_mut(&mut prime).unwrap().ids.resize(width, 10);
+                complete(&mut q, Foreground, &prime, 0);
+                let mut edit = long_route(2, 10, 2);
+                let ids = &mut Arc::get_mut(&mut edit).unwrap().ids;
+                ids.resize(length, 10);
+                ids[changed] = 7;
+                q.admit(Some(edit));
+                let now = Instant::now();
+                let ordinary = (Some(1), None);
+                assert_eq!(q.live_choice(now), ordinary);
+                q.set_earlier_slots(1);
+                let slot = usize::from(length != width);
+                assert_eq!(q.live_choice(now), (Some(slot), None));
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_a_queued_repeat_when_an_edit_can_use_an_empty_slot() {
+        let mut q = Routes::with_routes(4, Option::as_ref);
+        let prime = long_route(2, 10, 1);
+        complete(&mut q, Foreground, &prime, 0);
+        let mut edit = long_route(2, 10, 2);
+        Arc::get_mut(&mut edit).unwrap().ids[24_900] = 7;
+        q.set_earlier_slots(1);
+        q.admit(Some(edit));
+        assert_eq!(q.next_live_slot(), Some(0));
+        q.admit(Some(prime));
+        assert_eq!(q.next_live_slot(), Some(1));
+    }
+
+    #[test]
+    fn fallback_rejects_pinned_busy_cancelled_and_higher_priority_lanes() {
+        let mut edit = long_route(2, 11, 2);
+        Arc::get_mut(&mut edit).unwrap().ids[24_900] = 7;
+        for kind in 0..4 {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            let old = long_route(2, 10, 1);
+            start(&mut q, Foreground, &old, 0);
+            if kind != 0 {
+                if kind != 1 {
+                    old.delivered();
+                }
+                q.finish_live(0);
+            }
+            if kind == 2 {
+                q.pinned[0] = true;
+            }
+            q.admit_with_priority(
+                if kind == 3 { Background } else { Foreground },
+                Some(Arc::clone(&edit)),
+            );
+            let now = Instant::now();
+            q.set_earlier_slots(4);
+            let (slot, wait) = q.live_choice(now);
+            if kind == 1 {
+                assert!(q.owners[0].is_none());
+                q.set_earlier_slots(0);
+                assert_eq!((slot, wait), q.live_choice(Instant::now()));
+            } else {
+                assert!(
+                    slot.is_some() && slot != Some(0) && wait.is_none(),
+                    "case {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normal_hit_and_exact_repeat_win_over_an_earlier_cut() {
+        for exact in [false, true] {
+            let mut q = Routes::with_routes(4, Option::as_ref);
+            complete(&mut q, Foreground, &long_route(2, 10, 1), 0);
+            let mut b = long_route(2, 11, 2);
+            Arc::get_mut(&mut b).unwrap().ids[24_900] = 7;
+            complete(&mut q, Foreground, &b, 1);
+            let mut edit = long_route(2, if exact { 11 } else { 12 }, 3);
+            Arc::get_mut(&mut edit).unwrap().ids[24_900] = 7;
+            q.admit(Some(edit));
+            q.set_earlier_slots(4);
+            assert_eq!(q.live_choice(Instant::now()).0, Some(1));
+        }
     }
 
     #[test]

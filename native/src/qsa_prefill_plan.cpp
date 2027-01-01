@@ -178,6 +178,14 @@ uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape
 uint64_t qsa_prefill_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k, bool nax_qsa, bool fused_prep, uint64_t nax_scratch_bytes) {
     return qsa_prefill_projected_dispatches(base,rows,shape,allow_nax_2k,nax_qsa,fused_prep,nax_scratch_bytes)+6;
 }
+uint64_t qsa_prefill_cache_only_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k, bool fused_prep) {
+    const auto p = qsa_prefill_plan(base, rows, rows, shape, allow_nax_2k);
+    if (fused_prep) return 2ull;
+    return 5ull + (p.pool_count ? 3ull : 0ull) + uint64_t(shape.compact_kv);
+}
+uint64_t qsa_prefill_cache_only_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k, bool fused_prep) {
+    return qsa_prefill_cache_only_projected_dispatches(base, rows, shape, allow_nax_2k, fused_prep) + 3ull;
+}
 void validate_qsa_prefill_rows(GpuRowsF32 r, uint32_t rows, uint32_t columns, bool allow_nax_2k) {
     const uint32_t max_rows = allow_nax_2k ? 2048u : 512u;
     need(r.rows == rows && r.columns == columns && rows && rows <= max_rows && columns &&

@@ -25,6 +25,7 @@ use tokspur_pack::{
     DEFAULT_CHUNK_BYTES, DEFAULT_RESERVE_BYTES, build_derived_pack_with_progress, plan_static_pack,
 };
 use tokspur_sys::net::port_available;
+use tokspur_wire::dflash2::VerifyRows;
 
 use crate::error::CliError;
 use crate::layout::RuntimeLayout;
@@ -603,6 +604,7 @@ options:
   --live-forks                               Share an in-progress prompt with up to three other chats (off by default)
                                              Requires --speed-preset --drafter dflash2 --agents 4 --context-length 32768
                                              Chat completions only, temperature 0, thinking off, no tools or custom stops
+                                             On supported Qwen4 workers, set TOKSPUR_STREAMING_PREFILL=1 to interleave fresh 2,048-token prompts with ongoing replies
   --streamed-tool-arrivals                   Interleave two Qwen4 streams and queue up to six more (experimental)
                                              Requires --speed-preset --drafter dflash2 --agents 8 --context-length 131072 with ANE off
                                              Streamed chat completions only, temperature 0, thinking off, no custom stops. Tools are optional.
@@ -1642,10 +1644,7 @@ where
                             &mut i,
                             "requires all, auto, budget, auto8 or budget8",
                         )?;
-                        if !matches!(
-                            val.as_str(),
-                            "all" | "auto" | "budget" | "auto8" | "budget8"
-                        ) {
+                        if VerifyRows::parse(val.as_bytes()).is_none() {
                             return Err(CliError::Usage(format!(
                                 "invalid {flag} '{val}' (expected all, auto, budget, auto8 or budget8)"
                             )));
@@ -2311,8 +2310,10 @@ where
                     }
                     if model != layout::ModelProfile::Qwen4 && opts.dflash2_verify_rows.is_none() {
                         let budget8_compatible = model == layout::ModelProfile::FlashNext
-                            && opts.dflash2_max_drafts.unwrap_or(7) == 7
-                            && opts.verify_cost_profile.is_none()
+                            && VerifyRows::Budget8.permits(
+                                opts.dflash2_max_drafts.unwrap_or(7),
+                                opts.verify_cost_profile.is_some(),
+                            )
                             && opts.dflash2_draft_policy != "auto"
                             && opts.verify_nax
                             && opts.verify_nax_m8
@@ -4708,6 +4709,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_prefill_needs_qwen4_live_forks() {
+        let Command::Serve(mut opts) = parse_args_with_metal4(
+            [
+                "--model",
+                "qwen4",
+                "serve",
+                "--speed-preset",
+                "--agents",
+                "4",
+                "--drafter",
+                "dflash2",
+                "--context-length",
+                "32768",
+                "--live-forks",
+            ],
+            true,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected serve")
+        };
+        opts.dflash2_dir = Some(PathBuf::from("/tmp/dflash2"));
+        let key = "TOKSPUR_STREAMING_PREFILL";
+        let resolve = |opts: &serve::ServeOptions, model, value: &str| {
+            serve::resolve_perf_env_with(opts, model, |k| (k == key).then(|| value.into()))
+        };
+        let qwen = layout::ModelProfile::Qwen4;
+        let mut env = std::collections::BTreeMap::new();
+        serve::apply_perf_env(&resolve(&opts, qwen, "1").unwrap(), &mut env);
+        assert_eq!(env[key], "1");
+        serve::apply_perf_env(&resolve(&opts, qwen, "0").unwrap(), &mut env);
+        assert!(!env.contains_key(key));
+        assert!(resolve(&opts, qwen, "yes").is_err());
+        assert!(resolve(&opts, layout::ModelProfile::FlashNext, "1").is_err());
+        opts.live_forks = false;
+        assert!(resolve(&opts, qwen, "1").is_err());
     }
 
     #[test]

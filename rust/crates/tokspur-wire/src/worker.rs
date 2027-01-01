@@ -524,20 +524,23 @@ pub fn validate_dflash2_vocab_gather(
     value: &str,
     vocabulary: u32,
 ) -> std::result::Result<(), &'static str> {
+    vocab_gather_rows(value, vocabulary).map(|_| ())
+}
+
+// Native presets select fixed base sizes. Prompt additions happen after the ready event.
+fn vocab_gather_rows(value: &str, vocabulary: u32) -> std::result::Result<u64, &'static str> {
     const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-32k, qwen4-98k, fr48k, fr48k-prompt, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
-    if matches!(
-        value,
-        "control32k"
-            | "qwen4-32k"
-            | "qwen4-98k"
-            | "fr48k"
-            | "fr48k-prompt"
-            | "cjk48k"
-            | "cjk64k"
-            | "cjk80k"
-    ) {
+    let preset = match value {
+        "control32k" | "qwen4-32k" => Some(32_768),
+        "qwen4-98k" => Some(98_304),
+        "fr48k" | "fr48k-prompt" | "cjk48k" => Some(49_152),
+        "cjk64k" => Some(65_536),
+        "cjk80k" => Some(81_920),
+        _ => None,
+    };
+    if let Some(rows) = preset {
         return if vocabulary > 248_076 {
-            Ok(())
+            Ok(rows)
         } else {
             Err(REFUSAL)
         };
@@ -587,7 +590,7 @@ pub fn validate_dflash2_vocab_gather(
     if count < 256 || count >= u64::from(vocabulary) || !count.is_multiple_of(32) {
         return Err(REFUSAL);
     }
-    Ok(())
+    Ok(count)
 }
 
 pub fn scalar_channel_transport(options: &WorkerOptions) -> bool {
@@ -680,6 +683,18 @@ fn confirm_group_lanes(ready: &Json, qwen4: bool) -> Result<()> {
     Ok(())
 }
 
+fn confirm_vocab_gather(ready: &Json, requested: &str) -> Result<()> {
+    require(
+        worker_field(ready, "native_dflash2_vocab_gather")?.string()? == requested.as_bytes(),
+        "owned DFlash2 vocab gather readiness does not match requested option",
+    )?;
+    let expected = vocab_gather_rows(requested, 248_320).map_err(WorkerError::Refused)?;
+    require(
+        worker_integer(ready, "native_dflash2_vocab_gather_rows")? == expected,
+        "worker reported a different DFlash2 vocabulary row count",
+    )
+}
+
 fn worker_integer(value: &Json, name: &str) -> Result<u64> {
     Ok(worker_field(value, name)?.unsigned_integer()?)
 }
@@ -689,6 +704,34 @@ fn worker_number(value: &Json) -> Result<f64> {
     from_chars_f64(text)
         .filter(|number| number.is_finite())
         .ok_or(WorkerError::Refused("invalid owned broker numeric field"))
+}
+
+fn confirm_tap(ready: &Json, dtype: &str, options: &WorkerOptions) -> Result<()> {
+    require(
+        worker_field(ready, "native_dflash2_tap_dtype")?.string()? == dtype.as_bytes(),
+        "owned DFlash2 tap dtype readiness differs",
+    )?;
+    // The 2048-row NAX path can allocate a 4096-row stack on eligible devices.
+    let capacity = if options.prefill_input512 {
+        match options.known_token_capacity.unwrap_or(512) {
+            2048 if options.prefill_dense.as_deref() == Some("nax")
+                && options.prefill_grouped.as_deref() == Some("nax") =>
+            {
+                4096
+            }
+            rows => rows,
+        }
+    } else {
+        8
+    };
+    // Even a capped draft can reserve 16 rows for grouped verification. The reply omits the actual bank size.
+    let ceiling = crate::dflash2::tap_budget(capacity, 16)
+        .ok_or(WorkerError::Refused("unsupported DFlash2 tap capacity"))?;
+    let charge = worker_integer(ready, "native_dflash2_tap_gpu_bytes")?;
+    require(
+        (1..=ceiling).contains(&charge),
+        "DFlash2 tap charge outside the requested configuration's memory budget",
+    )
 }
 
 fn host_pressure_refusal(value: &Json, context_length: u32) -> Result<bool> {
@@ -2384,13 +2427,7 @@ impl OwnedWorker {
                     )?;
                 }
                 if let Some(ref tap_dtype) = self.options.dflash2_tap_dtype {
-                    require(
-                        worker_field(&self.ready_value, "native_dflash2_tap_dtype")?.string()?
-                            == tap_dtype.as_bytes()
-                            && worker_integer(&self.ready_value, "native_dflash2_tap_gpu_bytes")?
-                                > 0,
-                        "owned DFlash2 tap dtype readiness differs",
-                    )?;
+                    confirm_tap(&self.ready_value, tap_dtype, &self.options)?;
                 }
                 if let Some(ref prop_sched) = self.options.dflash2_proposal_schedule {
                     require(
@@ -2527,17 +2564,7 @@ impl OwnedWorker {
             }
         }
         if let Some(ref gather) = self.options.dflash2_vocab_gather {
-            require(
-                worker_field(&self.ready_value, "native_dflash2_vocab_gather")?.string()?
-                    == gather.as_bytes(),
-                "owned DFlash2 vocab gather readiness does not match requested option",
-            )?;
-            let gather_rows =
-                worker_integer(&self.ready_value, "native_dflash2_vocab_gather_rows")?;
-            require(
-                (256..248_320).contains(&gather_rows) && gather_rows.is_multiple_of(32),
-                "owned DFlash2 vocab gather row count readiness invalid",
-            )?;
+            confirm_vocab_gather(&self.ready_value, gather)?;
         }
         if self.options.checkpoint_slots != 0 {
             require(
@@ -3771,6 +3798,74 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "run rust/tools/diff/vocab_gather.sh"]
+    fn vocab_gather_matches_native() {
+        let driver = std::env::var_os("TOKSPUR_GATHER_REFERENCE").unwrap();
+        let output = std::process::Command::new(driver).output().unwrap();
+        assert!(output.status.success());
+        let mut accepted = 0;
+        let mut refused = 0;
+        for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            let mut fields = line.split('\t');
+            let vocabulary = fields.next().unwrap().parse().unwrap();
+            let spec = fields.next().unwrap();
+            let result = fields.next().unwrap();
+            assert!(fields.next().is_none());
+            let expected = if result == "refused" {
+                refused += 1;
+                None
+            } else {
+                accepted += 1;
+                Some(result.parse().unwrap())
+            };
+            assert_eq!(vocab_gather_rows(spec, vocabulary).ok(), expected, "{line}");
+        }
+        assert_eq!(accepted + refused, 2_082);
+        println!("DFlash2 vocabulary rows matched {accepted} resolutions and {refused} refusals");
+    }
+
+    #[test]
+    fn worker_confirms_gather_size_and_identity() {
+        let ready = |name: &str, rows| {
+            Json::new_object([
+                ("native_dflash2_vocab_gather", Json::from(name)),
+                ("native_dflash2_vocab_gather_rows", Json::integer(rows)),
+            ])
+        };
+        for (name, rows) in [
+            ("qwen4-98k", 98_304),
+            ("control32k", 32_768),
+            ("qwen4-32k", 32_768),
+            ("fr48k", 49_152),
+            ("fr48k-prompt", 49_152),
+            ("cjk48k", 49_152),
+            ("cjk64k", 65_536),
+            ("cjk80k", 81_920),
+            ("0-254,248076", 256),
+            ("0-32734,248044-248076", 32_768),
+        ] {
+            assert!(confirm_vocab_gather(&ready(name, rows), name).is_ok());
+            for wrong in [32_768, rows + 32, rows + (1u64 << 32)] {
+                if wrong != rows {
+                    assert!(
+                        confirm_vocab_gather(&ready(name, wrong), name).is_err(),
+                        "accepted {wrong} rows for {name}"
+                    );
+                }
+            }
+        }
+        assert!(confirm_vocab_gather(&ready("control32k", 32_768), "qwen4-32k").is_err());
+        assert!(confirm_vocab_gather(&ready("0-255,255", 256), "0-255,255").is_err());
+        assert!(
+            confirm_vocab_gather(
+                &Json::new_object([("native_dflash2_vocab_gather", Json::from("fr48k"))]),
+                "fr48k"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn worker_confirms_every_requested_verification_mode() {
         let modes = ["all", "auto", "budget", "auto8", "budget8"];
         for requested in modes {
@@ -3890,6 +3985,38 @@ mod tests {
             let admitted = worker.admit(&job).unwrap();
             assert!(admitted.reset);
             assert_eq!((admitted.input_count, admitted.output_count), (1, 0));
+        }
+    }
+
+    #[test]
+    fn worker_confirms_tap_charge() {
+        let ready = |charge| {
+            Json::new_object([
+                ("native_dflash2_tap_dtype", Json::from("bf16")),
+                ("native_dflash2_tap_gpu_bytes", Json::integer(charge)),
+            ])
+        };
+        for (chunked, capacity, dense, grouped, mib) in [
+            (false, None, None, None, 16),
+            (true, None, None, None, 48),
+            (true, Some(512), Some("nax"), Some("nax"), 48),
+            (true, Some(1024), None, None, 64),
+            (true, Some(2048), Some("nax"), None, 160),
+            (true, Some(2048), None, Some("nax"), 160),
+            (true, Some(2048), Some("nax"), Some("nax"), 224),
+        ] {
+            let opts = WorkerOptions {
+                prefill_input512: chunked,
+                known_token_capacity: capacity,
+                prefill_dense: dense.map(str::to_owned),
+                prefill_grouped: grouped.map(str::to_owned),
+                ..WorkerOptions::default()
+            };
+            assert!(confirm_tap(&ready(mib << 20), "bf16", &opts).is_ok());
+            for bytes in [0, (mib << 20) + 1, u64::MAX] {
+                assert!(confirm_tap(&ready(bytes), "bf16", &opts).is_err());
+            }
+            assert!(confirm_tap(&ready(1), "fp32", &opts).is_err());
         }
     }
 

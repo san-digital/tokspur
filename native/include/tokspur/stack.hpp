@@ -317,6 +317,8 @@ public:
     [[nodiscard]] bool known_residual_reuse() const; // Never changes ordinary step.
     void configure_verify_early_commit(uint32_t layers);
     [[nodiscard]] uint32_t verify_early_commit() const;
+    void configure_retain_known_final_streams(bool enabled);
+    [[nodiscard]] bool retain_known_final_streams() const;
     // Prepare once at an empty direct stack, before a verifier. Capacity eight
     // covers ordinary steps/known prefill. Persistent checkpoints are refused.
     void prepare_final_hc_tap(uint64_t byte_budget, uint32_t minimum_capacity = 8);
@@ -379,8 +381,8 @@ public:
     // Total slots include the existing stack at slot zero. Charge the additional
     // banks and prefill points, a decode point for every slot, one independent
     // document page and host metadata.
-    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count) const;
-    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget);
+    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count, uint32_t extra_cuts = 0) const;
+    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget, uint32_t extra_cuts = 0);
     // Switch only on a drained graph after consuming the active output taps.
     // A change of slot invalidates all borrowed taps and verification rows.
     // A suspended generation may still need its target bank on the next round.
@@ -425,9 +427,9 @@ public:
     uint32_t restore_live_repeat_point();
     // Ordinary prompts can retain one edit boundary in the otherwise idle
     // latest-answer bank. Its immutable KV stays with the owning slot.
-    void capture_live_edit_point();
-    [[nodiscard]] uint32_t live_edit_point_position() const;
-    uint32_t restore_live_edit_point();
+    void capture_live_edit_point(bool earlier = false);
+    [[nodiscard]] uint32_t live_edit_point_position(bool earlier = false) const;
+    uint32_t restore_live_edit_point(bool earlier = false);
     void discard_live_edit_point();
     // Rebuild only a vacant page from the saved prefix, preserving the
     // active suffix, output taps and full repeat image.

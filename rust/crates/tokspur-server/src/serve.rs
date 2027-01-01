@@ -30,6 +30,7 @@ use tokspur_sys::fd as sysfd;
 use tokspur_text::chat::{ModelChatRenderer, qwen4};
 use tokspur_text::response_protocol::ResponseAdmission;
 use tokspur_text::sha256::{hex, sha256};
+use tokspur_wire::dflash2::VerifyRows;
 use tokspur_wire::worker::{CallbackFailed, OwnedWorker, WorkerError, WorkerOptions};
 
 use crate::admission::{
@@ -1049,7 +1050,7 @@ fn options(args: &[OsString]) -> Result<Options> {
             }
             "--native-dflash2-verify-rows" | "--dflash2-verify-rows" => {
                 require(
-                    matches!(value, "all" | "auto" | "budget" | "auto8" | "budget8"),
+                    VerifyRows::parse(value.as_bytes()).is_some(),
                     "native DFlash2 verify rows must be all, auto, budget, auto8 or budget8",
                 )?;
                 out.worker.dflash2_verify_rows = Some(value.to_owned());
@@ -1646,11 +1647,17 @@ fn options(args: &[OsString]) -> Result<Options> {
         w.dflash2_ane.is_none() || !w.dflash2_dir.as_os_str().is_empty(),
         "DFlash2 ANE mode requires --dflash2-dir",
     )?;
-    if matches!(w.dflash2_verify_rows.as_deref(), Some("auto8" | "budget8")) {
+    if let Some(rows) = w
+        .dflash2_verify_rows
+        .as_deref()
+        .and_then(|s| VerifyRows::parse(s.as_bytes()))
+    {
         require(
-            !w.dflash2_dir.as_os_str().is_empty()
-                && w.dflash2_max_drafts.unwrap_or(7) == 7
-                && w.verify_cost_profile.is_none(),
+            (!rows.capped() || !w.dflash2_dir.as_os_str().is_empty())
+                && rows.permits(
+                    w.dflash2_max_drafts.unwrap_or(7),
+                    w.verify_cost_profile.is_some(),
+                ),
             "auto8 and budget8 require DFlash2 with seven drafts and no measured cost profile",
         )?;
     }
@@ -2388,10 +2395,12 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         .is_some_and(|pre| pre == b"qwen4");
     require(
         !is_qwen4
-            || !matches!(
-                config.worker.dflash2_verify_rows.as_deref(),
-                Some("auto8" | "budget8")
-            ),
+            || !config
+                .worker
+                .dflash2_verify_rows
+                .as_deref()
+                .and_then(|s| VerifyRows::parse(s.as_bytes()))
+                .is_some_and(VerifyRows::capped),
         "auto8 and budget8 require Flash-Next",
     )?;
     config.worker.qwen4 = is_qwen4;

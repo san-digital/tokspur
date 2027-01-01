@@ -117,7 +117,8 @@ std::vector<std::vector<std::byte>> shared_case(MetalGraph& g, SharedCase kind, 
 }
 void shared_kernels(const char* library) {
     MetalGraph baseline(library, 128ull << 20), candidate(library, 128ull << 20);
-    candidate.configure_prefill_dense_f32(true); candidate.configure_prefill_dense_nax(true);
+    candidate.configure_prefill_dense_f32(true);
+    if (candidate.supports_metal4()) candidate.configure_prefill_dense_nax(true);
     for (auto* graph : {&baseline, &candidate}) {
         graph->configure_small_gemv(16); graph->configure_block_gemv(3);
         graph->prepare_hc_rows(); graph->prepare_gdn_chunk();
@@ -193,13 +194,599 @@ void test_case(MetalGraph& g,uint32_t n) {
     for(size_t i=0;i<old.size();++i){need(g.read(old[i].view)==g.read(batch[i].view),"HC rows did not recover after refused nonfinite work");guard(g,old[i]);guard(g,batch[i]);}guard(g,partial);
     std::cout<<"{\"event\":\"hc_rows_case\",\"tokens\":"<<n<<",\"byte_exact\":true,\"fp64_nmse_limit\":1e-7,\"guards_and_inputs_unchanged\":true,\"nonfinite_refused_both\":true,\"no_encode_allocations\":true,\"graph_peak_bytes\":"<<g.memory().peak_bytes<<",\"performance_qualified\":false}\n";
 }
+
+uint16_t cpu_rne_bf16(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    need((bits & 0x7f800000u) != 0x7f800000u, "unexpected nonfinite input in cpu_rne_bf16");
+    const uint16_t rounded = uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+    need((rounded & 0x7f80u) != 0x7f80u, "unexpected BF16 overflow in cpu_rne_bf16");
+    return rounded;
+}
+
+float bf16_bits_to_f32(uint16_t b) {
+    const uint32_t bits = uint32_t(b) << 16u;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void qwen4_mixture_hc_write_rms_2048_controls(const char* library) {
+    constexpr uint32_t channels = 2048u, branches = 4u, width = 8192u;
+    constexpr float eps = 1e-6f;
+
+    // 1. 0-ULP byte-exact parity across 2..4096 rows (including 1023..1025, 1116 tail, 4096 chunk),
+    //    both FP32 and BF16 expert inputs, selected in {8, 10}, and cancellation pairs in residual streams.
+    {
+        MetalGraph g(library, 2048ull << 20);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_staged_f32(true);
+        g.configure_prefill_hc_rows(true);
+        g.prepare_prefill_top10_mixture();
+        g.prepare_gdn_chunk();
+        const auto initial_live = g.memory().live_bytes;
+
+        for (const uint32_t selected : {8u, 10u}) {
+            for (const bool bf16_exp : {false, true}) {
+                const std::vector<uint32_t> row_cases = (selected == 8u && !bf16_exp)
+                    ? std::vector<uint32_t>{2u, 3u, 17u, 31u, 32u, 33u, 511u, 512u, 1023u, 1024u, 1025u, 1116u, 4096u}
+                    : std::vector<uint32_t>{33u, 1025u};
+                for (const uint32_t n : row_cases) {
+                    Assets a{g, {}};
+                    const uint32_t padded = ((n + 31u) / 32u) * 32u;
+                    std::vector<float> exp_f32(uint64_t(n) * selected * channels);
+                    std::vector<uint16_t> exp_bf16;
+                    if (bf16_exp) exp_bf16.resize(exp_f32.size());
+                    for (size_t i = 0; i < exp_f32.size(); ++i) {
+                        const float raw = float(int((i * 37 + 11) % 251) - 125) / 512.0f;
+                        if (bf16_exp) {
+                            const uint16_t b = cpu_rne_bf16(raw);
+                            exp_bf16[i] = b;
+                            exp_f32[i] = bf16_bits_to_f32(b);
+                        } else {
+                            exp_f32[i] = raw;
+                        }
+                    }
+                    std::vector<float> w_host(uint64_t(n) * selected);
+                    for (uint32_t t = 0; t < n; ++t) {
+                        float wsum = 0.0f;
+                        for (uint32_t r = 0; r < selected; ++r) {
+                            const float v = float(((t * 13u + r * 7u) % 19u) + 1u);
+                            w_host[uint64_t(t) * selected + r] = v;
+                            wsum += v;
+                        }
+                        for (uint32_t r = 0; r < selected; ++r) w_host[uint64_t(t) * selected + r] /= wsum;
+                    }
+                    std::vector<float> shared_host(uint64_t(n) * channels), slogit_host(n), streams_host(uint64_t(n) * width), scales_host(uint64_t(n) * branches), gains_host(width);
+                    for (size_t i = 0; i < shared_host.size(); ++i) shared_host[i] = float(int((i * 19 + 5) % 199) - 99) / 503.0f;
+                    for (uint32_t t = 0; t < n; ++t) slogit_host[t] = float(int((t * 23) % 41) - 20) / 16.0f;
+                    for (size_t i = 0; i < scales_host.size(); ++i) scales_host[i] = float(int((i * 17 + 3) % 31) + 1) / 32.0f;
+                    for (size_t i = 0; i < gains_host.size(); ++i) gains_host[i] = 0.75f + float(i % 29) / 64.0f;
+
+                    // Inject opposing cancellation pairs in rows 0..min(n,4)-1 across c0 and c1 so any non-canonical
+                    // 32-lane sum-of-squares reassociation immediately diverges in FP32 bits.
+                    for (uint32_t t = 0; t < n; ++t) {
+                        for (uint32_t b = 0; b < branches; ++b) {
+                            float* br = streams_host.data() + (uint64_t(t) * branches + b) * channels;
+                            if (t < 4u) {
+                                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                    for (uint32_t m = 0; m < 64u; ++m) {
+                                        const float big = (m % 2u == 0u) ? 16.0f : 0.000244140625f;
+                                        const float sign = ((m + lane + b) & 1u) ? -1.0f : 1.0f;
+                                        br[m * 32u + lane] = sign * big + float(int((t * 7 + m * 3 + lane) % 17) - 8) / 4096.0f;
+                                    }
+                                }
+                            } else {
+                                for (uint32_t c = 0; c < channels; ++c) {
+                                    br[c] = float(int(((uint64_t(t) * 4 + b) * 31 + c * 13) % 257) - 128) / 251.0f;
+                                }
+                            }
+                        }
+                    }
+
+                    const GpuView v_exp = bf16_exp
+                        ? g.upload(std::as_bytes(std::span(exp_bf16)), "qwen4 bf16 experts", true)
+                        : a.upload(exp_f32);
+                    if (bf16_exp) a.owned.push_back(v_exp);
+                    const auto v_w = a.upload(w_host);
+                    const auto v_sh = a.upload(shared_host);
+                    const auto v_sl = a.upload(slogit_host);
+                    const auto v_st = a.upload(streams_host);
+                    const auto v_sc = a.upload(scales_host);
+                    const auto v_gn = a.upload(gains_host);
+
+                    auto ref_out = guarded(a, uint64_t(n) * width);
+                    auto ref_norm = guarded(a, uint64_t(n) * width);
+                    auto cand_out = guarded(a, uint64_t(n) * width);
+                    auto cand_norm = guarded(a, uint64_t(n) * width);
+                    auto cand_bf16_f32 = guarded(a, (uint64_t(padded) * width) / 2u); // 2 ushorts per float slot
+
+                    // Reference GPU execution: tiled <=512 prefill_mixture_hc_write_batch + rms_rows (with scalar tail for 1025).
+                    const auto v_exp_f32_ref = bf16_exp ? a.upload(exp_f32) : v_exp;
+                    auto mix_tmp = a.upload(std::vector<float>(channels, 0.0f), false);
+                    g.begin();
+                    for (uint32_t off = 0; off < n; off += 512u) {
+                        const uint32_t chunk = std::min(512u, n - off);
+                        const auto sl_exp = g.slice(v_exp_f32_ref, uint64_t(off) * selected * channels * 4ull, uint64_t(chunk) * selected * channels * 4ull);
+                        const auto sl_w = g.slice(v_w, uint64_t(off) * selected * 4ull, uint64_t(chunk) * selected * 4ull);
+                        const auto sl_sh = g.slice(v_sh, uint64_t(off) * channels * 4ull, uint64_t(chunk) * channels * 4ull);
+                        const auto sl_sl = g.slice(v_sl, uint64_t(off) * 4ull, uint64_t(chunk) * 4ull);
+                        const auto sl_st = g.slice(v_st, uint64_t(off) * width * 4ull, uint64_t(chunk) * width * 4ull);
+                        const auto sl_sc = g.slice(v_sc, uint64_t(off) * branches * 4ull, uint64_t(chunk) * branches * 4ull);
+                        const auto sl_out = g.slice(ref_out.view, uint64_t(off) * width * 4ull, uint64_t(chunk) * width * 4ull);
+                        const auto sl_norm = g.slice(ref_norm.view, uint64_t(off) * width * 4ull, uint64_t(chunk) * width * 4ull);
+                        if (chunk >= 2u) {
+                            g.prefill_mixture_hc_write_batch(sl_exp, sl_w, sl_sh, sl_sl, sl_st, sl_sc, sl_out, channels, selected, chunk, false);
+                        } else {
+                            g.mixture(sl_exp, sl_w, sl_sh, sl_sl, mix_tmp);
+                            g.residual_write(sl_st, mix_tmp, sl_sc, sl_out);
+                        }
+                        g.rms_rows({sl_out, chunk, width, uint64_t(width) * 4ull}, v_gn,
+                                   {sl_norm, chunk, width, uint64_t(width) * 4ull}, channels, eps, false);
+                    }
+                    static_cast<void>(g.submit());
+
+                    if (bf16_exp && n == 33u) {
+                        // Both slices are valid graph views, but ushort4 loads and stores need eight-byte alignment.
+                        const auto shifted_experts = g.slice(v_exp_f32_ref, 4, v_exp.bytes);
+                        const auto shifted_output = g.slice(cand_bf16_f32.storage, 4, cand_bf16_f32.view.bytes);
+                        const auto encode = [&](GpuView experts, GpuView output) {
+                            g.begin();
+                            g.prefill_mixture_hc_write_rms_2048_batch(
+                                experts, v_w, v_sh, v_sl, v_st, v_sc, cand_out.view,
+                                v_gn, cand_norm.view, selected, n, eps, true, output);
+                        };
+                        refuses(g, [&] { encode(shifted_experts, cand_bf16_f32.view); });
+                        refuses(g, [&] { encode(v_exp, shifted_output); });
+                    }
+
+                    // Fused single-dispatch execution emitting FP32 output, FP32 next_normalized, AND RNE BF16 next_norm_bf16.
+                    const auto allocs_before = g.memory().allocations;
+                    const auto hc_before = g.hc_rows_encoded();
+                    g.begin();
+                    g.prefill_mixture_hc_write_rms_2048_batch(
+                        v_exp, v_w, v_sh, v_sl, v_st, v_sc, cand_out.view,
+                        v_gn, cand_norm.view, selected, n, eps, bf16_exp, cand_bf16_f32.view);
+                    need(g.can_reuse_hc_norm_bf16({cand_norm.view, n, width, uint64_t(width) * 4ull}, cand_bf16_f32.view),
+                         "emitted Qwen4 BF16 view was not marked reusable before submit");
+                    const auto batch = g.submit();
+                    need(batch.dispatches == 1u && g.memory().allocations == allocs_before,
+                         "Qwen4 fused mixture+HC+RMS must use 1 dispatch and 0 allocations");
+                    const auto hc_after = g.hc_rows_encoded();
+                    need(hc_after[0] == hc_before[0] && hc_after[1] == hc_before[1] && hc_after[2] == hc_before[2] + 1u,
+                         "Qwen4 fused mixture+HC+RMS must increment only HC write encoded counter");
+
+                    guard(g, ref_out); guard(g, ref_norm);
+                    guard(g, cand_out); guard(g, cand_norm); guard(g, cand_bf16_f32);
+                    const auto ref_out_bytes = g.read(ref_out.view);
+                    const auto cand_out_bytes = g.read(cand_out.view);
+                    const auto ref_norm_bytes = g.read(ref_norm.view);
+                    const auto cand_norm_bytes = g.read(cand_norm.view);
+                    need(ref_out_bytes == cand_out_bytes, "0-ULP mismatch on Qwen4 residual streams output");
+                    need(ref_norm_bytes == cand_norm_bytes, "0-ULP mismatch on Qwen4 next_normalized FP32 output");
+
+                    // Verify every emitted BF16 ushort matches cpu_rne_bf16(cand_norm) and padded rows [n..padded) are zero.
+                    const auto norm_f32 = floats(g, cand_norm.view);
+                    const auto bf16_bytes = g.read(cand_bf16_f32.view);
+                    std::vector<uint16_t> bf16_u16(uint64_t(padded) * width);
+                    std::memcpy(bf16_u16.data(), bf16_bytes.data(), bf16_bytes.size());
+                    for (uint64_t idx = 0; idx < uint64_t(n) * width; ++idx) {
+                        need(bf16_u16[idx] == cpu_rne_bf16(norm_f32[idx]), "0-ULP BF16 RNE mismatch vs FP32 normalized");
+                    }
+                    for (uint64_t idx = uint64_t(n) * width; idx < uint64_t(padded) * width; ++idx) {
+                        need(bf16_u16[idx] == 0u, "Qwen4 BF16 padded tail row was not zeroed");
+                    }
+                }
+            }
+        }
+        need(g.memory().live_bytes == initial_live, "Qwen4 2048 mixture+HC+RMS parity test leaked GPU memory");
+    }
+
+    // 2. Exact BF16 midpoint round-to-nearest-even (even/odd LSB midpoints, +/-1 ULP, subnormals, overflow refusal),
+    //    two consumers (one reading FP32 normalized, one reading BF16), shorter-chunk / offset scratch reuse,
+    //    stale-view rejection after overwrite, and non-finite input recovery.
+    {
+        MetalGraph g(library, 256ull << 20);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_staged_f32(true);
+        g.configure_prefill_hc_rows(true);
+        g.prepare_prefill_top10_mixture();
+        g.prepare_gdn_chunk();
+        Assets a{g, {}};
+
+        // Craft exact unit-RMS streams: streams = 1.0f everywhere, mix = 0.0f (weights=0, shared=0), eps = 0 ->
+        // with positive finite eps = 2^-23 (1.1920929e-7f), rsqrt(1.0f + 2^-23) == 1.0f in IEEE-754 FP32!
+        // Let's verify inv == 1.0f by choosing eps = 1e-12f so 1.0f + eps == 1.0f in FP32, giving inv == 1.0f
+        // and n_val == (1.0f * 1.0f) * gain == gain bit-for-bit!
+        constexpr float tiny_eps = 1e-12f;
+        need(1.0f + tiny_eps == 1.0f && tiny_eps > 0.0f, "tiny_eps must round 1+eps to exact 1.0f");
+        constexpr uint32_t n_mid = 2u, sel = 8u, pad_mid = 32u;
+        std::vector<float> zero_exp(uint64_t(n_mid) * sel * channels, 0.0f);
+        std::vector<float> zero_w(uint64_t(n_mid) * sel, 0.0f);
+        std::vector<float> zero_sh(uint64_t(n_mid) * channels, 0.0f);
+        std::vector<float> zero_sl(n_mid, 0.0f);
+        std::vector<float> unit_st(uint64_t(n_mid) * width, 1.0f);
+        std::vector<float> zero_sc(uint64_t(n_mid) * branches, 0.0f);
+
+        const auto u32_to_f32 = [](uint32_t bits) {
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(f));
+            return f;
+        };
+        const std::array<std::pair<uint32_t, uint16_t>, 14> rne_vectors{{
+            {0x3f808000u, 0x3f80u}, // +midpoint with even BF16 LSB -> round down to even
+            {0x3f808001u, 0x3f81u}, // +1 FP32 ULP above even midpoint -> round up
+            {0x3f817fffu, 0x3f81u}, // -1 FP32 ULP below odd midpoint -> round down
+            {0x3f818000u, 0x3f82u}, // +midpoint with odd BF16 LSB -> round up to even
+            {0xbf808000u, 0xbf80u}, // -midpoint with even BF16 LSB -> round to even
+            {0xbf818000u, 0xbf82u}, // -midpoint with odd BF16 LSB -> round away to even
+            {0x40008000u, 0x4000u}, // 2.0 midpoint even -> 0x4000
+            {0x40018000u, 0x4002u}, // 2.0+ midpoint odd -> 0x4002
+            {0x00000000u, 0x0000u}, // +0.0f
+            {0x80000000u, 0x8000u}, // -0.0f sign preserved
+            {0x00808000u, 0x0080u}, // FLT_MIN even midpoint -> 0x0080
+            {0x00818000u, 0x0082u}, // FLT_MIN odd midpoint -> 0x0082
+            {0x7f7e8000u, 0x7f7eu}, // near-FLT_MAX even midpoint -> 0x7f7e (finite)
+            {0x7f7f7fffu, 0x7f7fu}, // 1 FP32 ULP below BF16 overflow midpoint -> max finite BF16 0x7f7f
+        }};
+        std::vector<float> mid_gains(width, 1.0f);
+        for (size_t i = 0; i < rne_vectors.size(); ++i) {
+            mid_gains[i] = u32_to_f32(rne_vectors[i].first);
+            mid_gains[1024u + i] = u32_to_f32(rne_vectors[i].first); // also exercise c1 half
+        }
+
+        const auto v_ze = a.upload(zero_exp), v_zw = a.upload(zero_w), v_zsh = a.upload(zero_sh), v_zsl = a.upload(zero_sl);
+        const auto v_ust = a.upload(unit_st), v_zsc = a.upload(zero_sc), v_mgn = a.upload(mid_gains, false);
+        auto out_mid = guarded(a, uint64_t(n_mid) * width);
+        auto norm_mid = guarded(a, uint64_t(n_mid) * width);
+        auto bf16_mid = guarded(a, (uint64_t(pad_mid) * width) / 2u);
+
+        g.begin();
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            v_ze, v_zw, v_zsh, v_zsl, v_ust, v_zsc, out_mid.view,
+            v_mgn, norm_mid.view, sel, n_mid, tiny_eps, false, bf16_mid.view);
+        static_cast<void>(g.submit());
+
+        const auto got_mid_f32 = floats(g, norm_mid.view);
+        const auto got_mid_bf16_b = g.read(bf16_mid.view);
+        std::vector<uint16_t> got_mid_u16(uint64_t(pad_mid) * width);
+        std::memcpy(got_mid_u16.data(), got_mid_bf16_b.data(), got_mid_bf16_b.size());
+        for (size_t i = 0; i < rne_vectors.size(); ++i) {
+            uint32_t fbits0 = 0, fbits1 = 0;
+            std::memcpy(&fbits0, &got_mid_f32[i], 4);
+            std::memcpy(&fbits1, &got_mid_f32[1024u + i], 4);
+            need(fbits0 == rne_vectors[i].first && fbits1 == rne_vectors[i].first, "exact FP32 midpoint test vector perturbed");
+            need(got_mid_u16[i] == rne_vectors[i].second && got_mid_u16[1024u + i] == rne_vectors[i].second,
+                 "BF16 midpoint round-to-nearest-even failed");
+        }
+
+        // Finite FP32 gain that rounds to BF16 Inf (0x7f7f8000 -> 0x7f80) must trigger sticky error flag & refuse submit.
+        auto overflow_gains = mid_gains;
+        overflow_gains[7] = u32_to_f32(0x7f7f8000u);
+        g.write(v_mgn, std::as_bytes(std::span(overflow_gains)));
+        refuses(g, [&] {
+            g.begin();
+            g.prefill_mixture_hc_write_rms_2048_batch(
+                v_ze, v_zw, v_zsh, v_zsl, v_ust, v_zsc, out_mid.view,
+                v_mgn, norm_mid.view, sel, n_mid, tiny_eps, false, bf16_mid.view);
+            static_cast<void>(g.submit());
+        });
+        g.write(v_mgn, std::as_bytes(std::span(mid_gains)));
+
+        // Two consumers (FP32 hc_read_rows + BF16 view) + shorter-chunk & offset scratch reuse + stale-view invalidation.
+        std::vector<float> normal_gains(width, 1.0f);
+        for (uint32_t c = 0; c < width; ++c) normal_gains[c] = 0.75f + float(c % 19u) * 0.03125f;
+        const auto v_ngn = a.upload(normal_gains, false);
+        constexpr uint32_t cap_rows = 160u;
+        constexpr uint32_t cap_pad = 160u;
+        std::vector<float> big_exp(uint64_t(cap_rows) * sel * channels, 0.125f);
+        std::vector<float> big_w(uint64_t(cap_rows) * sel, 0.125f);
+        std::vector<float> big_sh(uint64_t(cap_rows) * channels, -0.0625f);
+        std::vector<float> big_sl(cap_rows, 0.25f);
+        std::vector<float> big_st(uint64_t(cap_rows) * width, 0.5f);
+        std::vector<float> big_sc(uint64_t(cap_rows) * branches, 0.25f);
+        std::vector<float> big_scores(uint64_t(cap_rows) * width, 0.125f);
+        std::vector<float> big_inj(uint64_t(cap_rows) * branches, 0.0f);
+        for (size_t i = 0; i < big_st.size(); ++i) big_st[i] = float(int((i * 17 + 3) % 127) - 63) / 128.0f;
+
+        const auto vb_exp = a.upload(big_exp, false), vb_w = a.upload(big_w, false), vb_sh = a.upload(big_sh, false);
+        const auto vb_sl = a.upload(big_sl, false), vb_st = a.upload(big_st, false), vb_sc = a.upload(big_sc, false);
+        const auto vb_scores = a.upload(big_scores), vb_inj = a.upload(big_inj);
+        auto scratch_out = a.upload(std::vector<float>(uint64_t(cap_rows) * width, 0.0f), false);
+        auto scratch_norm = a.upload(std::vector<float>(uint64_t(cap_rows) * width, 0.0f), false);
+        auto scratch_bf16 = a.upload(std::vector<float>((uint64_t(cap_pad) * width) / 2u, 0.0f), false);
+        auto hc_read_fused = a.upload(std::vector<float>(uint64_t(cap_rows) * channels, 0.0f), false);
+        auto hc_scales_fused = a.upload(std::vector<float>(uint64_t(cap_rows) * branches, 0.0f), false);
+        auto hc_read_ref = a.upload(std::vector<float>(uint64_t(cap_rows) * channels, 0.0f), false);
+        auto hc_scales_ref = a.upload(std::vector<float>(uint64_t(cap_rows) * branches, 0.0f), false);
+
+        // Long chunk n1 = 129 (padded = 160) followed in same batch by FP32 consumer hc_read_rows; BF16 view stays valid!
+        constexpr uint32_t n1 = 129u, pad1 = 160u;
+        const auto norm_n1 = g.slice(scratch_norm, 0, uint64_t(n1) * width * 4ull);
+        const auto bf16_n1 = g.slice(scratch_bf16, 0, uint64_t(pad1) * width * 2ull);
+        g.begin();
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            g.slice(vb_exp, 0, uint64_t(n1) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n1) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n1) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n1) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n1) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n1) * branches * 4ull),
+            g.slice(scratch_out, 0, uint64_t(n1) * width * 4ull),
+            v_ngn, norm_n1, sel, n1, eps, false, bf16_n1);
+        // Consumer 1 reads FP32 norm_n1 without mutating it; Consumer 2 checks BF16 view remains valid!
+        g.hc_read_rows(norm_n1, g.slice(vb_scores, 0, uint64_t(n1) * width * 4ull),
+                       g.slice(vb_inj, 0, uint64_t(n1) * branches * 4ull),
+                       g.slice(hc_read_fused, 0, uint64_t(n1) * channels * 4ull),
+                       g.slice(hc_scales_fused, 0, uint64_t(n1) * branches * 4ull), n1);
+        need(g.can_reuse_hc_norm_bf16({norm_n1, n1, width, uint64_t(width) * 4ull}, bf16_n1),
+             "read-only FP32 consumer must leave BF16 view valid for second consumer");
+
+        // Now reuse the same scratch for a SHORTER chunk n2 = 37 (padded = 64) at a NON-ZERO row offset (row_off = 16)!
+        constexpr uint32_t row_off = 16u, n2 = 37u, pad2 = 64u;
+        const auto norm_n2 = g.slice(scratch_norm, uint64_t(row_off) * width * 4ull, uint64_t(n2) * width * 4ull);
+        const auto bf16_n2 = g.slice(scratch_bf16, uint64_t(row_off) * width * 2ull, uint64_t(pad2) * width * 2ull);
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            g.slice(vb_exp, 0, uint64_t(n2) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n2) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n2) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n2) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n2) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n2) * branches * 4ull),
+            g.slice(scratch_out, uint64_t(row_off) * width * 4ull, uint64_t(n2) * width * 4ull),
+            v_ngn, norm_n2, sel, n2, eps, false, bf16_n2);
+        // Querying the old offset 0 or the longer row count n1 MUST be rejected!
+        need(!g.can_reuse_hc_norm_bf16({norm_n1, n1, width, uint64_t(width) * 4ull}, bf16_n1),
+             "stale longer/offset-0 BF16 view was not rejected after shorter offset chunk");
+        need(!g.can_reuse_hc_norm_bf16({g.slice(scratch_norm, 0, uint64_t(n2) * width * 4ull), n2, width, uint64_t(width) * 4ull}, bf16_n2),
+             "mismatched FP32 offset was not rejected");
+        need(g.can_reuse_hc_norm_bf16({norm_n2, n2, width, uint64_t(width) * 4ull}, bf16_n2),
+             "valid shorter-chunk offset BF16 view was unexpectedly rejected");
+
+        // Overwriting FP32 norm_n2 in-place MUST immediately invalidate the cached BF16 view!
+        g.activate(norm_n2, norm_n2, Activation::identity, 1.0f);
+        need(!g.can_reuse_hc_norm_bf16({norm_n2, n2, width, uint64_t(width) * 4ull}, bf16_n2),
+             "stale BF16 view survived an in-place FP32 overwrite");
+
+        // Re-emit norm_n2/bf16_n2, then overwrite bf16_n2 directly -> MUST also invalidate!
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            g.slice(vb_exp, 0, uint64_t(n2) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n2) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n2) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n2) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n2) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n2) * branches * 4ull),
+            g.slice(scratch_out, uint64_t(row_off) * width * 4ull, uint64_t(n2) * width * 4ull),
+            v_ngn, norm_n2, sel, n2, eps, false, bf16_n2);
+        need(g.can_reuse_hc_norm_bf16({norm_n2, n2, width, uint64_t(width) * 4ull}, bf16_n2),
+             "re-emitted BF16 view was not valid");
+        g.activate(bf16_n2, bf16_n2, Activation::identity, 1.0f);
+        need(!g.can_reuse_hc_norm_bf16({norm_n2, n2, width, uint64_t(width) * 4ull}, bf16_n2),
+             "stale BF16 view survived a BF16 scratch overwrite");
+        static_cast<void>(g.submit());
+
+        // Compare Consumer 1 (hc_read_rows on norm_n1 before norm_n2 overwrote rows 16..52) by re-running clean n1 vs unfused ref!
+        g.begin();
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            g.slice(vb_exp, 0, uint64_t(n1) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n1) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n1) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n1) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n1) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n1) * branches * 4ull),
+            g.slice(scratch_out, 0, uint64_t(n1) * width * 4ull),
+            v_ngn, norm_n1, sel, n1, eps, false, bf16_n1);
+        g.hc_read_rows(norm_n1, g.slice(vb_scores, 0, uint64_t(n1) * width * 4ull),
+                       g.slice(vb_inj, 0, uint64_t(n1) * branches * 4ull),
+                       g.slice(hc_read_fused, 0, uint64_t(n1) * channels * 4ull),
+                       g.slice(hc_scales_fused, 0, uint64_t(n1) * branches * 4ull), n1);
+        static_cast<void>(g.submit());
+
+        auto ref_n1_out = a.upload(std::vector<float>(uint64_t(n1) * width, 0.0f), false);
+        auto ref_n1_norm = a.upload(std::vector<float>(uint64_t(n1) * width, 0.0f), false);
+        g.begin();
+        g.prefill_mixture_hc_write_batch(
+            g.slice(vb_exp, 0, uint64_t(n1) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n1) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n1) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n1) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n1) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n1) * branches * 4ull),
+            ref_n1_out, channels, sel, n1, false);
+        g.rms_rows({ref_n1_out, n1, width, uint64_t(width) * 4ull}, v_ngn,
+                   {ref_n1_norm, n1, width, uint64_t(width) * 4ull}, channels, eps, false);
+        g.hc_read_rows(ref_n1_norm, g.slice(vb_scores, 0, uint64_t(n1) * width * 4ull),
+                       g.slice(vb_inj, 0, uint64_t(n1) * branches * 4ull),
+                       g.slice(hc_read_ref, 0, uint64_t(n1) * channels * 4ull),
+                       g.slice(hc_scales_ref, 0, uint64_t(n1) * branches * 4ull), n1);
+        static_cast<void>(g.submit());
+        need(g.read(g.slice(hc_read_fused, 0, uint64_t(n1) * channels * 4ull)) ==
+             g.read(g.slice(hc_read_ref, 0, uint64_t(n1) * channels * 4ull)),
+             "downstream FP32 hc_read_rows consumer diverged from unfused reference");
+
+        // Non-finite / negative-weight refusal across all 7 input buffers and clean recovery.
+        const auto saved_fused_read = g.read(g.slice(hc_read_fused, 0, uint64_t(n2) * channels * 4ull));
+        static_cast<void>(saved_fused_read);
+        const auto run_n2_poison = [&](const std::function<void()>& mutate, const std::function<void()>& restore) {
+            mutate();
+            refuses(g, [&] {
+                g.begin();
+                g.prefill_mixture_hc_write_rms_2048_batch(
+                    g.slice(vb_exp, 0, uint64_t(n2) * sel * channels * 4ull),
+                    g.slice(vb_w, 0, uint64_t(n2) * sel * 4ull),
+                    g.slice(vb_sh, 0, uint64_t(n2) * channels * 4ull),
+                    g.slice(vb_sl, 0, uint64_t(n2) * 4ull),
+                    g.slice(vb_st, 0, uint64_t(n2) * width * 4ull),
+                    g.slice(vb_sc, 0, uint64_t(n2) * branches * 4ull),
+                    g.slice(scratch_out, 0, uint64_t(n2) * width * 4ull),
+                    v_ngn, g.slice(scratch_norm, 0, uint64_t(n2) * width * 4ull),
+                    sel, n2, eps, false, g.slice(scratch_bf16, 0, uint64_t(pad2) * width * 2ull));
+                static_cast<void>(g.submit());
+            });
+            restore();
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float neg_w = -0.25f;
+        run_n2_poison([&] { g.write_bytes(vb_exp, 12, std::as_bytes(std::span(&qnan, 1))); },
+                      [&] { g.write(vb_exp, std::as_bytes(std::span(big_exp))); });
+        run_n2_poison([&] { g.write_bytes(vb_w, 8, std::as_bytes(std::span(&neg_w, 1))); },
+                      [&] { g.write(vb_w, std::as_bytes(std::span(big_w))); });
+        run_n2_poison([&] { g.write_bytes(vb_sh, 4096, std::as_bytes(std::span(&pinf, 1))); },
+                      [&] { g.write(vb_sh, std::as_bytes(std::span(big_sh))); });
+        run_n2_poison([&] { g.write_bytes(vb_sl, 4, std::as_bytes(std::span(&qnan, 1))); },
+                      [&] { g.write(vb_sl, std::as_bytes(std::span(big_sl))); });
+        run_n2_poison([&] { g.write_bytes(vb_st, 20, std::as_bytes(std::span(&qnan, 1))); },
+                      [&] { g.write(vb_st, std::as_bytes(std::span(big_st))); });
+        run_n2_poison([&] { g.write_bytes(vb_sc, 4, std::as_bytes(std::span(&pinf, 1))); },
+                      [&] { g.write(vb_sc, std::as_bytes(std::span(big_sc))); });
+        run_n2_poison([&] { g.write_bytes(v_ngn, 16, std::as_bytes(std::span(&qnan, 1))); },
+                      [&] { g.write(v_ngn, std::as_bytes(std::span(normal_gains))); });
+
+        // Recovery check after all 7 poisoned submissions.
+        g.begin();
+        g.prefill_mixture_hc_write_rms_2048_batch(
+            g.slice(vb_exp, 0, uint64_t(n1) * sel * channels * 4ull),
+            g.slice(vb_w, 0, uint64_t(n1) * sel * 4ull),
+            g.slice(vb_sh, 0, uint64_t(n1) * channels * 4ull),
+            g.slice(vb_sl, 0, uint64_t(n1) * 4ull),
+            g.slice(vb_st, 0, uint64_t(n1) * width * 4ull),
+            g.slice(vb_sc, 0, uint64_t(n1) * branches * 4ull),
+            g.slice(scratch_out, 0, uint64_t(n1) * width * 4ull),
+            v_ngn, norm_n1, sel, n1, eps, false, bf16_n1);
+        static_cast<void>(g.submit());
+        need(g.read(g.slice(scratch_out, 0, uint64_t(n1) * width * 4ull)) == g.read(ref_n1_out) &&
+             g.read(norm_n1) == g.read(ref_n1_norm),
+             "Qwen4 fused mixture+HC+RMS failed 0-ULP recovery after poisoned batches");
+    }
+    std::cout << "{\"event\":\"qwen4_mixture_hc_write_rms_2048_controls\",\"passed\":true,\"max_rows\":4096,\"bf16_rne_midpoints\":true,\"dual_consumer_and_stale_view_rejection\":true}\n";
+}
+
+void bench_qwen4_mixture_hc_rms_254(const char* library) {
+    constexpr uint32_t branches = 4u, channels = 2048u, width = branches * channels, sel = 8u, boundaries = 39u;
+    constexpr float eps = 1e-6f;
+    for (const uint32_t rows : {512u, 4096u}) {
+        const uint32_t pad_rows = ((rows + 31u) / 32u) * 32u;
+        MetalGraph g(library, 2048ull << 20);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_staged_f32(true);
+        g.configure_prefill_hc_rows(true);
+        g.prepare_hc_rows();
+        g.prepare_prefill_top10_mixture();
+        g.prepare_gdn_chunk();
+        Assets a{g, {}};
+
+        std::vector<float> exp_h(uint64_t(rows) * sel * channels, 0.0625f);
+        std::vector<float> w_h(uint64_t(rows) * sel, 0.125f);
+        std::vector<float> sh_h(uint64_t(rows) * channels, -0.03125f);
+        std::vector<float> sl_h(rows, 0.25f);
+        std::vector<float> st_h(uint64_t(rows) * width, 0.5f);
+        std::vector<float> sc_h(uint64_t(rows) * branches, 0.25f);
+        std::vector<float> gn_h(width, 1.0f);
+        for (size_t i = 0; i < st_h.size(); i += 17) st_h[i] = float(int(i % 127) - 63) / 128.0f;
+
+        const auto v_exp = a.upload(exp_h), v_w = a.upload(w_h), v_sh = a.upload(sh_h), v_sl = a.upload(sl_h);
+        const auto v_st = a.upload(st_h), v_sc = a.upload(sc_h), v_gn = a.upload(gn_h);
+        const auto v_out = a.upload(std::vector<float>(uint64_t(rows) * width, 0.0f), false);
+        const auto v_norm = a.upload(std::vector<float>(uint64_t(rows) * width, 0.0f), false);
+        const auto v_bf16 = a.upload(std::vector<float>((uint64_t(pad_rows) * width) / 2u, 0.0f), false);
+
+        const auto run_stock = [&] {
+            std::optional<CommandTiming> tm;
+            g.begin();
+            try {
+                for (uint32_t b = 0; b < boundaries; ++b) {
+                    for (uint32_t off = 0; off < rows; off += 512u) {
+                        const uint32_t sub = std::min(512u, rows - off);
+                        g.prefill_mixture_hc_write_batch(
+                            g.slice(v_exp, uint64_t(off) * sel * channels * 4ull, uint64_t(sub) * sel * channels * 4ull),
+                            g.slice(v_w, uint64_t(off) * sel * 4ull, uint64_t(sub) * sel * 4ull),
+                            g.slice(v_sh, uint64_t(off) * channels * 4ull, uint64_t(sub) * channels * 4ull),
+                            g.slice(v_sl, uint64_t(off) * 4ull, uint64_t(sub) * 4ull),
+                            g.slice(v_st, uint64_t(off) * width * 4ull, uint64_t(sub) * width * 4ull),
+                            g.slice(v_sc, uint64_t(off) * branches * 4ull, uint64_t(sub) * branches * 4ull),
+                            g.slice(v_out, uint64_t(off) * width * 4ull, uint64_t(sub) * width * 4ull),
+                            channels, sel, sub, false);
+                    }
+                    for (uint32_t off = 0; off < rows; off += 512u) {
+                        const uint32_t sub = std::min(512u, rows - off);
+                        g.rms_rows({g.slice(v_out, uint64_t(off) * width * 4ull, uint64_t(sub) * width * 4ull), sub, width, uint64_t(width) * 4ull},
+                                   v_gn,
+                                   {g.slice(v_norm, uint64_t(off) * width * 4ull, uint64_t(sub) * width * 4ull), sub, width, uint64_t(width) * 4ull},
+                                   channels, eps, false);
+                    }
+                }
+                return g.submit(&tm);
+            } catch (...) {
+                try { g.abort(); } catch (...) {}
+                throw;
+            }
+        };
+        const auto run_fused = [&](bool emit_bf16) {
+            std::optional<CommandTiming> tm;
+            g.begin();
+            for (uint32_t b = 0; b < boundaries; ++b) {
+                g.prefill_mixture_hc_write_rms_2048_batch(
+                    v_exp, v_w, v_sh, v_sl, v_st, v_sc, v_out, v_gn, v_norm,
+                    sel, rows, eps, false, emit_bf16 ? v_bf16 : GpuView{});
+            }
+            return g.submit(&tm);
+        };
+
+        for (const bool emit_bf16 : {false, true}) {
+            double stock_gpu_sum = 0.0, fused_gpu_sum = 0.0, stock_wall_sum = 0.0, fused_wall_sum = 0.0;
+            uint64_t stock_disp = 0, fused_disp = 0;
+            constexpr int warmup_pairs = 2, measured_pairs = 6;
+            for (int p = 0; p < warmup_pairs + measured_pairs; ++p) {
+                BatchResult bs{}, bf{};
+                if (p % 2 == 0) {
+                    bs = run_stock();
+                    bf = run_fused(emit_bf16);
+                } else {
+                    bf = run_fused(emit_bf16);
+                    bs = run_stock();
+                }
+                stock_disp = bs.dispatches;
+                fused_disp = bf.dispatches;
+                if (p >= warmup_pairs) {
+                    stock_gpu_sum += bs.gpu_ms;
+                    fused_gpu_sum += bf.gpu_ms;
+                    stock_wall_sum += bs.wall_ms;
+                    fused_wall_sum += bf.wall_ms;
+                }
+            }
+            std::cout << "{\"event\":\"qwen4_254_boundary_bench\",\"rows\":" << rows
+                      << ",\"boundaries\":" << boundaries
+                      << ",\"emit_bf16\":" << (emit_bf16 ? "true" : "false")
+                      << ",\"stock_dispatches\":" << stock_disp
+                      << ",\"fused_dispatches\":" << fused_disp
+                      << ",\"stock_gpu_ms\":" << (stock_gpu_sum / measured_pairs)
+                      << ",\"fused_gpu_ms\":" << (fused_gpu_sum / measured_pairs)
+                      << ",\"stock_wall_ms\":" << (stock_wall_sum / measured_pairs)
+                      << ",\"fused_wall_ms\":" << (fused_wall_sum / measured_pairs)
+                      << "}\n";
+        }
+    }
+}
 }
 int main(int argc,char** argv){try{
-    need(argc==2||(argc==3&&(std::string(argv[2])=="serial"||std::string(argv[2])=="shared-kernels")),"usage: test-hc_rows OWNED_METALLIB [serial|shared-kernels]");std::cout<<std::setprecision(17);
+    need(argc==2||(argc==3&&(std::string(argv[2])=="serial"||std::string(argv[2])=="shared-kernels"||std::string(argv[2])=="qwen4-mixture-hc-rms"||std::string(argv[2])=="bench-qwen4-254")),"usage: test-hc_rows OWNED_METALLIB [serial|shared-kernels|qwen4-mixture-hc-rms|bench-qwen4-254]");std::cout<<std::setprecision(17);
     if(argc==3&&std::string(argv[2])=="shared-kernels"){shared_kernels(argv[1]);return 0;}
+    if(argc==3&&std::string(argv[2])=="qwen4-mixture-hc-rms"){qwen4_mixture_hc_write_rms_2048_controls(argv[1]);return 0;}
+    if(argc==3&&std::string(argv[2])=="bench-qwen4-254"){bench_qwen4_mixture_hc_rms_254(argv[1]);return 0;}
     MetalGraph g(argv[1],512ull<<20);g.configure_small_gemv(16);g.configure_block_gemv(3);g.configure_concurrent_dispatch(argc==2);g.prepare_hc_rows();
     std::cout<<"{\"event\":\"hc_rows_settings\",\"concurrent\":"<<(argc==2?"true":"false")<<",\"split_columns\":16,\"branches\":4,\"channels\":2560,\"warmup_pairs\":2,\"measured_pairs\":6,\"scope\":\"generated HC injection and residual read/write only, no down/up, normalisation, target state or serving\",\"performance_qualified\":false}\n";
     const auto initial=g.memory().live_bytes;for(uint32_t n:{2u,3u,17u,32u,511u,512u}){test_case(g,n);need(g.memory().live_bytes==initial,"HC row fixture leaked graph storage");}
     if(argc==2)shared_kernels(argv[1]);
+    qwen4_mixture_hc_write_rms_2048_controls(argv[1]);
     std::cout<<"{\"event\":\"hc_rows_complete\",\"passed\":true,\"model_loaded\":false,\"performance_qualified\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

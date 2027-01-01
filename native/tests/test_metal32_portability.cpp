@@ -2632,6 +2632,816 @@ void test_end_to_end_text_stack_speculative_round(const std::filesystem::path& f
     std::cout << "PASS Metal 3.2 end-to-end TextStack + DFlash2 BF16 tap + verify_sampled8 speculative round\n";
 }
 
+// 7C. Issue #307: Non-final chunk cache_only QSA last-layer prefill 0-ULP parity, interior checkpoint restore
+//     (including partial QSA index compression block), DFlash2 final-layer tap & final_hc_tap disable guards,
+//     and score_last_known_chunk_targets retained-stream invariant.
+void test_last_layer_cache_only_prefill_parity(const std::filesystem::path& full_owned,
+                                               const std::filesystem::path& isolated_owned,
+                                               bool host_nax) {
+    const StackShape shape{
+        {4u, 256u, 32u},
+        {256u, 1u, 2u, 128u, 128u, 4u},
+        {256u, 4u, 2u, 32u, 2u, 32u, 32u, 4u, 16u, 1024u},
+        {256u, 64u, 8u, 2u},
+        {4u, 256u, 4u, 4u, 3u},
+        64u,
+        1u,
+    };
+    const NgramSpec ngram{3u, 2u, 1u, 64u, 11u, 12u, {3u, 5u, 7u}, {0u, 7u, 18u, 31u}, {7u, 11u, 13u, 17u}};
+    const StackPolicy policy{
+        {0.08838835f, 1e-6f, L2Mode::add_squared_epsilon, 1e-6f},
+        {QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f},
+        RouterMode::softmax,
+        true,
+        {HashOrder::newest_first, NgramBoundary(0), true},
+    };
+
+    std::mt19937 rng(0x307ca6e0u);
+    const auto make_f32 = [&](size_t n, float bias = 0.0f) {
+        std::vector<float> out(n);
+        for (auto& x : out) x = float(int(rng() % 2001) - 1000) / 50000.0f + bias;
+        return out;
+    };
+    const auto make_q8 = [&](uint32_t cols, uint32_t rows) {
+        std::vector<std::byte> data(uint64_t(cols / 32u) * rows * 34ull);
+        for (uint64_t b = 0; b < data.size() / 34ull; ++b) {
+            const uint16_t d = 0x1400u;
+            std::memcpy(data.data() + b * 34ull, &d, 2);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const int8_t q = int8_t(int((b * 17u + j * 11u + (rng() % 5u)) % 15u) - 7);
+                data[b * 34ull + 2ull + j] = static_cast<std::byte>(q);
+            }
+        }
+        return data;
+    };
+    const auto make_bf16 = [&](size_t n) {
+        std::vector<uint16_t> out(n);
+        for (auto& x : out) x = f32_to_bf16(float(int(rng() % 31) - 15) * 0.015625f);
+        return out;
+    };
+
+    struct LayerHost {
+        bool is_attention = false;
+        std::vector<float> r1_gain, r1_inj, r2_gain, r2_inj, router, srouter;
+        std::vector<std::byte> r1_down, r1_up, r2_down, r2_up, sg, su, sd;
+        ColocPlanarFixture moe_planar;
+        std::vector<std::byte> gdn_qkv, gdn_gate, gdn_out;
+        std::vector<float> gdn_alpha, gdn_beta, gdn_conv, gdn_rates, gdn_dt, gdn_gain;
+        std::vector<std::byte> qsa_qg, qsa_k, qsa_v, qsa_out;
+        std::vector<uint16_t> qsa_iq, qsa_ik;
+        std::vector<float> qsa_qn, qsa_kn, qsa_iqn, qsa_ikn, qsa_freq;
+    };
+
+    // Four-layer Qwen4-like cycle [GDN, GDN, GDN, QSA] so the final layer (index 3) is QSA + MoE.
+    const uint32_t res_width = shape.residual.branches * shape.residual.channels;
+    std::vector<LayerHost> host_layers(4);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        auto& L = host_layers[i];
+        L.is_attention = (i == 3u);
+        L.r1_gain = make_f32(res_width, 1.0f);
+        L.r1_down = make_q8(res_width, shape.residual.rank);
+        L.r1_up = make_q8(shape.residual.rank, res_width);
+        L.r1_inj = make_f32(res_width * shape.residual.branches);
+        L.r2_gain = make_f32(res_width, 1.0f);
+        L.r2_down = make_q8(res_width, shape.residual.rank);
+        L.r2_up = make_q8(shape.residual.rank, res_width);
+        L.r2_inj = make_f32(res_width * shape.residual.branches);
+        L.router = make_f32(shape.experts.channels * shape.experts.experts);
+        L.srouter = make_f32(shape.experts.channels);
+        L.moe_planar = make_coloc_planar_fixture(12u, 7u, shape.experts.channels, shape.experts.hidden, shape.experts.experts);
+        L.sg = make_q8(shape.experts.channels, shape.experts.hidden);
+        L.su = make_q8(shape.experts.channels, shape.experts.hidden);
+        L.sd = make_q8(shape.experts.hidden, shape.experts.channels);
+        if (!L.is_attention) {
+            const uint32_t qkv_rows = uint32_t(gdn_qkv_count(shape.recurrent));
+            const uint32_t val_dim = shape.recurrent.value_heads * shape.recurrent.value_width;
+            L.gdn_qkv = make_q8(shape.recurrent.channels, qkv_rows);
+            L.gdn_gate = make_q8(shape.recurrent.channels, val_dim);
+            L.gdn_alpha = make_f32(shape.recurrent.channels * shape.recurrent.value_heads);
+            L.gdn_beta = make_f32(shape.recurrent.channels * shape.recurrent.value_heads);
+            L.gdn_out = make_q8(val_dim, shape.recurrent.channels);
+            L.gdn_conv = make_f32(qkv_rows * shape.recurrent.kernel);
+            L.gdn_rates = make_f32(shape.recurrent.value_heads, -1.0f);
+            L.gdn_dt = make_f32(shape.recurrent.value_heads);
+            L.gdn_gain = make_f32(shape.recurrent.value_width, 1.0f);
+        } else {
+            L.qsa_qg = make_q8(shape.attention.channels, shape.attention.query_heads * shape.attention.head_width * 2u);
+            L.qsa_k = make_q8(shape.attention.channels, shape.attention.kv_heads * shape.attention.head_width);
+            L.qsa_v = make_q8(shape.attention.channels, shape.attention.kv_heads * shape.attention.head_width);
+            L.qsa_out = make_q8(shape.attention.query_heads * shape.attention.head_width, shape.attention.channels);
+            L.qsa_iq = make_bf16(uint64_t(shape.attention.index_heads * shape.attention.index_width) * shape.attention.channels);
+            L.qsa_ik = make_bf16(uint64_t(shape.attention.index_width) * shape.attention.channels);
+            L.qsa_qn = make_f32(shape.attention.head_width, 1.0f);
+            L.qsa_kn = make_f32(shape.attention.head_width, 1.0f);
+            L.qsa_iqn = make_f32(shape.attention.index_width, 1.0f);
+            L.qsa_ikn = make_f32(shape.attention.index_width, 1.0f);
+            L.qsa_freq = rotary_frequencies(shape.attention.rotary_width, 10000000.0f);
+        }
+    }
+    const auto ple_key = make_f32(shape.memory.embedding * res_width);
+    const auto ple_val = make_f32(shape.memory.embedding * shape.memory.channels);
+    const auto ple_kn = make_f32(res_width, 1.0f), ple_qn = make_f32(res_width, 1.0f), ple_cn = make_f32(res_width, 1.0f);
+    const auto ple_conv = make_f32(res_width * shape.memory.kernel);
+    const auto mix_norm = make_f32(res_width, 1.0f), mix_down = make_f32(res_width * shape.residual.rank), mix_up = make_f32(shape.residual.rank * res_width);
+    const auto out_q8 = make_q8(shape.residual.channels, shape.vocabulary);
+
+    constexpr uint32_t total_tokens = 64u;
+    std::vector<uint32_t> tokens(total_tokens), edited_tokens(total_tokens);
+    std::vector<float> token_rows(uint64_t(total_tokens) * 256u), edited_rows(uint64_t(total_tokens) * 256u);
+    for (uint32_t t = 0; t < total_tokens; ++t) {
+        tokens[t] = (t * 7u + 3u) % shape.vocabulary;
+        edited_tokens[t] = t < 11u ? tokens[t] : ((t * 13u + 9u) % shape.vocabulary);
+        for (uint32_t c = 0; c < 256u; ++c) {
+            token_rows[uint64_t(t) * 256u + c] = float(int((t * 17u + c * 11u) % 131u) - 65) / 512.0f;
+            edited_rows[uint64_t(t) * 256u + c] = t < 11u
+                ? token_rows[uint64_t(t) * 256u + c]
+                : float(int((t * 23u + c * 7u) % 127u) - 63) / 512.0f;
+        }
+    }
+    const auto memory_for_rows = [](std::span<const uint64_t> row_ids) {
+        std::vector<float> mem(4u);
+        for (uint32_t j = 0; j < 4u; ++j) mem[j] = float(int(row_ids[j] % 17u) - 8) / 32.0f;
+        return mem;
+    };
+    const auto build_mem = [&](std::span<const uint32_t> seq) {
+        std::vector<float> out;
+        auto hist = empty_ngram_history(ngram);
+        for (uint32_t tok : seq) {
+            const auto step_ids = ngram_step(ngram, policy.ngram, hist, tok);
+            hist = step_ids.next;
+            const auto m = memory_for_rows(step_ids.rows);
+            out.insert(out.end(), m.begin(), m.end());
+        }
+        return out;
+    };
+    const auto prefill_mem = build_mem(tokens);
+    const auto edited_mem = build_mem(edited_tokens);
+
+    const auto run_suite_on_backend = [&](const std::filesystem::path& lib, bool use_nax, bool fused_qsa) {
+        MetalGraph g(lib, 1536ull << 20);
+        need(g.supports_metal4() == use_nax, "cache_only graph capability mismatch");
+        g.configure_small_gemv(16u);
+        g.configure_block_gemv(3u);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (use_nax) {
+            g.configure_prefill_dense_nax(true);
+            g.configure_prefill_grouped_nax(true);
+            g.configure_verify_nax(true);
+        } else {
+            g.configure_prefill_dense_staged_f32(true);
+        }
+        if (fused_qsa) g.configure_qsa_prefill_fused(true);
+
+        Arena a(g);
+        StackWeights sw{};
+        for (const auto& L : host_layers) {
+            ResidualWeights r1{a.floats(L.r1_gain), {a.upload(L.r1_down), 8u}, {a.upload(L.r1_up), 8u}, {a.floats(L.r1_inj), 0u}};
+            ResidualWeights r2{a.floats(L.r2_gain), {a.upload(L.r2_down), 8u}, {a.upload(L.r2_up), 8u}, {a.floats(L.r2_inj), 0u}};
+            MoeWeights mw{
+                {a.floats(L.router), 0u},
+                {a.upload(L.moe_planar.pair_lo), 12u},
+                {a.upload(L.moe_planar.pair_hi), 12u},
+                {a.upload(L.moe_planar.down), 7u},
+                {a.upload(L.sg), 8u},
+                {a.upload(L.su), 8u},
+                {a.upload(L.sd), 8u},
+                {a.floats(L.srouter), 0u},
+            };
+            g.register_planar_matrix(mw.gate.view, {12u, uint32_t(L.moe_planar.gate_kind), shape.experts.channels, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(mw.up.view, {12u, uint32_t(L.moe_planar.up_kind), shape.experts.channels, shape.experts.hidden, shape.experts.experts});
+            g.register_planar_matrix(mw.down.view, {7u, uint32_t(L.moe_planar.down_kind), shape.experts.hidden, shape.experts.channels, shape.experts.experts});
+            if (!L.is_attention) {
+                GdnWeights gw{
+                    {a.upload(L.gdn_qkv), 8u}, {a.upload(L.gdn_gate), 8u},
+                    {a.floats(L.gdn_alpha), 0u}, {a.floats(L.gdn_beta), 0u},
+                    {a.upload(L.gdn_out), 8u},
+                    a.floats(L.gdn_conv), a.floats(L.gdn_rates), a.floats(L.gdn_dt), a.floats(L.gdn_gain),
+                };
+                sw.layers.emplace_back(RecurrentWeights{r1, r2, gw, mw});
+            } else {
+                QsaWeights qw{
+                    {a.upload(L.qsa_qg), 8u}, {a.upload(L.qsa_k), 8u}, {a.upload(L.qsa_v), 8u}, {a.upload(L.qsa_out), 8u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_iq))), 30u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_ik))), 30u},
+                    a.floats(L.qsa_qn), a.floats(L.qsa_kn), a.floats(L.qsa_iqn), a.floats(L.qsa_ikn), a.floats(L.qsa_freq),
+                };
+                sw.layers.emplace_back(AttentionLayerWeights{r1, r2, qw, mw});
+            }
+        }
+        sw.memory = {{a.floats(ple_key), 0u}, {a.floats(ple_val), 0u}, a.floats(ple_kn), a.floats(ple_qn), a.floats(ple_cn), a.floats(ple_conv)};
+        sw.mixer = {a.floats(mix_norm), {a.floats(mix_down), 0u}, {a.floats(mix_up), 0u}};
+        sw.output = {a.upload(out_q8), 8u};
+
+        // 1. Interior DFlash2 taps {0, 1, 2} (layer 3 is NOT tapped): cache_only fires on non-final chunks and is 0-ULP exact.
+        {
+            const std::array<uint32_t, 3> interior_taps{0u, 1u, 2u};
+            TextStack cand(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            TextStack ctrl(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            cand.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            ctrl.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            cand.prepare_dflash_tap(interior_taps, 16ull << 20, 8u, DFlash2TapDtype::bf16);
+            ctrl.prepare_dflash_tap(interior_taps, 16ull << 20, 8u, DFlash2TapDtype::bf16);
+            cand.prepare_prefill_point(cand.prefill_point_bytes() + (1ull << 20));
+            ctrl.prepare_prefill_point(ctrl.prefill_point_bytes() + (1ull << 20));
+            cand.prepare_sampled_verification2(maximum_stack_verification_budget);
+            ctrl.prepare_sampled_verification2(maximum_stack_verification_budget);
+            ctrl.configure_retain_known_final_streams(true);
+
+            // Seed physical capacities identically before comparing chunked_cache_snapshot().
+            static_cast<void>(cand.step_known(std::span(tokens).first(52u),
+                std::span(token_rows).first(52u * 256u), std::span(prefill_mem).first(52u * 4u), true));
+            static_cast<void>(ctrl.step_known(std::span(tokens).first(52u),
+                std::span(token_rows).first(52u * 256u), std::span(prefill_mem).first(52u * 4u), true));
+            cand.reset();
+            ctrl.reset();
+
+            // Non-final chunk 0..19 (emit_logits=false, interior cut at 11 -> partial QSA compression block 11 % 4 == 3 and 19 % 4 == 3!).
+            const auto c0 = cand.step_known_capture(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false, nullptr, 11u);
+            const auto r0 = ctrl.step_known_capture(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false, nullptr, 11u);
+            need(!c0.logits_available && c0.batch.dispatches < r0.batch.dispatches,
+                 "non-final cache_only chunk did not reduce dispatches");
+            need(cand.accepted_snapshot() == ctrl.accepted_snapshot() &&
+                 cand.chunked_cache_snapshot() == ctrl.chunked_cache_snapshot(),
+                 "non-final cache_only chunk 0..19 altered accepted state or physical QSA cache");
+            const auto tap_c0 = g.read(g.slice(cand.last_dflash_capture().rows, 0, 19ull * 3u * 256u * sizeof(uint16_t)));
+            const auto tap_r0 = g.read(g.slice(ctrl.last_dflash_capture().rows, 0, 19ull * 3u * 256u * sizeof(uint16_t)));
+            need(tap_c0 == tap_r0, "non-final cache_only chunk altered interior DFlash2 tap capture");
+
+            // Teacher-forced scorer must refuse stale final streams after cache_only, while succeeding on ctrl.
+            std::vector<TextStack::KnownPositionScore> scores_ctrl(19u), scores_bad(19u);
+            const auto tgt0 = std::span<const uint32_t>(tokens).subspan(1u, 19u);
+            {
+                bool threw = false;
+                try {
+                    cand.score_last_known_chunk_targets(19u, tgt0, scores_bad);
+                } catch (const FormatError&) {
+                    threw = true;
+                }
+                need(threw, "score_last_known_chunk_targets must reject cache_only unretained final streams");
+            }
+            ctrl.score_last_known_chunk_targets(19u, tgt0, scores_ctrl);
+
+            // Second non-final chunk 19..36 (steps=17, crossing multiple compression pools into 36 % 4 == 0).
+            const auto c1 = cand.step_known(std::span(tokens).subspan(19u, 17u),
+                std::span(token_rows).subspan(19u * 256u, 17u * 256u),
+                std::span(prefill_mem).subspan(19u * 4u, 17u * 4u), false);
+            const auto r1 = ctrl.step_known(std::span(tokens).subspan(19u, 17u),
+                std::span(token_rows).subspan(19u * 256u, 17u * 256u),
+                std::span(prefill_mem).subspan(19u * 4u, 17u * 4u), false);
+            need(c1.batch.dispatches < r1.batch.dispatches &&
+                 cand.accepted_snapshot() == ctrl.accepted_snapshot() &&
+                 cand.chunked_cache_snapshot() == ctrl.chunked_cache_snapshot(),
+                 "second non-final cache_only chunk 19..36 altered state or QSA cache");
+
+            // Final chunk 36..49 (steps=13, emit_logits=true) -> 0-ULP identical logits, state, and continuation!
+            const auto c2 = cand.step_known(std::span(tokens).subspan(36u, 13u),
+                std::span(token_rows).subspan(36u * 256u, 13u * 256u),
+                std::span(prefill_mem).subspan(36u * 4u, 13u * 4u), true);
+            const auto r2 = ctrl.step_known(std::span(tokens).subspan(36u, 13u),
+                std::span(token_rows).subspan(36u * 256u, 13u * 256u),
+                std::span(prefill_mem).subspan(36u * 4u, 13u * 4u), true);
+            need(c2.logits_available && c2.logits == r2.logits &&
+                 cand.accepted_snapshot() == ctrl.accepted_snapshot() &&
+                 cand.chunked_cache_snapshot() == ctrl.chunked_cache_snapshot(),
+                 "final chunk logits or state differed by >0 ULP after cache_only non-final chunks");
+
+            // Fresh single-token continuation at position 49.
+            const auto lkp49 = cand.lookup(tokens[49u]);
+            const auto mem49 = memory_for_rows(lkp49.rows);
+            const auto step_c = cand.step(tokens[49u], std::span(token_rows).subspan(49u * 256u, 256u), mem49);
+            const auto step_r = ctrl.step(tokens[49u], std::span(token_rows).subspan(49u * 256u, 256u), mem49);
+            need(step_c.logits == step_r.logits && cand.accepted_snapshot() == ctrl.accepted_snapshot(),
+                 "fresh decode continuation differed after cache_only prefill");
+
+            // Edit restore from interior cut=11 (inside the first cache_only chunk, with partial index block 11 % 4 == 3!).
+            need(cand.restore_prefill_point() == 11u && ctrl.restore_prefill_point() == 11u,
+                 "interior checkpoint restore position mismatch");
+            need(cand.accepted_snapshot() == ctrl.accepted_snapshot(),
+                 "restored interior checkpoint state from cache_only chunk differed");
+            const auto ec0 = cand.step_known(std::span(edited_tokens).subspan(11u, 15u),
+                std::span(edited_rows).subspan(11u * 256u, 15u * 256u),
+                std::span(edited_mem).subspan(11u * 4u, 15u * 4u), false);
+            const auto er0 = ctrl.step_known(std::span(edited_tokens).subspan(11u, 15u),
+                std::span(edited_rows).subspan(11u * 256u, 15u * 256u),
+                std::span(edited_mem).subspan(11u * 4u, 15u * 4u), false);
+            need(ec0.batch.dispatches < er0.batch.dispatches, "post-restore non-final chunk did not use cache_only");
+            const auto ec1 = cand.step_known(std::span(edited_tokens).subspan(26u, 14u),
+                std::span(edited_rows).subspan(26u * 256u, 14u * 256u),
+                std::span(edited_mem).subspan(26u * 4u, 14u * 4u), true);
+            const auto er1 = ctrl.step_known(std::span(edited_tokens).subspan(26u, 14u),
+                std::span(edited_rows).subspan(26u * 256u, 14u * 256u),
+                std::span(edited_mem).subspan(26u * 4u, 14u * 4u), true);
+            need(ec1.logits == er1.logits && cand.accepted_snapshot() == ctrl.accepted_snapshot(),
+                 "edited suffix logits/state after restoring from inside cache_only chunk differed");
+
+            // Enabling retain_known_final_streams allows teacher-forced scoring with 0-ULP parity.
+            cand.reset();
+            cand.configure_retain_known_final_streams(true);
+            static_cast<void>(cand.step_known(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false));
+            std::vector<TextStack::KnownPositionScore> scores_cand(19u);
+            cand.score_last_known_chunk_targets(19u, tgt0, scores_cand);
+            for (uint32_t i = 0; i < 19u; ++i) {
+                need(scores_cand[i].top1_id == scores_ctrl[i].top1_id &&
+                     scores_cand[i].nll == scores_ctrl[i].nll &&
+                     scores_cand[i].top1_minus_top2_margin == scores_ctrl[i].top1_minus_top2_margin,
+                     "retained-stream NLL scoring parity mismatch");
+            }
+        }
+
+        // 2. Guard: if DFlash2 taps the final layer (layer 3), cache_only automatically disables itself.
+        {
+            const std::array<uint32_t, 3> final_taps{0u, 2u, 3u};
+            TextStack s_tap(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            TextStack s_ref(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            s_tap.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            s_ref.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            s_tap.prepare_dflash_tap(final_taps, 16ull << 20, 8u, DFlash2TapDtype::bf16);
+            s_ref.prepare_dflash_tap(final_taps, 16ull << 20, 8u, DFlash2TapDtype::bf16);
+            s_ref.configure_retain_known_final_streams(true);
+            const auto b_tap = s_tap.step_known(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false);
+            const auto b_ref = s_ref.step_known(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false);
+            need(b_tap.batch.dispatches == b_ref.batch.dispatches,
+                 "final-layer DFlash2 tap must disable cache_only");
+            const auto t1 = g.read(g.slice(s_tap.last_dflash_capture().rows, 0, 19ull * 3u * 256u * sizeof(uint16_t)));
+            const auto t2 = g.read(g.slice(s_ref.last_dflash_capture().rows, 0, 19ull * 3u * 256u * sizeof(uint16_t)));
+            need(t1 == t2, "final-layer DFlash2 tap bytes differed");
+        }
+
+        // 3. Guard: if final_hc_tap is prepared (--draft MTP sidecar), cache_only automatically disables itself.
+        {
+            TextStack s_hc(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            TextStack s_ref(g, sw, shape, policy, ngram, StackExecution::direct, 512u, true);
+            s_hc.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            s_ref.prepare_chunked_prefill(GdnChunkMode::fused, 192ull << 20);
+            s_hc.prepare_final_hc_tap(16ull << 20);
+            s_ref.prepare_final_hc_tap(16ull << 20);
+            s_ref.configure_retain_known_final_streams(true);
+            const auto b_hc = s_hc.step_known(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false);
+            const auto b_ref = s_ref.step_known(std::span(tokens).first(19u),
+                std::span(token_rows).first(19u * 256u), std::span(prefill_mem).first(19u * 4u), false);
+            need(b_hc.batch.dispatches == b_ref.batch.dispatches &&
+                 std::equal(s_hc.last_final_hc_rows().begin(), s_hc.last_final_hc_rows().end(),
+                            s_ref.last_final_hc_rows().begin(), s_ref.last_final_hc_rows().end()),
+                 "final_hc_tap must disable cache_only and preserve all final HC rows");
+        }
+    };
+
+    for (bool fused_qsa : {false, true}) {
+        run_suite_on_backend(isolated_owned, false, fused_qsa);
+        if (host_nax) run_suite_on_backend(full_owned, true, fused_qsa);
+    }
+    std::cout << "PASS Issue #307 last-layer cache_only prefill 0-ULP parity, checkpoint restore, and tap/scorer guards\n";
+}
+
+// 7D. Issue #254: Qwen4 4x2048 TextStack inter-layer fused mixture + HC residual write + next RMSNorm parity
+//     across all 4 layer transitions (GDN->GDN, GDN->QSA, QSA->QSA, QSA->GDN), mixed Q8/BF16 down & inject
+//     encodings, memory_layer exclusion, FP32 DFlash2 mixed taps, final_hc_tap, interior checkpoint capture
+//     & restore, edited continuation, and Metal 3.2 default-stock gating.
+void test_qwen4_interlayer_prenorm_stack_parity(const std::filesystem::path& full_owned,
+                                                const std::filesystem::path& isolated_owned,
+                                                bool host_nax) {
+    static_cast<void>(full_owned);
+    static_cast<void>(host_nax);
+    // 5 layers: L0(GDN) -> L1(GDN) -> L2(QSA) -> L3(QSA) -> L4(GDN) covers GDN->GDN, GDN->QSA, QSA->QSA, QSA->GDN.
+    const StackShape shape_mem0{
+        {4u, 2048u, 256u},
+        {2048u, 1u, 2u, 128u, 128u, 4u},
+        {2048u, 4u, 2u, 32u, 2u, 32u, 32u, 4u, 16u, 512u},
+        {2048u, 64u, 16u, 8u},
+        {4u, 2048u, 4u, 4u, 3u},
+        64u,
+        0u, // memory_layer at L0 so all 4 internal boundaries (1, 2, 3, 4) qualify!
+    };
+    auto shape_mem2 = shape_mem0;
+    shape_mem2.memory_layer = 2u; // also test memory_layer at internal boundary i=2 excluding i=2!
+
+    const NgramSpec ngram{3u, 2u, 1u, 64u, 11u, 12u, {3u, 5u, 7u}, {0u, 7u, 18u, 31u}, {7u, 11u, 13u, 17u}};
+    const StackPolicy policy{
+        {0.08838835f, 1e-6f, L2Mode::add_squared_epsilon, 1e-6f},
+        {QueryPacking::head_query_gate, RotaryPairs::split_half, 1e-6f},
+        RouterMode::softmax,
+        true,
+        {HashOrder::newest_first, NgramBoundary(0), true},
+    };
+
+    std::mt19937 rng(0x2542048u);
+    const auto make_f32 = [&](size_t n, float bias = 0.0f) {
+        std::vector<float> out(n);
+        for (auto& x : out) x = float(int(rng() % 2001) - 1000) / 65536.0f + bias;
+        return out;
+    };
+    const auto make_q8 = [&](uint32_t cols, uint32_t rows) {
+        std::vector<std::byte> data(uint64_t(cols / 32u) * rows * 34ull);
+        for (uint64_t b = 0; b < data.size() / 34ull; ++b) {
+            const uint16_t d = 0x1200u;
+            std::memcpy(data.data() + b * 34ull, &d, 2);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const int8_t q = int8_t(int((b * 17u + j * 11u + (rng() % 5u)) % 15u) - 7);
+                data[b * 34ull + 2ull + j] = static_cast<std::byte>(q);
+            }
+        }
+        return data;
+    };
+    const auto make_bf16 = [&](size_t n) {
+        std::vector<uint16_t> out(n);
+        for (auto& x : out) x = f32_to_bf16(float(int(rng() % 31) - 15) * 0.0078125f);
+        return out;
+    };
+
+    struct Qwen4LayerHost {
+        bool is_attention = false;
+        uint32_t r1_down_enc = 8u, r1_inj_enc = 8u, r1_up_enc = 8u;
+        std::vector<float> r1_gain, r2_gain, router, srouter;
+        std::vector<std::byte> r1_down_q8, r1_up_q8, r1_inj_q8;
+        std::vector<uint16_t> r1_down_bf16, r1_up_bf16, r1_inj_bf16;
+        std::vector<uint16_t> r2_down_bf16, r2_up_bf16, r2_inj_bf16;
+        std::vector<std::byte> sg, su, sd;
+        ColocPlanarFixture moe_planar;
+        std::vector<std::byte> gdn_qkv, gdn_gate, gdn_out;
+        std::vector<float> gdn_alpha, gdn_beta, gdn_conv, gdn_rates, gdn_dt, gdn_gain;
+        std::vector<std::byte> qsa_qg, qsa_k, qsa_v, qsa_out;
+        std::vector<uint16_t> qsa_iq, qsa_ik;
+        std::vector<float> qsa_qn, qsa_kn, qsa_iqn, qsa_ikn, qsa_freq;
+    };
+
+    const uint32_t res_width = 4u * 2048u; // 8192
+    std::vector<Qwen4LayerHost> host_layers(5);
+    // Vary attention_read (down, inject, up) across the 4 internal destinations i = 1..4:
+    // i=1 (GDN->GDN): Q8 down + Q8 inject + Q8 up (Qwen4 production attention_read!)
+    // i=2 (GDN->QSA): BF16 down + BF16 inject + BF16 up
+    // i=3 (QSA->QSA): Q8 down + BF16 inject + Q8 up
+    // i=4 (QSA->GDN): BF16 down + Q8 inject + BF16 up
+    const std::array<std::tuple<uint32_t, uint32_t, uint32_t>, 5> r1_encs{{
+        {8u, 8u, 8u}, {8u, 8u, 8u}, {30u, 30u, 30u}, {8u, 30u, 8u}, {30u, 8u, 30u}
+    }};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        auto& L = host_layers[i];
+        L.is_attention = (i == 2u || i == 3u);
+        std::tie(L.r1_down_enc, L.r1_inj_enc, L.r1_up_enc) = r1_encs[i];
+        L.r1_gain = make_f32(res_width, 1.0f);
+        if (L.r1_down_enc == 8u) L.r1_down_q8 = make_q8(res_width, 256u);
+        else L.r1_down_bf16 = make_bf16(uint64_t(res_width) * 256u);
+        if (L.r1_up_enc == 8u) L.r1_up_q8 = make_q8(256u, res_width);
+        else L.r1_up_bf16 = make_bf16(256ull * res_width);
+        if (L.r1_inj_enc == 8u) L.r1_inj_q8 = make_q8(res_width, 4u);
+        else L.r1_inj_bf16 = make_bf16(uint64_t(res_width) * 4u);
+
+        // Qwen4 ffn_read uses BF16 down + inject + up in all layers!
+        L.r2_gain = make_f32(res_width, 1.0f);
+        L.r2_down_bf16 = make_bf16(uint64_t(res_width) * 256u);
+        L.r2_up_bf16 = make_bf16(256ull * res_width);
+        L.r2_inj_bf16 = make_bf16(uint64_t(res_width) * 4u);
+
+        L.router = make_f32(2048ull * 16u);
+        // Inject an exact 8th-slot tie pattern on Layer 0's router bias when input ch1 == 0!
+        if (i == 0u) {
+            for (uint32_t e = 0; e < 16u; ++e) {
+                std::fill(L.router.begin() + uint64_t(e) * 2048u, L.router.begin() + uint64_t(e + 1u) * 2048u, 0.0f);
+                L.router[uint64_t(e) * 2048u] = (e < 5u) ? (1.0f - float(e) * 0.05f) : ((e < 12u) ? 0.25f : -0.5f);
+            }
+        }
+        L.srouter = make_f32(2048u);
+        L.moe_planar = make_coloc_planar_fixture(12u, 7u, 2048u, 64u, 16u);
+        L.sg = make_q8(2048u, 64u);
+        L.su = make_q8(2048u, 64u);
+        L.sd = make_q8(64u, 2048u);
+        if (!L.is_attention) {
+            const uint32_t qkv_rows = uint32_t(gdn_qkv_count(shape_mem0.recurrent));
+            const uint32_t val_dim = shape_mem0.recurrent.value_heads * shape_mem0.recurrent.value_width;
+            L.gdn_qkv = make_q8(2048u, qkv_rows);
+            L.gdn_gate = make_q8(2048u, val_dim);
+            L.gdn_alpha = make_f32(2048ull * shape_mem0.recurrent.value_heads);
+            L.gdn_beta = make_f32(2048ull * shape_mem0.recurrent.value_heads);
+            L.gdn_out = make_q8(val_dim, 2048u);
+            L.gdn_conv = make_f32(uint64_t(qkv_rows) * 4u);
+            L.gdn_rates = make_f32(shape_mem0.recurrent.value_heads, -1.0f);
+            L.gdn_dt = make_f32(shape_mem0.recurrent.value_heads);
+            L.gdn_gain = make_f32(shape_mem0.recurrent.value_width, 1.0f);
+        } else {
+            L.qsa_qg = make_q8(2048u, shape_mem0.attention.query_heads * shape_mem0.attention.head_width * 2u);
+            L.qsa_k = make_q8(2048u, shape_mem0.attention.kv_heads * shape_mem0.attention.head_width);
+            L.qsa_v = make_q8(2048u, shape_mem0.attention.kv_heads * shape_mem0.attention.head_width);
+            L.qsa_out = make_q8(shape_mem0.attention.query_heads * shape_mem0.attention.head_width, 2048u);
+            L.qsa_iq = make_bf16(uint64_t(shape_mem0.attention.index_heads * shape_mem0.attention.index_width) * 2048u);
+            L.qsa_ik = make_bf16(uint64_t(shape_mem0.attention.index_width) * 2048u);
+            L.qsa_qn = make_f32(shape_mem0.attention.head_width, 1.0f);
+            L.qsa_kn = make_f32(shape_mem0.attention.head_width, 1.0f);
+            L.qsa_iqn = make_f32(shape_mem0.attention.index_width, 1.0f);
+            L.qsa_ikn = make_f32(shape_mem0.attention.index_width, 1.0f);
+            L.qsa_freq = rotary_frequencies(shape_mem0.attention.rotary_width, 10000000.0f);
+        }
+    }
+    const auto ple_key = make_f32(4ull * res_width);
+    const auto ple_val = make_f32(4ull * 2048u);
+    const auto ple_kn = make_f32(res_width, 1.0f), ple_qn = make_f32(res_width, 1.0f), ple_cn = make_f32(res_width, 1.0f);
+    const auto ple_conv = make_f32(uint64_t(res_width) * shape_mem0.memory.kernel);
+    const auto mix_norm = make_f32(res_width, 1.0f);
+    const auto mix_down = make_bf16(uint64_t(res_width) * 256u);
+    const auto mix_up = make_bf16(256ull * res_width);
+    const auto out_q8 = make_q8(2048u, 64u);
+
+    constexpr uint32_t total_toks = 40u, chunk1_n = 25u, cut_at = 11u, edit_n = 14u;
+    std::vector<uint32_t> tokens(total_toks), edit_tokens(edit_n);
+    std::vector<float> tok_rows(uint64_t(total_toks) * 2048u), edit_rows(uint64_t(edit_n) * 2048u);
+    for (uint32_t t = 0; t < total_toks; ++t) {
+        tokens[t] = (t * 5u + 1u) % 64u;
+        for (uint32_t c = 0; c < 2048u; ++c) {
+            tok_rows[uint64_t(t) * 2048u + c] = float(int((t * 19u + c * 7u) % 127u) - 63) / 512.0f;
+        }
+    }
+    for (uint32_t t = 0; t < edit_n; ++t) {
+        edit_tokens[t] = (t * 11u + 9u) % 64u;
+        for (uint32_t c = 0; c < 2048u; ++c) {
+            edit_rows[uint64_t(t) * 2048u + c] = float(int((t * 23u + c * 13u + 5u) % 127u) - 63) / 512.0f;
+        }
+    }
+    const auto mem_for = [](std::span<const uint64_t> rids) {
+        std::vector<float> m(4u);
+        for (uint32_t j = 0; j < 4u; ++j) m[j] = float(int(rids[j] % 17u) - 8) / 32.0f;
+        return m;
+    };
+
+    enum class LastLayer { recurrent, full_attention, cache_only };
+    struct StackParitySnap {
+        std::vector<std::byte> prefix_state;
+        std::vector<std::byte> restored_state;
+        std::vector<std::byte> edited_state;
+        uint64_t chunk1_dispatches = 0;
+        uint64_t edit_dispatches = 0;
+        std::vector<float> chunk1_logits;
+        std::vector<float> chunk1_hc_tap;
+        std::vector<float> chunk1_dflash_tap;
+        std::vector<float> restored_edit_logits;
+        std::vector<float> restored_edit_dflash_tap;
+        std::vector<float> step_logits;
+    };
+
+    const auto run_qwen4_stack = [&](const std::filesystem::path& lib, bool use_nax,
+                                     const StackShape& sh, Qwen4InterlayerRmsMode mode,
+                                     LastLayer last = LastLayer::recurrent) -> StackParitySnap {
+        const bool attention = last != LastLayer::recurrent;
+        MetalGraph g(lib, 1536ull << 20);
+        need(g.supports_metal4() == use_nax, "Qwen4 stack test graph capability mismatch");
+        g.configure_small_gemv(16u);
+        g.configure_block_gemv(3u);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (use_nax) {
+            g.configure_prefill_dense_nax(true);
+            g.configure_prefill_grouped_nax(true);
+            g.configure_verify_nax(true);
+        } else {
+            g.configure_prefill_dense_staged_f32(true);
+        }
+        g.configure_prefill_hc_rows(true);
+        g.configure_hc_consumer_fused(true);
+        g.configure_qsa_prefill_fused(true);
+        g.configure_qwen4_interlayer_rms(mode);
+
+        Arena a(g);
+        StackWeights sw{};
+        // Qwen4 takes each mixed input from a recurrent layer. The joint case ends in attention.
+        const std::array<size_t, 5> order = attention ? std::array<size_t, 5>{0, 1, 4, 3, 2}
+                                                      : std::array<size_t, 5>{0, 1, 2, 3, 4};
+        for (size_t index : std::span(order).first(attention ? 4u : 5u)) {
+            const auto& L = host_layers[index];
+            GpuMatrix r1_d = L.r1_down_enc == 8u
+                ? GpuMatrix{a.upload(L.r1_down_q8), 8u}
+                : GpuMatrix{a.upload(std::as_bytes(std::span(L.r1_down_bf16))), 30u};
+            GpuMatrix r1_u = L.r1_up_enc == 8u
+                ? GpuMatrix{a.upload(L.r1_up_q8), 8u}
+                : GpuMatrix{a.upload(std::as_bytes(std::span(L.r1_up_bf16))), 30u};
+            GpuMatrix r1_i = L.r1_inj_enc == 8u
+                ? GpuMatrix{a.upload(L.r1_inj_q8), 8u}
+                : GpuMatrix{a.upload(std::as_bytes(std::span(L.r1_inj_bf16))), 30u};
+            ResidualWeights r1{a.floats(L.r1_gain), r1_d, r1_u, r1_i};
+            ResidualWeights r2{
+                a.floats(L.r2_gain),
+                {a.upload(std::as_bytes(std::span(L.r2_down_bf16))), 30u},
+                {a.upload(std::as_bytes(std::span(L.r2_up_bf16))), 30u},
+                {a.upload(std::as_bytes(std::span(L.r2_inj_bf16))), 30u},
+            };
+            MoeWeights mw{
+                {a.floats(L.router), 0u},
+                {a.upload(L.moe_planar.pair_lo), 12u},
+                {a.upload(L.moe_planar.pair_hi), 12u},
+                {a.upload(L.moe_planar.down), 7u},
+                {a.upload(L.sg), 8u},
+                {a.upload(L.su), 8u},
+                {a.upload(L.sd), 8u},
+                {a.floats(L.srouter), 0u},
+            };
+            g.register_planar_matrix(mw.gate.view, {12u, uint32_t(L.moe_planar.gate_kind), 2048u, 64u, 16u});
+            g.register_planar_matrix(mw.up.view, {12u, uint32_t(L.moe_planar.up_kind), 2048u, 64u, 16u});
+            g.register_planar_matrix(mw.down.view, {7u, uint32_t(L.moe_planar.down_kind), 64u, 2048u, 16u});
+            if (!L.is_attention) {
+                GdnWeights gw{
+                    {a.upload(L.gdn_qkv), 8u}, {a.upload(L.gdn_gate), 8u},
+                    {a.floats(L.gdn_alpha), 0u}, {a.floats(L.gdn_beta), 0u},
+                    {a.upload(L.gdn_out), 8u},
+                    a.floats(L.gdn_conv), a.floats(L.gdn_rates), a.floats(L.gdn_dt), a.floats(L.gdn_gain),
+                };
+                sw.layers.emplace_back(RecurrentWeights{r1, r2, gw, mw});
+            } else {
+                QsaWeights qw{
+                    {a.upload(L.qsa_qg), 8u}, {a.upload(L.qsa_k), 8u}, {a.upload(L.qsa_v), 8u}, {a.upload(L.qsa_out), 8u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_iq))), 30u},
+                    {a.upload(std::as_bytes(std::span(L.qsa_ik))), 30u},
+                    a.floats(L.qsa_qn), a.floats(L.qsa_kn), a.floats(L.qsa_iqn), a.floats(L.qsa_ikn), a.floats(L.qsa_freq),
+                };
+                sw.layers.emplace_back(AttentionLayerWeights{r1, r2, qw, mw});
+            }
+        }
+        sw.memory = {{a.floats(ple_key), 0u}, {a.floats(ple_val), 0u}, a.floats(ple_kn), a.floats(ple_qn), a.floats(ple_cn), a.floats(ple_conv)};
+        sw.mixer = {a.floats(mix_norm), {a.upload(std::as_bytes(std::span(mix_down))), 30u}, {a.upload(std::as_bytes(std::span(mix_up))), 30u}};
+        sw.output = {a.upload(out_q8), 8u};
+
+        TextStack stack(g, sw, sh, policy, ngram, StackExecution::direct, 512u, true);
+        stack.prepare_chunked_prefill(GdnChunkMode::fused, 512ull << 20);
+        if (!attention) stack.prepare_final_hc_tap(64ull << 20);
+        stack.configure_retain_known_final_streams(last == LastLayer::full_attention);
+        stack.prepare_prefill_point(stack.prefill_point_bytes() + (1ull << 20));
+        if (last == LastLayer::full_attention && mode == Qwen4InterlayerRmsMode::off) {
+            const auto reject_tap = [&](uint32_t index, DFlash2TapDtype dtype) {
+                const std::array<uint32_t, 1> tap{index};
+                try {
+                    stack.prepare_dflash_tap(tap, 64ull << 20, 8u, dtype);
+                } catch (const FormatError&) {
+                    return;
+                }
+                need(false, "invalid mixed Qwen4 tap was accepted");
+            };
+            reject_tap(3u, DFlash2TapDtype::fp32);
+            reject_tap(0u, DFlash2TapDtype::bf16);
+        }
+        const std::array<uint32_t, 3> tap_layers{0u, 1u, attention ? 2u : 4u};
+        stack.prepare_dflash_tap(tap_layers, 64ull << 20, 8u, DFlash2TapDtype::fp32);
+
+        std::vector<float> mem1;
+        auto hist = empty_ngram_history(ngram);
+        NgramHistory hist_at_cut{};
+        for (uint32_t t = 0; t < chunk1_n; ++t) {
+            const auto step_ids = ngram_step(ngram, policy.ngram, hist, tokens[t]);
+            hist = step_ids.next;
+            if (t + 1u == cut_at) hist_at_cut = hist;
+            const auto m = mem_for(step_ids.rows);
+            mem1.insert(mem1.end(), m.begin(), m.end());
+        }
+
+        StackParitySnap snap;
+        const uint64_t disp0 = g.lifetime_dispatches();
+        const auto r1 = stack.step_known_capture(
+            std::span<const uint32_t>(tokens).first(chunk1_n),
+            std::span<const float>(tok_rows).first(uint64_t(chunk1_n) * 2048u),
+            mem1, !attention, nullptr, cut_at);
+        snap.chunk1_dispatches = g.lifetime_dispatches() - disp0;
+        snap.chunk1_logits = r1.logits;
+
+        if (attention) {
+            need(!r1.logits_available, "non-final Qwen4 prefill unexpectedly returned logits");
+            snap.prefix_state = stack.accepted_snapshot();
+        } else {
+            const auto hc_tap = stack.last_final_hc_rows();
+            snap.chunk1_hc_tap.assign(hc_tap.begin(), hc_tap.end());
+        }
+
+        const auto df1 = stack.last_dflash_capture();
+        need(df1.count == chunk1_n && df1.slot_count == 3u && df1.slot_width == 2048u, "Qwen4 DFlash2 tap geometry mismatch");
+        snap.chunk1_dflash_tap.resize(uint64_t(chunk1_n) * 3u * 2048u);
+        g.read(g.slice(df1.rows, 0, snap.chunk1_dflash_tap.size() * sizeof(float)),
+               std::as_writable_bytes(std::span(snap.chunk1_dflash_tap)));
+
+        // Restore interior checkpoint at cut_at = 11 and prefill edited continuation (14 tokens -> pos 25).
+        need(stack.restore_prefill_point() == cut_at && stack.position() == cut_at,
+             "restored prefill point position mismatch");
+        if (attention) snap.restored_state = stack.accepted_snapshot();
+        std::vector<float> mem_edit;
+        auto eh = hist_at_cut;
+        for (uint32_t t = 0; t < edit_n; ++t) {
+            const auto step_ids = ngram_step(ngram, policy.ngram, eh, edit_tokens[t]);
+            eh = step_ids.next;
+            const auto m = mem_for(step_ids.rows);
+            mem_edit.insert(mem_edit.end(), m.begin(), m.end());
+        }
+        const uint64_t disp1 = g.lifetime_dispatches();
+        const auto r2 = stack.step_known(edit_tokens, edit_rows, mem_edit, true);
+        snap.edit_dispatches = g.lifetime_dispatches() - disp1;
+        snap.restored_edit_logits = r2.logits;
+        if (attention) snap.edited_state = stack.accepted_snapshot();
+
+        const auto df2 = stack.last_dflash_capture();
+        snap.restored_edit_dflash_tap.resize(uint64_t(edit_n) * 3u * 2048u);
+        g.read(g.slice(df2.rows, 0, snap.restored_edit_dflash_tap.size() * sizeof(float)),
+               std::as_writable_bytes(std::span(snap.restored_edit_dflash_tap)));
+
+        // Follow up with scalar decode step to confirm recurrent/QSA caches match bit-for-bit.
+        const uint32_t decode_tok = tokens[chunk1_n];
+        const auto lk = stack.lookup(decode_tok);
+        const auto dm = mem_for(lk.rows);
+        snap.step_logits = stack.step(decode_tok,
+            std::span<const float>(tok_rows).subspan(uint64_t(chunk1_n) * 2048u, 2048u), dm).logits;
+        return snap;
+    };
+
+    const auto check_joint = [&](const auto& library, bool nax) {
+        const auto fused = nax ? Qwen4InterlayerRmsMode::nax : Qwen4InterlayerRmsMode::force_f32;
+        const auto run = [&](Qwen4InterlayerRmsMode mode, LastLayer last) {
+            return run_qwen4_stack(library, nax, shape_mem0, mode, last);
+        };
+        const auto stock = run(Qwen4InterlayerRmsMode::off, LastLayer::full_attention);
+        const auto cache = run(Qwen4InterlayerRmsMode::off, LastLayer::cache_only);
+        const auto rms = run(fused, LastLayer::full_attention);
+        const auto both = run(fused, LastLayer::cache_only);
+        const uint64_t saved = nax ? 9u : 3u;
+        need(cache.chunk1_dispatches < stock.chunk1_dispatches &&
+             rms.chunk1_dispatches + saved == stock.chunk1_dispatches &&
+             both.chunk1_dispatches + saved == cache.chunk1_dispatches,
+             "joint prefill lost a cache or normalisation saving");
+        need(cache.edit_dispatches == stock.edit_dispatches &&
+             rms.edit_dispatches + saved == stock.edit_dispatches &&
+             both.edit_dispatches == rms.edit_dispatches,
+             "final edited chunk skipped a live attention output");
+        const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        need(!stock.prefix_state.empty() && !stock.restored_state.empty() && !stock.edited_state.empty(),
+             "missing attention or recurrent state");
+        for (const auto* candidate : {&cache, &rms, &both}) {
+            need(stock.prefix_state == candidate->prefix_state &&
+                 stock.restored_state == candidate->restored_state &&
+                 stock.edited_state == candidate->edited_state,
+                 "joint prefill changed accepted state across the partial index block");
+            need(same(stock.chunk1_dflash_tap, candidate->chunk1_dflash_tap) &&
+                 same(stock.restored_edit_dflash_tap, candidate->restored_edit_dflash_tap) &&
+                 same(stock.restored_edit_logits, candidate->restored_edit_logits) &&
+                 same(stock.step_logits, candidate->step_logits),
+                 "joint prefill changed tap, edit or continuation bits");
+        }
+        std::cout << "PASS Qwen4 final attention on 2048 channels, NAX=" << nax
+                  << ", dispatches (stock, cache, RMS, both) " << stock.chunk1_dispatches << ", "
+                  << cache.chunk1_dispatches << ", " << rms.chunk1_dispatches << ", " << both.chunk1_dispatches << "\n";
+    };
+    check_joint(isolated_owned, false);
+    if (host_nax) check_joint(full_owned, true);
+
+    for (const bool mem_at_2 : {false, true}) {
+        const auto& sh = mem_at_2 ? shape_mem2 : shape_mem0;
+        const uint64_t expected_boundaries = mem_at_2 ? 3ull : 4ull;
+        const auto stock_off = run_qwen4_stack(isolated_owned, false, sh, Qwen4InterlayerRmsMode::off);
+        const auto default_m32 = run_qwen4_stack(isolated_owned, false, sh, Qwen4InterlayerRmsMode::nax);
+        const auto fused = run_qwen4_stack(isolated_owned, false, sh, Qwen4InterlayerRmsMode::force_f32);
+
+        // Metal 3.2 default (nax) MUST remain 100% on stock dispatches and bytes.
+        need(default_m32.chunk1_dispatches == stock_off.chunk1_dispatches &&
+             default_m32.edit_dispatches == stock_off.edit_dispatches &&
+             default_m32.chunk1_logits == stock_off.chunk1_logits &&
+             default_m32.restored_edit_logits == stock_off.restored_edit_logits,
+             "Qwen4InterlayerRmsMode::nax changed Metal 3.2 stock execution");
+
+        // Fused force_f32 MUST save 1 dispatch/boundary per chunk and match every intermediate & logit 0-ULP!
+        need(fused.chunk1_dispatches + expected_boundaries == stock_off.chunk1_dispatches &&
+             fused.edit_dispatches + expected_boundaries == stock_off.edit_dispatches,
+             "Qwen4 TextStack inter-layer prenorm dispatch savings mismatch");
+        need(fused.chunk1_logits == stock_off.chunk1_logits,
+             "0-ULP mismatch on Qwen4 TextStack prefill logits");
+        need(fused.chunk1_hc_tap == stock_off.chunk1_hc_tap,
+             "0-ULP mismatch on Qwen4 TextStack final_hc_tap");
+        need(fused.chunk1_dflash_tap == stock_off.chunk1_dflash_tap,
+             "0-ULP mismatch on Qwen4 TextStack FP32 DFlash2 mixed taps");
+        need(fused.restored_edit_logits == stock_off.restored_edit_logits,
+             "0-ULP mismatch on Qwen4 TextStack restored checkpoint + edited continuation logits");
+        need(fused.restored_edit_dflash_tap == stock_off.restored_edit_dflash_tap,
+             "0-ULP mismatch on Qwen4 TextStack restored checkpoint DFlash2 taps");
+        need(fused.step_logits == stock_off.step_logits,
+             "0-ULP mismatch on Qwen4 TextStack post-restore decode step logits");
+
+        if (host_nax) {
+            const auto nax_off = run_qwen4_stack(full_owned, true, sh, Qwen4InterlayerRmsMode::off);
+            const auto nax_fused = run_qwen4_stack(full_owned, true, sh, Qwen4InterlayerRmsMode::nax);
+            const uint64_t expected_nax_saved = 3ull * expected_boundaries;
+            need(nax_fused.chunk1_dispatches + expected_nax_saved == nax_off.chunk1_dispatches &&
+                 nax_fused.edit_dispatches + expected_nax_saved == nax_off.edit_dispatches,
+                 "Qwen4 NAX inter-layer prenorm + BF16 reuse dispatch savings mismatch");
+            need(nax_fused.chunk1_logits == nax_off.chunk1_logits &&
+                 nax_fused.chunk1_hc_tap == nax_off.chunk1_hc_tap &&
+                 nax_fused.chunk1_dflash_tap == nax_off.chunk1_dflash_tap &&
+                 nax_fused.restored_edit_logits == nax_off.restored_edit_logits &&
+                 nax_fused.restored_edit_dflash_tap == nax_off.restored_edit_dflash_tap &&
+                 nax_fused.step_logits == nax_off.step_logits,
+                 "0-ULP mismatch on Qwen4 NAX TextStack prefill/tap/restore parity");
+        }
+    }
+    std::cout << "PASS Issue #254 Qwen4 4x2048 TextStack 0-ULP parity across GDN/QSA transitions, Q8/BF16 HC weights, DFlash2 taps, and checkpoint restore\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2678,6 +3488,8 @@ int main(int argc, char** argv) {
         test_end_to_end_dflash2_drafter(full_owned, isolated_owned, host_nax);
         test_dflash2_checkpoint_and_failure_transactions(full_owned, isolated_owned, host_nax);
         test_end_to_end_text_stack_speculative_round(full_owned, isolated_owned, host_nax);
+        test_last_layer_cache_only_prefill_parity(full_owned, isolated_owned, host_nax);
+        test_qwen4_interlayer_prenorm_stack_parity(full_owned, isolated_owned, host_nax);
 
         std::cout << "PASS test-metal32_portability (" << total_checks << " checks; host_metal4_nax="
                   << (host_nax ? "true" : "false") << ")\n";

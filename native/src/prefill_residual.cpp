@@ -125,8 +125,18 @@ bool can_fuse_hc_inject_into_rms(const MetalGraph& g, const ResidualWeights& w, 
     static_cast<void>(g); static_cast<void>(w); static_cast<void>(s); static_cast<void>(n); return false;
 #endif
 }
+bool can_qwen4_prenorm_residual(const MetalGraph& g, const ResidualWeights& w, ResidualShape s, uint32_t n) {
+#ifdef TOKSPUR_PRIVATE_HC_ROWS
+    return batch_rows(g, s, n) && s.branches == 4 && s.channels == 2048 && s.rank == 256 &&
+        (w.down.encoding == 8 || w.down.encoding == 30) &&
+        (w.inject.encoding == 8 || w.inject.encoding == 30) &&
+        g.can_fuse_qwen4_mixture_hc_rms(n);
+#else
+    static_cast<void>(g); static_cast<void>(w); static_cast<void>(s); static_cast<void>(n); return false;
+#endif
+}
 void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, const PrefillResidualScratch& s,
-    GpuRowsF32 normalized, ResidualShape shape, uint32_t n, bool inject_already_done = false) {
+    GpuRowsF32 normalized, ResidualShape shape, uint32_t n, bool inject_already_done = false, bool reuse_prenorm_bf16 = false) {
     const auto width = shape.branches * shape.channels;
     const auto bottleneck = tight(s.rows.bottleneck, n, shape.rank), scores = tight(s.rows.scores, n, width);
 #ifdef TOKSPUR_PRIVATE_HC_DOWN_WINDOW
@@ -139,10 +149,23 @@ void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, 
 #endif
     if (batch_hc_down_exact(g, w, shape, n)) g.prefill_hc_down_batch(w.down.view, normalized, bottleneck);
     else if (batch_q8_down(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.down.view), w.down.view, normalized, bottleneck, g.can_reuse_nax_dense_bf16(normalized), true);
-    else if (batch_bf16_down(g, w, shape, n)) g.dense_mm_bf16(w.down.view, normalized, bottleneck);
+    else if (batch_bf16_down(g, w, shape, n)) g.dense_mm_bf16(w.down.view, normalized, bottleneck, reuse_prenorm_bf16 && g.can_reuse_nax_dense_bf16(normalized));
     else
     for (uint32_t t = 0; t < n; ++t) g.gemv(w.down.encoding, w.down.view, row(g, normalized, t), row(g, bottleneck, t), width, shape.rank);
     TOKSPUR_OPERATOR_CHECKPOINT(g,"hc","down",{n,width,shape.rank,w.down.encoding});
+    bool inject_done = inject_already_done;
+#ifdef TOKSPUR_PRIVATE_HC_ROWS
+    if (!inject_done && reuse_prenorm_bf16 && batch_rows(g, shape, n)) {
+        const auto inject = g.slice(s.rows.inject_logits, 0, uint64_t(n) * shape.branches * 4);
+        if (batch_q8_inject(g, w, shape, n)) {
+            g.dense_mm_q8(g.prefill_weight_layout(w.inject.view), w.inject.view, normalized, tight(inject, n, shape.branches), g.can_reuse_nax_dense_bf16(normalized));
+            inject_done = true;
+        } else if (batch_bf16_inject(g, w, shape, n)) {
+            g.dense_mm_bf16(w.inject.view, normalized, tight(inject, n, shape.branches), g.can_reuse_nax_dense_bf16(normalized));
+            inject_done = true;
+        }
+    }
+#endif
     const bool fuse_up_read = normalized.stride_bytes == uint64_t(width) * 4ull && can_fuse_hc_up_read(g, w, shape, n);
     if (!fuse_up_read) {
         const auto active = g.slice(s.rows.bottleneck, 0, uint64_t(n) * shape.rank * 4);
@@ -156,7 +179,7 @@ void encode_prefill_residual_after_rms(MetalGraph& g, const ResidualWeights& w, 
     if (batch_rows(g, shape, n)) {
         const auto inject = g.slice(s.rows.inject_logits, 0, uint64_t(n) * shape.branches * 4);
         const auto normalized_rows = g.slice(normalized.view, 0, uint64_t(n) * width * 4), score_rows = g.slice(scores.view, 0, uint64_t(n) * width * 4);
-        if (!inject_already_done) {
+        if (!inject_done) {
             if (w.inject.encoding == 0) g.prefill_hc_inject_rows(w.inject.view, normalized_rows, inject, n);
             else if (batch_q8_inject(g, w, shape, n)) g.dense_mm_q8(g.prefill_weight_layout(w.inject.view), w.inject.view, normalized, tight(inject, n, shape.branches));
             else if (batch_bf16_inject(g, w, shape, n)) g.dense_mm_bf16(w.inject.view, normalized, tight(inject, n, shape.branches));
@@ -316,15 +339,29 @@ void encode_prefill_residual(MetalGraph& g, const ResidualWeights& w, const Pref
         }
     } catch (...) { abort(g); throw; }
 }
+uint64_t prefill_residual_prenormed_saved_dispatches(const MetalGraph& g, const ResidualWeights& w, ResidualShape shape, uint32_t n) {
+    static_cast<void>(widths(shape));
+    if (can_fuse_hc_inject_into_rms(g, w, shape, n)) return 1ull;
+    if (!can_qwen4_prenorm_residual(g, w, shape, n)) return 0ull;
+    uint64_t saved = 1ull; // Eliminated g.rms_rows(...) dispatch.
+    if (g.can_emit_qwen4_hc_norm_bf16(n)) {
+        if (batch_q8_down(g, w, shape, n) || batch_bf16_down(g, w, shape, n)) ++saved;
+        if (batch_q8_inject(g, w, shape, n) || batch_bf16_inject(g, w, shape, n)) ++saved;
+    }
+    return saved;
+}
 void encode_prefill_residual_prenormed(MetalGraph& g, const ResidualWeights& w, const PrefillResidualScratch& s,
     ResidualShape shape, uint32_t n) {
     try {
         weights(g, w, shape); scratch_check(s, shape, n);
-        need(can_fuse_hc_inject_into_rms(g, w, shape, n), "prenormed prefill residual requires NAX HC RMS+inject fusion");
+        const bool flash_fused = can_fuse_hc_inject_into_rms(g, w, shape, n);
+        const bool qwen4_fused = !flash_fused && can_qwen4_prenorm_residual(g, w, shape, n);
+        need(flash_fused || qwen4_fused, "prenormed prefill residual requires eligible Flash-Next or Qwen4 HC prenorm fusion");
         const auto width = shape.branches * shape.channels;
         const std::array reads{w.gains, w.down.view, w.up.view, w.inject.view}; g.validate_disjoint(reads, s.rows.views());
         const auto normalized = tight(s.rows.normalized, n, width);
-        encode_prefill_residual_after_rms(g, w, s, normalized, shape, n, true);
+        const bool reuse_bf16 = qwen4_fused && g.can_emit_qwen4_hc_norm_bf16(n);
+        encode_prefill_residual_after_rms(g, w, s, normalized, shape, n, flash_fused, reuse_bf16);
     } catch (...) { abort(g); throw; }
 }
 void encode_prefill_residual_write(MetalGraph& g, const PrefillResidualScratch& s, GpuRowsF32 streams,

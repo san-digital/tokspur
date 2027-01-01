@@ -290,25 +290,26 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tokspur-cli"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-gguf",
  "tokspur-json",
  "tokspur-pack",
  "tokspur-sys",
  "tokspur-text",
+ "tokspur-wire",
 ]
 
 [[package]]
 name = "tokspur-dispatch-graph"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-json",
 ]
 
 [[package]]
 name = "tokspur-eval"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-json",
  "tokspur-sys",
@@ -317,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "tokspur-fuzz"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "arbitrary",
  "cc",
@@ -332,21 +333,21 @@ dependencies = [
 
 [[package]]
 name = "tokspur-gguf"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-testkit",
 ]
 
 [[package]]
 name = "tokspur-json"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-testkit",
 ]
 
 [[package]]
 name = "tokspur-pack"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-gguf",
  "tokspur-json",
@@ -356,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "tokspur-quant"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-gguf",
  "tokspur-json",
@@ -365,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "tokspur-server"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "shuttle",
  "tokspur-cli",
@@ -379,15 +380,15 @@ dependencies = [
 
 [[package]]
 name = "tokspur-sys"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "tokspur-testkit"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "tokspur-text"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-json",
  "tokspur-sys",
@@ -396,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "tokspur-wire"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "tokspur-json",
  "tokspur-sys",

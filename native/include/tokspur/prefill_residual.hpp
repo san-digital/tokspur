@@ -23,11 +23,13 @@ struct NextLayerHcPrenorm {
     GpuView gains, inject_weights, normalized, inject_out;
     float epsilon = 0.0f;
     bool bf16_only_norm = false;
+    bool fuse_inject = true;
 };
 void encode_prefill_residual(MetalGraph&, const ResidualWeights&, const PrefillResidualScratch&,
     GpuRowsF32 streams, ResidualShape, float rms_epsilon);
 void encode_prefill_residual_prenormed(MetalGraph&, const ResidualWeights&, const PrefillResidualScratch&,
     ResidualShape, uint32_t rows);
+uint64_t prefill_residual_prenormed_saved_dispatches(const MetalGraph&, const ResidualWeights&, ResidualShape, uint32_t rows);
 GpuRowsF32 prefill_residual_input(const PrefillResidualScratch&, ResidualShape, uint32_t rows);
 void encode_prefill_residual_write(MetalGraph&, const PrefillResidualScratch&, GpuRowsF32 streams,
     GpuRowsF32 values, GpuRowsF32 output, ResidualShape);

@@ -180,6 +180,13 @@ public:
             return std::nullopt;
         return widths_at<LiveEditWidths>(cut);
     }
+    [[nodiscard]] std::optional<LiveEditWidths> earlier_widths() const {
+        if (length_ < 25152 || length_ >= 28736) return std::nullopt;
+        return widths_at<LiveEditWidths>(24576);
+    }
+    bool restore_earlier(const LiveEditWidths& saved) {
+        return collapse(24576, saved, earlier_widths());
+    }
     bool restore_page(size_t cut, const LivePageWidths& saved) {
         return collapse(cut, saved, page_widths(cut));
     }
