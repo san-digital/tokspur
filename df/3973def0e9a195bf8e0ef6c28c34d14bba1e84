@@ -1,0 +1,14 @@
+README.md
+  h_4c4c1574cb8f5b 12,57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "df3973def0e9a195bf8e0ef6c28c34d14bba1e84",
+  "prompts": {},
+  "humans": {
+    "h_4c4c1574cb8f5b": {
+      "author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
