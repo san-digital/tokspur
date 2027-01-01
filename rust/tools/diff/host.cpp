@@ -23,7 +23,7 @@ void group(std::span<const uint32_t> widths, uint32_t capacity, uint32_t bound, 
     }
     const auto live_index = &bound;
     const bool live_grouped_decode = enabled;
-    const struct { bool group; } live_suffix{false};
+    const struct { uint32_t group, fresh_groups; } live_suffix{};
     [[maybe_unused]] const struct { uint32_t rows; } group_policy{capacity};
     [[maybe_unused]] const struct {
         uint32_t rows;
