@@ -9,7 +9,7 @@
 
 Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
-**[tokspur v1.4.2](https://github.com/san-digital/tokspur/releases/tag/v1.4.2)** fixes a Flash-Next cache miss on follow-up questions. A line break before a tool call could make the server read the same conversation again. If you already use v1.4.1, stop the server, run `tokspur update` and restart it with your existing models and settings.
+**[tokspur v1.5.0](https://github.com/san-digital/tokspur/releases/tag/v1.5.0)** can reuse more of a long document when you change a date or a figure near the end. The extra checkpoint needs an M5 Mac with macOS 27 or later, live forks, a 32K context and enough memory. To upgrade from v1.4.2, stop the server, run `tokspur update` and restart it with your existing models and settings.
 
 While Qwen summarises a contract, [ask whether email counts as written notice](#branch-a-chat). The answer appears separately while the summary continues. [See both replies](https://tokspur.com/#supplier-agreement).
 
@@ -54,7 +54,7 @@ tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
 
 The download includes 32.90 GB for Qwen4 and 790 MB for DFlash2. This setup uses the full 248,320-token draft vocabulary and can [reuse the start of a prompt](https://tokspur.com/docs/configuration/#cache).
 
-We tested the optional [Qwen4 speed preset](https://tokspur.com/docs/configuration/#qwen4) on a 128 GB M5 Max. To try it, stop the server and run `tokspur --model qwen4 serve --speed-preset`. On Metal 4 Macs with at least 64 GB, Qwen4 uses wide NAX prefill for long prompts while keeping layers 0 to 7 in FP32. For Macs with less memory, start with the commands above.
+We tested the optional [Qwen4 speed preset](https://tokspur.com/docs/configuration/#qwen4) on a 128 GB M5 Max. To try it, stop the server and run `tokspur --model qwen4 serve --speed-preset`. On Metal 4 Macs with at least 64 GB, Qwen4 uses wide NAX prefill for long prompts while keeping the routed experts in layers 0 to 7 in FP32. For Macs with less memory, start with the commands above.
 
 <details>
 <summary>Japanese drafter and multilingual workloads</summary>
