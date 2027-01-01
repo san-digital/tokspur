@@ -212,14 +212,17 @@ std::vector<PackedGroup> schedule_invariant_pack(const std::vector<uint32_t>& lo
 void test_group_timing() {
     // One verifier and a single-token sibling. Only the verifier is active in the second round.
     S0GroupDecodeTiming first, second;
-    first.record_round(2, 1.0);
+    first.record_round(2, 1.0, true);
+    first.record_leader_lane(1, 3, false);
+    first.record_leader_lane(16, 1, true);
     first.record_lane(1, 2);
     second.record_lane(16, 2);
-    first.record_solo(second, 1, 4.0, 3.0);
-    first.record_single(first, 1.5);
-    first.record_round(1, 0.5);
+    first.record_solo(second, 1, 1, 5, 4.0, {10, 2.5, 2.0}, {2, 1.25, 1.0});
+    first.record_single(first, 0, 1.5);
+    first.record_round(1, 0.5, true);
+    first.record_leader_lane(9, 1, false);
     second.record_lane(9, 1);
-    first.record_solo(second, 1, 2.0, 1.0);
+    first.record_solo(second, 1, 0, 9, 2.0, {10, 1.75, 1.0}, {});
     first.finish_command(10.0);
     need(first.balanced() && second.balanced(), "mixed round counts must balance on each wire member");
     need(first.leader_commands == 1 && first.leader_calls == 2 && !second.leader_commands &&
@@ -239,11 +242,13 @@ void test_group_timing() {
 
     // Two eight-row drafts cannot share an eight-row tile.
     S0GroupDecodeTiming left, right;
-    left.record_round(2, 0.25);
+    left.record_round(2, 0.25, false);
+    left.record_leader_lane(8, 0, true);
+    left.record_leader_lane(8, 1, false);
     left.record_lane(8, 2);
     right.record_lane(8, 2);
-    left.record_solo(left, 2, 2.0, 1.5);
-    left.record_solo(right, 2, 3.0, 2.0);
+    left.record_solo(left, 2, 0, 8, 2.0, {10, 1.75, 1.5}, {});
+    left.record_solo(right, 2, 1, 8, 3.0, {10, 2.5, 2.0}, {});
     left.finish_command(6.0);
     S0GroupDecodeTiming total;
     for (const auto* lane : {&first, &second, &drain, &left, &right}) total.merge(*lane);
@@ -254,8 +259,69 @@ void test_group_timing() {
          total.leader_unpaired_solo_gpu_ms == 4.0 && total.leader_solo_overflow_subpasses == 2 &&
          total.leader_solo_overflow_wall_ms == 5.0 && total.leader_solo_overflow_gpu_ms == 3.5,
          "unpaired and overflow timings must remain separate");
+    const auto& calls = total.leader_call_records;
+    need(calls.size() == 3 && calls[0].bound == 1 && calls[0].slots[1] == 1 && calls[0].passes[0].indices[0] == 1 &&
+         calls[1].bound == -1 && calls[1].slots[0] == 1 && calls[1].passes[0].indices[0] == 0 && !calls[2].can_pack,
+         "the same slot can move to a different index or lose the binding");
+    need(calls[0].passes[0].recovery.dispatches == 2 && calls[0].passes[0].verification.gpu_ms == 2.0 &&
+         calls[0].passes[1].verification.dispatches == 0 && calls[1].passes[0].recovery.dispatches == 0,
+         "each phase belongs to the pass that ran it");
     need(total.lane_logical_width_hist[8] == 2 && total.lane_logical_width_hist[9] == 1 &&
          total.lane_logical_width_hist[16] == 1, "wide drafts must keep their exact width");
+
+    S0GroupDecodeTiming packed, many;
+    packed.record_round(1, 0.5, true);
+    packed.record_leader_lane(2, 2, false);
+    packed.record_leader_lane(5, 1, true);
+    S0GroupPass pass{4.0, {10, 2.5, 2.0}, {2, 1.0, 0.75}};
+    pass.add_lane(1, 4);
+    pass.add_lane(0, 2);
+    packed.record_packed(7, pass);
+    packed.finish_command(5.0);
+    need(packed.balanced() && packed.leader_packed_subpass_gpu_ms == 2.75 && packed.leader_packed_total_rows_hist[7] == 1,
+         "a rejected suffix counts the shared verification and recovery once");
+    auto bad = packed;
+    bad.leader_call_records[0].passes[0].indices[1] = 1;
+    need(!bad.balanced(), "duplicate lanes must fail reconciliation");
+    bad = packed;
+    bad.leader_call_records[0].passes[0].committed[0] = 6;
+    need(!bad.balanced(), "a lane cannot commit more rows than it proposed");
+    bad = packed;
+    bad.leader_call_records[0].slots[0] = 1;
+    need(!bad.balanced(), "two active lanes cannot occupy the same worker slot");
+    bad = packed;
+    bad.leader_call_records[0].bound = 2;
+    need(!bad.balanced(), "the bound position must be active or absent");
+    bad = packed;
+    bad.leader_call_widths[0].widths[1] = 9;
+    need(!bad.balanced(), "a wide solo burst cannot join a packed pass");
+
+    constexpr auto limit = S0GroupDecodeTiming::trace_limit;
+    // A leader can make one call per output token in a 192-token trial.
+    for (size_t i = 0; i < 192; ++i) many.merge(packed);
+    need(many.balanced() && many.leader_call_records.size() == 192 &&
+         many.leader_call_records.back().passes.size() == 1, "keep a full 192-token leader trace");
+    for (size_t i = 192; i <= limit; ++i) many.merge(packed);
+    need(many.balanced() && many.leader_calls == limit + 1 && many.leader_call_records.size() == limit &&
+         many.leader_call_records.back().passes.size() == 1 && many.leader_call_widths.back().widths[1] == 5 &&
+         many.leader_packed_subpass_gpu_ms == many.leader_calls * 2.75,
+         "trace truncation preserves all logical widths and aggregate counters");
+
+    S0GroupDecodeTiming direct;
+    for (size_t i = 0; i <= limit; ++i) {
+        direct.record_round(1, 0.5, true);
+        direct.record_leader_lane(1, 3, false);
+        direct.record_lane(1, 1);
+        direct.record_single(direct, 0, 1.0);
+    }
+    direct.finish_command(200.0);
+    need(direct.balanced() && direct.leader_call_records.size() == limit && direct.leader_call_widths.size() == limit + 1,
+         "recording calls within one command must bound the detailed records");
+    total.merge(direct);
+    total.merge(many);
+    need(total.balanced() && total.leader_call_records.size() == limit && total.leader_call_widths.size() == 2 * limit + 5 &&
+         total.leader_call_records.back().slots[0] == 3 && total.leader_call_widths.back().widths[1] == 5,
+         "keep the first detailed calls and every width when merging truncated commands");
 }
 
 } // namespace

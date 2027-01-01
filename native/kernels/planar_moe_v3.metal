@@ -637,6 +637,19 @@ kernel void planar_moe_gate_up_swiglu_m1(device const uchar* pair_lo [[buffer(0)
 
 namespace planar_v3_detail {
 
+// Check the header before any wrapper reads the per-record size for specialisation.
+template <uint MaxTokens>
+static inline bool union_record_active(device const uint* meta, constant PlanarSmallMoeArgs& a,
+                                       device atomic_uint* error, uint2 group, ushort tid) {
+    // At most one record per route, bounded by 64, 128 or 256 at the three entry points.
+    if (!a.tokens || a.tokens > MaxTokens || !a.selected || a.selected > 16u ||
+        a.use_union != 1u || meta[6] > a.tokens * a.selected) {
+        if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return false;
+    }
+    return group.y < meta[6];
+}
+
 template <ushort MCap, ushort MaxTokens = MCap, uint MaxRecords = 128u>
 static inline void planar_moe_gate_up_swiglu_union_impl(
     device const uchar* pair_lo,
@@ -659,11 +672,9 @@ static inline void planar_moe_gate_up_swiglu_union_impl(
         return;
     }
 
-    const uint U = meta[6];
-    if (group.y >= U || U > MaxRecords) return;
     const uint expert = meta[8u + group.y];
     const uint n = meta[8u + MaxRecords + group.y];
-    if (expert >= a.experts || n == 0u || n > min(uint(MaxTokens), 8u)) {
+    if (expert >= a.experts || n == 0u || n > (MaxTokens == 8u ? 8u : 4u)) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
@@ -1009,11 +1020,9 @@ static inline void planar_moe_down_union_impl(
         return;
     }
 
-    const uint U = meta[6];
-    if (group.y >= U || U > MaxRecords) return;
     const uint expert = meta[8u + group.y];
     const uint n = meta[8u + MaxRecords + group.y];
-    if (expert >= a.experts || n == 0u || n > min(uint(MaxTokens), 8u)) {
+    if (expert >= a.experts || n == 0u || n > (MaxTokens == 8u ? 8u : 4u)) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
@@ -1529,7 +1538,8 @@ kernel void planar_moe_gate_up_swiglu_m4(device const uchar* pair_lo [[buffer(0)
                                          ushort sg [[simdgroup_index_in_threadgroup]],
                                          ushort lane [[thread_index_in_simdgroup]],
                                          ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 4u && a.use_union == 1u && group.y < meta[6]) ? meta[136u + group.y] : 4u;
+    if (!planar_v3_detail::union_record_active<4u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[136u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_gate_up_swiglu_union_impl<1, 4>(
             pair_lo, pair_hi, input, expert_hidden, meta, a, error, group, sg, lane, tid);
@@ -1550,7 +1560,8 @@ kernel void planar_moe_gate_up_swiglu_m8(device const uchar* pair_lo [[buffer(0)
                                          ushort sg [[simdgroup_index_in_threadgroup]],
                                          ushort lane [[thread_index_in_simdgroup]],
                                          ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 8u && a.use_union == 1u && group.y < meta[6]) ? meta[136u + group.y] : 8u;
+    if (!planar_v3_detail::union_record_active<8u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[136u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_gate_up_swiglu_union_impl<1, 8>(
             pair_lo, pair_hi, input, expert_hidden, meta, a, error, group, sg, lane, tid);
@@ -1571,7 +1582,8 @@ kernel void planar_moe_gate_up_swiglu_m16(device const uchar* pair_lo [[buffer(0
                                           ushort sg [[simdgroup_index_in_threadgroup]],
                                           ushort lane [[thread_index_in_simdgroup]],
                                           ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 16u && a.use_union == 1u && group.y < meta[6]) ? meta[264u + group.y] : 16u;
+    if (!planar_v3_detail::union_record_active<16u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[264u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_gate_up_swiglu_union_impl<1, 16, 256u>(
             pair_lo, pair_hi, input, expert_hidden, meta, a, error, group, sg, lane, tid);
@@ -1804,7 +1816,8 @@ kernel void planar_moe_down_m4(device const uchar* down_weights [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 4u && a.use_union == 1u && group.y < meta[6]) ? meta[136u + group.y] : 4u;
+    if (!planar_v3_detail::union_record_active<4u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[136u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_down_union_impl<1, 4>(
             down_weights, expert_hidden, expert_down, meta, a, error, group, sg, lane, tid);
@@ -1824,7 +1837,8 @@ kernel void planar_moe_down_m8(device const uchar* down_weights [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 8u && a.use_union == 1u && group.y < meta[6]) ? meta[136u + group.y] : 8u;
+    if (!planar_v3_detail::union_record_active<8u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[136u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_down_union_impl<1, 8>(
             down_weights, expert_hidden, expert_down, meta, a, error, group, sg, lane, tid);
@@ -1844,7 +1858,8 @@ kernel void planar_moe_down_m16(device const uchar* down_weights [[buffer(0)]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
                                 ushort lane [[thread_index_in_simdgroup]],
                                 ushort tid [[thread_index_in_threadgroup]]) {
-    const uint n_est = (a.tokens >= 1u && a.tokens <= 16u && a.use_union == 1u && group.y < meta[6]) ? meta[264u + group.y] : 16u;
+    if (!planar_v3_detail::union_record_active<16u>(meta, a, error, group, tid)) return;
+    const uint n_est = meta[264u + group.y];
     if (n_est == 1u) {
         planar_v3_detail::planar_moe_down_union_impl<1, 16, 256u>(
             down_weights, expert_hidden, expert_down, meta, a, error, group, sg, lane, tid);

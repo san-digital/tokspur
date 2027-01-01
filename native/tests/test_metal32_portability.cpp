@@ -1452,6 +1452,17 @@ void test_end_to_end_dflash2_drafter(const std::filesystem::path& full_owned,
                                        /*bind_checkpoint_identity=*/false, 8192u,
                                        DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
                 drafter.configure_draft_vocab_slice(slice_vocab);
+                // Both synthetic checkpoints have eight rows. Only Qwen4 has a measured curve for that block size.
+                const auto expected_profile = use_m8 && qwen4_causal
+                    ? DFlash2VerifyCostProfile::qwen4 : DFlash2VerifyCostProfile::legacy;
+                need(drafter.cost_profile() == expected_profile, "DFlash2Drafter verify cost profile mismatch");
+                const auto active_costs = drafter.verify_budget().costs(drafter.cost_profile());
+                for (uint32_t r = 1u; r <= DFlash2VerifyBudget::kBlockRows; ++r) {
+                    need(active_costs[r] == float(DFlash2VerifyBudget::seed_cost(r, expected_profile)),
+                         "DFlash2Drafter active verify costs differ from its profile seed");
+                }
+                need((active_costs == drafter.verify_budget().costs()) == (expected_profile == DFlash2VerifyCostProfile::legacy),
+                     "only the legacy profile may match the default cost curve");
                 const auto commit_batch = drafter.commit_context(tap_gpu, context_rows, 0u);
                 need(commit_batch.dispatches > 0u && drafter.context_len() == context_rows,
                      "DFlash2Drafter commit_context failed to advance context_len");

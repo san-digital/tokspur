@@ -414,7 +414,7 @@ $(addprefix $(BUILD)/test-,$(PATTERN_TESTS)): $(BUILD)/test-%: tests/test_%.cpp 
 
 $(BUILD)/test-pipeline_key: include/tokspur/pipeline_key.hpp
 $(BUILD)/test-weight_lease: include/tokspur/weight_lease.hpp include/tokspur/mtp_anchor_state.hpp
-$(BUILD)/test-dflash2_checkpoint: include/tokspur/dflash2_checkpoint.hpp
+$(BUILD)/test-dflash2_checkpoint: include/tokspur/dflash2_checkpoint.hpp include/tokspur/dflash2_drafter.hpp
 $(BUILD)/test-shared_prefix_restore: include/tokspur/shared_prefix_restore.hpp include/tokspur/prefill_partition.hpp
 $(BUILD)/test-derived_pack: tests/grouped_mm_fixture.hpp
 $(BUILD)/test-numerical_band: include/tokspur/numerical_band.hpp

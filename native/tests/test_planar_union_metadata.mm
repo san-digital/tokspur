@@ -56,16 +56,86 @@ Metadata reference(Shape s, const std::vector<uint32_t>& ids, bool valid) {
 struct Fixture {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLLibrary> library;
     id<MTLComputePipelineState> kernel;
     size_t checks = 0;
 
     explicit Fixture(const char* path) {
         NSError* error = nil;
-        auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]] error:&error];
+        library = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]] error:&error];
         auto function = [library newFunctionWithName:@"planar_moe_build_union_m8"];
         if (!function || !queue) throw std::runtime_error("planar union kernel or queue unavailable");
         kernel = [device newComputePipelineStateWithFunction:function error:&error];
         if (!kernel || kernel.threadExecutionWidth != 32) throw std::runtime_error("expected SIMD32 union kernel");
+    }
+
+    void check_consumer(uint32_t tokens, bool gate, uint32_t encoding) {
+        const uint32_t limit = tokens == 16 ? 256 : 128;
+        auto name = [NSString stringWithFormat:@"planar_moe_%@_m%u", gate ? @"gate_up_swiglu" : @"down", tokens];
+        auto constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&encoding type:MTLDataTypeUInt atIndex:0];
+        NSError* error = nil;
+        auto function = [library newFunctionWithName:name constantValues:constants error:&error];
+        if (!function) throw std::runtime_error("planar union consumer unavailable");
+        auto pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        if (!pipeline || pipeline.threadExecutionWidth != 32) throw std::runtime_error("expected SIMD32 consumer");
+        struct Args {
+            uint32_t columns, rows, experts, selected, tokens, use_union, reserved0, reserved1;
+            uint64_t bytes, qs, qh, sm, dm, input_stride, output_stride;
+        };
+        static_assert(sizeof(Args) == 88);
+        const Args args{256, 4, 256, 16, tokens, 1, 0, 0, 4096, 0, 1024, 2048, 3072, 1024, 16};
+        const uint32_t live = tokens * args.selected, output_words = live * 4 + 8;
+        auto zeros = [device newBufferWithLength:args.experts * args.bytes options:MTLResourceStorageModeShared];
+        auto output = [device newBufferWithLength:output_words * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        auto metadata = [device newBufferWithLength:(8 + 18 * limit) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        auto flag = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (!zeros || !output || !metadata || !flag) throw std::runtime_error("consumer buffers unavailable");
+        auto* words = static_cast<uint32_t*>(metadata.contents);
+        auto* bits = static_cast<uint32_t*>(flag.contents);
+        auto* result = static_cast<uint32_t*>(output.contents);
+        // The maximal distinct shape reaches the last legal M8 and M16 record. Dispatch one surplus group too.
+        for (uint32_t u = 0; u < live; ++u) {
+            words[8 + u] = u;
+            words[8 + limit + u] = 1;
+            words[8 + 2 * limit + 8 * u] = u / args.selected;
+            words[8 + 10 * limit + 8 * u] = u;
+        }
+        const auto submit = [&](uint32_t count, uint32_t size, bool invalid) {
+            words[6] = count;
+            words[8 + limit] = size;
+            words[8 + limit + 1] = count == live ? 1 : UINT32_MAX;
+            *bits = 8;
+            std::fill_n(result, output_words, poison);
+            auto command = [queue commandBuffer];
+            auto encoder = [command computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            const NSUInteger dest = gate ? 3 : 2;
+            for (NSUInteger i = 0; i < dest; ++i) [encoder setBuffer:zeros offset:0 atIndex:i];
+            [encoder setBuffer:output offset:0 atIndex:dest];
+            [encoder setBuffer:metadata offset:0 atIndex:dest + 1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:dest + 2];
+            [encoder setBuffer:flag offset:0 atIndex:7];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, count == live ? live + 1 : 2, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder endEncoding];
+            [command commit];
+            [command waitUntilCompleted];
+            if (command.status != MTLCommandBufferStatusCompleted || *bits != (invalid ? 12u : 8u)) {
+                std::cerr << name.UTF8String << " count " << count << " flags " << *bits << '\n';
+                throw std::runtime_error("union consumer sticky error differs");
+            }
+            for (uint32_t i = 0; i < output_words; ++i)
+                if (result[i] != (!invalid && i < 4 * count ? 0u : poison)) throw std::runtime_error("unexpected union consumer output");
+            ++checks;
+        };
+        for (uint32_t count : {1u, 0u, live, limit + 1u, UINT32_MAX})
+            submit(count, 1, count > limit);
+        // At M4 the layout has room for more records than there are routes.
+        if (live < limit) submit(live + 1, 1, true);
+        const uint32_t capacity = tokens == 8 ? 8 : 4;
+        for (uint32_t k = 1; k < std::min(8u, capacity + 1); ++k)
+            words[8 + 10 * limit + k] = k;
+        submit(1, capacity + 1, true);
     }
 
     void check(Shape s, const std::vector<uint32_t>& ids, bool valid = true) {
@@ -108,6 +178,10 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         try {
             Fixture fixture(argv[1]);
+            for (uint32_t tokens : {4u, 8u, 16u}) {
+                for (uint32_t encoding : {12u, 13u}) fixture.check_consumer(tokens, true, encoding);
+                for (uint32_t encoding : {7u, 8u}) fixture.check_consumer(tokens, false, encoding);
+            }
             std::mt19937 rng(1729);
             for (uint32_t tokens = 1; tokens <= 8; ++tokens) {
                 for (uint32_t selected = 1; selected <= 16; ++selected) {

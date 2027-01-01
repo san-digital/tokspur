@@ -227,9 +227,25 @@ impl Default for SessionOptions {
 /// One persistent conversation lane over one owned target.
 const MAX_PARKED_REASONING_LANES: usize = 16;
 
+#[derive(Clone, PartialEq, Eq)]
+struct SavedReasoning {
+    ordinal: usize,
+    text: Vec<u8>,
+    separator: Vec<u8>,
+}
+
+#[cfg(test)]
+fn saved_turn(ordinal: usize, text: &[u8]) -> SavedReasoning {
+    SavedReasoning {
+        ordinal,
+        text: text.to_vec(),
+        separator: b"\n\n".to_vec(),
+    }
+}
+
 struct ParkedReasoning {
     committed: Vec<u32>,
-    turns: Vec<(usize, Vec<u8>)>,
+    turns: Vec<SavedReasoning>,
     sampling: Vec<u8>,
     seed: u64,
 }
@@ -327,7 +343,7 @@ pub struct ServeSession {
     /// Sampled retries can diverge in fast maths mode. Private probes only.
     pub(crate) sampled_prompt_retry: bool,
     /// Reasoning this session generated, keyed by the assistant message's ordinal in the request history.
-    saved_reasoning: Vec<(usize, Vec<u8>)>,
+    saved_reasoning: Vec<SavedReasoning>,
     saved_tools: Option<crate::codex::SavedTools>,
     handoff: Option<crate::codex::Handoff>,
     /// Reasoning saved from conversations parked on a lane switch, verified against their exact committed token IDs.
@@ -349,11 +365,25 @@ fn s0_append_delta(current: &mut Json, before: &Json) -> Option<()> {
         let baseline = || before.find(key.as_slice()).ok().flatten();
         match key.as_slice() {
             b"park_wall_ms" | b"in_place_prefix_rows_before_park" => *value = Json::integer(0),
-            b"packets" | b"prompt_boundary_park_calls" => {
+            b"packets"
+            | b"prompt_boundary_park_calls"
+            | b"input_rows"
+            | b"prefix_rows"
+            | b"chunked_rows"
+            | b"chunks" => {
                 let prior = baseline()?.unsigned_integer().ok()?;
                 *value = Json::integer(value.unsigned_integer().ok()?.checked_sub(prior)?);
             }
             b"total_prefill_wall_ms"
+            | b"live_plan_wall_ms"
+            | b"before_chunks_ms"
+            | b"chunks_ms"
+            | b"after_chunks_ms"
+            | b"pre_advance_ms"
+            | b"stack_wall_ms"
+            | b"stack_gpu_ms"
+            | b"mtp_prime_gpu_ms"
+            | b"prefetch_join_wait_ms"
             | b"prompt_boundary_park_wall_ms"
             | b"restore_wall_ms"
             | b"capture_wall_ms" => {
@@ -1172,7 +1202,7 @@ impl ServeSession {
     fn fill_saved_reasoning(
         &self,
         render: &Json,
-        saved: &[(usize, Vec<u8>)],
+        saved: &[SavedReasoning],
     ) -> Result<Option<Json>> {
         if saved.is_empty() {
             return Ok(None);
@@ -1188,14 +1218,25 @@ impl ServeSession {
             if field(message, "role")?.string()? != b"assistant" {
                 continue;
             }
-            let prior = saved.iter().find(|(at, _)| *at == ordinal);
+            let prior = saved.iter().find(|turn| turn.ordinal == ordinal);
             ordinal += 1;
-            let Some((_, text)) = prior else { continue };
+            let Some(SavedReasoning {
+                text, separator, ..
+            }) = prior
+            else {
+                continue;
+            };
             let echoed = message
                 .find("reasoning_content")?
                 .filter(|value| !value.is_null());
-            // Keep whitespace the Qwen4 template would strip only for an omitted or byte-identical replay.
-            let verbatim = self.qwen4 && qwen4::trims_reasoning(text);
+            // Only omitted or byte-identical reasoning can use the original framing.
+            let verbatim = if self.qwen4 {
+                qwen4::trims_reasoning(text)
+            } else {
+                separator != b"\n\n"
+                    || text.strip_suffix(b"\n").is_none_or(qwen4::trims_reasoning)
+                    || matches!(message.find("tool_calls")?, Some(Json::Array(calls)) if !calls.is_empty())
+            };
             if let Some(value) = echoed
                 && (!verbatim || value.string()? != text)
             {
@@ -1207,7 +1248,14 @@ impl ServeSession {
                 entry.push((b"reasoning_content".to_vec(), Json::String(text.clone())));
             }
             if verbatim {
-                entry.push((b"preserve_reasoning_whitespace".to_vec(), Json::Bool(true)));
+                entry.push(if self.qwen4 {
+                    (b"preserve_reasoning_whitespace".to_vec(), Json::Bool(true))
+                } else {
+                    (
+                        b"reasoning_separator".to_vec(),
+                        Json::String(separator.clone()),
+                    )
+                });
             }
             *message = Json::Object(entry);
             filled = true;
@@ -1641,7 +1689,7 @@ impl ServeSession {
         let compatible_sampling = replayable
             && self.sampling == policy
             && request.seed.is_none_or(|seed| seed == self.seed);
-        type CachedReasoningPrompt<'a> = (&'a [(usize, Vec<u8>)], Option<Vec<u32>>);
+        type CachedReasoningPrompt<'a> = (&'a [SavedReasoning], Option<Vec<u32>>);
         let resume = turn.as_ref().is_some_and(|t| t.yields > 0);
         let in_batch = turn
             .as_ref()
@@ -1714,7 +1762,7 @@ impl ServeSession {
             }
         }
         let history = handoff.as_ref().unwrap_or(&request.render);
-        let mut restored_reasoning: Option<Vec<(usize, Vec<u8>)>> = None;
+        let mut restored_reasoning: Option<Vec<SavedReasoning>> = None;
         // A malformed raw argument must not acquire reasoning from a matching token prefix. Keep the previous lane intact if this request fails before reaching the worker.
         let previous_reusable = self.reusable;
         self.reusable &= replayable;
@@ -2185,7 +2233,7 @@ struct Completion<'r> {
     must_invalidate_session: bool,
     position: usize,
     state_touched: bool,
-    restored_reasoning: Option<Vec<(usize, Vec<u8>)>>,
+    restored_reasoning: Option<Vec<SavedReasoning>>,
     restored_lane_idx: Option<usize>,
     counters: Counters,
 }
@@ -4724,12 +4772,17 @@ impl Completion<'_> {
             if effective_stopped && let Some(saved) = &mut session.saved_tools {
                 saved.remember_discovery(request, self.tool_positions.take(), &content);
             }
-            if !thinking.is_empty() {
+            // An immediate Flash-Next close has no newline between the opening frame and the close.
+            if !thinking.is_empty() || (request.thinking && !session.qwen4 && effective_stopped) {
                 let mut ordinal = 0;
                 for message in field(&request.render, "messages")?.array()? {
                     ordinal += usize::from(field(message, "role")?.string()? == b"assistant");
                 }
-                session.saved_reasoning.push((ordinal, thinking.clone()));
+                session.saved_reasoning.push(SavedReasoning {
+                    ordinal,
+                    text: thinking.clone(),
+                    separator: self.parser.reasoning_separator().to_vec(),
+                });
             }
         }
         let generation_end = std::time::Instant::now();
@@ -5172,7 +5225,7 @@ mod tests {
         let mut session = ServeSession::new(text, SessionOptions::default()).unwrap();
         session.reusable = true;
         session.committed = encode(b"A[reasoning:why]Visible;");
-        session.saved_reasoning.push((0, b"why".to_vec()));
+        session.saved_reasoning.push(saved_turn(0, b"why"));
         for (first, answer, expected_append) in [
             ("A", "Visible", true),
             ("X", "Visible", false),
@@ -5980,7 +6033,7 @@ mod tests {
                 }
                 session.reusable = true;
                 session.committed = committed.clone();
-                session.saved_reasoning = vec![(0, b"why".to_vec())];
+                session.saved_reasoning = vec![saved_turn(0, b"why")];
                 session.sampling = sampling_policy_bytes(Some(42), "0.7");
                 session.seed = 42;
                 if parked {
@@ -6029,7 +6082,7 @@ mod tests {
 
         session.reusable = true;
         session.committed = lane_a.clone();
-        session.saved_reasoning = vec![(0, b"Vis".to_vec())];
+        session.saved_reasoning = vec![saved_turn(0, b"Vis")];
         session.sampling = policy;
         session.seed = 42;
         session.park_active_reasoning();
@@ -6091,11 +6144,12 @@ mod tests {
 
         let policy_match = sampling_policy_bytes(Some(42), "0.7");
         let policy_other = sampling_policy_bytes(Some(42), "0.5");
-        let shared_turns = vec![(0, b"why".to_vec())];
+        // Flash-Next stores the newline before the closing tag in the reasoning.
+        let shared_turns = vec![saved_turn(0, b"why\n")];
         let mut exact_a = (session.codec.encode)(
             &(session.codec.render)(
                 &tokspur_json::parse_json(
-                    br#"{"messages":[{"role":"user","content":"A"},{"role":"assistant","reasoning_content":"why","content":"Visible"}]}"#,
+                    br#"{"messages":[{"role":"user","content":"A"},{"role":"assistant","reasoning_content":"why\n","content":"Visible"}]}"#,
                 )
                 .unwrap(),
             )
@@ -6122,7 +6176,7 @@ mod tests {
             seed: 42,
         });
         let echoed_req = tokspur_json::parse_json(
-            br#"{"model":"tokspur","seed":42,"temperature":0.7,"messages":[{"role":"user","content":"A"},{"role":"assistant","reasoning_content":"why","content":"Visible"},{"role":"user","content":"B"}]}"#,
+            br#"{"model":"tokspur","seed":42,"temperature":0.7,"messages":[{"role":"user","content":"A"},{"role":"assistant","reasoning_content":"why\n","content":"Visible"},{"role":"user","content":"B"}]}"#,
         )
         .unwrap();
         let _ = trace_without_worker(&mut session, &echoed_req);
@@ -6158,14 +6212,14 @@ mod tests {
         // Different turns, incompatible policy -> filtered before render/encode.
         session.parked_reasoning.push(ParkedReasoning {
             committed: respelled_prefix.clone(),
-            turns: vec![(0, b"incompatible".to_vec())],
+            turns: vec![saved_turn(0, b"incompatible")],
             sampling: policy_other,
             seed: 42,
         });
         // Different turns, strictly shorter than best -> filtered before render/encode.
         session.parked_reasoning.push(ParkedReasoning {
             committed: vec![u32::from(b'A') + 4, 1],
-            turns: vec![(0, b"shorter".to_vec())],
+            turns: vec![saved_turn(0, b"shorter")],
             sampling: policy_match,
             seed: 42,
         });
@@ -6531,7 +6585,7 @@ mod tests {
 
         session.reusable = true;
         session.committed = committed_a.clone();
-        session.saved_reasoning = vec![(1, b"plan".to_vec())];
+        session.saved_reasoning = vec![saved_turn(1, b"plan")];
         session.sampling = policy;
         session.seed = 42;
         session.park_active_reasoning();

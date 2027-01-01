@@ -1951,6 +1951,10 @@ void DFlash2Drafter::set_proposal_schedule(DFlash2ProposalSchedule schedule) {
     }
 }
 
+DFlash2VerifyCostProfile DFlash2Drafter::cost_profile() const {
+    return dflash2_cost_profile(checkpoint_block_size_, gpu_.qwen4_dflash2_verify(), gpu_.verify_nax_m8());
+}
+
 uint32_t DFlash2Drafter::burst_max_drafts() const noexcept {
     if (ane_mode_ == DFlash2AneMode::full || checkpoint_block_size_ < 16u) return std::min(max_drafts_, 7u);
     if (max_drafts_ > 7u) return std::min(max_drafts_, 15u);
@@ -2798,12 +2802,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     out.batch = batch;
 
     const bool qwen4_adaptive = checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify() && !optimistic_burst_;
-    const DFlash2VerifyCostProfile cost_profile =
-        (checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify())
-            ? DFlash2VerifyCostProfile::qwen4
-            : ((!gpu_.qwen4_dflash2_verify() && gpu_.verify_nax_m8())
-                ? DFlash2VerifyCostProfile::flash_next
-                : DFlash2VerifyCostProfile::legacy);
+    const auto cost_profile = this->cost_profile();
     out.deferred_context_rows = committed_pending_rows;
     out.consecutive_full_accepts = consecutive_full_accepts_;
     out.explores = verify_budget_.explores(cost_profile);
@@ -2886,10 +2885,10 @@ void DFlash2Drafter::observe_verify_round_any(
     const std::span<const float, DFlash2VerifyBudget::kPositions> first7(
         confidences.data(), DFlash2VerifyBudget::kPositions);
     if (verify_rows <= DFlash2VerifyBudget::kBlockRows) {
-        verify_budget_.observe(first7, verify_rows, accepted, milliseconds, record_labels);
+        verify_budget_.observe(first7, verify_rows, accepted, milliseconds, record_labels, cost_profile());
     } else {
         verify_budget_.observe(first7, DFlash2VerifyBudget::kBlockRows,
-            std::min<uint32_t>(accepted, DFlash2VerifyBudget::kPositions), 0.0, record_labels);
+            std::min<uint32_t>(accepted, DFlash2VerifyBudget::kPositions), 0.0, record_labels, cost_profile());
     }
 }
 
@@ -3094,13 +3093,14 @@ DFlash2VerifyBudget::Acceptance DFlash2VerifyBudget::fit(
 
 void DFlash2VerifyBudget::observe(
     std::span<const float, kPositions> confidences,
-    uint32_t verify_rows, uint32_t accepted, double milliseconds, bool record_labels) {
+    uint32_t verify_rows, uint32_t accepted, double milliseconds, bool record_labels,
+    DFlash2VerifyCostProfile profile) {
     require(verify_rows >= 1u && verify_rows <= kBlockRows && accepted < verify_rows,
         "invalid DFlash2VerifyBudget round outcome");
     if (std::isfinite(milliseconds) && milliseconds > 0.0) {
         double clamped_ms = milliseconds;
         if (cost_.weight > 0.0) {
-            const double expected = std::max(double(costs()[verify_rows]), 1.0e-3);
+            const double expected = std::max(double(costs(profile)[verify_rows]), 1.0e-3);
             clamped_ms = std::clamp(milliseconds, 0.5 * expected, 2.0 * expected);
         }
         cost_.weight = kDecay * cost_.weight + 1.0;

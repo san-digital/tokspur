@@ -112,6 +112,105 @@ double nmse_f32(std::span<const float> got, std::span<const float> ref) {
     return err / sig;
 }
 
+// Trace each selected kernel and compare every live row against the widest legal dispatch. Include a partial final output tile.
+void test_m5_max_coverage(const char* metallib) {
+    if (!q8_tile64_cache_enabled) return;
+    for (bool qwen : {true, false}) {
+        MetalGraph g(metallib, 512ull << 20);
+        g.configure_q8_tile64_cache(true);
+        g.configure_verify_nax(true, qwen);
+        g.configure_verify_nax_m8(true);
+        g.configure_verify_hc_gdn_fused(true);
+        g.configure_verify_canonical(true);
+        g.configure_verify_flash_native_m16(!qwen);
+        if (!g.verify_m5_max()) return;
+        need(g.configure_profiling(16) != ProfileMode::disabled, "M5 Max coverage requires kernel tracing");
+        Arena arena{g, {}};
+        const auto weight = [&](uint32_t cols, uint32_t out, bool rotated = false) {
+            auto raw = grouped_fixture::weights({8, cols, out, 1, 1, 1, true});
+            if (rotated) std::rotate(raw.begin(), raw.begin() + raw.size() / out, raw.end());
+            const auto view = arena.upload(raw);
+            g.register_q8_matrix(view, cols, out);
+            return view;
+        };
+        const auto input = [&](uint32_t cols) {
+            std::vector<float> data(16 * cols);
+            for (uint32_t i = 0; i < data.size(); ++i) data[i] = std::sin(float(i) * 0.013f);
+            return arena.floats(data);
+        };
+        const auto x = input(2048), hx = input(8192);
+        const auto direct = weight(2048, 512);
+        const auto up = weight(2048, 512, true);
+        const auto tail = weight(2048, 516), tail_up = weight(2048, 516, true);
+        const auto big = weight(2048, 8192), hc = weight(8192, 260);
+        std::vector<uint16_t> bf16(8192 * 260);
+        for (uint32_t i = 0; i < bf16.size(); ++i) bf16[i] = uint16_t(std::bit_cast<uint32_t>(float(int(i % 101) - 50) / 512.0f) >> 16);
+        const auto hc_bf = arena.upload(std::as_bytes(std::span(bf16)));
+        g.prepare_verify_nax({});
+        const auto check = [&](uint32_t width, std::vector<uint32_t> columns, auto name, auto encode) {
+            std::vector<std::vector<float>> reference(columns.size());
+            for (uint32_t rows = width; rows > 0; --rows) {
+                constexpr float sentinel = -1234567.0f;
+                std::vector<GpuView> buffers;
+                std::vector<GpuRowsF32> out;
+                for (const uint32_t size : columns) {
+                    const auto buf = arena.floats(std::vector<float>(size * width + 8, sentinel), false);
+                    buffers.push_back(buf);
+                    out.push_back({g.slice(buf, 0, rows * size * sizeof(float)), rows, size, size * sizeof(float)});
+                }
+                {
+                    VerifyNaxScopeGuard scope(g, true, true);
+                    g.begin();
+                    encode(GpuRowsF32{x, rows, 2048, 2048 * sizeof(float)}, out);
+                    const auto batch = g.submit();
+                    need(batch.dispatches == 1, "unexpected M5 Max dispatch count");
+                    need_kernel(g, 0, name(rows), 1);
+                }
+                for (size_t i = 0; i < buffers.size(); ++i) {
+                    std::vector<float> values(width * columns[i] + 8);
+                    g.read(buffers[i], std::as_writable_bytes(std::span(values)));
+                    const auto end = values.begin() + rows * columns[i];
+                    need(std::all_of(values.begin(), end, [](float v) { return std::isfinite(v) && v != sentinel; }), "missing M5 Max output");
+                    need(std::all_of(end, values.end(), [](float v) { return v == sentinel; }), "M5 Max write past live rows");
+                    if (rows == width) reference[i] = values;
+                    else need(std::memcmp(reference[i].data(), values.data(), rows * columns[i] * sizeof(float)) == 0, "M5 Max width changed output bits");
+                }
+            }
+        };
+        for (const uint32_t cols : {512u, 516u}) {
+            if (!qwen && cols != 512) continue;
+            const auto gate = cols == 512 ? direct : tail;
+            check(16, {cols}, [&](uint32_t n) {
+                if (!qwen) return n > 8 ? "nax_m16_dense_q8_t64_ordered" : "nax_m8_dense_q8_t64_dflash_ordered";
+                if (n > 8) return "nax_m8_dense_q8_t64_f32stage_ordered16";
+                return cols == 512 ? "nax_m8_dense_q8_t64_f32stage_ordered" : "nax_m8_dense_q8_t64_f32stage";
+            }, [&](GpuRowsF32 in, const auto& out) { g.verify_nax_dense_q8(gate, in, out[0], false); });
+            if (!qwen) continue;
+            check(16, {cols}, [&](uint32_t n) {
+                if (n > 8) return "nax_m8_dense_q8_swiglu_t64_f32stage_ordered16";
+                return cols == 512 ? "nax_m8_dense_q8_swiglu_t64_f32stage_ordered" : "nax_m8_dense_q8_swiglu_t64_f32stage";
+            }, [&](GpuRowsF32 in, const auto& out) { g.verify_nax_dense_q8_swiglu(gate, cols == 512 ? up : tail_up, in, out[0]); });
+        }
+        if (!qwen) continue;
+        check(16, {8192, 512, 512}, [](uint32_t n) {
+            return n > 8 ? "nax_m8_dense_q8_seg3_t64_f32stage_wide16" : "nax_m8_dense_q8_seg3_t64_f32stage_k2048_split2";
+        }, [&](GpuRowsF32 in, const auto& out) {
+            g.verify_nax_dense_q8_seg3(big, direct, up, in, out[0], out[1], out[2]);
+        });
+        for (bool bf : {false, true}) {
+            check(8, {256, 4, 4}, [&](uint32_t) {
+                return bf ? "nax_m8_hc_down_inject_split_bf16_f32_ordered" : "nax_m8_hc_down_inject_split_t64_f32_ordered";
+            }, [&](GpuRowsF32 in, const auto& out) {
+                const GpuRowsF32 normalized{hx, in.rows, 8192, 8192 * sizeof(float)};
+                if (bf) g.verify_nax_hc_down_inject_split_bf16(hc_bf, normalized, out[0].view, out[1].view, out[2].view, 256, 4);
+                else g.verify_nax_hc_down_inject_split(hc, normalized, out[0].view, out[1].view, out[2].view, 256, 4);
+            });
+        }
+    }
+    std::cout << "PASS M5 Max verification kernel selection and width parity\n";
+}
+
+
 // Compare one canonical call at every supported width with the full sixteen-row call on the same inputs.
 void test_canonical_q8_widths(const char* metallib) {
     if (!q8_tile64_cache_enabled) return;
@@ -158,6 +257,7 @@ void test_canonical_q8_widths(const char* metallib) {
 
 void test_qwen4_q8_verify(const char* metallib) {
     test_canonical_q8_widths(metallib);
+    test_m5_max_coverage(metallib);
     constexpr uint32_t columns = 2048, outputs = 512, x_stride = columns + 8, y_stride = outputs + 8;
     for (const bool runtime_t64 : {q8_tile64_cache_enabled, false}) {
         MetalGraph g(metallib, 512ull << 20);
@@ -446,11 +546,14 @@ void test_qwen4_q8_verify(const char* metallib) {
     // Check gate/up and down bit for bit against raw_moe_q4k_direct_m8.
     // One route per active expert tests all the unrolled padding slots.
     // Uneven counts also cover partial tiles and the last route task.
-    for (const uint32_t tokens : {1u, 17u, 131u, 512u}) {
+    for (const uint32_t tokens : {1u, 17u, 92u, 131u, 511u, 512u, 513u, 1023u, 1024u, 1025u, 1116u, 4096u}) {
         constexpr uint32_t channels = 2048u, hidden = 512u, experts = 32u, selected = 8u;
-        MetalGraph g(metallib, 1ull << 30);
+        MetalGraph g(metallib, 2ull << 30);
+        g.configure_prefill_nax_4k(true);
         g.configure_prefill_dense_f32(true);
         g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_nax(true);
+        g.configure_prefill_grouped_nax(true);
         g.configure_verify_nax(true, true);
         g.configure_verify_nax_m8(true);
         g.prepare_grouped_mm(12u, PrefillWeightLayout::gguf);
@@ -537,6 +640,7 @@ void test_qwen4_q8_verify(const char* metallib) {
             "grouped_raw_q4_k_gate_up_fma differed from verify_raw_q4_k_gate_up (expected 0-ULP bitwise parity)");
         need(got_dn_bytes == ref_dn_bytes,
             "grouped_raw_q4_k_down_fma differed from verify_raw_q4_k_rows (expected 0-ULP bitwise parity)");
+        std::cout << "exact gate and down " << tokens << std::endl;
     }
 #endif
 }

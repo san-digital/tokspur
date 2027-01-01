@@ -49,7 +49,7 @@ fn with_call(
     input: &str,
     namespace: Option<&str>,
     member: &str,
-    reasoning: Vec<(usize, Vec<u8>)>,
+    reasoning: Vec<SavedReasoning>,
 ) -> ServeSession {
     let mut text = codec();
     text.render = Box::new(|v| {
@@ -199,7 +199,7 @@ fn summary_checks_typed_calls_before_restoring_reasoning() {
         &history(false),
         None,
         "lookup",
-        vec![(0, b"earlier reasoning".to_vec())],
+        vec![saved_turn(0, b"earlier reasoning")],
     );
     let original = history(true);
     let prompt = session.summary_prompt(&admit(&original), 65536).unwrap();
@@ -255,11 +255,11 @@ fn summary_restores_earlier_reasoning_alongside_declarations() {
             &before,
             None,
             "lookup",
-            vec![(0, reason.as_bytes().to_vec())],
+            vec![saved_turn(0, reason.as_bytes())],
         );
         session
             .saved_reasoning
-            .push((1, b"private call reasoning".to_vec()));
+            .push(saved_turn(1, b"private call reasoning"));
         let encoded = String::from_utf8(Json::from(reason).dump().unwrap()).unwrap();
         let echoed = history.replace(
             r#"{"type":"message","role":"assistant""#,
@@ -945,7 +945,7 @@ fn codex_handoff_keeps_earlier_reasoning_on_the_next_summary() {
     };
     let before = with_assistant(false);
     let (render, plain) = session.handoff_prompt(&before, 65536).unwrap();
-    session.saved_reasoning = vec![(0, b"earlier\n".to_vec())];
+    session.saved_reasoning = vec![saved_turn(0, b"earlier\n")];
     let filled = session
         .fill_saved_reasoning(&render, &session.saved_reasoning)
         .unwrap()
@@ -958,7 +958,9 @@ fn codex_handoff_keeps_earlier_reasoning_on_the_next_summary() {
         session.committed.len(),
         session.saved_reasoning.len(),
     );
-    session.saved_reasoning.push((1, b"new reasoning".to_vec()));
+    session
+        .saved_reasoning
+        .push(saved_turn(1, b"new reasoning"));
     let summary = with_assistant(true);
     let ids = session.summary_prompt(&summary, 65536).unwrap();
     assert!(ids.starts_with(&session.committed));

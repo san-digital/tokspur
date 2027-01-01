@@ -5452,7 +5452,7 @@ fn next_turn_after_forced_close_contract() {
         (ModelChatRenderer::Qwen4, true, b"</think>", "<think>"),
     ] {
         let mut text = codec();
-        text.render = Box::new(move |request| Ok(renderer.render(request).unwrap()));
+        text.render = Box::new(move |request| Ok(renderer.render_session(request).unwrap()));
         let mut session = ServeSession::new(
             text,
             SessionOptions {
@@ -5501,27 +5501,38 @@ fn next_turn_after_forced_close_contract() {
         );
         let suffix = format!("\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n{opener}");
         check(read == suffix.as_bytes());
-        if qwen4 {
+        {
             let marked = parse(
                 r#"{"role":"assistant","content":"Visible","preserve_reasoning_whitespace":true}"#,
             );
             let history = Json::Array(vec![user("T"), marked, user("next")]);
             refusal_admission(admit_chat(&with(&first, "messages", history), b"tokspur"));
+            let injected =
+                parse(r#"{"role":"assistant","content":"Visible","reasoning_separator":"\n"}"#);
+            let history = Json::Array(vec![user("T"), injected, user("next")]);
+            refusal_admission(admit_chat(&with(&first, "messages", history), b"tokspur"));
             for reasoning in [
                 "abcde\n",
                 "abcde ",
+                "abcde\n\n",
                 "abcde\t",
                 "abcde\r",
                 "\u{1c}abcde",
                 "abcde\u{a0}",
                 "\u{3000}abcde",
             ] {
+                let injected = if qwen4 || reasoning.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let saved = format!("{reasoning}{injected}");
                 for (echo, answer, reuse) in [
-                    (Some(reasoning), "Visible", true),
+                    (Some(saved.as_str()), "Visible", true),
                     (None, "Visible", true),
-                    (Some("abcde"), "Visible", false),
+                    (Some("abcde"), "Visible", !qwen4 && reasoning == "abcde\n"),
                     (Some("other\n"), "Visible", false),
-                    (Some(reasoning), "Edited", false),
+                    (Some(saved.as_str()), "Edited", false),
                 ] {
                     let (reply, _) = turn(
                         &with(
@@ -5541,7 +5552,134 @@ fn next_turn_after_forced_close_contract() {
                         &with(&first, "messages", history),
                         "ok</think>Done<|im_end|>",
                     );
-                    check((read == suffix.as_bytes()) == reuse);
+                    assert_eq!(
+                        read == suffix.as_bytes(),
+                        reuse,
+                        "qwen4={qwen4} reasoning={reasoning:?} echo={echo:?} answer={answer:?}"
+                    );
+                }
+            }
+            if !qwen4 {
+                for reason in ["abcde", ""] {
+                    for sep in ["", "\n", "\n\n", "\n\n\n", "\r\n\n"] {
+                        let (reply, _) =
+                            turn(&first, &format!("{reason}</think>{sep}Visible<|im_end|>"));
+                        let history = Json::Array(vec![user("T"), reply, user("next")]);
+                        let (_, read) = turn(
+                            &with(&first, "messages", history),
+                            "ok</think>Done<|im_end|>",
+                        );
+                        assert_eq!(
+                            read,
+                            suffix.as_bytes(),
+                            "reason={reason:?} separator={sep:?}"
+                        );
+                    }
+                }
+                for prefix in [
+                    "read </think>",
+                    "read\n</think>\n\nVisible",
+                    "abcde Visible",
+                ] {
+                    for sep in ["", "\n", "\n\n", "\n\n\n", "\r\n"] {
+                        let input = with(&first, "tools", tools());
+                        let initial = if prefix.starts_with("abcde") {
+                            with(&input, "thinking_budget", Json::integer(6))
+                        } else {
+                            input.clone()
+                        };
+                        for mode in ["echo", "omit", "edit", "reset"] {
+                            let (reply, _) = turn(
+                                &initial,
+                                &format!(
+                                    "{prefix}{sep}<tool_call>\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call><|im_end|>"
+                                ),
+                            );
+                            if prefix.ends_with("Visible") {
+                                assert_eq!(
+                                    reply.find("content").unwrap().unwrap().string().unwrap(),
+                                    format!("Visible{sep}").as_bytes()
+                                );
+                            }
+                            let call =
+                                &reply.find("tool_calls").unwrap().unwrap().array().unwrap()[0];
+                            let result = with(
+                                &parse(r#"{"role":"tool","content":"file"}"#),
+                                "tool_call_id",
+                                call.find("id").unwrap().unwrap().clone(),
+                            );
+                            let reply = match mode {
+                                "omit" => without(
+                                    &without(&reply, "thinking_blocks"),
+                                    "reasoning_content",
+                                ),
+                                "edit" => with(&reply, "content", Json::from("Edited")),
+                                _ => reply,
+                            };
+                            let history = Json::Array(vec![user("T"), reply, result]);
+                            let mut follow = with(&input, "messages", history);
+                            if mode == "reset" {
+                                follow = with(&follow, "seed", Json::integer(43));
+                            }
+                            let (_, read) = turn(&follow, "ok</think>Done<|im_end|>");
+                            let expected = b"\n<|im_start|>user\n<tool_response>\nfile\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n";
+                            if mode == "edit" || mode == "reset" {
+                                let text = String::from_utf8(read).unwrap();
+                                let before = if mode == "edit" {
+                                    "Edited\n\n"
+                                } else if prefix.ends_with("Visible") {
+                                    "Visible\n\n"
+                                } else {
+                                    ""
+                                };
+                                assert!(
+                                    text.contains(&format!("</think>\n\n{before}<tool_call>")),
+                                    "{text:?}"
+                                );
+                                continue;
+                            }
+                            assert_eq!(
+                                read.len(),
+                                expected.len(),
+                                "prefix={prefix:?} separator={sep:?}"
+                            );
+                            assert_eq!(read, expected);
+                        }
+                    }
+                }
+                for change_seed in [false, true] {
+                    let (one, _) = turn(
+                        &with(&first, "thinking_budget", Json::integer(6)),
+                        "abcde Visible<|im_end|>",
+                    );
+                    let history = Json::Array(vec![user("T"), one.clone(), user("next")]);
+                    let (two, read) = turn(
+                        &with(&first, "messages", history),
+                        "second </think>\nTwo<|im_end|>",
+                    );
+                    assert_eq!(read, suffix.as_bytes());
+                    let two = if change_seed {
+                        two
+                    } else {
+                        with(&two, "content", Json::from("Edited"))
+                    };
+                    let history =
+                        Json::Array(vec![user("T"), one, user("next"), two, user("third")]);
+                    let mut third = with(&first, "messages", history);
+                    if change_seed {
+                        third = with(&third, "seed", Json::integer(43));
+                    }
+                    let (_, read) = turn(&third, "ok</think>Done<|im_end|>");
+                    let prompt = String::from_utf8(read).unwrap();
+                    assert!(prompt.contains("abcde\n</think>\n\nVisible"), "{prompt:?}");
+                    assert!(
+                        prompt.contains(if change_seed {
+                            "second\n</think>\n\nTwo"
+                        } else {
+                            "second\n</think>\n\nEdited"
+                        }),
+                        "{prompt:?}"
+                    );
                 }
             }
             // A new seed resets the worker. Its prompt must use the normal template, including trimming.
@@ -5556,11 +5694,11 @@ fn next_turn_after_forced_close_contract() {
                 Json::integer(43),
             );
             let (_, read) = turn(&reset, "ok</think>Done<|im_end|>");
-            check(
-                String::from_utf8(read)
-                    .unwrap()
-                    .contains("abcde</think>Visible"),
-            );
+            check(String::from_utf8(read).unwrap().contains(if qwen4 {
+                "abcde</think>Visible"
+            } else {
+                "abcde\n</think>\n\nVisible"
+            }));
         }
     }
 }
