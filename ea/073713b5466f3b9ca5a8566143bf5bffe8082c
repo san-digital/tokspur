@@ -1,0 +1,151 @@
+native/include/tokspur/dflash2_drafter.hpp
+  s_b26f0c52c38e12::t_3d97890e76b0b3 308-309,333-335
+native/include/tokspur/fresh_turns.hpp
+  s_b26f0c52c38e12::t_8f56672468c4bd 1-27
+native/include/tokspur/graph.hpp
+  s_b26f0c52c38e12::t_62ee7f096925b0 184,867,870-871,1009-1014,1210-1211
+native/include/tokspur/moe_mm_many.hpp
+  s_b26f0c52c38e12::t_dac634166f36d0 64
+native/include/tokspur/prefill_attention.hpp
+  s_b26f0c52c38e12::t_f51e74b79ba293 15,32-33
+native/include/tokspur/prefill_partition.hpp
+  s_b26f0c52c38e12::t_a457d43e9501f3 183-189
+native/include/tokspur/prefill_residual.hpp
+  s_b26f0c52c38e12::t_6f5afd367c1eb2 26,32
+native/include/tokspur/qsa_prefill.hpp
+  s_b26f0c52c38e12::t_0752af5f482c2b 23,28-29
+native/include/tokspur/qsa_prefill_plan.hpp
+  s_b26f0c52c38e12::t_c77a14fe9eae62 30-31
+native/include/tokspur/stack.hpp
+  s_b26f0c52c38e12::t_824f87ff69485a 320-321,384-385,430-432
+native/kernels/hc_rows.metal
+  s_b26f0c52c38e12::t_8ff318c5069e9d 858-1040
+native/src/dflash2_drafter.cpp
+  s_b26f0c52c38e12::t_1462b19cb864b5 1,656,662-663,666,670,1301-1302,1315,1317,1319,1322,1327,1333,1378-1381,1385,1480,1482-1489,1560,1566-1571,1577,1579-1580,1590-1591,1594-1595,1674-1679
+native/src/graph.mm
+  s_b26f0c52c38e12::t_e87a076aceb70b 553-555,756-757,1675-1681,1686,1855-1856,4830,4924,4934,6658,6660,6664-6672,6681-6685,6690,6704-6735,8590-8594,8811-8926,11449-11458,11484
+native/src/live_lanes.inc
+  s_b26f0c52c38e12::t_ec84c9a22fb5de 43-44,103-104,119-120,126,241,874,951,1626-1683,1776,1819-1821,1870-1875,1877-1884,1891,2023,2077-2087,2097-2100,2143-2144
+native/src/moe_mm_many.cpp
+  s_b26f0c52c38e12::t_73608d5e01589f 459-482
+native/src/prefill_attention.cpp
+  s_b26f0c52c38e12::t_a4441e73c13de6 90,96-115,253,256,279-286,305-326,370,390
+native/src/prefill_gdn.cpp
+  s_b26f0c52c38e12::t_82e68387cd1116 152-159,197
+native/src/prefill_residual.cpp
+  s_b26f0c52c38e12::t_a0b927a073c7ef 128-137,139,152,156-168,182,342-352,357-359,363-364
+native/src/qsa_prefill.cpp
+  s_b26f0c52c38e12::t_666cdd53e377cc 93-114,254-304
+native/src/qsa_prefill_plan.cpp
+  s_b26f0c52c38e12::t_86f4295bb2fff5 181-188
+native/src/stack.cpp
+  s_b26f0c52c38e12::t_03e458935f830c 1-2,117,134,447-448,1115-1116,1132,1312-1317,1337,1535,1538,1542-1544,1548-1554,1562-1566,1574-1617,1619,1642-1650,1921,1979-1980,1986-2007,2027,2945-2946,2949,2951,2967-2968,3020-3021,3029-3032,3102-3103,3161-3162,3605,3610-3615,3623,3627,3642,3644,3648,3651,4300-4303,4635,4672-4678,4724-4730,4813-4814,4892-4896,4950-4954,6639-6648,6659-6660
+native/src/target.cpp
+  s_b26f0c52c38e12::t_00e21ef3f057ec 1,4824-4825,5619-5631,7434-7435,9544-9549,10983-10987,11033,11537-11541,11546-11547,11549,11552,12143,12402-12403,12415-12418,12483-12489
+native/tests/test_hc_rows.cpp
+  s_b26f0c52c38e12::t_af474a84ddb9ff 120-121,197-779,782,784-785,790
+native/tests/test_metal32_portability.cpp
+  s_b26f0c52c38e12::t_bad1e8c9018062 2635-3444,3491-3492
+native/tests/test_moe_mm_many_gpu.cpp
+  s_b26f0c52c38e12::t_573279825cd623 676-841,844-847,859
+native/tests/test_prefill_residual.cpp
+  s_b26f0c52c38e12::t_fc3daf834b2ee1 517-669,672,706
+native/tests/test_shared_prefix_restore.cpp
+  s_b26f0c52c38e12::t_eddd24dbec5dc2 1,24-42,346-375,1157
+native/third_party/sources.json
+  s_b26f0c52c38e12::t_548c1c1cb7fc52 411,423
+pyproject.toml
+  s_b26f0c52c38e12::t_d065df758f35bf 7
+rust/Cargo.lock
+  s_b26f0c52c38e12::t_00cb185780aba3 293,300,305,312,321,336,343,350,360,369,383,387,391,400
+rust/Cargo.toml
+  s_b26f0c52c38e12::t_1ce775fb8b6a23 21
+rust/crates/tokspur-cli/Cargo.toml
+  s_b26f0c52c38e12::t_7ff6209895dc5a 19
+rust/crates/tokspur-cli/src/lib.rs
+  s_b26f0c52c38e12::t_8faa865147576a 28,607,1647,2313-2316,4714-4753
+rust/crates/tokspur-cli/src/pack_command.rs
+  s_b26f0c52c38e12::t_4ee488a9bdd37a 256-262,307,312-324
+rust/crates/tokspur-cli/src/serve.rs
+  s_b26f0c52c38e12::t_7b2e7ae41789e5 23,412,436,772-777,779,809-812,1286,1290,1296-1300
+rust/crates/tokspur-cli/tests/cli_lifecycle.rs
+  s_b26f0c52c38e12::t_901a90dd75ab74 393-394,396-399,402-407,482-486,1266-1303,1358-1372,1421-1469,1485-1489,1491,2635-2642
+rust/crates/tokspur-gguf/src/file.rs
+  s_b26f0c52c38e12::t_40953744e08ba0 56-59
+rust/crates/tokspur-gguf/src/lib.rs
+  s_b26f0c52c38e12::t_d2cc98da375acc 639-648
+rust/crates/tokspur-pack/src/lib.rs
+  s_b26f0c52c38e12::t_df70aa66cc42c0 11-13,38
+rust/crates/tokspur-pack/src/receipt.rs
+  s_b26f0c52c38e12::t_f74df1d163530e 1-106
+rust/crates/tokspur-server/src/agent_queue.rs
+  s_b26f0c52c38e12::t_9009c0bb727c51 89,129,306-310,350,369-381,397-403,411,1306-1395
+rust/crates/tokspur-server/src/serve.rs
+  s_b26f0c52c38e12::t_4c347e5bd351d3 33,1053,1650-1654,1656-1660,2398-2403
+rust/crates/tokspur-server/src/serve/live.rs
+  s_b26f0c52c38e12::t_93f0c91d3164b8 84,101-104,106-108,258,404,438-442,446-460,638-689,693,702,910-916,920,1097-1101,1137-1153,1168-1176,1188-1199,1217-1225,1251-1259,1345-1347,1421-1423,1457-1459,1469-1471,1633,1709,1986-1988,2181-2209,2308-2313,2322,2327-2329,2911-2925,2983-2988,3151,3157-3160,3963-4179,5119-5123,5757-5803
+rust/crates/tokspur-sys/src/fd.rs
+  s_b26f0c52c38e12::t_48c41780adf291 236-237
+rust/crates/tokspur-wire/src/dflash2.rs
+  s_b26f0c52c38e12::t_46d7b36c901a0b 1-69
+rust/crates/tokspur-wire/src/lib.rs
+  s_b26f0c52c38e12::t_2db9727812f8f2 7
+rust/crates/tokspur-wire/src/mtp_wire.rs
+  s_b26f0c52c38e12::t_12ff16d91b23fa 261-273,338-341,786-807,999-1002,1241-1257,1264,1488,1808,1864-1865,1867,1888,1892,1901-1905,1913,1916,1921,1925,1940,2254,2260-2265,2614-2632,2653-2689
+rust/crates/tokspur-wire/src/worker.rs
+  s_b26f0c52c38e12::t_6bf640e5c7dd16 527-531,533-541,543,593,686-697,709-736,2430,2567,3800-3867,3991-4022
+rust/crates/tokspur-wire/src/worker/live_lanes.rs
+  s_b26f0c52c38e12::t_c15a139b2fb1d0 9-10,29,269-282,359-365,595-596,742-745,833,838-843,1019-1096,1098-1100,1176-1181,1244-1249,1497,1537-1550,1552-1553,1565,1578,1658-1686,1756-1801
+rust/crates/tokspur-wire/tests/anchor_publication.rs
+  s_b26f0c52c38e12::t_8aec6277b8e168 1-256
+rust/crates/tokspur-wire/tests/host.rs
+  s_b26f0c52c38e12::t_70d781f26eb833 1-14
+rust/crates/tokspur-wire/tests/host/draft.rs
+  s_b26f0c52c38e12::t_8d6f991fc44d9b 1-85
+rust/crates/tokspur-wire/tests/host/group.rs
+  s_b26f0c52c38e12::t_9e9b30f7ec1850 1-134
+rust/crates/tokspur-wire/tests/host/owner.rs
+  s_b26f0c52c38e12::t_d999fbd58f8701 1-119
+rust/crates/tokspur-wire/tests/host/prefix.rs
+  s_b26f0c52c38e12::t_76975e485aa5d9 1-216
+rust/crates/tokspur-wire/tests/host/reference.rs
+  s_b26f0c52c38e12::t_eccf063b5f829d 1-392
+rust/crates/tokspur-wire/tests/retention.rs
+  s_b26f0c52c38e12::t_74e303544ffc53 1-193
+rust/tools/diff/anchor_publication.cpp
+  s_b26f0c52c38e12::t_a728bd5c2af28d 1-59
+rust/tools/diff/anchor_publication.sh
+  s_b26f0c52c38e12::t_af70ebdb2325e3 1-11
+rust/tools/diff/chat-response/Cargo.lock
+  s_b26f0c52c38e12::t_bff6148e15595d 7,11,15
+rust/tools/diff/host.cpp
+  s_b26f0c52c38e12::t_312cca7bd3e91c 1-193
+rust/tools/diff/host.sh
+  s_b26f0c52c38e12::t_28b652c808ebd9 1-34
+rust/tools/diff/retention.cpp
+  s_b26f0c52c38e12::t_c48259c3b572a9 1-48
+rust/tools/diff/retention.sh
+  s_b26f0c52c38e12::t_2f7ee78618fe09 1-9
+rust/tools/diff/vocab_gather.cpp
+  s_b26f0c52c38e12::t_bb6c90a332fbf5 1-30
+rust/tools/diff/vocab_gather.sh
+  s_b26f0c52c38e12::t_904cc50df3591a 1-10
+src/tokspur/__init__.py
+  s_b26f0c52c38e12::t_5cd6fca23e340c 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea073713b5466f3b9ca5a8566143bf5bffe8082c",
+  "prompts": {},
+  "sessions": {
+    "s_b26f0c52c38e12": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c6b1-e730-71d3-8c1a-82f99d5eced1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
