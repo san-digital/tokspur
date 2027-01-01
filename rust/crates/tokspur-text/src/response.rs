@@ -463,6 +463,7 @@ pub struct ResponseParser {
     visible: bool,
     /// No answer text has followed the reasoning yet. The line breaks there separate the two and belong to neither.
     separator: bool,
+    reasoning_separator: Vec<u8>,
     had_calls: bool,
     executor_parameters: bool,
     token_framing: bool,
@@ -566,6 +567,7 @@ impl ResponseParser {
             thought: initial_thinking,
             visible: false,
             separator: false,
+            reasoning_separator: Vec::new(),
             had_calls: false,
             executor_parameters,
             token_framing: false,
@@ -888,6 +890,11 @@ impl ResponseParser {
         Ok(())
     }
 
+    /// Line breaks consumed after the thinking close, including runs split across token boundaries.
+    pub fn reasoning_separator(&self) -> &[u8] {
+        &self.reasoning_separator
+    }
+
     fn consume_separator(&mut self, final_input: bool) -> bool {
         let mut rest = self.pending.as_slice();
         while let [b'\n', tail @ ..] | [b'\r', b'\n', tail @ ..] = rest {
@@ -895,7 +902,9 @@ impl ResponseParser {
         }
         // Keep a trailing CR until the next byte or end of input distinguishes it from CRLF.
         self.separator = rest.is_empty() || (!final_input && rest == b"\r");
-        self.pending.drain(..self.pending.len() - rest.len());
+        let consumed = self.pending.len() - rest.len();
+        self.reasoning_separator
+            .extend(self.pending.drain(..consumed));
         !self.separator
     }
 

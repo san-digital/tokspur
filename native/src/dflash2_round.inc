@@ -238,7 +238,7 @@ if (dflash2 && mtp_depth == 7) {
             prop_ids.push_back(Json::integer(lookup_round ? lookup_proposed[t] : draft.proposals[t].selected));
         for (uint32_t t = 0; t < draft.evaluated_proposals; ++t)
             confs.push_back(number(draft.confidences[t]));
-        for (const double c_val : dflash2->verify_budget().costs())
+        for (const double c_val : dflash2->verify_budget().costs(dflash2->cost_profile()))
             costs_arr.push_back(number(c_val));
         round_obj.emplace_back("proposed_ids", Json(std::move(prop_ids)));
         round_obj.emplace_back("logical_width", Json::integer(1u + k));

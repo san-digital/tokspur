@@ -2174,7 +2174,7 @@ mod tests {
         assert_eq!(sizes("draft", false), [1]);
         // The MTP sidecar, then the DFlash2 checkpoint a receipt may name instead.
         assert_eq!(sizes("draft", true), [1, 2]);
-        // Primary 62320e2 (wiseft50-block8) plus v0.6.0 (f951d24), v0.5.0 (1ddcc67) and v0.4.0 (dd826e3) variants.
+        // WiSE-FT50 and the three earlier releases.
         assert_eq!(sizes("dflash2_draft", false), [2, 2, 2, 2]);
     }
 
@@ -2272,6 +2272,26 @@ mod tests {
                 let checkpoint = select_dflash2_checkpoint(profile, Some(name)).unwrap();
                 assert!(checkpoint.managed_leaf().unwrap().ends_with(name));
             }
+        }
+    }
+
+    #[test]
+    fn flash_next_primary_pins_the_block_16_config() {
+        let profile = parse_json_limited(
+            include_bytes!("../../../../profiles/flash-next-assets.json"),
+            JsonLimits::new(MAX_JSON_FILE, 500_000, 64),
+        )
+        .unwrap();
+        let primary = select_dflash2_checkpoint(&profile, None).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/flash-next-dflash2/config.json");
+        assert_eq!(json_str(&primary.files[0], "name").unwrap(), "config.json");
+        verify_asset(&path, &primary.files[0]).unwrap();
+        let config = read_json_file(&path).unwrap();
+        let draft = config.find("dflash_config").unwrap().unwrap();
+        assert_eq!(json_u64(draft, "block_size").unwrap(), 16);
+        for retired in ["wiseft50-block8", "wiseft50-block16"] {
+            assert!(select_dflash2_checkpoint(&profile, Some(retired)).is_err());
         }
     }
 

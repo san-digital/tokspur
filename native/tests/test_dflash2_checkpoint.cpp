@@ -182,6 +182,13 @@ void interior_prefill_point() {
 }
 
 void checkpoint_identity() {
+    for (const uint32_t block : {8u, 16u}) {
+        using Profile = DFlash2VerifyCostProfile;
+        check(dflash2_cost_profile(block, false, true) == (block == 16u ? Profile::flash_next : Profile::legacy), "Flash-Next M8 seed profile");
+        check(dflash2_cost_profile(block, false, false) == Profile::legacy, "portable Flash-Next seed profile");
+        for (const bool m8 : {true, false})
+            check(dflash2_cost_profile(block, true, m8) == (block == 8u ? Profile::qwen4 : Profile::legacy), "Qwen4 seed profile");
+    }
     check(dflash2_checkpoint_identity_required(true), "SSD checkpoint skipped its full weight identity");
     check(dflash2_checkpoint_identity_required(false) == !bounded_work, "uncached identity policy differs");
     unsigned calls = 0;

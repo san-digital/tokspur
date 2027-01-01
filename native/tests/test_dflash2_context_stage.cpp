@@ -311,6 +311,26 @@ void check_greedy_cost_isolation() {
     check(sampled.costs() == initial && !sampled.cycles(), "prior generation costs retained");
 }
 
+void check_sampled_clamp() {
+    using Profile = DFlash2VerifyCostProfile;
+    const std::array<float, DFlash2VerifyBudget::kPositions> conf{};
+    for (auto profile : {Profile::legacy, Profile::qwen4, Profile::flash_next}) {
+        DFlash2VerifyBudget prior;
+        prior.observe(conf, 8u, 0u, 10.0, false, profile);
+        const double expected = prior.costs(profile)[4];
+        const auto after = [&](double ms) {
+            auto budget = prior;
+            budget.observe(conf, 4u, 0u, ms, false, profile);
+            return budget.costs(profile);
+        };
+        check(after(0.0) == prior.costs(profile), "untimed feedback changed sampled costs");
+        check(after(0.01) == after(0.5 * expected) && after(0.01) != after(0.51 * expected),
+              "sampled lower clamp differs from active profile");
+        check(after(1000.0) == after(2.0 * expected) && after(1000.0) != after(1.99 * expected),
+              "sampled upper clamp differs from active profile");
+    }
+}
+
 void check_sampled_cost_history() {
     const SamplingPolicy sampled{.temperature = 0.7};
     for (auto profile : {DFlash2VerifyCostProfile::qwen4, DFlash2VerifyCostProfile::flash_next}) {
@@ -324,8 +344,8 @@ void check_sampled_cost_history() {
             check(dflash2_choose_verify_rows(conf, grouped, options) == width, "sampled grouped history");
             const double ms = width == 2 ? 12.0 : 25.0;
             const auto proposals = std::span(conf).first<7>();
-            solo.observe(proposals, width, 0, ms);
-            grouped.observe(proposals, width, 0, dflash2_observation_ms(ms, sampled));
+            solo.observe(proposals, width, 0, ms, true, profile);
+            grouped.observe(proposals, width, 0, dflash2_observation_ms(ms, sampled), true, profile);
             ++options.base_position;
         }
         const auto resumed = grouped;
@@ -621,6 +641,7 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "usage: test-dflash2_context_stage METALLIB");
         check_greedy_cost_isolation();
+        check_sampled_clamp();
         check_sampled_cost_history();
         check_dflash2_verify_budget_save_restore();
         check_dflash2_bf16_kernel(argv[1]);

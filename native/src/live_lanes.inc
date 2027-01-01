@@ -91,6 +91,7 @@ struct LivePacketImage {
 #endif
 };
 std::array<std::unique_ptr<LivePacketImage>, 8> live_images;
+const auto s0_pending_plans = s0_timing ? std::make_unique<std::array<double, 8>>() : nullptr;
 std::optional<size_t> live_index;
 FlashReferenceRows live_reference{};
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
@@ -838,7 +839,7 @@ const auto live_command = [&](const Json& body) -> Json {
                     prop_ids.push_back(Json::integer(pr.candidates[t]));
                 for (uint32_t t = 0; t < pr.draft.evaluated_proposals; ++t)
                     confs.push_back(number(pr.draft.confidences[t]));
-                for (const double c_val : dflash2->verify_budget().costs())
+                for (const double c_val : dflash2->verify_budget().costs(dflash2->cost_profile()))
                     costs_arr.push_back(number(c_val));
                 round_obj.emplace_back("slot", Json::integer(pr.slot));
                 round_obj.emplace_back("proposed_ids", Json(std::move(prop_ids)));
@@ -940,16 +941,14 @@ const auto live_command = [&](const Json& body) -> Json {
             }
             if (s0_timing) {
                 const uint32_t passes = packed_group_cnt + solo_verify_cnt + single_cnt;
-                (*s0_jobs)[0].record_round(passes, milliseconds(round_started));
-                std::vector<uint8_t> call_widths;
-                call_widths.reserve(active_cnt);
+                auto& leader = (*s0_jobs)[0];
+                leader.record_round(passes, milliseconds(round_started), live_grouped_decode && !live_suffix.group);
                 for (uint32_t a = 0; a < active_cnt; ++a) {
                     const auto& pr = preps[a];
                     const uint32_t lw = pr.is_ordinary ? 1u : 1u + pr.k;
                     (*s0_jobs)[pr.job_idx].record_lane(lw, passes);
-                    call_widths.push_back(uint8_t(lw));
+                    leader.record_leader_lane(lw, pr.slot, pr.slot == *live_index);
                 }
-                (*s0_jobs)[0].leader_call_widths.push_back(std::move(call_widths));
             }
             for (uint32_t g_idx = 0; g_idx < packed_group_cnt; ++g_idx) {
                 const auto& grp = packed_groups[g_idx];
@@ -986,18 +985,16 @@ const auto live_command = [&](const Json& body) -> Json {
                 const auto gres = stack.verify_sampled8_live_group(std::span(gin).first(grouped_cnt), {}, group_policy.rows);
                 const double packed_subpass_wall = milliseconds(group_verify_started);
                 if (s0_timing) {
-                    auto& leader = (*s0_jobs)[0];
-                    ++leader.leader_packed_subpasses;
-                    leader.leader_packed_subpass_wall_ms += packed_subpass_wall;
-                    leader.leader_packed_subpass_gpu_ms += gres.verification.gpu_ms + gres.recovery.gpu_ms;
-                    ++leader.leader_packed_total_rows_hist.at(gres.total_steps);
+                    S0GroupPass pass{packed_subpass_wall, gres.verification, gres.recovery};
                     for (uint32_t v_i = 0; v_i < grouped_cnt; ++v_i) {
+                        pass.add_lane(grouped_order[v_i], gres.lanes[v_i].committed);
                         auto& sg = (*s0_jobs)[preps[grouped_order[v_i]].job_idx];
                         ++sg.lane_packed_rounds;
                         if (grouped_cnt == 2u) ++sg.lane_packed_2lane_rounds;
                         else if (grouped_cnt == 3u) ++sg.lane_packed_3lane_rounds;
                         else if (grouped_cnt >= 4u) ++sg.lane_packed_4lane_rounds;
                     }
+                    (*s0_jobs)[0].record_packed(gres.total_steps, pass);
                 }
                 const double shared_round_wall = (packed_group_cnt == 1 && solo_verify_cnt == 0 && single_cnt == 0)
                     ? milliseconds(round_started)
@@ -1226,8 +1223,8 @@ const auto live_command = [&](const Json& body) -> Json {
                 const double solo_wall = milliseconds(solo_started);
                 const double r_wall = pr.draft_wall + solo_wall;
                 if (s0_timing) {
-                    (*s0_jobs)[0].record_solo((*s0_jobs)[pr.job_idx], verify_cnt, solo_wall,
-                        verified.verification.gpu_ms + verified.recovery.gpu_ms);
+                    (*s0_jobs)[0].record_solo((*s0_jobs)[pr.job_idx], verify_cnt, a, verified.committed,
+                        solo_wall, verified.verification, verified.recovery);
                 }
                 const double obs_ms = dflash2_observation_ms(r_wall, sampler.options().policy);
                 if (!pr.lookup_round) {
@@ -1334,7 +1331,7 @@ const auto live_command = [&](const Json& body) -> Json {
                 const auto& committed = retained.get(stack.position());
                 const double single_wall = milliseconds(single_started);
                 const double s_wall = pr.draft_wall + single_wall;
-                if (s0_timing) (*s0_jobs)[0].record_single((*s0_jobs)[pr.job_idx], single_wall);
+                if (s0_timing) (*s0_jobs)[0].record_single((*s0_jobs)[pr.job_idx], a, single_wall);
                 if (!pr.is_ordinary) {
                     const double obs_ms = dflash2_observation_ms(s_wall, sampler.options().policy);
                     dflash2->observe_verify_round_any(pr.draft.confidences, 1u, 0u, obs_ms, true);
@@ -1395,6 +1392,7 @@ const auto live_command = [&](const Json& body) -> Json {
             dflash2->select_live_lane(jb.slot);
             swap_slot_cpu(img);
 
+            const auto finish_started = s0_timing ? Clock::now() : Clock::time_point{};
             const bool lane_live_round = !jb.stop_id && jb.generated.size() < mtp_generation.remaining() &&
                 !concurrent_state_proof && !profiling && counter_sampling == ProfileMode::disabled;
             if (dflash2->deferred_context() && (!lane_live_round || mtp_generation.stop_queued())) {
@@ -1415,6 +1413,10 @@ const auto live_command = [&](const Json& body) -> Json {
                 sync_parked_lane_tokens(lane_tokens, lane_tokens_valid, {}, jb.generated, 0, 0, pos);
             }
 
+            if (s0_timing) {
+                ++s0_turn.group.lane_packets;
+                s0_turn.group.lane_finish_wall_ms += milliseconds(finish_started);
+            }
             Json lane_done;
             if (lane_live_round) {
                 static_cast<void>(gpu.last_profile());
@@ -1686,6 +1688,7 @@ const auto live_command = [&](const Json& body) -> Json {
             {"rows", Json::integer(ids.size())}, {"live_root", *root}});
     }
     if (request) {
+        const auto plan_started = s0_timing ? Clock::now() : Clock::time_point{};
         require(!live_suffix.group && live_gpu_lanes && live_index && !overlap_prefill && native_prefill_final_logits &&
                 shared_prefix_cache_enabled && !mtp_generation.active(),
                 "live plans require a selected, idle DFlash2 slot");
@@ -1809,6 +1812,7 @@ const auto live_command = [&](const Json& body) -> Json {
             reply.emplace_back("live_root", *root);
             reply.emplace_back("inherited", Json::integer(plan.inherited()));
         }
+        if (s0_timing) (*s0_pending_plans)[*live_index] = milliseconds(plan_started);
         return Json(std::move(reply));
     }
     // Ordinary commands already enforce file identity and memory guards.

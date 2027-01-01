@@ -720,6 +720,14 @@ impl ModelChatRenderer {
             Self::Qwen4 => qwen4::render(request),
         }
     }
+
+    /// Render an admitted session, including the server's candidate for a cache hit.
+    pub fn render_session(&self, request: &Json) -> Result<RenderedChat, ChatError> {
+        match self {
+            Self::FlashNext(renderer) => renderer.render_history(request, true),
+            Self::Qwen4 => qwen4::render(request),
+        }
+    }
 }
 
 /// `ChatRenderer`: renders chat requests with the pinned template's literals.
@@ -750,6 +758,10 @@ impl ChatRenderer {
     }
 
     pub fn render(&self, request: &Json) -> Result<RenderedChat, ChatError> {
+        self.render_history(request, false)
+    }
+
+    fn render_history(&self, request: &Json, session: bool) -> Result<RenderedChat, ChatError> {
         for (name, _) in request.object()? {
             require(
                 matches!(
@@ -779,6 +791,10 @@ impl ChatRenderer {
         let parse_arguments = option(request, "parse_tool_arguments", true)?;
         for message in &mut messages {
             let assistant = role(message)? == b"assistant";
+            require(
+                message.find("reasoning_separator")?.is_none() || (session && assistant),
+                "reserved assistant field",
+            )?;
             scalar_str(&content(message.find("content")?)?)?;
             if parse_arguments && assistant {
                 *message = normalize_arguments(message, &mut result.parsed_tool_arguments)?;
@@ -913,20 +929,41 @@ impl ChatRenderer {
             } else if who == b"assistant" {
                 output.add(b"<|im_start|>assistant\n")?;
                 if preserve || i > last_query {
-                    let mut reasoning = Vec::new();
-                    if let Some(value) = message
+                    let reasoning = message
                         .find("reasoning_content")?
                         .filter(|value| !value.is_null())
-                    {
-                        reasoning = chat_trim(value.string()?)?;
-                    }
+                        .map(Json::string)
+                        .transpose()?
+                        .unwrap_or_default();
                     output.add(b"<think>\n")?;
-                    output.literal(&reasoning)?;
-                    output.add(b"\n</think>\n\n")?;
+                    if let Some(separator) = message.find("reasoning_separator")? {
+                        let bytes = separator.string()?;
+                        require(
+                            bytes.iter().all(|c| matches!(c, b'\n' | b'\r')),
+                            "invalid reasoning separator",
+                        )?;
+                        output.literal(reasoning)?;
+                        output.add(b"</think>")?;
+                        output.add(bytes)?;
+                    } else {
+                        output.literal(&chat_trim(reasoning)?)?;
+                        output.add(b"\n</think>\n\n")?;
+                    }
                 }
-                output.literal(&text)?;
-                if let Some(value) = message.find("tool_calls")?.filter(|value| !value.is_null()) {
-                    let calls = value.array()?;
+                let calls = message
+                    .find("tool_calls")?
+                    .filter(|value| !value.is_null())
+                    .map(Json::array)
+                    .transpose()?;
+                // The echoed content already contains the bytes before the first tool call.
+                let replay_call = calls.is_some_and(|list| !list.is_empty())
+                    && message.find("reasoning_separator")?.is_some();
+                if replay_call {
+                    output.literal(&content(message.find("content")?)?)?;
+                } else {
+                    output.literal(&text)?;
+                }
+                if let Some(calls) = calls {
                     require(calls.len() <= 128, "too many tool calls")?;
                     for (call_index, call) in calls.iter().enumerate() {
                         let function = call.find("function")?.unwrap_or(call);
@@ -937,7 +974,7 @@ impl ChatRenderer {
                         safe_name(name.string()?, true)?;
                         output.add(if call_index != 0 {
                             b"\n<tool_call>\n<function=".as_slice()
-                        } else if !text.is_empty() {
+                        } else if !replay_call && !text.is_empty() {
                             b"\n\n<tool_call>\n<function="
                         } else {
                             b"<tool_call>\n<function="
@@ -1121,6 +1158,19 @@ mod tests {
 
     fn deep(levels: usize) -> Json {
         (0..levels).fold(Json::Null, |inner, _| Json::Array(vec![inner]))
+    }
+
+    #[test]
+    fn separator_override_is_reserved_for_admitted_history() {
+        let model = ModelChatRenderer::FlashNext(renderer());
+        for (separator, accepted) in [("\\r\\n", true), ("visible", false)] {
+            let request = format!(
+                r#"{{"messages":[{{"role":"user","content":"T"}},{{"role":"assistant","reasoning_content":"why ","content":"yes","reasoning_separator":"{separator}"}}]}}"#
+            );
+            let request = tokspur_json::parse_json(request.as_bytes()).unwrap();
+            assert!(model.render(&request).is_err());
+            assert_eq!(model.render_session(&request).is_ok(), accepted);
+        }
     }
 
     #[test]

@@ -2528,7 +2528,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         ServeCodec {
             render: Box::new(move |input| {
                 renderer
-                    .render(input)
+                    .render_session(input)
                     .map_err(|error| ServeError::Text(Box::new(error)))
             }),
             encode: Box::new(move |input| {

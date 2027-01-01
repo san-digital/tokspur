@@ -323,7 +323,7 @@
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "1af69a7995b6edbdf3eee571ba38b9fe342ceb6ff2ccdc5216567e7644fffe55",
+      "sha256": "085a8e5b7b2b8a73d205fcde6a877edecc0ac806fbf7b24c885eb3a182967431",
       "sources": [
         "llama.cpp"
       ],
@@ -408,7 +408,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "32bde3366ceecdfc558b17fc00cb37e5517773402c8665d40ff0d7908dbb0fed",
+      "sha256": "46e3661f9975143cb79549979ff3d540a23f38cb9baec8dc738c7c3ca0952d6b",
       "sources": [
         "Splash"
       ],
@@ -416,11 +416,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 3135
+      "lines": 3134
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "2022154985bbf7e09f2ed709970a5b9cb6bb55f298984a2fbf6976fdd053f3aa",
+      "sha256": "1fa09d6f94a68dee16351a05d68a6b89035408023621bfeda1d90940c76aa21f",
       "sources": [
         "Splash"
       ],
@@ -428,7 +428,7 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 597
+      "lines": 604
     },
     {
       "path": "native/kernels/gemv.metal",

@@ -1542,6 +1542,7 @@ impl FirstOutput {
 // changing background_quanta. Bind the snapshot to the submitted packet.
 struct ChargedOutput {
     packet: u64,
+    output_index: Option<usize>,
     saw_mtp: bool,
     timing: FirstOutput,
 }
@@ -1678,6 +1679,7 @@ impl Stats {
         if self.first_charged.is_none() {
             self.first_charged = Some(ChargedOutput {
                 packet: self.packets,
+                output_index: None,
                 saw_mtp: false,
                 timing: FirstOutput {
                     wait_ns,
@@ -1721,8 +1723,12 @@ impl Stats {
     // Packet timing is diagnostic only. Count complete triples so an
     // absent or invalid duration cannot masquerade as a faster round.
     fn observe_output(&mut self, reply: &Json) {
-        if let Some(slot) = self.first_frontiers.get_mut(self.output_count) {
-            self.output_count += 1;
+        let index = self.output_count;
+        self.output_count += 1;
+        if let Some(first) = self.charged_packet() {
+            first.output_index = Some(index);
+        }
+        if let Some(slot) = self.first_frontiers.get_mut(index) {
             *slot = (|| {
                 let generation = reply.find("native_mtp_generation").ok()??;
                 let count = |key| generation.find(key).ok()??.unsigned_integer().ok();
@@ -1746,8 +1752,9 @@ impl Stats {
 
     fn first_output_packets(&self) -> Json {
         Json::Array(
-            self.first_frontiers[..self.output_count]
+            self.first_frontiers
                 .iter()
+                .take(self.output_count)
                 .map(|values| {
                     values.map_or(Json::Null, |[committed, emitted, overflow]| {
                         Json::new_object([
@@ -2804,6 +2811,21 @@ impl<'a, 'w> Dispatch<'a, 'w> {
                             .first_output
                             .as_ref()
                             .map_or(Json::Null, FirstOutput::json),
+                    ),
+                    (
+                        "first_charged_packet",
+                        stats
+                            .first_charged
+                            .as_ref()
+                            .map_or(Json::Null, |p| Json::integer(p.packet)),
+                    ),
+                    (
+                        "first_charged_output_index",
+                        stats
+                            .first_charged
+                            .as_ref()
+                            .and_then(|p| p.output_index)
+                            .map_or(Json::Null, |i| Json::integer(i as u64)),
                     ),
                     (
                         "first_charged",
@@ -4170,6 +4192,7 @@ mod tests {
         let Some(first) = stats.first_charged else {
             panic!("missing first charged packet")
         };
+        assert_eq!((first.packet, first.output_index), (2, Some(1)));
         assert_eq!((first.timing.wait_ns, first.timing.command_ns), (70, 60));
         assert_eq!(first.timing.batch, Some([5_000_000, 3_000_000, 2_000_000]));
         assert_eq!(

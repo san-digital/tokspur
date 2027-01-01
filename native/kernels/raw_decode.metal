@@ -219,7 +219,7 @@ static inline void grouped_raw_q4_k_tile(device const uchar* weights, device con
     const ushort ix = dot_lane / 8u, iq = (dot_lane % 8u) / 4u, ir = dot_lane % 4u;
     const uint nb = a.columns / 256u;
     constexpr ushort Rows = Outputs * (GateUp ? 2u : 1u);
-    constexpr uint MaxBatch = GateUp ? 2u : (Lanes == 16u ? 8u : 4u);
+    constexpr uint MaxBatch = (GateUp || Lanes == 16u) ? 2u : 4u;
 
     for (uint sub = 0u; sub < tile_n; sub += MaxBatch) {
         const uint nt = min(MaxBatch, tile_n - sub);

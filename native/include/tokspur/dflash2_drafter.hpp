@@ -72,6 +72,12 @@ enum class DFlash2VerifyCostProfile : uint8_t {
     flash_next = 2,
 };
 
+[[nodiscard]] constexpr DFlash2VerifyCostProfile dflash2_cost_profile(uint32_t block, bool qwen4, bool nax_m8) noexcept {
+    if (qwen4 && block == 8u) return DFlash2VerifyCostProfile::qwen4;
+    if (!qwen4 && block == 16u && nax_m8) return DFlash2VerifyCostProfile::flash_next;
+    return DFlash2VerifyCostProfile::legacy;
+}
+
 // Adapted from incoai/splash 1.4.0 runtime/model/VerifyBudget.hpp (Apache-2.0).
 class DFlash2VerifyBudget {
 public:
@@ -123,7 +129,8 @@ public:
         DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy) const;
 
     void observe(std::span<const float, kPositions> confidences, uint32_t verify_rows, uint32_t accepted,
-                 double milliseconds, bool record_labels = true);
+                 double milliseconds, bool record_labels = true,
+                 DFlash2VerifyCostProfile profile = DFlash2VerifyCostProfile::legacy);
     void reset() noexcept {
         acceptance_ = Acceptance{};
         cost_ = CostStats{};
@@ -270,6 +277,7 @@ public:
     void set_max_drafts(uint32_t max_drafts);
     [[nodiscard]] uint32_t max_drafts() const noexcept { return max_drafts_; }
     [[nodiscard]] uint32_t checkpoint_block_size() const noexcept { return checkpoint_block_size_; }
+    [[nodiscard]] DFlash2VerifyCostProfile cost_profile() const;
     [[nodiscard]] uint32_t effective_max_drafts() const noexcept;
     [[nodiscard]] uint32_t burst_max_drafts() const noexcept;
     void reset_burst_streak() noexcept { consecutive_full_accepts_ = 0; optimistic_burst_ = false; }
