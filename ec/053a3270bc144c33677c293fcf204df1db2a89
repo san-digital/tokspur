@@ -1,0 +1,19 @@
+rust/tools/diff/host.cpp
+  s_b26f0c52c38e12::t_5b588f32c0df68 26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ec053a3270bc144c33677c293fcf204df1db2a89",
+  "prompts": {},
+  "sessions": {
+    "s_b26f0c52c38e12": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c6b1-e730-71d3-8c1a-82f99d5eced1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Lee Crossley <leee@hotmail.co.uk>"
+    }
+  }
+}
