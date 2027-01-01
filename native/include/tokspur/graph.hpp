@@ -181,6 +181,7 @@ enum class PleGateTransform : uint32_t { plain, signed_root };
 enum class Q8GemvRg4Mode : uint8_t { off = 0, on = 1, wide = 2 };
 enum class Q8ThreeMsgMode : uint8_t { off = 0, on = 1, wide = 2 };
 enum class PrefillM64Mode : uint8_t { off = 0, on = 1, short_only = 2 };
+enum class Qwen4InterlayerRmsMode : uint8_t { nax = 0, off = 1, force_f32 = 2 };
 
 struct GraphMemory {
     uint64_t budget = 0;
@@ -863,8 +864,11 @@ public:
     [[nodiscard]] uint32_t dense_mm_q8_dispatches(uint32_t columns) const;
     [[nodiscard]] uint32_t dense_mm_bf16_dispatches(uint32_t columns, bool reuse_bf16 = false) const;
     [[nodiscard]] bool can_reuse_nax_dense_bf16(GpuRowsF32 input) const;
+    [[nodiscard]] bool can_reuse_hc_norm_bf16(GpuRowsF32 input, GpuView explicit_bf16 = {}) const;
     void invalidate_nax_dense_bf16();
     [[nodiscard]] bool can_emit_hc_norm_bf16(uint32_t width, uint32_t rows) const;
+    [[nodiscard]] bool can_emit_qwen4_hc_norm_bf16(uint32_t rows) const;
+    [[nodiscard]] bool can_fuse_qwen4_mixture_hc_rms(uint32_t rows) const;
     [[nodiscard]] bool can_fuse_hc_rms_inject_bf16(uint32_t width, uint32_t rows) const;
     [[nodiscard]] bool can_emit_gdn_gated_bf16(uint32_t width, uint32_t rows) const;
     [[nodiscard]] bool can_emit_nax_swiglu_bf16(uint32_t columns, uint32_t rows) const;
@@ -1002,6 +1006,12 @@ public:
         GpuView next_gains, GpuView next_inject_weights, GpuView next_normalized, GpuView next_inject_out,
         uint32_t selected, uint32_t tokens, float next_epsilon,
         bool bf16_experts = false, bool bf16_only_norm = false);
+    [[nodiscard]] bool can_prefill_mixture_hc_write_rms_2048(uint32_t tokens) const;
+    void prefill_mixture_hc_write_rms_2048_batch(GpuView experts, GpuView weights, GpuView shared, GpuView shared_logit,
+        GpuView streams, GpuView scales, GpuView destination,
+        GpuView next_gains, GpuView next_normalized,
+        uint32_t selected, uint32_t tokens, float next_epsilon,
+        bool bf16_experts = false, GpuView explicit_next_norm_bf16 = {});
     void prefill_router_f32_batch(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
     void prefill_shared_router_f32_batch(GpuView weights, GpuRowsF32 input, GpuView output);
     void prefill_hc_down_batch(GpuView weights, GpuRowsF32 input, GpuRowsF32 output);
@@ -1197,6 +1207,8 @@ public:
     void configure_hc_consumer_fused(bool enabled);
     [[nodiscard]] bool hc_consumer_fused_enabled() const;
     [[nodiscard]] uint64_t hc_consumer_fused_calls() const;
+    void configure_qwen4_interlayer_rms(Qwen4InterlayerRmsMode mode);
+    [[nodiscard]] Qwen4InterlayerRmsMode qwen4_interlayer_rms_mode() const;
     static uint64_t logit_topk_scratch_bytes(uint32_t max_rows, uint32_t max_vocabulary = 1u << 20);
     static uint64_t logit_topk_output_bytes(uint32_t max_rows);
     void prepare_logit_topk();

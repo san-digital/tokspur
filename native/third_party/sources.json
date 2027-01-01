@@ -408,7 +408,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "46e3661f9975143cb79549979ff3d540a23f38cb9baec8dc738c7c3ca0952d6b",
+      "sha256": "0827bbec867180fd608c2bab8ee2bb6996e991289499e08e62539f7b5b8fe89b",
       "sources": [
         "Splash"
       ],
@@ -420,7 +420,7 @@
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "1fa09d6f94a68dee16351a05d68a6b89035408023621bfeda1d90940c76aa21f",
+      "sha256": "dd08018eb6dcd40e57ee7dc5c1e6af3f5dc6b7343222547300932d6853a26327",
       "sources": [
         "Splash"
       ],

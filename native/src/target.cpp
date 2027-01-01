@@ -1,3 +1,4 @@
+#include "tokspur/fresh_turns.hpp"
 #if defined(TOKSPUR_PRIVATE_HTTP_SCALAR_CHANNEL) && defined(TOKSPUR_PRIVATE_BATCH_PHASE_CLOCK) && !defined(TOKSPUR_PRIVATE_DIAGNOSTIC_BATCH_CLOCK)
 #error The closed scalar-channel target must not emit batch-phase-clock metadata.
 #endif
@@ -4820,6 +4821,8 @@ int target_cli(int argc, char** argv) {
     gpu.configure_prefill_swizzle(prefill_swizzle);
     gpu.configure_qsa_prefill_fused(qsa_prefill_fused);
     gpu.configure_hc_consumer_fused(hc_consumer_fused);
+    gpu.configure_qwen4_interlayer_rms(geometry.fused_projections && gpu.supports_metal4()
+        ? Qwen4InterlayerRmsMode::nax : Qwen4InterlayerRmsMode::off);
     gpu.configure_small_gemv(small_gemv_splits);
     gpu.configure_block_gemv(block_gemv_formats);
     if (hc_q8_splits) gpu.configure_hc_q8_splits(hc_q8_splits);
@@ -5613,6 +5616,19 @@ int target_cli(int argc, char** argv) {
         dflash2_tap_dump->write(source, first_position, tokens, std::span(gpu.host_floats(cap.rows), uint64_t(cap.count) * width), width);
     };
 #endif
+    {
+        bool retain_final_streams_default = !use_prefill_nax_4k;
+#ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
+        if (operator_checkpoints.value_or(false)) retain_final_streams_default = true;
+#endif
+#ifdef TOKSPUR_PRIVATE_ROUTE_LOCK
+        if (route_lock_output.has_value() || route_lock_reference.has_value()) retain_final_streams_default = true;
+#endif
+#ifdef TOKSPUR_PRIVATE_KERNEL_SEARCH_CAPTURE
+        if (kernel_search_capture_path.has_value()) retain_final_streams_default = true;
+#endif
+        stack.configure_retain_known_final_streams(retain_final_streams_default);
+    }
 #ifdef TOKSPUR_PRIVATE_MTP_DISPATCH_PROFILE
     TargetMtpProfileSink mtp_profile_sink;
     mtp_profile_sink.boundary = mtp_profile_boundary.value_or(MtpProfileBoundary::dispatch);
@@ -7415,6 +7431,8 @@ int target_cli(int argc, char** argv) {
                         fields.emplace_back("live_repeat_restore_v1", Json(true));
                         fields.emplace_back("live_edit_restore_v1", Json(true));
                         fields.emplace_back("live_page_reservations_v1", Json(true));
+                        if (ple_overlap && geometry.fused_projections && use_prefill_nax_4k)
+                            fields.emplace_back("live_fresh_turns_v1", Json(true));
                         if (ple_overlap && stack_known_cap >= 32)
                             fields.emplace_back("live_suffix_stages_v1", Json(true));
 #if defined(TOKSPUR_PRIVATE_VERIFY_EIGHT) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
@@ -9523,6 +9541,12 @@ int target_cli(int argc, char** argv) {
                 double prefill_gpu_ms = 0.0;
                 double score_head_wall_ms = 0.0;
                 uint32_t chunks_count = 0;
+                struct RestoreRetainFinalStreams {
+                    TextStack& s;
+                    bool prev;
+                    ~RestoreRetainFinalStreams() { s.configure_retain_known_final_streams(prev); }
+                } retain_guard{stack, stack.retain_known_final_streams()};
+                stack.configure_retain_known_final_streams(true);
 
                 for (size_t off = 0, cnt = 0; off < total_preds; off += cnt) {
                     cnt = known_score_rows(stack_known_cap, total_preds - off);
@@ -10956,7 +10980,11 @@ int target_cli(int argc, char** argv) {
                 if (live_suffix.group) {
                     finish_suffix = live_suffix.slot == *live_index;
                     if (finish_suffix) {
-                        require(live_suffix.group + 1 == live_suffix_groups && inherited_field &&
+                        if (live_suffix.fresh_groups) {
+                            require(live_suffix.group + 1 == live_suffix.fresh_groups && !inherited_field && !position && !dflash2->context_len() &&
+                                    job.reset && job.prefill_final && job.tokens.size() == 2048 && !job.generate &&
+                                    !image.binding && plan.pending(), "incomplete independent packet");
+                        } else require(live_suffix.group + 1 == live_suffix_groups && inherited_field &&
                                 job.reset && job.prefill_final && !job.tokens.empty() && !job.generate &&
                                 image.binding && position == image.binding->cut && dflash2->context_len() == position,
                                 "incomplete or invalid staged live suffix");
@@ -11002,6 +11030,7 @@ int target_cli(int argc, char** argv) {
                     live_edit_restore = job.reset && image.edit_hit;
                     if (job.reset && !live_repeat) {
                         if (!live_edit_restore) {
+                            image.earlier_valid = false;
                             image.edit_cut = 0;
                             image.repeat_ids.clear();
                             image.repeat_logits.clear();
@@ -11505,18 +11534,22 @@ int target_cli(int argc, char** argv) {
                                                           utf8_mask.advance_span(0u, job.tokens));
                 if (live_edit_restore) {
                     require(!job.prefill_final && point_end == job.lane_prompt.size() && live_cut > length &&
-                            first_prompt_at == length && length == image.edit_cut && length == image.planned_cut &&
-                            image.edit_widths == image.planned_widths && !image.page_hit &&
+                            (image.earlier_hit
+                                ? (image.earlier_valid && image.plan_earlier && length == 24576 &&
+                                   first_prompt_at > length && first_prompt_at < 28672 && image.earlier_widths == image.proposed_earlier)
+                                : (first_prompt_at == length && length == image.edit_cut && length == image.planned_cut &&
+                                   image.edit_widths == image.planned_widths)) && !image.page_hit &&
                             image.repeat_ids.size() > length &&
                             std::equal(job.tokens.begin(), job.tokens.end(), image.repeat_ids.begin()) &&
                             image.repeat_reference.bits == live_reference.bits && image.repeat_reference.end == live_reference.end &&
                             image.repeat_execution == job.execution && image.repeat_residual == job.residual_reuse &&
-                            image.repeat_policy == kernels && stack.live_edit_point_position() == length &&
-                            dflash2->live_edit_point_position() == length,
+                            image.repeat_policy == kernels && stack.live_edit_point_position(image.earlier_hit) == length &&
+                            dflash2->live_edit_point_position(image.earlier_hit) == length,
                             "stale or incompatible live edit checkpoint");
-                    require(stack.restore_live_edit_point() == length && dflash2->restore_live_edit_point() == length,
+                    require(stack.restore_live_edit_point(image.earlier_hit) == length && dflash2->restore_live_edit_point(image.earlier_hit) == length,
                             "live edit restore lost its frontier");
                     // Don't lend the old prompt to a new request during a partial suffix.
+                    image.earlier_valid = image.earlier_hit = false;
                     image.edit_hit = false;
                     image.edit_cut = 0;
                     image.repeat_ids.clear();
@@ -12107,7 +12140,7 @@ int target_cli(int argc, char** argv) {
                                 base == position && live_cut == base + live_suffix.marker && sampler.matches(base),
                                 "staged live suffix changed its partition");
                         advance_started = Clock::now();
-                        auto result = stack.step_live_suffix(chunk_tokens, {}, {}, live_suffix_groups, live_suffix.marker);
+                        auto result = stack.step_live_suffix(chunk_tokens, {}, {}, live_suffix.fresh_groups ? live_suffix.fresh_groups : live_suffix_groups, live_suffix.marker);
                         require(result.has_value(), "missing final live suffix group");
                         publish_known(std::move(*result), chunk_tokens, base, true, 0);
                         live_suffix = {};
@@ -12366,7 +12399,8 @@ int target_cli(int argc, char** argv) {
             // halves before any private suffix enters a physical projection.
             // A restored slot already owns the right prefix and can reuse it.
             if (live_chunk && !job.prefill_final && !live_edit_restore &&
-                live_images[*live_index]->planned_cut == stack.position()) {
+                (live_images[*live_index]->planned_cut == stack.position() ||
+                 (live_images[*live_index]->plan_earlier && stack.position() == 24576))) {
                 const auto cut = stack.position();
                 require(cut && dflash2->context_len() == cut && live_cut > cut && !inherited_history &&
                         !live_images[*live_index]->binding && shared_prefix_cache.active_valid &&
@@ -12378,9 +12412,10 @@ int target_cli(int argc, char** argv) {
                     mtp_prime_gpu_ms += flush.gpu_ms;
                     mtp_prime_wall_ms += milliseconds(started);
                 }
-                stack.capture_live_edit_point();
-                dflash2->capture_live_edit_point();
-                require(stack.live_edit_point_position() == cut && dflash2->live_edit_point_position() == cut,
+                const bool earlier = cut == 24576 && live_images[*live_index]->plan_earlier;
+                stack.capture_live_edit_point(earlier);
+                dflash2->capture_live_edit_point(earlier);
+                require(stack.live_edit_point_position(earlier) == cut && dflash2->live_edit_point_position(earlier) == cut,
                         "incomplete live edit capture");
                 capture_ms += milliseconds(started);
             }
@@ -12445,6 +12480,13 @@ int target_cli(int argc, char** argv) {
                     image.repeat_residual = stack.known_residual_reuse();
                     image.repeat_logits = retained.get(length).logits;
                     image.repeat_ids = shared_prefix_cache.active_tokens;
+                    image.earlier_valid = false;
+                    if (image.plan_earlier) {
+                        require(stack.live_edit_point_position(true) == 24576 &&
+                                dflash2->live_edit_point_position(true) == 24576, "earlier checkpoint lost");
+                        image.earlier_widths = image.proposed_earlier;
+                        image.earlier_valid = true;
+                    }
                     if (image.planned_cut) {
                         require(stack.live_edit_point_position() == image.planned_cut &&
                                 dflash2->live_edit_point_position() == image.planned_cut,

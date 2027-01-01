@@ -20,6 +20,7 @@ use tokspur_sys::process::{kill, killpg};
 use tokspur_sys::{
     ESRCH, SIGKILL, SIGTERM, install_cli_stop_handlers, restore_cli_signal_handlers, stop_requested,
 };
+use tokspur_wire::dflash2::VerifyRows;
 
 use crate::error::CliError;
 use crate::layout::RuntimeLayout;
@@ -408,67 +409,7 @@ impl fmt::Debug for SpeculativeAsset<'_> {
 }
 
 pub fn is_valid_dflash2_vocab_gather(value: &str, vocabulary: u32) -> bool {
-    if matches!(
-        value,
-        "control32k"
-            | "qwen4-32k"
-            | "qwen4-98k"
-            | "fr48k"
-            | "fr48k-prompt"
-            | "cjk48k"
-            | "cjk64k"
-            | "cjk80k"
-    ) {
-        return vocabulary > 248_076;
-    }
-    if value.is_empty() || value.len() > 65_536 || vocabulary == 0 {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    let mut at = 0usize;
-    let mut prev_last: Option<u32> = None;
-    let mut count: u64 = 0;
-    let parse_num = |pos: &mut usize| -> Option<u32> {
-        let begin = *pos;
-        let mut parsed = 0u64;
-        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-            parsed = parsed * 10 + u64::from(bytes[*pos] - b'0');
-            if parsed >= u64::from(vocabulary) {
-                return None;
-            }
-            *pos += 1;
-        }
-        if *pos == begin || (bytes[begin] == b'0' && *pos - begin > 1) {
-            return None;
-        }
-        Some(parsed as u32)
-    };
-    loop {
-        let Some(first) = parse_num(&mut at) else {
-            return false;
-        };
-        let mut last = first;
-        if at < bytes.len() && bytes[at] == b'-' {
-            at += 1;
-            let Some(end) = parse_num(&mut at) else {
-                return false;
-            };
-            last = end;
-        }
-        if last < first || prev_last.is_some_and(|p| first <= p) {
-            return false;
-        }
-        count += u64::from(last - first) + 1;
-        prev_last = Some(last);
-        if at == bytes.len() {
-            break;
-        }
-        if bytes[at] != b',' {
-            return false;
-        }
-        at += 1;
-    }
-    count >= 256 && count < u64::from(vocabulary) && count.is_multiple_of(32)
+    tokspur_wire::worker::validate_dflash2_vocab_gather(value, vocabulary).is_ok()
 }
 
 fn model_cli_prefix(model: crate::layout::ModelProfile) -> &'static str {
@@ -492,6 +433,7 @@ pub(crate) struct ResolvedPerfEnv {
     pub agent_batch_to_set: Option<&'static str>,
     pub qsa_range: Option<&'static str>,
     pub weight_lease: Option<&'static str>,
+    pub streaming_prefill: bool,
 }
 
 fn read_aliased_cli_env<F>(
@@ -827,7 +769,14 @@ where
             "live forks require --speed-preset --drafter dflash2 --agents 4 --context-length 32768 without --overlap-prefill, batching or a measured controller".to_owned(),
         ));
     }
+    let streaming_prefill = match lookup("TOKSPUR_STREAMING_PREFILL").as_deref() {
+        None => false,
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" && opts.live_forks && model == crate::layout::ModelProfile::Qwen4 => true,
+        _ => return Err(CliError::Validation("TOKSPUR_STREAMING_PREFILL accepts 0 or 1 and requires Qwen4 with --live-forks when enabled".to_owned())),
+    };
     Ok(ResolvedPerfEnv {
+        streaming_prefill,
         agents,
         agents_to_set,
         waiting_to_set,
@@ -856,6 +805,10 @@ pub(crate) fn apply_perf_env(perf: &ResolvedPerfEnv, env: &mut BTreeMap<String, 
     if let Some(v) = perf.agent_batch_to_set {
         env.remove("TOKSPUR_PERF_BATCH");
         env.insert("TOKSPUR_AGENT_BATCH".to_owned(), v.to_owned());
+    }
+    env.remove("TOKSPUR_STREAMING_PREFILL");
+    if perf.streaming_prefill {
+        env.insert("TOKSPUR_STREAMING_PREFILL".to_owned(), "1".to_owned());
     }
     if let Some(v) = perf.weight_lease {
         env.remove("TOKSPUR_PERF_WEIGHT_LEASE");
@@ -1330,23 +1283,21 @@ where
         ));
     }
     if let Some(ref rows_mode) = opts.dflash2_verify_rows {
-        if !matches!(
-            rows_mode.as_str(),
-            "all" | "auto" | "budget" | "auto8" | "budget8"
-        ) {
+        let Some(rows) = VerifyRows::parse(rows_mode.as_bytes()) else {
             return Err(CliError::Validation(format!(
                 "Unsupported dflash2_verify_rows mode: {rows_mode}"
             )));
-        }
+        };
         if opts.drafter != "dflash2" {
             return Err(CliError::Validation(
                 "--native-dflash2-verify-rows requires --drafter dflash2".to_owned(),
             ));
         }
-        if matches!(rows_mode.as_str(), "auto8" | "budget8")
-            && (model != crate::layout::ModelProfile::FlashNext
-                || opts.dflash2_max_drafts.unwrap_or(7) != 7
-                || opts.verify_cost_profile.is_some())
+        if (rows.capped() && model != crate::layout::ModelProfile::FlashNext)
+            || !rows.permits(
+                opts.dflash2_max_drafts.unwrap_or(7),
+                opts.verify_cost_profile.is_some(),
+            )
         {
             return Err(CliError::Validation(
                 "auto8 and budget8 require Flash-Next with seven drafts and no measured cost profile".to_owned(),

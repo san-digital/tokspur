@@ -673,8 +673,178 @@ void prefill_top10_mixture_controls(const char* library){
     release_moe_mm_many_scratch(g,s_cand);
     std::cout<<"PASS prefill_top10_mixture_controls checks="<<checks<<std::endl;
 }
+
+void qwen4_fused_mixture_hc_rms_tie_controls(const char* library) {
+    // Qwen4 2048-channel, 256-expert, top-8 geometry: test exact ties at the 8th selection,
+    // 1-ULP near-ties at the 8th selection, ordered expert IDs, route counts, and untouched
+    // neighbouring rows across stock vs fused encode_moe_mm_many(..., &hc_fusion).
+    constexpr MoeShape shape{2048u, 64u, 256u, 8u};
+    constexpr uint32_t branches = 4u, width = branches * shape.channels; // 8192
+    constexpr uint32_t n = 37u;
+    constexpr float eps = 1e-6f;
+
+    MetalGraph g(library, 768ull << 20);
+    Arena a{g, {}};
+    g.configure_small_gemv(16);
+    g.configure_block_gemv(3);
+    g.configure_prefill_dense_f32(true);
+    g.configure_prefill_grouped_f32(true);
+    if (g.supports_metal4()) {
+        g.configure_prefill_dense_nax(true);
+        g.configure_prefill_grouped_nax(true);
+    } else {
+        g.configure_prefill_dense_staged_f32(true);
+        g.configure_qwen4_interlayer_rms(Qwen4InterlayerRmsMode::force_f32);
+    }
+    g.configure_prefill_hc_rows(true);
+    g.prepare_gdn_chunk();
+
+    auto gate_w = make_matrix(a, 12u, shape.channels, shape.hidden, shape.experts, 101u);
+    auto up_w = make_matrix(a, 13u, shape.channels, shape.hidden, shape.experts, 102u);
+    auto down_w = make_matrix(a, 7u, shape.hidden, shape.channels, shape.experts, 103u);
+    auto sg_w = make_matrix(a, 8u, shape.channels, shape.hidden, 1u, 104u);
+    auto su_w = make_matrix(a, 8u, shape.channels, shape.hidden, 1u, 105u);
+    auto sd_w = make_matrix(a, 8u, shape.hidden, shape.channels, 1u, 106u);
+
+    // Craft router weights depending on channel 0 and channel 1 so we control exact ties and 1-ULP near-ties:
+    // Row 0 (x[0]=1, x[1]=0): experts {2, 19, 41, 88, 144} strictly highest (> 0.5),
+    //   and 6 experts {7, 35, 99, 129, 200, 251} tied at exactly 0.5f for slots 5, 6, 7 (6th..8th selections)!
+    //   Ordered low-ID tie-break MUST select {7, 35, 99} for slots 5..7 and reject {129, 200, 251}.
+    // Row 1 (x[0]=1, x[1]=1): same 5 leaders, {7, 35} at 0.5005f (slots 5, 6), and a 1-ULP near-tie at the 8th slot
+    //   between expert 129 (0.5f + 1 ULP) and expert 99 (0.5f), so expert 129 wins the 8th slot over lower-ID 99!
+    std::vector<float> router(uint64_t(shape.channels) * shape.experts, 0.0f), srouter(shape.channels, 0.0f);
+    for (uint32_t e = 0; e < shape.experts; ++e) {
+        router[uint64_t(e) * shape.channels + 0u] = -1.0f + float(e % 13u) * 0.01f;
+        router[uint64_t(e) * shape.channels + 2u] = float(int((e * 17u) % 31u) - 15) / 64.0f;
+    }
+    const std::array<uint32_t, 5> top5{{2u, 19u, 41u, 88u, 144u}};
+    for (size_t k = 0; k < top5.size(); ++k) {
+        router[uint64_t(top5[k]) * shape.channels + 0u] = 1.0f - float(k) * 0.0625f;
+        router[uint64_t(top5[k]) * shape.channels + 2u] = 0.0f;
+    }
+    const std::array<uint32_t, 6> tied6{{7u, 35u, 99u, 129u, 200u, 251u}};
+    for (uint32_t eid : tied6) {
+        router[uint64_t(eid) * shape.channels + 0u] = 0.5f;
+        router[uint64_t(eid) * shape.channels + 2u] = 0.0f;
+    }
+    // Channel 1 perturbation active only on Row 1 (where x[1] = 1.0f, while Row 0 has x[1] = 0.0f):
+    router[uint64_t(7u) * shape.channels + 1u] = 0.0009765625f;
+    router[uint64_t(35u) * shape.channels + 1u] = 0.00048828125f;
+    const float one_ulp_above_half = std::nextafter(0.5f, 1.0f) - 0.5f;
+    router[uint64_t(129u) * shape.channels + 1u] = one_ulp_above_half;
+    srouter[0] = 0.25f;
+
+    const MoeWeights weights{{a.floats(router), 0u}, gate_w.gpu, up_w.gpu, down_w.gpu,
+                             sg_w.gpu, su_w.gpu, sd_w.gpu, {a.floats(srouter), 0u}};
+    prepare_moe_mm_many(g, weights, shape);
+
+    std::vector<float> input(uint64_t(n) * shape.channels, 0.0f);
+    uint32_t rng = 777u;
+    // Rows 0 and 1 zero channels 2..2047 so logits depend strictly on channels 0 and 1.
+    input[0u * shape.channels + 0u] = 1.0f;
+    input[0u * shape.channels + 1u] = 0.0f;
+    input[1u * shape.channels + 0u] = 1.0f;
+    input[1u * shape.channels + 1u] = 1.0f;
+    for (uint32_t t = 2u; t < n; ++t) {
+        for (uint32_t c = 0; c < shape.channels; ++c) {
+            rng = rng * 1664525u + 1013904223u;
+            input[uint64_t(t) * shape.channels + c] = float(int(rng % 1993u) - 996) / 1024.0f;
+        }
+    }
+
+    std::vector<float> streams_h(uint64_t(n) * width), scales_h(uint64_t(n) * branches), gains_h(width);
+    for (size_t i = 0; i < streams_h.size(); ++i) streams_h[i] = float(int((i * 23 + 7) % 251) - 125) / 256.0f;
+    for (size_t i = 0; i < scales_h.size(); ++i) scales_h[i] = float((i % 15) + 1) / 32.0f;
+    for (size_t i = 0; i < gains_h.size(); ++i) gains_h[i] = 0.9f + float(i % 19) / 128.0f;
+
+    const auto s_stock = allocate_moe_mm_many_scratch(g, shape, 64u, g.supports_metal4());
+    const auto s_fused = allocate_moe_mm_many_scratch(g, shape, 64u, g.supports_metal4());
+    try {
+        const auto v_in = a.floats(input, false);
+        const auto v_st = a.floats(streams_h), v_sc = a.floats(scales_h), v_gn = a.floats(gains_h);
+        const std::vector<float> poison_ch(uint64_t(n) * shape.channels, -7654.25f);
+        const std::vector<float> poison_w(uint64_t(n) * width, -7654.25f);
+        const auto ffn_stock = a.floats(poison_ch, false), ffn_fused = a.floats(poison_ch, false);
+        const auto dst_stock = a.floats(poison_w, false), dst_fused = a.floats(poison_w, false);
+        const auto norm_stock = a.floats(poison_w, false), norm_fused = a.floats(poison_w, false);
+
+        // Stock boundary: encode_moe_mm_many (with HC write only) + separate rms_rows.
+        MoeHcWriteFusion hc_write_only{v_st, v_sc, dst_stock};
+        g.begin();
+        encode_moe_mm_many(g, weights, s_stock,
+                           {v_in, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           {ffn_stock, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           shape, RouterMode::softmax, true, {}, &hc_write_only);
+        g.rms_rows({dst_stock, n, width, uint64_t(width) * 4ull}, v_gn,
+                   {norm_stock, n, width, uint64_t(width) * 4ull}, shape.channels, eps, false);
+        const auto b_stock = g.submit();
+
+        // Fused #254 boundary: encode_moe_mm_many with next_gains + next_normalized (next_fuse_inject = false).
+        MoeHcWriteFusion hc_fused{v_st, v_sc, dst_fused, v_gn, {}, norm_fused, {}, eps, false, false};
+        g.begin();
+        encode_moe_mm_many(g, weights, s_fused,
+                           {v_in, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           {ffn_fused, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           shape, RouterMode::softmax, true, {}, &hc_fused);
+        const auto b_fused = g.submit();
+        need(b_fused.dispatches + 1u == b_stock.dispatches, "fused MoE+HC+RMS must save the separate RMS dispatch");
+
+        // Verify exact ordered selections on Row 0 (tie at 8th) and Row 1 (1-ULP near-tie at 8th).
+        const auto idx_bytes = g.read(g.slice(s_fused.rows.indices, 0, uint64_t(n) * shape.selected * 4ull));
+        need(idx_bytes == g.read(g.slice(s_stock.rows.indices, 0, uint64_t(n) * shape.selected * 4ull)),
+             "ordered expert IDs differed between stock and fused MoE+HC+RMS");
+        std::vector<uint32_t> ids(uint64_t(n) * shape.selected);
+        std::memcpy(ids.data(), idx_bytes.data(), idx_bytes.size());
+        const std::array<uint32_t, 8> expect_row0{{2u, 19u, 41u, 88u, 144u, 7u, 35u, 99u}};
+        const std::array<uint32_t, 8> expect_row1{{2u, 19u, 41u, 88u, 144u, 7u, 35u, 129u}};
+        for (uint32_t s = 0; s < 8u; ++s) {
+            need(ids[s] == expect_row0[s], "Row 0 exact 8th-slot tie did not select ordered lowest expert IDs");
+            need(ids[8u + s] == expect_row1[s], "Row 1 1-ULP near-tie at 8th slot selected wrong expert ID");
+        }
+
+        // Verify route weights, route counts/tasks, residual streams, and next_normalized are 0-ULP byte-identical.
+        need(g.read(g.slice(s_fused.rows.weights, 0, uint64_t(n) * shape.selected * 4ull)) ==
+             g.read(g.slice(s_stock.rows.weights, 0, uint64_t(n) * shape.selected * 4ull)),
+             "selected route weights differed");
+        need(g.read(s_fused.counts) == g.read(s_stock.counts) &&
+             g.read(s_fused.token_map) == g.read(s_stock.token_map) &&
+             g.read(s_fused.tasks) == g.read(s_stock.tasks),
+             "grouped route counts or task map differed");
+        const auto saved_dst_rows2_end = g.read(g.slice(dst_fused, 2ull * width * 4ull, uint64_t(n - 2u) * width * 4ull));
+        const auto saved_norm_rows2_end = g.read(g.slice(norm_fused, 2ull * width * 4ull, uint64_t(n - 2u) * width * 4ull));
+        need(g.read(dst_fused) == g.read(dst_stock), "0-ULP mismatch on residual streams under router ties");
+        need(g.read(norm_fused) == g.read(norm_stock), "0-ULP mismatch on next_normalized under router ties");
+
+        // Perturb Row 1's 8th-slot tie (flip x[1] on Row 1 from 1.0f to 0.0f) and confirm neighbouring rows 2..n-1
+        // whose own logits did NOT change remain 100% bit-for-bit identical in both residual and next_normalized!
+        auto input_flipped = input;
+        input_flipped[1u * shape.channels + 1u] = 0.0f;
+        g.write(v_in, std::as_bytes(std::span(input_flipped)));
+        g.begin();
+        encode_moe_mm_many(g, weights, s_fused,
+                           {v_in, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           {ffn_fused, n, shape.channels, uint64_t(shape.channels) * 4ull},
+                           shape, RouterMode::softmax, true, {}, &hc_fused);
+        static_cast<void>(g.submit());
+        need(g.read(g.slice(dst_fused, 2ull * width * 4ull, uint64_t(n - 2u) * width * 4ull)) == saved_dst_rows2_end &&
+             g.read(g.slice(norm_fused, 2ull * width * 4ull, uint64_t(n - 2u) * width * 4ull)) == saved_norm_rows2_end,
+             "flipping Row 1 8th-slot tie perturbed downstream reductions/writes of neighbouring unchanged rows");
+    } catch (...) {
+        try { g.abort(); } catch (const FormatError&) {}
+        release_moe_mm_many_scratch(g, s_stock);
+        release_moe_mm_many_scratch(g, s_fused);
+        throw;
+    }
+    release_moe_mm_many_scratch(g, s_stock);
+    release_moe_mm_many_scratch(g, s_fused);
+    std::cout << "PASS qwen4_fused_mixture_hc_rms_tie_controls checks=" << checks << std::endl;
+}
 }
 int main(int argc,char** argv){try{
+    if (argc == 3 && std::string(argv[1]) == "--execute-qwen4-fused-hc-rms-ties" && argv[2][0] == '/') {
+        qwen4_fused_mixture_hc_rms_tie_controls(argv[2]);
+        return 0;
+    }
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
     if (argc == 3 && std::string(argv[1]) == "--execute-verify-nax-top10-mixture-controls" && argv[2][0] == '/') {
         need(host_thermal_state() == 0, "verify batching controls require a coordinated nominal GPU window");
@@ -686,6 +856,7 @@ int main(int argc,char** argv){try{
     if(argc==3 && std::string(argv[1])=="--execute-prefill-top10-mixture-controls" && argv[2][0]=='/'){
         while(host_thermal_state()!=0){std::cerr<<"waiting for nominal thermal state\n";std::this_thread::sleep_for(std::chrono::seconds(5));}
         prefill_top10_mixture_controls(argv[2]);
+        qwen4_fused_mixture_hc_rms_tie_controls(argv[2]);
         return 0;
     }
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32

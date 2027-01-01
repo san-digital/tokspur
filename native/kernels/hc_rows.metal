@@ -855,3 +855,186 @@ kernel void graph_mixture_hc_rows_write_rms_inject_bf16_nax(
         }
     }
 }
+
+inline void hc_zero_padded_bf16_8192(device ushort* norm_bf16, uint token, ushort tid) {
+    device ushort* zb = norm_bf16 + ulong(token) * 8192ul;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        *reinterpret_cast<device ushort4*>(zb + (k * 256u + uint(tid)) * 4u) = ushort4(0u);
+    }
+}
+
+// Qwen4 2,048-channel (4 x 2,048 = 8,192 residual width) fused feed-forward MoE mixture +
+// 4-branch HC residual write + next-layer per-branch RMSNorm (with optional RNE BF16 emission).
+// Evaluates the MoE mixture once in registers across 256 threads (c0 = tid*4, c1 = 1024 + tid*4)
+// and reduces each branch's sum of squares via v_tile[64][32] in exact 32-lane strided order
+// (lane + 0*32 .. lane + 63*32), matching gdn_chunk_rms_rows / gdn_chunk_rms_rows_fast bit for bit.
+kernel void graph_mixture_hc_rows_write_rms_2048(
+    device const float* experts [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const float* shared [[buffer(2)]],
+    device const float* shared_logit [[buffer(3)]],
+    device const float* streams [[buffer(4)]],
+    device const float* scales [[buffer(5)]],
+    device float* output [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    device const float* next_gains [[buffer(8)]],
+    device float* next_normalized [[buffer(9)]],
+    device ushort* next_norm_bf16 [[buffer(10)]],
+    constant HcMixtureRmsInjectArgs& args [[buffer(11)]],
+    uint token [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float v_tile[64][32];
+    threadgroup uint sg_bad[8];
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+    const bool emit_bf16 = (args.padded_rows & 0x80000000u) != 0u;
+    const uint padded_rows = args.padded_rows & 0x7fffffffu;
+    if (token >= padded_rows) return;
+    if (token >= args.tokens) {
+        if (emit_bf16) hc_zero_padded_bf16_8192(next_norm_bf16, token, tid);
+        return;
+    }
+    const float slogit = shared_logit[token];
+    if (!isfinite(slogit)) {
+        if (!tid) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    const uint c0 = uint(tid) * 4u, c1 = 1024u + c0;
+    const float sgate = sigmoid_value(slogit);
+    const bool bf16_experts = (args.selected & 0x80000000u) != 0u;
+    const uint sel = args.selected & 0x7fffffffu;
+    device const float* row_shared = shared + ulong(token) * 2048ul;
+    device const float* row_weights = weights + ulong(token) * ulong(sel);
+    float4 mix0 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + c0)) * sgate;
+    float4 mix1 = float4(*reinterpret_cast<device const packed_float4*>(row_shared + c1)) * sgate;
+    uint bad_mix = 0u;
+    if (bf16_experts) {
+        device const ushort* row_exp_bf16 = reinterpret_cast<device const ushort*>(experts) + ulong(token) * ulong(sel) * 2048ul;
+        if (sel == 8u) {
+            #pragma unroll
+            for (uint route = 0u; route < 8u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const ushort* er = row_exp_bf16 + ulong(route) * 2048ul;
+                mix0 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c0));
+                mix1 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c1));
+            }
+        } else if (sel == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const ushort* er = row_exp_bf16 + ulong(route) * 2048ul;
+                mix0 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c0));
+                mix1 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c1));
+            }
+        } else {
+            for (uint route = 0u; route < sel; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const ushort* er = row_exp_bf16 + ulong(route) * 2048ul;
+                mix0 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c0));
+                mix1 += w * unpack_bf16_quad_hc(*reinterpret_cast<device const ushort4*>(er + c1));
+            }
+        }
+    } else {
+        device const float* row_experts = experts + ulong(token) * ulong(sel) * 2048ul;
+        if (sel == 8u) {
+            #pragma unroll
+            for (uint route = 0u; route < 8u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const float* er = row_experts + ulong(route) * 2048ul;
+                mix0 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c0));
+                mix1 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c1));
+            }
+        } else if (sel == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const float* er = row_experts + ulong(route) * 2048ul;
+                mix0 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c0));
+                mix1 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c1));
+            }
+        } else {
+            for (uint route = 0u; route < sel; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_mix = 1u;
+                device const float* er = row_experts + ulong(route) * 2048ul;
+                mix0 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c0));
+                mix1 += w * float4(*reinterpret_cast<device const packed_float4*>(er + c1));
+            }
+        }
+    }
+    bad_mix |= nonfin_hc(mix0.x) | nonfin_hc(mix0.y) | nonfin_hc(mix0.z) | nonfin_hc(mix0.w) |
+               nonfin_hc(mix1.x) | nonfin_hc(mix1.y) | nonfin_hc(mix1.z) | nonfin_hc(mix1.w);
+
+    const float eps = as_type<float>(args.eps_bits);
+    const ulong tok_base = ulong(token) * 8192ul;
+    const float4 sc4 = float4(*reinterpret_cast<device const packed_float4*>(scales + ulong(token) * 4ul));
+    const uint bad_sc = nonfin_hc(sc4.x) | nonfin_hc(sc4.y) | nonfin_hc(sc4.z) | nonfin_hc(sc4.w);
+    device const float* tok_st = streams + tok_base;
+    device float* tok_out = output + tok_base;
+    device float* tok_norm = next_normalized + tok_base;
+    device ushort* tok_bf16 = emit_bf16 ? (next_norm_bf16 + tok_base) : nullptr;
+    uint total_bad = 0u;
+    for (uint branch = 0u; branch < 4u; ++branch) {
+        const ulong b_off = ulong(branch) * 2048ul;
+        const float sc = sc4[branch];
+        const float4 rv0 = float4(*reinterpret_cast<device const packed_float4*>(tok_st + b_off + c0)) + sc * mix0;
+        const float4 rv1 = float4(*reinterpret_cast<device const packed_float4*>(tok_st + b_off + c1)) + sc * mix1;
+        const uint bad = ((branch == 0u) ? (bad_mix | bad_sc) : 0u) |
+                         nonfin_hc(rv0.x) | nonfin_hc(rv0.y) | nonfin_hc(rv0.z) | nonfin_hc(rv0.w) |
+                         nonfin_hc(rv1.x) | nonfin_hc(rv1.y) | nonfin_hc(rv1.z) | nonfin_hc(rv1.w);
+        *reinterpret_cast<threadgroup float4*>(&v_tile[c0 >> 5u][c0 & 31u]) = rv0;
+        *reinterpret_cast<threadgroup float4*>(&v_tile[32u + (c0 >> 5u)][c0 & 31u]) = rv1;
+        const uint wbad = simd_or(bad);
+        if (!lane) sg_bad[sg] = wbad;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float sum = 0.0f;
+            #pragma unroll 8
+            for (uint m = 0u; m < 64u; ++m) {
+                const float vm = v_tile[m][lane];
+                sum += vm * vm;
+            }
+            sum = simd_sum(sum);
+            const uint b_total = simd_or((lane < 8u) ? sg_bad[lane] : 0u);
+            if (!lane) {
+                const float denom = sum / 2048.0f + eps;
+                const uint ab = (b_total || nonfin_hc(sum) || nonfin_hc(denom)) ? 1u : 0u;
+                shared_abort = ab;
+                shared_inv = ab ? 0.0f : rsqrt(denom);
+                if (ab) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (shared_abort) return;
+        *reinterpret_cast<device packed_float4*>(tok_out + b_off + c0) = packed_float4(rv0);
+        *reinterpret_cast<device packed_float4*>(tok_out + b_off + c1) = packed_float4(rv1);
+        const float inv = shared_inv;
+        const float4 g0 = float4(*reinterpret_cast<device const packed_float4*>(next_gains + b_off + c0));
+        const float4 g1 = float4(*reinterpret_cast<device const packed_float4*>(next_gains + b_off + c1));
+        total_bad |= nonfin_hc(g0.x) | nonfin_hc(g0.y) | nonfin_hc(g0.z) | nonfin_hc(g0.w) |
+                     nonfin_hc(g1.x) | nonfin_hc(g1.y) | nonfin_hc(g1.z) | nonfin_hc(g1.w);
+        const float4 n0 = (rv0 * inv) * g0;
+        const float4 n1 = (rv1 * inv) * g1;
+        total_bad |= nonfin_hc(n0.x) | nonfin_hc(n0.y) | nonfin_hc(n0.z) | nonfin_hc(n0.w) |
+                     nonfin_hc(n1.x) | nonfin_hc(n1.y) | nonfin_hc(n1.z) | nonfin_hc(n1.w);
+        *reinterpret_cast<device packed_float4*>(tok_norm + b_off + c0) = packed_float4(n0);
+        *reinterpret_cast<device packed_float4*>(tok_norm + b_off + c1) = packed_float4(n1);
+        if (emit_bf16) {
+            *reinterpret_cast<device ushort4*>(tok_bf16 + b_off + c0) = ushort4(
+                round_clean_bf16_hc(n0.x, total_bad), round_clean_bf16_hc(n0.y, total_bad),
+                round_clean_bf16_hc(n0.z, total_bad), round_clean_bf16_hc(n0.w, total_bad));
+            *reinterpret_cast<device ushort4*>(tok_bf16 + b_off + c1) = ushort4(
+                round_clean_bf16_hc(n1.x, total_bad), round_clean_bf16_hc(n1.y, total_bad),
+                round_clean_bf16_hc(n1.z, total_bad), round_clean_bf16_hc(n1.w, total_bad));
+        }
+    }
+    if (total_bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}

@@ -456,16 +456,30 @@ void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch
             if (hc_write != nullptr) {
                 need(use_batch_mixture, "fused prefill mixture + HC write requires batch mixture");
                 if (hc_write->next_gains.owner) {
-                    g.prefill_mixture_hc_write_rms_inject_bf16_batch(
-                        active(g, s.rows.down, uint64_t(shape.selected) * shape.channels, n),
-                        active(g, s.rows.weights, shape.selected, n),
-                        active(g, s.rows.shared_down, shape.channels, n),
-                        active(g, s.rows.shared_logit, 1, n),
-                        hc_write->streams, hc_write->scales, hc_write->destination,
-                        hc_write->next_gains, hc_write->next_inject_weights,
-                        hc_write->next_normalized, hc_write->next_inject_out,
-                        shape.selected, n, hc_write->next_epsilon,
-                        bf16_expert_down, hc_write->next_bf16_only_norm);
+                    if (hc_write->next_fuse_inject) {
+                        g.prefill_mixture_hc_write_rms_inject_bf16_batch(
+                            active(g, s.rows.down, uint64_t(shape.selected) * shape.channels, n),
+                            active(g, s.rows.weights, shape.selected, n),
+                            active(g, s.rows.shared_down, shape.channels, n),
+                            active(g, s.rows.shared_logit, 1, n),
+                            hc_write->streams, hc_write->scales, hc_write->destination,
+                            hc_write->next_gains, hc_write->next_inject_weights,
+                            hc_write->next_normalized, hc_write->next_inject_out,
+                            shape.selected, n, hc_write->next_epsilon,
+                            bf16_expert_down, hc_write->next_bf16_only_norm);
+                    } else {
+                        need(shape.channels == 2048u && !hc_write->next_bf16_only_norm,
+                            "inter-layer HC RMS without fused inject requires Qwen4 2048-channel full-FP32 norm");
+                        g.prefill_mixture_hc_write_rms_2048_batch(
+                            active(g, s.rows.down, uint64_t(shape.selected) * shape.channels, n),
+                            active(g, s.rows.weights, shape.selected, n),
+                            active(g, s.rows.shared_down, shape.channels, n),
+                            active(g, s.rows.shared_logit, 1, n),
+                            hc_write->streams, hc_write->scales, hc_write->destination,
+                            hc_write->next_gains, hc_write->next_normalized,
+                            shape.selected, n, hc_write->next_epsilon,
+                            bf16_expert_down);
+                    }
                 } else {
                     g.prefill_mixture_hc_write_batch(
                         active(g, s.rows.down, uint64_t(shape.selected) * shape.channels, n),

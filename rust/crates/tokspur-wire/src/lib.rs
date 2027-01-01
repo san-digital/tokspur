@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dflash2;
 pub mod qsa;
 #[cfg(feature = "verify8")]
 pub mod verify8;

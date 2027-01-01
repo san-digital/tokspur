@@ -1,3 +1,4 @@
+#include "tokspur/fresh_turns.hpp"
 #include "tokspur/resident_rows.hpp"
 #include "tokspur/checkpoint_bytes.hpp"
 #include "tokspur/dflash2_checkpoint.hpp"
@@ -19,6 +20,25 @@ using namespace tokspur;
 namespace {
 unsigned checks = 0;
 void check(bool value, const char* why) { ++checks; if (!value) throw std::runtime_error(why); }
+
+void fresh_boundaries() {
+    for (auto layers : {40u, 48u}) {
+        const auto cuts = fresh_turns::ends(layers);
+        check(cuts.size() == (layers == 40 ? 10u : 11u), "wrong turn count");
+        check(fresh_turns::eligible(layers, 2048, cuts.size()), "missing fresh turn");
+        check(!fresh_turns::eligible(layers, 2047, cuts.size()) &&
+              !fresh_turns::eligible(layers, 2049, cuts.size()) &&
+              !fresh_turns::eligible(layers, 2048, 6), "invalid split admitted");
+        size_t at = 0;
+        for (unsigned i = 0; i < layers; ++i) {
+            check(fresh_turns::boundary(layers, i) == (i == cuts[at]), "wrong normalisation boundary");
+            if (i == cuts[at]) ++at;
+        }
+        check(at + 1 == cuts.size() && cuts.back() == layers && !fresh_turns::boundary(layers, layers),
+              "invalid final turn");
+    }
+    check(!fresh_turns::eligible(41, 2048, 10), "unknown model admitted");
+}
 
 void checkpoint_bytes() {
     constexpr size_t large = 64u << 20;
@@ -322,6 +342,36 @@ void live_partitions() {
         check(!b.restore_page(cut, *saved), "restored a child");
         b.prepare_prompt(grid, input, 1024, cut, 0, false, false);
         check(!b.page_widths(cut), "restore crossed the first logical packet");
+    }
+    // An earlier cut is useful only when the new request would have kept the same physical projection widths.
+    {
+        const PrefillPartition live{4096, 512, false, true, true};
+        for (const size_t n : {25151u, 25152u, 25663u, 25664u, 25690u, 28735u, 28736u}) {
+            const auto cut = (n - 64) / 512 * 512;
+            std::vector<uint32_t> ids(n, 9);
+            a.prepare_prompt(live, ids, 8192, cut, 0, false, false, true);
+            const auto saved = a.earlier_widths();
+            check(saved.has_value() == (n >= 25152 && n < 28736), "earlier cut threshold");
+            if (!saved) continue;
+            const auto cold = a;
+            auto bad = *saved;
+            --bad.front();
+            check(!a.restore_earlier(bad) && a.edit_widths(cut).has_value(), "bad widths changed the planned cut");
+            check(a.restore_earlier(*saved) && !a.restore_earlier(*saved), "earlier restore count");
+            const auto all = std::span(ids);
+            auto revised = ids;
+            ++revised[24575];
+            rejects([&] { (void)a.consume(0, true, false, all.first(24576), revised); });
+            (void)a.consume(0, true, false, all.first(24576), ids);
+            size_t pos = 0;
+            for (const auto chunk : cold.chunks()) {
+                if (pos >= 24576)
+                    check(a.consume(pos, false, pos + chunk.rows == n, all.subspan(pos, chunk.rows), {})
+                              .remaining_after == chunk.remaining_after, "earlier restore changed suffix widths");
+                pos += chunk.rows;
+            }
+            check(!a.pending(), "incomplete earlier restore");
+        }
     }
     for (const size_t packet : {512u, 8192u}) {
         const PrefillPartition live{std::min<size_t>(packet, 4096), 512, false, true, true};
@@ -1104,6 +1154,7 @@ void ordinary_four_slot_checkpoints_and_detachment() {
 int main() {
     try {
         for (bool empty : {false, true}) for (bool fail_stack : {false, true}) for (Fault fault : {Fault::refuse, Fault::exception}) failed_restore(empty, fail_stack, fault);
+        fresh_boundaries();
         checkpoint_bytes();
         private_suffix_isolation(); first_checkpoint(); live_partitions(); live_child_partitions();
         resident_lifetime(); rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp(); short_prompts();

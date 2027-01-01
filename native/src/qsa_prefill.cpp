@@ -90,6 +90,28 @@ void encode_qsa_prefill_indexers(MetalGraph& g,const QsaWeights& w,const QsaPref
         }
     }catch(...){abort(g);throw;}
 }
+void encode_qsa_prefill_index_key(MetalGraph& g,const QsaWeights& w,const QsaPrefillScratch& s,GpuRowsF32 input,QsaShape shape) {
+    try {
+        const bool allow_2k = g.prefill_dense_nax();
+        static_cast<void>(qsa_prefill_plan(0,input.rows,s.capacity,shape,allow_2k));validate_qsa_prefill_rows(input,input.rows,shape.channels,allow_2k);
+        const auto projected=qsa_prefill_projection_rows(s,input.rows);
+        need(w.index_query.encoding==30 && w.index_key.encoding==30,"QSA prefill indexers require original BF16 weights");
+        need(w.index_query.view.bytes==uint64_t(shape.channels)*shape.index_heads*shape.index_width*2 &&
+            w.index_key.view.bytes==uint64_t(shape.channels)*shape.index_width*2,"QSA BF16 indexer matrix extent mismatch");
+        const std::array reads{input.view,w.index_key.view};const std::array writes{projected.index_key.view};
+        g.validate_disjoint(reads,writes);
+        const uint32_t iq = shape.index_heads * shape.index_width;
+        if (g.prefill_dense_nax() && g.can_reuse_nax_dense_bf16(input) &&
+            (shape.channels % 64u == 0u) && (iq % 64u == 0u) && (shape.index_width % 64u == 0u) &&
+            (projected.index_query.stride_bytes % 4u == 0u) && (projected.index_key.stride_bytes % 4u == 0u)) {
+            g.nax_dense_bf16(w.index_key.view, input, projected.index_key, true);
+        } else {
+            const uint32_t swizzle = g.prefill_swizzle_enabled() ? 8u : 0u;
+            op(g,QsaPrefillOp::bf16_project,{w.index_key.view,input.view,projected.index_key.view},
+                {input.rows,shape.channels,shape.index_width,uint32_t(input.stride_bytes/4),uint32_t(projected.index_key.stride_bytes/4),swizzle});
+        }
+    }catch(...){abort(g);throw;}
+}
 void encode_qsa_branches(MetalGraph& g,const QsaPrefillScratch& s,const QsaCache& cache,
     uint32_t base,uint32_t n,QsaShape shape,std::span<const QsaBranches> tiles,bool emit_gated_bf16_only) {
     const auto q = shape.query_heads * shape.head_width, iq = shape.index_heads * shape.index_width;
@@ -227,6 +249,57 @@ GpuRowsF32 encode_qsa_prefill_projected(MetalGraph& g,const QsaWeights& w,const 
         // The existing multiply implements sigmoid(gate) and retains its finite/error contract.
         g.multiply(g.slice(s.attention,0,uint64_t(n)*q*4),g.slice(s.gate,0,uint64_t(n)*q*4),g.slice(s.gated,0,uint64_t(n)*q*4),true);
         return rows(s.gated,n,q);
+    }catch(...){abort(g);throw;}
+}
+void encode_qsa_prefill_cache_only(MetalGraph& g,const QsaWeights& w,const QsaPrefillScratch& s,const QsaCache& cache,
+    GpuView accepted,GpuView candidate,uint32_t base,uint32_t n,QsaShape shape,QsaPolicy policy) {
+    try {
+        const bool allow_2k = g.prefill_dense_nax();
+        const auto plan=qsa_prefill_plan(base,n,s.capacity,shape,allow_2k);validate_qsa_policy(policy);
+        const auto p=qsa_prefill_projection_rows(s,n);const uint32_t k=shape.kv_heads*shape.head_width;
+        validate_qsa_prefill_rows(p.key,n,k,allow_2k);validate_qsa_prefill_rows(p.value,n,k,allow_2k);
+        validate_qsa_prefill_rows(p.index_key,n,shape.index_width,allow_2k);
+        need(cache.keys.bytes==uint64_t(shape.capacity)*shape.kv_row_bytes() && cache.values.bytes==cache.keys.bytes &&
+            cache.index_keys.bytes==uint64_t(plan.block_capacity)*shape.index_width*2 && accepted.bytes==uint64_t(shape.index_width)*4 &&
+            candidate.bytes==accepted.bytes && w.query_gains.bytes==uint64_t(shape.head_width)*4 && w.key_gains.bytes==w.query_gains.bytes &&
+            w.index_query_gains.bytes==accepted.bytes && w.index_key_gains.bytes==accepted.bytes &&
+            w.frequencies.bytes==uint64_t(shape.rotary_width)*2,"QSA prefill cache/norm/partial-sum extent mismatch");
+        const auto sv=s.views();const std::array protected_reads{accepted,w.query_gains,w.key_gains,w.index_query_gains,w.index_key_gains,w.frequencies};
+        g.validate_disjoint(protected_reads,sv);g.validate_disjoint(protected_reads,cache.views());
+        const std::array next{candidate};g.validate_disjoint(protected_reads,next);g.validate_disjoint(cache.views(),sv);g.validate_disjoint(cache.views(),next);
+        g.validate_disjoint(sv,next);
+        const bool compact_prep=shape.compact_kv && g.qsa_prefill_fused_enabled();
+        const auto kv_offset=uint64_t(base)*shape.kv_row_bytes(), kv_bytes=uint64_t(n)*shape.kv_row_bytes();
+        const auto kv_append=compact_prep ? std::array{g.slice(cache.keys,kv_offset,kv_bytes),g.slice(cache.values,kv_offset,kv_bytes)}
+                                         : cache.append(g,shape,base,n);
+        if (g.qsa_prefill_fused_enabled()) {
+            const uint32_t eps_bits = std::bit_cast<uint32_t>(policy.rms_epsilon);
+            op(g,QsaPrefillOp::prep_kv,{p.key.view,p.value.view,w.key_gains,w.frequencies,
+                kv_append[0],kv_append[1]},
+                {n,shape.kv_heads,shape.head_width,shape.rotary_width/2,base,uint32_t(p.key.stride_bytes/4),uint32_t(p.value.stride_bytes/4),k,uint32_t(policy.rotary_pairs),eps_bits,uint32_t(compact_prep)});
+            if(plan.pool_count) {
+                op(g,QsaPrefillOp::prep_index_pool,{p.index_key.view,accepted,w.index_key_gains,w.frequencies,
+                    g.slice(cache.index_keys,plan.index_append_offset,plan.index_append_bytes),candidate},
+                    {n,shape.index_width,base,uint32_t(p.index_key.stride_bytes/4),plan.pool_count,shape.rotary_width/2,uint32_t(policy.rotary_pairs),eps_bits});
+            } else {
+                op(g,QsaPrefillOp::index_pool,{p.index_key.view,accepted,s.pools,candidate},
+                    {n,shape.index_width,base,uint32_t(p.index_key.stride_bytes/4),shape.index_width,plan.pool_count,4});
+            }
+        } else {
+            g.rms_rows(p.key,w.key_gains,rows(s.normalized_key,n,k),shape.head_width,policy.rms_epsilon,true);
+            rope(g,s.normalized_key,w.frequencies,s.rotary_key,n,shape.kv_heads,shape.head_width,shape.rotary_width/2,base,1,policy.rotary_pairs);
+            store(g,s.rotary_key,kv_append[0],n,k);
+            op(g,QsaPrefillOp::store_bf16,{p.value.view,kv_append[1]},
+                {n,k,uint32_t(p.value.stride_bytes/4),k});
+            op(g,QsaPrefillOp::index_pool,{p.index_key.view,accepted,s.pools,candidate},
+                {n,shape.index_width,base,uint32_t(p.index_key.stride_bytes/4),shape.index_width,plan.pool_count,4});
+            if(plan.pool_count) {
+                g.rms_rows(rows(s.pools,plan.pool_count,shape.index_width),w.index_key_gains,rows(s.normalized_pools,plan.pool_count,shape.index_width),shape.index_width,policy.rms_epsilon,true);
+                rope(g,s.normalized_pools,w.frequencies,s.rotary_pools,plan.pool_count,1,shape.index_width,shape.rotary_width/2,plan.first_pool*4,4,policy.rotary_pairs);
+                store(g,s.rotary_pools,g.slice(cache.index_keys,plan.index_append_offset,plan.index_append_bytes),plan.pool_count,shape.index_width);
+            }
+        }
+        if (!compact_prep) cache.publish(g,shape,base,n);
     }catch(...){abort(g);throw;}
 }
 } // namespace tokspur

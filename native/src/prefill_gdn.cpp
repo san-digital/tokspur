@@ -149,8 +149,14 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             const std::array saved{destination.matrix, destination.convolution};
             append(saved);
             if (work_state) g.validate_disjoint(std::array{work_state->matrix, work_state->convolution}, saved);
-            if (next_prenorm) g.validate_disjoint(std::array{next_prenorm->gains, next_prenorm->inject_weights,
-                next_prenorm->normalized, next_prenorm->inject_out}, saved);
+            if (next_prenorm) {
+                if (next_prenorm->fuse_inject) {
+                    g.validate_disjoint(std::array{next_prenorm->gains, next_prenorm->inject_weights,
+                        next_prenorm->normalized, next_prenorm->inject_out}, saved);
+                } else {
+                    g.validate_disjoint(std::array{next_prenorm->gains, next_prenorm->normalized}, saved);
+                }
+            }
         }
         g.validate_disjoint(reads, std::span(writes).first(used));
         const auto intermediate = rows(s.intermediate_streams, n, width), attention = rows(s.attention_output, n, c), ffn = rows(s.ffn_output, n, c);
@@ -188,6 +194,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
                 hc_fusion.next_inject_out = next_prenorm->inject_out;
                 hc_fusion.next_epsilon = next_prenorm->epsilon;
                 hc_fusion.next_bf16_only_norm = next_prenorm->bf16_only_norm;
+                hc_fusion.next_fuse_inject = next_prenorm->fuse_inject;
             }
             encode_moe_mm_many(g, w.ffn, moe, prefill_residual_input(s.residual, shape.residual, n), ffn,
                 shape.moe, router, normalize, p.ffn, &hc_fusion);

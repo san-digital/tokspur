@@ -20,10 +20,13 @@ void release_qsa_prefill_scratch(MetalGraph& graph,const QsaPrefillScratch& scra
 QsaPrefillProjections qsa_prefill_projection_rows(const QsaPrefillScratch& scratch,uint32_t rows);
 // The caller begins/submits. No allocation, host readback, command buffer or publication occurs here.
 void encode_qsa_prefill_indexers(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,GpuRowsF32 input,QsaShape shape);
+void encode_qsa_prefill_index_key(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,GpuRowsF32 input,QsaShape shape);
 // Accepted sum and published cache prefix remain read-only. Only [base,base+rows) KV and newly completed pools may be dirtied. Full rollback of every observed capacity byte remains the caller's responsibility after drain.
 GpuRowsF32 encode_qsa_prefill_projected(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,
     const QsaCache& cache,GpuView accepted_sum,GpuView candidate_sum,uint32_t base,uint32_t rows,QsaShape shape,QsaPolicy policy,
     const QsaBranches& branches={},bool defer_attention=false,bool emit_gated_bf16_only=false);
+void encode_qsa_prefill_cache_only(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,
+    const QsaCache& cache,GpuView accepted_sum,GpuView candidate_sum,uint32_t base,uint32_t rows,QsaShape shape,QsaPolicy policy);
 // Complete already prepared query rows in one batch with independent causal limits.
 void encode_qsa_branches(MetalGraph&,const QsaPrefillScratch&,const QsaCache&,uint32_t base,uint32_t rows,
     QsaShape,std::span<const QsaBranches>,bool emit_gated_bf16_only=false);

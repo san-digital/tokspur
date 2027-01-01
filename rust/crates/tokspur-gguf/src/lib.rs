@@ -636,7 +636,16 @@ impl fmt::Debug for Gguf<'_> {
 impl Gguf<'static> {
     /// `Gguf(path)`: opens the file, reads and validates its header region, then checks that the file is unchanged.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, GgufError> {
-        let mut header = Header::new(MappedFile::new(path)?);
+        Self::read_header(MappedFile::new(path)?)
+    }
+
+    /// Parses an open descriptor so the caller can control symlink traversal and check file identity.
+    pub fn from_file(file: std::fs::File) -> Result<Self, GgufError> {
+        Self::read_header(MappedFile::from_file(file)?)
+    }
+
+    fn read_header(file: MappedFile) -> Result<Self, GgufError> {
+        let mut header = Header::new(file);
         let parsed = parse(Source::File(&mut header))?;
         let size = header.size();
         let (file, data) = header.into_parts();

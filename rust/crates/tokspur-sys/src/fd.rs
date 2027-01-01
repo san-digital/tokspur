@@ -233,8 +233,8 @@ pub fn openat(dir: BorrowedFd<'_>, name: &CStr, flags: c_int, mode: u32) -> io::
 
 pub use ffi::{
     AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_NOCACHE, LOCK_EX, LOCK_NB, LOCK_UN, O_CLOEXEC,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_WRONLY, RENAME_EXCL, S_IFDIR,
-    S_IFLNK, S_IFMT, S_IFREG,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, RENAME_EXCL,
+    S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 
 /// Filesystem capacity and unprivileged availability reported by `fstatvfs(2)`.

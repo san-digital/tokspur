@@ -1,3 +1,4 @@
+#include "tokspur/prefill_partition.hpp"
 // DFlash2VerifyBudget adapts runtime/model/VerifyBudget.cpp from incoai/splash 1.4.0,
 // commit 1482f6bbc2abf12375332725302019594150b6cb, under Apache-2.0.
 // Tokspur supplies the graph, sampling and worker integration. See NOTICE and native/third_party/splash/.
@@ -652,21 +653,21 @@ struct DFlash2Drafter::LiveLanes {
     std::array<std::unique_ptr<Lane>, max_count> inactive{};
     // Indexed by logical slot. The active ring and pre-header point swap
     // on selection, while each latest snapshot stays at its fixed index.
-    std::array<std::unique_ptr<PrefillPoint>, max_count> latest{};
+    std::array<std::unique_ptr<PrefillPoint>, max_count> latest{}, earlier{};
     // Never swapped. This sealed snapshot survives reuse of every lane.
     PrefillPoint page;
     uint32_t count = 0, active = 0;
     uint64_t charge = 0;
 
-    static constexpr size_t extra_views(uint32_t count, uint32_t layers, bool deferred) {
-        return (count - 1) * (4u * layers + uint32_t(deferred)) + (count + 1) * 2u * layers;
+    static size_t extra_views(uint32_t count, uint32_t layers, bool deferred, uint32_t extra_cuts) {
+        return (count - 1) * (4u * layers + uint32_t(deferred)) + ((count + extra_cuts) + 1) * 2u * layers;
     }
 
-    static constexpr uint64_t host_bytes(uint32_t count, size_t views) {
+    static uint64_t host_bytes(uint32_t count, size_t views, uint32_t extra_cuts) {
         constexpr auto labels = uint64_t(DFlash2VerifyBudget::kLabels) * sizeof(DFlash2VerifyBudget::Label);
         // sizeof(LiveLanes) includes the inline page, but not its label buffer.
         return sizeof(LiveLanes) + labels + uint64_t(count - 1) * (sizeof(Lane) + labels + PrefillPoint::host_bytes())
-            + uint64_t(count) * PrefillPoint::host_bytes() + views * sizeof(GpuView);
+            + uint64_t((count + extra_cuts)) * PrefillPoint::host_bytes() + views * sizeof(GpuView);
     }
 };
 
@@ -1297,7 +1298,8 @@ void DFlash2Drafter::prepare_prefill_point(uint64_t budget) {
     prefill_point_ = std::move(point);
 }
 
-uint64_t DFlash2Drafter::live_lane_bytes(uint32_t count) const {
+uint64_t DFlash2Drafter::live_lane_bytes(uint32_t count, uint32_t extra_cuts) const {
+    require(extra_cuts <= count, "extra checkpoints exceed lane count");
     require(count >= 2 && count <= LiveLanes::max_count, "DFlash2 live lanes require two to four slots");
     if (live_lanes_) {
         require(live_lanes_->count == count, "DFlash2 live lane count changed");
@@ -1310,25 +1312,25 @@ uint64_t DFlash2Drafter::live_lane_bytes(uint32_t count) const {
         const auto pages = checked_add(pending_context_.storage().bytes, page - 1) / page;
         per_lane = checked_add(per_lane, checked_mul(pages, page));
     }
-    const auto views = LiveLanes::extra_views(count, num_layers_, defer_context_);
+    const auto views = LiveLanes::extra_views(count, num_layers_, defer_context_, extra_cuts);
     // One page per worker and one independent latest checkpoint per slot.
-    const auto snapshots = checked_mul(count + 1, ssd_cache_bytes(sliding_window_));
+    const auto snapshots = checked_mul((count + extra_cuts) + 1, ssd_cache_bytes(sliding_window_));
     const auto gpu_bytes = checked_add(checked_mul(count - 1, per_lane), snapshots);
-    return checked_add(gpu_bytes, LiveLanes::host_bytes(count, views));
+    return checked_add(gpu_bytes, LiveLanes::host_bytes(count, views, extra_cuts));
 }
 
-uint64_t DFlash2Drafter::prepare_live_lanes(uint32_t count, uint64_t byte_budget) {
+uint64_t DFlash2Drafter::prepare_live_lanes(uint32_t count, uint64_t byte_budget, uint32_t extra_cuts) {
     require(!live_lanes_ && prefill_point_ && !prefill_point_->cut && !context_len_ &&
             !pending_context_.rows() && !restore_cursor_.active && !ring_faulted_ &&
             ane_mode_ == DFlash2AneMode::off && !prompt_weight_.owner && !measured_budget_,
             "DFlash2 live lanes require an empty Metal drafter with a prefill point and static vocabulary");
-    require(live_lane_bytes(count) <= byte_budget, "DFlash2 live lanes exceed budget");
+    require(live_lane_bytes(count, extra_cuts) <= byte_budget, "DFlash2 live lanes exceed budget");
     static_cast<void>(gpu_.last_profile());
     auto lanes = std::make_unique<LiveLanes>();
     lanes->count = count;
     const auto initial = owned_views_.size();
     const auto capacity = owned_views_.capacity();
-    const auto extra_views = LiveLanes::extra_views(count, num_layers_, defer_context_);
+    const auto extra_views = LiveLanes::extra_views(count, num_layers_, defer_context_, extra_cuts);
     owned_views_.reserve(initial + extra_views);
     const auto before = gpu_.memory().live_bytes;
     const auto reserve = [&](uint64_t bytes) {
@@ -1373,10 +1375,14 @@ uint64_t DFlash2Drafter::prepare_live_lanes(uint32_t count, uint64_t byte_budget
         for (uint32_t i = 0; i < count; ++i) {
             lanes->latest[i] = std::make_unique<PrefillPoint>();
             prepare_snapshot(*lanes->latest[i]);
+            if (i < extra_cuts) {
+                lanes->earlier[i] = std::make_unique<PrefillPoint>();
+                prepare_snapshot(*lanes->earlier[i]);
+            }
         }
         const auto gpu_bytes = gpu_.memory().live_bytes - before;
         const auto views = std::max(extra_views, owned_views_.capacity() - capacity);
-        lanes->charge = checked_add(gpu_bytes, checked_add(LiveLanes::host_bytes(count, views), extra_labels));
+        lanes->charge = checked_add(gpu_bytes, checked_add(LiveLanes::host_bytes(count, views, extra_cuts), extra_labels));
         require(lanes->charge <= byte_budget, "actual DFlash2 live lane allocation exceeds budget");
         workspace_bytes_ = checked_add(workspace_bytes_, gpu_bytes);
     } catch (...) {
@@ -1471,8 +1477,16 @@ uint32_t DFlash2Drafter::prefill_point_position() const noexcept {
 }
 
 void DFlash2Drafter::discard_prefill_point(bool keep_live_edit) noexcept {
-    if (!keep_live_edit || !live_lanes_ || !live_lanes_->latest[live_lanes_->active]->edit)
+    if (!keep_live_edit || !live_lanes_) {
         invalidate_latest_after(0);
+    } else {
+        auto& latest = *live_lanes_->latest[live_lanes_->active];
+        if (!latest.edit && latest.cut) {
+            latest.sealed = false;
+            latest.cut = latest.end = 0;
+            latest.controller.verify_budget.reset();
+        }
+    }
     if (prefill_point_) {
         prefill_point_->cut = prefill_point_->end = 0;
         prefill_point_->sealed = false;
@@ -1543,21 +1557,27 @@ uint32_t DFlash2Drafter::live_repeat_point_position() const noexcept {
     return point.complete_window() ? point.cut : 0;
 }
 
-void DFlash2Drafter::capture_live_edit_point() {
+void DFlash2Drafter::capture_live_edit_point(bool earlier) {
     require(live_lanes_ && prefill_point_ && (!prefill_point_->cut ||
                 (prefill_point_->recording() && context_len_ < prefill_point_->cut)) &&
             context_len_ && context_len_ <= max_context_ && ane_mode_ == DFlash2AneMode::off &&
             !pending_context_.rows() && ring_window_clean(),
             "DFlash2 live edit requires a materialized input boundary");
-    auto& edit = *live_lanes_->latest[live_lanes_->active];
+    require(!earlier || live_lanes_->earlier[live_lanes_->active], "inactive earlier draft bank");
+    auto& edit = (earlier ? *live_lanes_->earlier[live_lanes_->active] : *live_lanes_->latest[live_lanes_->active]);
+    if (earlier) {
+        edit.cut = edit.end = 0;
+        edit.edit = edit.sealed = false;
+    }
     require(!edit.cut, "occupied DFlash2 edit bank");
     capture_live_window(edit);
     edit.edit = true;
 }
 
-uint32_t DFlash2Drafter::live_edit_point_position() const noexcept {
+uint32_t DFlash2Drafter::live_edit_point_position(bool earlier) const noexcept {
     if (!live_lanes_ || ring_faulted_ || restore_cursor_.active || ane_mode_ != DFlash2AneMode::off) return 0;
-    const auto& edit = *live_lanes_->latest[live_lanes_->active];
+    if (earlier && !live_lanes_->earlier[live_lanes_->active]) return 0;
+    const auto& edit = (earlier ? *live_lanes_->earlier[live_lanes_->active] : *live_lanes_->latest[live_lanes_->active]);
     return edit.edit && edit.sealed && edit.cut == edit.end && edit.cut <= context_len_ &&
             edit.complete_window() ? edit.cut : 0;
 }
@@ -1567,11 +1587,12 @@ void DFlash2Drafter::discard_live_edit_point() noexcept {
         invalidate_latest_after(0);
 }
 
-uint32_t DFlash2Drafter::restore_live_edit_point() {
-    const auto cut = live_edit_point_position();
+uint32_t DFlash2Drafter::restore_live_edit_point(bool earlier) {
+    const auto cut = live_edit_point_position(earlier);
     require(cut && prefill_point_ && (!prefill_point_->cut || live_repeat_point_position()),
             "missing or busy DFlash2 edit point");
-    restore_live_window(*live_lanes_->latest[live_lanes_->active]);
+    restore_live_window((earlier ? *live_lanes_->earlier[live_lanes_->active] : *live_lanes_->latest[live_lanes_->active]));
+    if (earlier) invalidate_latest_after(cut);
     discard_prefill_point(true);
     return cut;
 }
@@ -1650,6 +1671,12 @@ uint32_t DFlash2Drafter::live_latest_point_position() const noexcept {
 void DFlash2Drafter::invalidate_latest_after(uint32_t position) noexcept {
     if (!live_lanes_) return;
     auto& point = *live_lanes_->latest[live_lanes_->active];
+    auto* earlier = live_lanes_->earlier[live_lanes_->active].get();
+    if (earlier && position < earlier->cut) {
+        earlier->sealed = earlier->edit = false;
+        earlier->cut = earlier->end = 0;
+        earlier->controller.verify_budget.reset();
+    }
     if (position >= point.cut) return;
     point.sealed = point.edit = false;
     point.cut = point.end = 0;

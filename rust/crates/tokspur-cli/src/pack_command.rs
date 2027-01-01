@@ -253,8 +253,13 @@ pub(super) fn plan_v3(
             "native plan returned a different disk reserve".to_owned(),
         ));
     }
-    let disk_ok = budget_gate(&plan, "disk_ok")?;
-    let ram_ok = budget_gate(&plan, "ram_ok")?;
+    let disk_ok = tokspur_pack::check_disk_reserve(available, bytes, reserve);
+    let ram_ok = buffer <= ceiling;
+    if budget_gate(&plan, "disk_ok")? != disk_ok || budget_gate(&plan, "ram_ok")? != ram_ok {
+        return Err(CliError::Validation(
+            "native pack budget differs from reported byte counts".to_owned(),
+        ));
+    }
     if json {
         write_receipt(&plan, out)?;
     } else {
@@ -299,20 +304,24 @@ pub(super) fn build_v3(
             .flatten()
             .and_then(|v| v.string().ok()),
         Some(b"built" | b"verified-existing")
-    ) || !receipt
-        .find("manifest_sha256")
-        .ok()
-        .flatten()
-        .and_then(|v| v.string().ok())
-        .is_some_and(|s| s.len() == 64 && s.iter().all(u8::is_ascii_hexdigit))
-    {
+    ) {
         return Err(CliError::Validation(
             "invalid native pack build receipt".to_owned(),
         ));
     }
-    for key in ["tensor_count", "payload_bytes", "file_bytes"] {
-        number(&receipt, key)?;
-    }
+    let digest = receipt
+        .find("manifest_sha256")
+        .ok()
+        .flatten()
+        .and_then(|v| v.string().ok())
+        .ok_or_else(|| CliError::Validation("missing native pack manifest digest".to_owned()))?;
+    tokspur_pack::verify_v3_receipt(
+        &output,
+        number(&receipt, "tensor_count")?,
+        number(&receipt, "payload_bytes")?,
+        number(&receipt, "file_bytes")?,
+        digest,
+    )?;
     if let Json::Object(fields) = &mut receipt {
         fields.push((
             b"output".to_vec(),

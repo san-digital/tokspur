@@ -258,6 +258,19 @@ pub struct MtpGenerationCommand {
     pub v2: bool,
 }
 
+/// The committed count includes both the visible tokens and the overflow waiting to be emitted.
+pub fn generation_aligned(
+    previous_emitted: u64,
+    emitted: u64,
+    overflow: u64,
+    committed: u64,
+) -> bool {
+    previous_emitted
+        .checked_add(emitted)
+        .and_then(|n| n.checked_add(overflow))
+        == Some(committed)
+}
+
 pub fn mtp_generation_command(value: &Json) -> Result<MtpGenerationCommand> {
     need(
         value.kind() == Kind::Object,
@@ -321,6 +334,10 @@ pub fn mtp_generation_command(value: &Json) -> Result<MtpGenerationCommand> {
             need(
                 committed <= 131_072 && emitted <= 131_072 && pending <= 131_072,
                 "MTP generation v2 counter bound exceeded",
+            )?;
+            need(
+                generation_aligned(0, emitted, pending, committed),
+                "MTP generation committed count differs from emitted and pending tokens",
             )?;
             out.committed = committed as u32;
             out.emitted = emitted as u32;
@@ -766,6 +783,28 @@ pub fn live_edit_cut(length: usize) -> Option<usize> {
     (length <= 32_766 && cut >= 2048).then_some(cut)
 }
 
+pub(crate) fn edit_position(length: usize, position: usize, earlier: bool) -> bool {
+    live_edit_cut(length).is_some_and(|cut| {
+        cut == position || (earlier && position == 24_576 && cut > position && cut < 28_672)
+    })
+}
+
+#[test]
+fn accept_only_the_admitted_edit_boundary() {
+    for length in [
+        24_640, 25_151, 25_152, 25_663, 25_664, 25_692, 28_735, 28_736, 32_767,
+    ] {
+        for p in [0, 24_575, 24_576, 24_577, 25_088, 25_600, 28_672] {
+            let normal = live_edit_cut(length) == Some(p);
+            assert_eq!(edit_position(length, p, false), normal);
+            assert_eq!(
+                edit_position(length, p, true),
+                normal || (p == 24_576 && (25_152..28_736).contains(&length))
+            );
+        }
+    }
+}
+
 fn validate_live_prompt_forks(ready: &Json) -> Result<()> {
     validate_live_prompt_points(ready, true)?;
     need(
@@ -957,9 +996,10 @@ pub fn validate_mtp_ready(
         .map(Json::string)
         .transpose()?
     {
-        None | Some(b"all" | b"auto" | b"budget") => false,
-        Some(b"auto8" | b"budget8") => true,
-        Some(_) => return Err(MtpWireError::Refused("unknown DFlash2 verification mode")),
+        None => false,
+        Some(name) => crate::dflash2::VerifyRows::parse(name)
+            .ok_or(MtpWireError::Refused("unknown DFlash2 verification mode"))?
+            .capped(),
     };
     need(
         capped == ready.find("native_dflash2_prepared_rows")?.is_some(),
@@ -1198,12 +1238,30 @@ impl LiveReset {
     }
 }
 
+/// The anchor and all accepted proposals occupy context, including tokens awaiting a later packet.
+pub fn round_committed_prefix(
+    base: u32,
+    proposed: u32,
+    accepted: u32,
+    context: u32,
+) -> Option<u32> {
+    if proposed == 0 || accepted > proposed || base >= context || accepted >= context - base {
+        return None;
+    }
+    Some(base + 1 + accepted)
+}
+
+fn round_counter(n: u64) -> Result<u32> {
+    u32::try_from(n).map_err(|_| MtpWireError::Refused("MTP round counter exceeds u32"))
+}
+
 /// MTP wire reply session and admission tracker.
 pub struct MtpWireReply<'a> {
     ready: &'a Json,
     previous: &'a Json,
     job: &'a Json,
     depth: u32,
+    context_limit: u32,
     scoped: bool,
     abort: bool,
     generation: MtpGenerationCommand,
@@ -1427,7 +1485,7 @@ impl<'a> MtpWireReply<'a> {
             } else {
                 let prompt = get(job, "lane_prompt")?.array()?;
                 need(
-                    live_edits_enabled(ready)? && live_edit_cut(prompt.len()) == Some(plan.rows()),
+                    live_edits_enabled(ready)? && edit_position(prompt.len(), plan.rows(), true),
                     "invalid live edit boundary",
                 )?;
             }
@@ -1747,6 +1805,7 @@ impl<'a> MtpWireReply<'a> {
             previous,
             job,
             depth,
+            context_limit: context_limit as u32,
             scoped,
             abort,
             generation,
@@ -1802,10 +1861,10 @@ impl<'a> MtpWireReply<'a> {
         )?;
         reject_live_inheritance(value)?;
         if type_val == b"mtp_round" {
-            let count = integer(value, "count")? as u32;
-            let accepted = integer(value, "accepted")? as u32;
+            let count = round_counter(integer(value, "count")?)?;
+            let accepted = round_counter(integer(value, "accepted")?)?;
             let proposals = if let Some(p) = value.find("proposed")? {
-                p.unsigned_integer()? as u32
+                round_counter(p.unsigned_integer()?)?
             } else {
                 self.depth
             };
@@ -1826,11 +1885,11 @@ impl<'a> MtpWireReply<'a> {
                 "MTP round lookup-bypass accounting incomplete",
             )?;
             let round_head_calls = match head_calls_field {
-                Some(v) => v.unsigned_integer()? as u32,
+                Some(v) => round_counter(v.unsigned_integer()?)?,
                 None => proposals,
             };
             let round_prime_extra = match prime_extra_field {
-                Some(v) => v.unsigned_integer()? as u32,
+                Some(v) => round_counter(v.unsigned_integer()?)?,
                 None => 0,
             };
             let expected_bypass_prime_extra = if self.depth == 7 { 0 } else { 1 };
@@ -1839,6 +1898,11 @@ impl<'a> MtpWireReply<'a> {
                     || (round_head_calls == 0 && round_prime_extra == expected_bypass_prime_extra),
                 "MTP round head/prime bypass accounting invalid",
             )?;
+            let end =
+                round_committed_prefix(self.position, proposals, accepted, self.context_limit)
+                    .ok_or(MtpWireError::Refused(
+                        "MTP round prefix/shape/carry differs",
+                    ))?;
             let count_valid = if self.generation.v2 {
                 (self.ids.len() as u32) < self.maximum
             } else {
@@ -1846,21 +1910,19 @@ impl<'a> MtpWireReply<'a> {
             };
             need(
                 self.pending_tokens == 0
-                    && count >= 1
-                    && count <= proposals + 1
-                    && accepted <= proposals
-                    && count == 1 + accepted
+                    && count == end - self.position
                     && count_valid
                     && integer(value, "base")? == u64::from(self.position)
-                    && integer(value, "committed_prefix")? == u64::from(self.position + count)
+                    && integer(value, "committed_prefix")? == u64::from(end)
                     && get(value, "lookahead_anchor")?.boolean()?
                     && get(value, "used_carried_anchor")?.boolean()? == self.carry,
                 "MTP round prefix/shape/carry differs",
             )?;
+            let pending = get(value, "pending_anchor")?.boolean()?;
             if self.carry {
                 self.carried += 1;
             }
-            self.carry = get(value, "pending_anchor")?.boolean()?;
+            self.carry = pending;
             self.rounds += 1;
             self.proposed += proposals;
             self.head_calls += round_head_calls;
@@ -1875,7 +1937,7 @@ impl<'a> MtpWireReply<'a> {
                 count
             };
             self.pending_tokens = tokens_in_packet;
-            self.round_end = self.position + count;
+            self.round_end = end;
         } else if type_val == b"token" {
             let id = integer(value, "id")?;
             let words = integer(value, "entropy_words")?;
@@ -2189,13 +2251,18 @@ impl<'a> MtpWireReply<'a> {
                 .checked_sub(u64::from(self.position))
                 .ok_or(MtpWireError::Refused("live prefix behind emission"))?;
             let emitted = u64::from(self.generation.emitted) + u64::from(count);
-            let committed = emitted + overflow;
+            let committed = integer(observed, "committed")?;
             let budget = u64::from(self.generation.total_budget);
             need(
                 get(done, "finish_reason")?.string()? == b"length"
                     && get(done, "stop_id")? == &Json::Null
                     && integer(observed, "emitted")? == emitted
-                    && integer(observed, "committed")? == committed
+                    && generation_aligned(
+                        u64::from(self.generation.emitted),
+                        u64::from(count),
+                        overflow,
+                        committed,
+                    )
                     && integer(observed, "overflow")? == overflow
                     && integer(observed, "total_budget")? == budget
                     && integer(observed, "remaining_compute")? == budget.saturating_sub(committed)
@@ -2545,6 +2612,25 @@ mod tests {
     }
 
     #[test]
+    fn reject_generation_counters_that_cannot_describe_one_prefix() {
+        let command = parse(
+            r#"{"id":1,"begin":false,"remaining":7,"committed":3,"emitted":1,"pending":2,"remaining_compute":5,"total_budget":8}"#,
+        );
+        mtp_generation_command(&command).expect("one visible token and two pending");
+        for (name, bad) in [
+            ("committed", 2),
+            ("committed", 4),
+            ("pending", 1),
+            ("emitted", 3),
+        ] {
+            assert!(
+                mtp_generation_command(&with(&command, name, Json::integer(bad))).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn live_round_validates_generation_and_overflow_before_publication() {
         let ready = parse(
             r#"{"event":"ready","live_gpu_lanes_v1":true,"mapped_weight_region_limit_bytes":0,"native_mtp_depth":7,"native_mtp_carry_scope":"http-generation-v2","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false}}"#,
@@ -2564,6 +2650,43 @@ mod tests {
         let done = parse(
             r#"{"event":"done","live_round":true,"mapped_weight_region_limit_bytes":0,"committed_prefix":7,"generated_ids":[42],"status":"length","finish_reason":"length","stop_id":null,"continuation_allowed":true,"sampling":{"valid":true,"entropy_prefix":7,"entropy_words":0},"native_mtp_generation":{"id":1,"active":true,"remaining":7,"pending":false,"committed":3,"emitted":1,"overflow":2,"remaining_compute":5,"total_budget":8,"continuation_allowed":true,"stop_queued":true,"stop_drained":false},"native_mtp_head_calls":2,"native_mtp_prime_calls":7,"native_mtp_rounds":1,"native_mtp_proposed":2,"native_mtp_accepted":2,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0}"#,
         );
+        // A wrapped counter must never turn a malformed round into an ordinary three-token reply.
+        let with_heads = with(
+            &with(&round, "head_calls", Json::integer(2)),
+            "prime_extra",
+            Json::integer(0),
+        );
+        for field in ["count", "accepted", "proposed", "head_calls", "prime_extra"] {
+            let wrapped = integer(&with_heads, field).unwrap() + (1u64 << 32);
+            let mut reply = MtpWireReply::new(&ready, &prior, &job, false).unwrap();
+            assert!(
+                reply
+                    .event(&with(&with_heads, field, Json::integer(wrapped)))
+                    .is_err(),
+                "{field}"
+            );
+            reply
+                .event(&with_heads)
+                .expect("rejection preserved round state");
+        }
+        // Only one token is requested. The other two still consume context before publication.
+        let near_end = with(&prior, "committed_prefix", Json::integer(65535));
+        let near_end = with(
+            &near_end,
+            "sampling",
+            with(
+                get(&prior, "sampling").unwrap(),
+                "entropy_prefix",
+                Json::integer(65535),
+            ),
+        );
+        let mut reply = MtpWireReply::new(&ready, &near_end, &job, false).unwrap();
+        let escaped = with(
+            &with(&round, "base", Json::integer(65535)),
+            "committed_prefix",
+            Json::integer(65538),
+        );
+        assert!(reply.event(&escaped).is_err());
         let begin = |worker: &Json, request: &Json, response: &Json| {
             let mut reply = MtpWireReply::new(worker, &prior, request, false).unwrap();
             reply.event(&round).unwrap();

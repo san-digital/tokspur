@@ -27,5 +27,7 @@ uint64_t qsa_nax_attention_dispatches(uint32_t base, uint32_t rows, QsaShape sha
 uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool nax_qsa = false, bool fused_prep = false, uint64_t nax_scratch_bytes = 41'943'040ull);
 // Complete QSA adds two owned BF16 indexer dispatches and four caller-owned dense Q8 dispatches (query/gate, key, value and output), each admitted as one fixed operator call.
 uint64_t qsa_prefill_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool nax_qsa = false, bool fused_prep = false, uint64_t nax_scratch_bytes = 41'943'040ull);
+uint64_t qsa_prefill_cache_only_projected_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool fused_prep = false);
+uint64_t qsa_prefill_cache_only_dispatches(uint32_t base, uint32_t rows, QsaShape shape, bool allow_nax_2k = false, bool fused_prep = false);
 void validate_qsa_prefill_rows(GpuRowsF32 rows, uint32_t expected_rows, uint32_t expected_columns, bool allow_nax_2k = false);
 } // namespace tokspur

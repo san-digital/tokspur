@@ -6,6 +6,8 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BankBytes {
+    earlier_slots: usize,
+    host: u64,
     target: u64,
     draft: u64,
 }
@@ -24,6 +26,7 @@ pub(super) struct LiveLanes {
     // Indexed by physical slot even while selected. Planning reserves a
     // binding but cannot change the slot's previous MTP reply.
     bindings: Vec<Option<Binding>>,
+    paused_input: Option<(usize, u64, u64)>,
     // Like the native plan, this follows the physical slot across switches.
     // A new validated plan replaces an abandoned ordinary prefill.
     pages: Vec<Option<PageRestore>>,
@@ -263,6 +266,20 @@ impl LiveLanes {
         let inherited = body.find("live_inherited")?;
         // There is one shared prefill scratch area. A paused child permits
         // generation on other slots, but never a competing input packet.
+        if let Some((owner, group, last)) = self.paused_input
+            && (owner == self.active || command.input_count != 0)
+        {
+            require(
+                owner == self.active
+                    && group == last
+                    && command.input_count == 2048
+                    && command.reset
+                    && command.output_count == 0
+                    && inherited.is_none()
+                    && worker_field(body, "prefill_final")?.boolean()?,
+                "invalid fresh completion",
+            )?;
+        }
         if command.input_count != 0 {
             require(
                 self.staging_slot().is_none_or(|slot| slot == self.active),
@@ -339,6 +356,13 @@ impl LiveLanes {
     // Publish on validated DONE, including a drained cancellation. This
     // records the physical frontier, not delivery of an HTTP response.
     pub(super) fn commit_input(&mut self, done: &Json) -> Result<()> {
+        if let Some((owner, _, _)) = self.paused_input {
+            require(
+                owner == self.active && worker_integer(done, "committed_prefix")? == 2048,
+                "fresh input frontier changed",
+            )?;
+            self.paused_input = None;
+        }
         if let Some(length) = self.repeat_length() {
             require(
                 worker_integer(done, "committed_prefix")? == length as u64
@@ -568,7 +592,8 @@ impl LivePrefillPlan {
                 Self::edit_eligible(length, packet, page_cut),
                 "invalid live edit marker",
             )?;
-            crate::mtp_wire::live_edit_cut(length).is_some_and(|cut| restored == cut as u64)
+            usize::try_from(restored)
+                .is_ok_and(|cut| crate::mtp_wire::edit_position(length, cut, true))
         } else {
             page_cut.is_some_and(|cut| cut < length && restored <= cut as u64)
                 && restored >= 2048
@@ -714,6 +739,10 @@ impl OwnedWorker {
             .as_ref()
             .ok_or(WorkerError::Refused("GPU lanes are not prepared"))?;
         let slot = lanes.active;
+        require(
+            lanes.paused_input.is_none(),
+            "fresh prompt owns prefill scratch",
+        )?;
         let tokens = worker_field(command, "live_prefill_plan")?.array()?;
         let retain = worker_field(command, "retain_live_prompt")?.boolean()?;
         let root = command.find("live_root")?.map(Root::parse).transpose()?;
@@ -801,10 +830,17 @@ impl OwnedWorker {
         } else {
             LongPlan::Disabled
         };
+        let earlier = slot < self.live_earlier_slots();
         let (ack, plan) = self.live_control(command, deadline, |ack| {
             let plan =
                 LivePrefillPlan::parse_plan(&ack, length, packet, retain, root, page_cut, long)?;
             require(plan.slot == slot, "unexpected live prefill plan slot")?;
+            if edit.is_some() && plan.restored != 0 && plan.restored != length as u64 {
+                require(
+                    crate::mtp_wire::edit_position(length, plan.restored as usize, earlier),
+                    "unallocated earlier checkpoint",
+                )?;
+            }
             Ok((ack, plan))
         })?;
         let lanes = self
@@ -980,8 +1016,88 @@ impl OwnedWorker {
         Ok(ack)
     }
 
-    /// Slot whose incomplete inherited input still owns prefill scratch.
+    pub fn fresh_owner(&self) -> Option<usize> {
+        self.live_lanes
+            .as_ref()?
+            .paused_input
+            .map(|(owner, _, _)| owner)
+    }
+
+    pub fn fresh_turns(&self) -> u64 {
+        if self.options.qwen4 { 9 } else { 10 }
+    }
+
+    // Only a pristine independent slot can start. Never lend the grouped
+    // scratch while a root or a child could need the same bank.
+    pub fn fresh_eligible(&self) -> bool {
+        self.live_lanes.as_ref().is_some_and(|lanes| {
+            self.lane.last_response == self.ready_value
+                && lanes.bindings.iter().all(Option::is_none)
+                && lanes.pages[lanes.active].is_none()
+                && lanes.repeats[lanes.active].is_none()
+                && lanes.paused_input.is_none()
+        })
+    }
+
+    pub fn stage_fresh_input(&mut self, group: u64, deadline: Instant) -> Result<u64> {
+        let lanes = self
+            .live_lanes
+            .as_ref()
+            .ok_or(WorkerError::Refused("no lanes"))?;
+        let slot = lanes.active;
+        let cancel = group == 0;
+        let previous = lanes.paused_input;
+        require(
+            match previous {
+                Some((owner, n, _)) => {
+                    slot == owner && (cancel || (n + 1 == group && group <= self.fresh_turns()))
+                }
+                None => group == 1 && self.fresh_eligible(),
+            },
+            "bad fresh stage",
+        )?;
+        let request = Json::new_object([
+            ("live_suffix_stage", Json::integer(group)),
+            ("slot", Json::integer(slot as u64)),
+            (
+                "live_root",
+                Json::new_object([("fresh_input", Json::Bool(true))]),
+            ),
+        ]);
+        let end = self.live_control(&request, deadline, |ack| {
+            require(
+                worker_integer(&ack, "position")? == 0
+                    && worker_integer(&ack, "slot")? == slot as u64,
+                "wrong fresh slot or early publication",
+            )?;
+            if cancel {
+                require(
+                    ack.object()?.len() == 3 && event_is(&ack, "input_cancelled")?,
+                    "bad fresh cancellation",
+                )?;
+                return Ok(0);
+            }
+            require(
+                ack.object()?.len() == 5
+                    && event_is(&ack, "input_paused")?
+                    && worker_integer(&ack, "group")? == group,
+                "bad fresh acknowledgement",
+            )?;
+            worker_integer(&ack, "end_layer")
+        })?;
+        let next = (!cancel).then_some((slot, group, self.fresh_turns()));
+        self.live_lanes
+            .as_mut()
+            .ok_or(WorkerError::Refused("fresh lane lost"))?
+            .paused_input = next;
+        Ok(end)
+    }
+
+    /// Slot whose incomplete input still owns prefill scratch.
     pub fn live_staging_slot(&self) -> Option<usize> {
+        if let Some(slot) = self.fresh_owner() {
+            return Some(slot);
+        }
         self.live_lanes.as_ref()?.staging_slot()
     }
 
@@ -1057,6 +1173,12 @@ impl OwnedWorker {
             .map_or(0, |lanes| lanes.last_switch.copied)
     }
 
+    pub fn live_earlier_slots(&self) -> usize {
+        self.live_lanes
+            .as_ref()
+            .map_or(0, |lanes| lanes.last_switch.banks.earlier_slots)
+    }
+
     /// Total resident (target, draft) byte charge for all negotiated banks.
     /// Acknowledgement validation bounds their sum by the lane allowance.
     pub fn live_bank_bytes(&self) -> (u64, u64) {
@@ -1119,6 +1241,12 @@ impl OwnedWorker {
                     "grouped live decode requires distinct valid GPU slots",
                 )?;
                 seen_slots |= 1u8 << member.slot;
+                require(
+                    lanes.paused_input.is_none_or(|(owner, _, _)| {
+                        owner != member.slot && lanes.bindings[member.slot].is_none()
+                    }),
+                    "invalid peer during fresh turn",
+                )?;
                 let slot_state = if member.slot == lanes.active {
                     &self.lane
                 } else {
@@ -1366,6 +1494,7 @@ impl OwnedWorker {
                 suspended,
                 last_switch,
                 bindings: (0..count).map(|_| None).collect(),
+                paused_input: None,
                 pages: (0..count).map(|_| None).collect(),
                 repeats: vec![None; count],
                 retired: [(0, 0); 4],
@@ -1405,7 +1534,23 @@ fn validate_switch(
     budget: u64,
     copy_limit: u64,
 ) -> Result<SwitchAck> {
+    let extended = ack.find("earlier_slots")?.is_some();
+    let (earlier_slots, host) = if extended {
+        let earlier = worker_integer(ack, "earlier_slots")?;
+        let host = worker_integer(ack, "lane_host_bytes")?;
+        require(
+            earlier <= count as u64
+                && host > 0
+                && worker_integer(ack, "lane_budget_bytes")? == budget,
+            "invalid earlier checkpoint allowance",
+        )?;
+        (earlier as usize, host)
+    } else {
+        (0, 0)
+    };
     let banks = BankBytes {
+        earlier_slots,
+        host,
         target: worker_integer(ack, "target_bytes")?,
         draft: worker_integer(ack, "draft_bytes")?,
     };
@@ -1417,7 +1562,7 @@ fn validate_switch(
     );
     let copied = worker_integer(ack, "copied_state_bytes")?;
     require(
-        ack.object()?.len() == 10
+        ack.object()?.len() == if extended { 13 } else { 10 }
             && event_is(ack, "live_switch")?
             && worker_integer(ack, "slot")? == slot as u64
             && worker_integer(ack, "gpu_lanes")? == count as u64
@@ -1430,6 +1575,7 @@ fn validate_switch(
             && banks
                 .target
                 .checked_add(banks.draft)
+                .and_then(|total| total.checked_add(banks.host))
                 .is_some_and(|total| total <= budget),
         "invalid resident GPU switch acknowledgement",
     )?;
@@ -1509,6 +1655,35 @@ mod tests {
         )
     }
 
+    #[test]
+    fn earlier_cuts_charge_host_memory_and_bind_to_the_negotiated_lanes() {
+        let run = |cuts: usize, host: u64, limit: u64| {
+            let mut raw = ack(0, 0);
+            raw.pop();
+            raw.push_str(&format!(
+                r#","earlier_slots":{cuts},"lane_host_bytes":{host},"lane_budget_bytes":{limit}}}"#
+            ));
+            validate_switch(&json(&raw), 0, 4, 0, 1280, 0)
+        };
+        for count in 0..=4 {
+            let accepted = run(count, 128, 1280).unwrap();
+            assert_eq!(accepted.banks.earlier_slots, count);
+            assert_eq!(accepted.banks.host, 128);
+        }
+        assert!(run(5, 128, 1280).is_err());
+        assert!(run(4, 129, 1280).is_err());
+        assert!(run(4, u64::MAX, 1280).is_err());
+        assert!(run(3, 0, 1280).is_err());
+        assert!(run(3, 128, 1281).is_err());
+        assert_eq!(
+            validate_switch(&json(&ack(0, 0)), 0, 4, 0, 1280, 0)
+                .unwrap()
+                .banks
+                .earlier_slots,
+            0
+        );
+    }
+
     fn conversation(script: &[(&str, String)], exercise: impl FnOnce(&mut OwnedWorker)) {
         let (input, peer_in) = sysfd::socket_pair().unwrap();
         let (output, peer_out) = sysfd::pipe_pair().unwrap();
@@ -1576,6 +1751,52 @@ mod tests {
             });
             exercise(&mut worker);
         });
+    }
+
+    #[test]
+    fn paused_input_cancel_requires_the_original_owner_and_an_acknowledgement() {
+        let begin = r#"{"live_suffix_stage":1,"slot":0,"live_root":{"fresh_input":true}}"#;
+        let cancel = r#"{"live_suffix_stage":0,"slot":0,"live_root":{"fresh_input":true}}"#;
+        let paused = r#"{"event":"input_paused","slot":0,"group":1,"end_layer":5,"position":0}"#;
+        let reply = r#"{"event":"input_cancelled","slot":0,"position":0}"#;
+        for valid in [true, false] {
+            let finish = if valid {
+                reply.to_string()
+            } else {
+                reply.replace("position\":0", "position\":1")
+            };
+            conversation(
+                &[
+                    (PREPARE, ack(0, 0)),
+                    (begin, paused.into()),
+                    (SECOND, ack(1, 0)),
+                    (FIRST, ack(0, 0)),
+                    (cancel, finish),
+                ],
+                |worker| {
+                    let deadline = Instant::now() + TIMEOUT;
+                    worker.prepare_live_lanes(4, deadline).unwrap();
+                    assert!(worker.stage_fresh_input(0, deadline).is_err());
+                    assert!(worker.stage_fresh_input(2, deadline).is_err());
+                    assert_eq!(worker.stage_fresh_input(1, deadline).unwrap(), 5);
+                    assert_eq!(worker.live_staging_slot(), Some(0));
+                    worker.select_live_lane(1, deadline).unwrap();
+                    assert!(worker.stage_fresh_input(2, deadline).is_err());
+                    assert!(worker.stage_fresh_input(0, deadline).is_err());
+                    assert!(worker.plan_live_prefill(&json(PLAN), deadline).is_err());
+                    worker.select_live_lane(0, deadline).unwrap();
+                    assert!(worker.stage_fresh_input(3, deadline).is_err());
+                    assert_eq!(worker.stage_fresh_input(0, deadline).is_ok(), valid);
+                    if valid {
+                        assert_eq!(worker.live_staging_slot(), None);
+                        assert!(worker.fresh_eligible());
+                        assert_eq!(worker.live_lane_response(1), worker.ready());
+                    } else {
+                        assert!(!worker.alive());
+                    }
+                },
+            );
+        }
     }
 
     #[test]

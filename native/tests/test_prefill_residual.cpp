@@ -514,8 +514,162 @@ void hc_down_window_controls(const char* library) {
     std::cout << "Exact HC down window byte-equality, singleton/geometry fallback and padded-stride controls pass; no model or latency admission\n";
 }
 #endif
+
+void qwen4_prenormed_residual_controls(const char* library) {
+    constexpr ResidualShape qwen4_shape{4u, 2048u, 256u};
+    constexpr uint32_t width = qwen4_shape.branches * qwen4_shape.channels; // 8192
+    constexpr uint32_t selected = 8u;
+    constexpr float eps = 1e-6f;
+
+    const auto make_bf16_mat = [](Arena& a, uint32_t c, uint32_t r) -> GpuMatrix {
+        std::vector<uint16_t> bf(uint64_t(c) * r);
+        for (size_t i = 0; i < bf.size(); ++i) {
+            const float f = float(int((i * 19 + 7) % 31) - 15) / 256.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, 4);
+            bf[i] = uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+        }
+        const auto v = a.g.upload(std::as_bytes(std::span(bf)), "generated residual BF16", true);
+        a.owned.push_back(v);
+        return {v, 30u};
+    };
+
+    // Default nax mode keeps Metal 3.2 on stock (refuses prenormed Qwen4 residual when !supports_metal4()).
+    {
+        MetalGraph g(library, 512ull << 20);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        g.configure_prefill_dense_staged_f32(true);
+        g.configure_prefill_hc_rows(true);
+        g.prepare_prefill_top10_mixture();
+        Arena a{g, {}};
+        std::vector<float> gains(width, 1.0f);
+        const ResidualWeights w{a.floats(gains), a.q8(width, 256u), a.q8(256u, width), a.q8(width, 4u)};
+        prepare_prefill_residual(g, w, qwen4_shape);
+        auto s = allocate_prefill_residual_scratch(g, qwen4_shape, 64u);
+        if (!g.supports_metal4()) {
+            need(!g.can_fuse_qwen4_mixture_hc_rms(33u) &&
+                 prefill_residual_prenormed_saved_dispatches(g, w, qwen4_shape, 33u) == 0ull,
+                 "default Qwen4InterlayerRmsMode::nax must keep Metal 3.2 on stock");
+            g.begin();
+            reject([&] { encode_prefill_residual_prenormed(g, w, s, qwen4_shape, 33u); });
+        }
+        release_prefill_residual_scratch(g, s);
+    }
+
+    // Exercise all 4 Qwen4 (down, inject) encoding pairs ({8,8}, {30,30}, {8,30}, {30,8}) and up in {8,30}
+    // under force_f32 (and NAX BF16 when supports_metal4()), confirming 0-ULP parity and unsupported-shape refusal.
+    const std::array<std::tuple<uint32_t, uint32_t, uint32_t>, 4> combos{{
+        {8u, 8u, 8u},    // Qwen4 attention_read (Q8 down+inject+up)
+        {30u, 30u, 30u}, // Qwen4 ffn_read (BF16 down+inject+up)
+        {8u, 8u, 30u},   // Mixed Q8 down+up, BF16 inject
+        {30u, 30u, 8u},  // Mixed BF16 down+up, Q8 inject
+    }};
+    for (const bool use_nax_arm : {false, true}) {
+        MetalGraph probe(library, 64ull << 20);
+        if (use_nax_arm && !probe.supports_metal4()) continue;
+
+        MetalGraph g(library, 768ull << 20);
+        g.configure_small_gemv(16);
+        g.configure_block_gemv(3);
+        g.configure_hc_exact(HcExactMode::combined);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (use_nax_arm) {
+            g.configure_prefill_dense_nax(true);
+            g.configure_prefill_grouped_nax(true);
+        } else {
+            g.configure_prefill_dense_staged_f32(true);
+            g.configure_qwen4_interlayer_rms(Qwen4InterlayerRmsMode::force_f32);
+        }
+        g.configure_prefill_hc_rows(true);
+        g.prepare_prefill_top10_mixture();
+        const auto initial = g.memory().live_bytes;
+
+        for (const auto [down_enc, up_enc, inj_enc] : combos) {
+            for (const uint32_t n : {32u, 33u, 129u}) {
+                Arena a{g, {}};
+                std::vector<float> gains(width);
+                for (size_t i = 0; i < gains.size(); ++i) gains[i] = 0.85f + float(i % 23) / 100.0f;
+                const ResidualWeights w{
+                    a.floats(gains),
+                    down_enc == 8u ? a.q8(width, 256u) : make_bf16_mat(a, width, 256u),
+                    up_enc == 8u ? a.q8(256u, width) : make_bf16_mat(a, 256u, width),
+                    inj_enc == 8u ? a.q8(width, 4u) : make_bf16_mat(a, width, 4u),
+                };
+                prepare_prefill_residual(g, w, qwen4_shape);
+                auto s_ref = allocate_prefill_residual_scratch(g, qwen4_shape, 160u);
+                auto s_fused = allocate_prefill_residual_scratch(g, qwen4_shape, 160u);
+
+                std::vector<float> exp_h(uint64_t(n) * selected * 2048u), w_h(uint64_t(n) * selected, 0.125f);
+                std::vector<float> sh_h(uint64_t(n) * 2048u), sl_h(n), st_h(uint64_t(n) * width), sc_h(uint64_t(n) * 4u);
+                for (size_t i = 0; i < exp_h.size(); ++i) exp_h[i] = float(int((i * 29 + 5) % 199) - 99) / 512.0f;
+                for (size_t i = 0; i < sh_h.size(); ++i) sh_h[i] = float(int((i * 13 + 7) % 131) - 65) / 512.0f;
+                for (uint32_t t = 0; t < n; ++t) sl_h[t] = float(int((t * 17) % 29) - 14) / 16.0f;
+                for (size_t i = 0; i < st_h.size(); ++i) st_h[i] = float(int((i * 11 + 3) % 251) - 125) / 256.0f;
+                for (size_t i = 0; i < sc_h.size(); ++i) sc_h[i] = float((i % 15) + 1) / 32.0f;
+
+                const auto v_exp = a.floats(exp_h), v_w = a.floats(w_h), v_sh = a.floats(sh_h), v_sl = a.floats(sl_h);
+                const auto v_st = a.floats(st_h), v_sc = a.floats(sc_h);
+                const auto out_ref = a.zero(uint64_t(n) * width * 4ull);
+                const auto out_fused = a.zero(uint64_t(n) * width * 4ull);
+
+                // Stock unfused boundary: prefill_mixture_hc_write_batch + encode_prefill_residual.
+                g.begin();
+                g.prefill_mixture_hc_write_batch(v_exp, v_w, v_sh, v_sl, v_st, v_sc, out_ref, 2048u, selected, n, false);
+                encode_prefill_residual(g, w, s_ref, {out_ref, n, width, uint64_t(width) * 4ull}, qwen4_shape, eps);
+                const auto b_ref = g.submit();
+                need(b_ref.dispatches == 1ull + prefill_residual_dispatches(g, w, qwen4_shape, n),
+                     "unfused Qwen4 mixture+write + residual dispatch count mismatch");
+
+                // Fused boundary: prefill_mixture_hc_write_rms_2048_batch + encode_prefill_residual_prenormed.
+                const uint64_t saved = prefill_residual_prenormed_saved_dispatches(g, w, qwen4_shape, n);
+                need(saved == (use_nax_arm ? 3ull : 1ull), "Qwen4 prenormed saved dispatch count mismatch");
+                g.begin();
+                g.prefill_mixture_hc_write_rms_2048_batch(
+                    v_exp, v_w, v_sh, v_sl, v_st, v_sc, out_fused,
+                    w.gains, g.slice(s_fused.rows.normalized, 0, uint64_t(n) * width * 4ull),
+                    selected, n, eps, false);
+                encode_prefill_residual_prenormed(g, w, s_fused, qwen4_shape, n);
+                const auto b_fused = g.submit();
+                need(b_fused.dispatches + saved == b_ref.dispatches,
+                     "fused Qwen4 prenormed dispatch count disagreed with predictor");
+
+                need(read(g, out_ref) == read(g, out_fused), "0-ULP mismatch on residual streams at boundary");
+                need(read(g, s_ref.rows.normalized) == read(g, s_fused.rows.normalized), "0-ULP mismatch on normalized scratch");
+                need(read(g, s_ref.rows.bottleneck) == read(g, s_fused.rows.bottleneck), "0-ULP mismatch on HC down bottleneck");
+                need(read(g, s_ref.rows.inject_logits) == read(g, s_fused.rows.inject_logits), "0-ULP mismatch on HC inject logits");
+                need(read(g, s_ref.rows.input) == read(g, s_fused.rows.input), "0-ULP mismatch on HC read layer input");
+                need(read(g, s_ref.rows.scales) == read(g, s_fused.rows.scales), "0-ULP mismatch on HC read scales");
+
+                release_prefill_residual_scratch(g, s_ref);
+                release_prefill_residual_scratch(g, s_fused);
+            }
+        }
+
+        // Unsupported geometries / encodings (e.g. FP32 inject on 4x2048, or 4x256) must refuse prenormed path.
+        {
+            Arena a{g, {}};
+            std::vector<float> gains(width, 1.0f), fp32_inj(uint64_t(width) * 4u, 0.01f);
+            const ResidualWeights w_fp32_inj{a.floats(gains), a.q8(width, 256u), a.q8(256u, width), {a.floats(fp32_inj), 0u}};
+            prepare_prefill_residual(g, w_fp32_inj, qwen4_shape);
+            auto s_bad = allocate_prefill_residual_scratch(g, qwen4_shape, 64u);
+            need(prefill_residual_prenormed_saved_dispatches(g, w_fp32_inj, qwen4_shape, 33u) == 0ull,
+                 "FP32 inject on 2048-channel shape must remain ineligible for Qwen4 prenorm");
+            g.begin();
+            reject([&] { encode_prefill_residual_prenormed(g, w_fp32_inj, s_bad, qwen4_shape, 33u); });
+            release_prefill_residual_scratch(g, s_bad);
+        }
+        need(g.memory().live_bytes == initial, "Qwen4 prenormed residual test leaked GPU buffers");
+    }
+    std::cout << "Qwen4 2048-channel prenormed residual Q8/BF16 0-ULP parity and unsupported-shape refusal pass\n";
+}
 }
 int main(int argc, char** argv) { try {
+    if (argc == 3 && std::string(argv[2]) == "--qwen4-prenorm") { qwen4_prenormed_residual_controls(argv[1]); return 0; }
 #ifdef TOKSPUR_PRIVATE_HC_DOWN_WINDOW
     if (argc == 3 && std::string(argv[2]) == "--hc-down-window") { hc_down_window_controls(argv[1]); return 0; }
 #endif
@@ -549,5 +703,6 @@ int main(int argc, char** argv) { try {
 #ifdef TOKSPUR_PRIVATE_HC_DOWN_WINDOW
     hc_down_window_controls(argv[1]);
 #endif
+    qwen4_prenormed_residual_controls(argv[1]);
     std::cout << "Generated residual checks " << checks << ", maximum scaled error " << worst << " pass; no model or admission\n";
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; } }

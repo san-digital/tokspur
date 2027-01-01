@@ -390,15 +390,21 @@ static int pack_command(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "pack-v3-plan")) {
         if (!chunk || strcmp(chunk, "16777216")) return 8;
+        const int disk = strstr(out, "disk-fail") || strstr(out, "disk-mismatch");
+        const int ram = strstr(out, "ram-fail") || strstr(out, "ram-mismatch");
         printf("{\"recipe\":\"tokspur-pack-v3\",\"version\":3,\"tensor_count\":1254,\"payload_bytes\":4096,"
-               "\"file_bytes\":8192,\"available_bytes\":999999,\"reserve_bytes\":%s,"
-               "\"disk_ok\":%s,\"streaming_buffer_bytes\":4096,\"streaming_ceiling_bytes\":8192,\"ram_ok\":%s}\n",
-               reserve, strstr(out, "disk-fail") ? "false" : "true", strstr(out, "ram-fail") ? "false" : "true");
+               "\"file_bytes\":8192,\"available_bytes\":%s,\"reserve_bytes\":%s,"
+               "\"disk_ok\":%s,\"streaming_buffer_bytes\":%s,\"streaming_ceiling_bytes\":4000000000,\"ram_ok\":%s}\n",
+               disk ? "8191" : "1099511627776", reserve, strstr(out, "disk-fail") ? "false" : "true",
+               ram ? "4000000001" : "33554432", strstr(out, "ram-fail") ? "false" : "true");
     } else {
         if (!chunk || strcmp(chunk, "2097152") || strcmp(reserve, "1610612736")) return 8;
-        printf("{\"status\":\"verified-existing\",\"recipe\":\"tokspur-pack-v3\",\"version\":3,"
-               "\"tensor_count\":1254,\"payload_bytes\":4096,\"file_bytes\":8192,"
-               "\"manifest_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\n");
+        printf("{\"status\":\"%s\",\"recipe\":\"tokspur-pack-v3\",\"version\":3,"
+               "\"tensor_count\":%d,\"payload_bytes\":%d,\"file_bytes\":%d,"
+               "\"manifest_sha256\":\"FIXTURE_MANIFEST_DIGEST\"}\n",
+               strstr(out, "custom pack") ? "built" : "verified-existing",
+               strstr(out, "wrong-count") ? 1 : 2, strstr(out, "wrong-payload") ? 32 : 24,
+               strstr(out, "wrong-size") ? 32775 : 32776);
     }
     return 0;
 }
@@ -473,7 +479,11 @@ int main(int argc, char **argv) {
 
 fn compile_fake_macho(tmp: &Path, out_bin: &Path) {
     let src = tmp.join("fake_server.c");
-    fs::write(&src, FAKE_SERVER_C).unwrap();
+    fs::write(
+        &src,
+        FAKE_SERVER_C.replace("FIXTURE_MANIFEST_DIGEST", &sha256_bytes(PACK_MANIFEST)),
+    )
+    .unwrap();
     if let Some(parent) = out_bin.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -1253,6 +1263,44 @@ fn state_commands_run_from_an_unreadable_or_deleted_working_directory() {
     }
 }
 
+const PACK_MANIFEST: &[u8] = br#"{"schema":3,"recipe":"tokspur-pack-v3","payload_bytes":24}"#;
+
+// Two small F32 tensors with page padding between them. Native verification owns the manifest schema.
+fn pack_output() -> Vec<u8> {
+    fn string(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value);
+    }
+
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(2u64.to_le_bytes());
+    out.extend(5u64.to_le_bytes());
+    for (key, value) in [
+        ("general.architecture", b"tokspur_pack".as_slice()),
+        ("tokspur_pack.recipe", b"tokspur-pack-v3"),
+        ("tokspur_pack.manifest", PACK_MANIFEST),
+    ] {
+        string(&mut out, key.as_bytes());
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, value);
+    }
+    for (key, value) in [("general.alignment", 16384u32), ("tokspur_pack.version", 3)] {
+        string(&mut out, key.as_bytes());
+        out.extend(4u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    for (name, width, offset) in [(b"a", 4u64, 0u64), (b"b", 2, 16384)] {
+        string(&mut out, name);
+        out.extend(1u32.to_le_bytes());
+        out.extend(width.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+    }
+    out.resize(32776, 0);
+    out
+}
+
 #[test]
 fn pack_format_controls_verified_native_dispatch_and_budget_failures() {
     let mut fixture = SyntheticCheckout::create("pack-format");
@@ -1307,6 +1355,21 @@ fn pack_format_controls_verified_native_dispatch_and_budget_failures() {
     assert!(String::from_utf8_lossy(&default_plan.stdout).contains("RAM budget: PASS"));
     assert!(!before.exists());
 
+    for name in ["disk-mismatch", "ram-mismatch"] {
+        let dir = fixture.root.join(name);
+        fs::create_dir(&dir).unwrap();
+        for mode in ["--json", "--check"] {
+            let result = Command::new(&cli)
+                .args(["pack", "plan", "--format", "v3", mode, "--target-dir"])
+                .arg(&dir)
+                .output()
+                .unwrap();
+            assert!(!result.status.success(), "{name} {mode}");
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("budget differs"));
+        }
+    }
+
     for name in ["disk-fail", "ram-fail"] {
         let dir = fixture.root.join(name);
         fs::create_dir(&dir).unwrap();
@@ -1355,6 +1418,55 @@ fn pack_format_controls_verified_native_dispatch_and_budget_failures() {
         "1.5",
     ];
     let explicit = fixture.root.join("custom pack.gguf");
+    let reject = |path: &Path| {
+        let result = Command::new(&cli)
+            .args(options)
+            .arg("--output")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "accepted {}", path.display());
+        assert!(result.stdout.is_empty());
+    };
+    reject(&explicit);
+    assert!(!explicit.exists());
+    let bytes = pack_output();
+    for name in ["wrong-count", "wrong-size", "wrong-payload", "writable"] {
+        let path = fixture.root.join(name);
+        write_mode(
+            &path,
+            &bytes,
+            if name == "writable" { 0o600 } else { 0o400 },
+        );
+        reject(&path);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    for marker in [PACK_MANIFEST, b"tokspur-pack-v3", b"GGUF"] {
+        let mut corrupt = bytes.clone();
+        let at = corrupt
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+        corrupt[at + marker.len() - 2] ^= 1;
+        let path = fixture.root.join(format!("corrupt-{at}"));
+        write_mode(&path, &corrupt, 0o400);
+        reject(&path);
+        assert_eq!(fs::read(path).unwrap(), corrupt);
+    }
+    let default_pack = before.join("tokspur-pack-v3.asa.gguf");
+    write_mode(&default_pack, &bytes, 0o400);
+    fs::set_permissions(&before, fs::Permissions::from_mode(0o700)).unwrap();
+    write_mode(&explicit, &bytes, 0o400);
+    let link = fixture.root.join("linked-output");
+    symlink(&explicit, &link).unwrap();
+    reject(&link);
+    let directory = fixture.root.join("linked-parent");
+    symlink(&before, &directory).unwrap();
+    reject(&directory.join(default_pack.file_name().unwrap()));
+    let alias = fixture.root.join("extra-name");
+    fs::hard_link(&explicit, &alias).unwrap();
+    reject(&explicit);
+    fs::remove_file(alias).unwrap();
     for path in [None, Some(&explicit)] {
         let mut cmd = Command::new(&cli);
         cmd.args(options);
@@ -1370,11 +1482,13 @@ fn pack_format_controls_verified_native_dispatch_and_budget_failures() {
         let receipt = parse_json(&output.stdout).unwrap();
         assert_eq!(
             receipt.find("status").unwrap().unwrap().string().unwrap(),
-            b"verified-existing"
+            if path.is_some() {
+                b"built".as_slice()
+            } else {
+                b"verified-existing"
+            }
         );
-        let expected = path
-            .cloned()
-            .unwrap_or_else(|| before.join("tokspur-pack-v3.asa.gguf"));
+        let expected = path.unwrap_or(&default_pack);
         assert_eq!(
             receipt.find("output").unwrap().unwrap().string().unwrap(),
             expected.to_str().unwrap().as_bytes()
@@ -2518,6 +2632,14 @@ fn staged_layout_invoked_from_unrelated_working_directory() {
             .unwrap(),
         3
     );
+    let derived = ext_state.join(".tokspur/derived");
+    write_mode(
+        &derived.join("tokspur-pack-v3.asa.gguf"),
+        &pack_output(),
+        0o400,
+    );
+    fs::set_permissions(&derived, fs::Permissions::from_mode(0o700)).unwrap();
+    write_mode(&ext_cwd.join("custom.gguf"), &pack_output(), 0o400);
     let staged_build = Command::new(&staged_cli)
         .current_dir(&ext_cwd)
         .env("TOKSPUR_STATE_ROOT", &ext_state)

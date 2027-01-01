@@ -305,8 +305,8 @@ public:
     // The active context and its prefill point already fund slot zero.
     // Switching requires a drained packet boundary. Reset affects only the
     // selected slot. Both byte counts include the extra host metadata.
-    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count) const;
-    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget);
+    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count, uint32_t extra_cuts = 0) const;
+    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget, uint32_t extra_cuts = 0);
     void select_live_lane(uint32_t slot);
 
     // Seal the committed physical frontier independently of the pre-header
@@ -330,9 +330,9 @@ public:
 
     // An ordinary prompt may use its idle latest-answer bank for a complete
     // prefix ring. Discard on reset, preserve across rematerialised suffixes.
-    void capture_live_edit_point();
-    [[nodiscard]] uint32_t live_edit_point_position() const noexcept;
-    [[nodiscard]] uint32_t restore_live_edit_point();
+    void capture_live_edit_point(bool earlier = false);
+    [[nodiscard]] uint32_t live_edit_point_position(bool earlier = false) const noexcept;
+    [[nodiscard]] uint32_t restore_live_edit_point(bool earlier = false);
     void discard_live_edit_point() noexcept;
     void refresh_live_page_from_edit();
 
