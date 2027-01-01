@@ -9,7 +9,7 @@
 
 Use Qwen in OpenCode, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
-**[tokspur v1.4.1](https://github.com/san-digital/tokspur/releases/tag/v1.4.1)** keeps footnote marks and hyphens intact when adding comments in Word. Contract reviews now list any references that didn’t fit. If a reply fails after streaming starts, the [Responses API](https://tokspur.com/docs/api/#errors) sends `response.failed` so your app can flag the incomplete text.
+**[tokspur v1.4.2](https://github.com/san-digital/tokspur/releases/tag/v1.4.2)** fixes a Flash-Next cache miss on follow-up questions. A line break before a tool call could make the server read the same conversation again. If you already use v1.4.1, stop the server, run `tokspur update` and restart it with your existing models and settings.
 
 While Qwen summarises a contract, [ask whether email counts as written notice](#branch-a-chat). The answer appears separately while the summary continues. [See both replies](https://tokspur.com/#supplier-agreement).
 
@@ -96,7 +96,7 @@ SSD checkpoints are off by default. Keep them in a private directory because the
 
 ## Run Flash-Next
 
-On a Mac with 128 GB or more, these commands start Flash-Next with the [speed preset](https://tokspur.com/docs/configuration/#speed-mode), a 98,304-token DFlash2 draft vocabulary, the WiSE-FT 50/50 block-8 DFlash2 checkpoint and `--dflash2-verify-rows budget8` on Metal 4. The model and its built-in MTP drafter take 118.2 GB. DFlash2 adds 1.21 GB. There’s no extra `adopt`, `configure` or `pack build` step.
+On a Mac with 128 GB or more, these commands start Flash-Next with the [speed preset](https://tokspur.com/docs/configuration/#speed-mode), a 98,304-token DFlash2 draft vocabulary, the 50/50 WiSE-FT DFlash2 checkpoint and `--dflash2-verify-rows budget8` on Metal 4. The drafter has a block size of 16. The preset limits each verification step to 8 rows, including the starting token. The model and its built-in MTP drafter take 118.2 GB. DFlash2 adds 1.21 GB. There’s no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur --model flash-next pull --dflash2
