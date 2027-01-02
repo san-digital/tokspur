@@ -46,4 +46,5 @@ For multi-clause reviews, delegate to the `tokspur-reviewer` subagent when suppo
 
 - For Antigravity CLI (`agy`), call `tokspur_gateway` with `action: "start"` (and `write_cli_settings: true` when requested) to start the local Gemini `/v1beta` bridge on `127.0.0.1:18082`, or run `tokspur-agy`.
 - For the Antigravity Python SDK (`google-antigravity`), call `tokspur_agent_config()` from `sdk/tokspur_antigravity.py` to wrap `LocalOpenAIAgentConfig` with local `0600` bearer authentication.
+- For Apple silicon inference profiling (TTFT, prefill vs decode `tok/s`, inter-token gap percentiles, speculative burst cadence, rootless `libIOReport` GPU power and `J/tok`, modeled MoE Roofline efficiency, ABBA thermal comparisons, and `state/telemetry.jsonl` inspection), call `tokspur_profile`, open the `Profile` tab via `open_tokspur(tab="profile")`, or run `tokspur-profile`.
 - Read [references/cli-and-sdk.md](./references/cli-and-sdk.md) for Claude, Codex, Antigravity and Python SDK examples.

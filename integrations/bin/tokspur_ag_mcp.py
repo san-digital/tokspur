@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import ctypes
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -124,6 +126,638 @@ def _detect_host_hardware() -> dict[str, Any]:
 
     _HOST_HARDWARE_CACHE = info
     return dict(info)
+
+_BASELINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    """Linear-interpolated percentile (0..100) over a pre-sorted float list."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 2)
+    pos = (max(0.0, min(100.0, pct)) / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac, 2)
+
+
+def _downsample_series(values: list[float], max_points: int = 48) -> list[float]:
+    """Downsample a latency series preserving peak spikes per bucket for UI sparklines."""
+    if len(values) <= max_points:
+        return [round(v, 2) for v in values]
+    bucket_size = len(values) / float(max_points)
+    out: list[float] = []
+    for i in range(max_points):
+        start = int(math.floor(i * bucket_size))
+        end = max(start + 1, int(math.floor((i + 1) * bucket_size)))
+        bucket = values[start:end]
+        out.append(round(max(bucket) if bucket else 0.0, 2))
+    return out
+
+
+def _estimate_soc_peak_bandwidth_gbps(
+    chip: str | None,
+    gpu_cores: int | None = None,
+    unified_memory_gib: int | None = None,
+) -> tuple[float, str]:
+    """Return reference Apple silicon unified-memory peak bandwidth (GB/s) for Roofline modeling."""
+    label = (chip or "").strip()
+    low = label.lower()
+    cores = gpu_cores or 0
+    mem = unified_memory_gib or 0
+
+    if "m5 ultra" in low:
+        return (1228.0, "M5 Ultra reference")
+    if "m5 max" in low:
+        return (460.0 if (0 < cores <= 32 or (0 < mem <= 36)) else 614.0, "M5 Max reference")
+    if "m5 pro" in low:
+        return (307.0, "M5 Pro reference")
+    if "m5" in low:
+        return (153.6, "M5 reference")
+
+    if "m4 ultra" in low:
+        return (819.0, "M4 Ultra reference")
+    if "m4 max" in low:
+        return (410.0 if (0 < cores <= 32 or (0 < mem <= 36)) else 546.0, "M4 Max reference")
+    if "m4 pro" in low:
+        return (273.0, "M4 Pro reference")
+    if "m4" in low:
+        return (120.0, "M4 reference")
+
+    if "m3 ultra" in low:
+        return (819.0, "M3 Ultra reference")
+    if "m3 max" in low:
+        return (300.0 if (0 < cores <= 30 or (0 < mem <= 36)) else 400.0, "M3 Max reference")
+    if "m3 pro" in low:
+        return (150.0, "M3 Pro reference")
+    if "m3" in low:
+        return (100.0, "M3 reference")
+
+    if "m2 ultra" in low:
+        return (800.0, "M2 Ultra reference")
+    if "m2 max" in low:
+        return (400.0, "M2 Max reference")
+    if "m2 pro" in low:
+        return (200.0, "M2 Pro reference")
+    if "m2" in low:
+        return (100.0, "M2 reference")
+
+    if "m1 ultra" in low:
+        return (800.0, "M1 Ultra reference")
+    if "m1 max" in low:
+        return (400.0, "M1 Max reference")
+    if "m1 pro" in low:
+        return (200.0, "M1 Pro reference")
+    if "m1" in low:
+        return (68.25, "M1 reference")
+
+    if mem >= 128:
+        return (546.0, "128+ GiB Apple silicon tier")
+    if mem >= 64:
+        return (400.0, "64+ GiB Apple silicon tier")
+    return (200.0, "Apple silicon default tier")
+
+
+def _compute_moe_roofline(
+    *,
+    model_profile: str,
+    drafter: str,
+    chip: str | None,
+    gpu_cores: int | None,
+    unified_memory_gib: int | None,
+    kv_format: str | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    decode_tok_per_s: float | None,
+    tokens_per_verify_step: float,
+) -> dict[str, Any]:
+    """Model memory-bandwidth utilization for sparse MoE + speculative verification on Apple silicon."""
+    peak_bw_gbps, tier_source = _estimate_soc_peak_bandwidth_gbps(chip, gpu_cores, unified_memory_gib)
+    is_flash_next = (model_profile or "").lower() == "flash-next"
+    active_weights_gb = 4.65 if is_flash_next else 2.15
+    drafter_weights_gb = 0.0 if drafter == "off" else (0.28 if is_flash_next else 0.18)
+
+    kv_low = (kv_format or "").lower()
+    kv_bytes_per_tok = 49152.0 if ("q4" in kv_low or "4" in kv_low or "int4" in kv_low) else 81920.0
+    avg_ctx_tokens = max(1, prompt_tokens + int(completion_tokens * 0.5))
+    kv_read_gb = (avg_ctx_tokens * kv_bytes_per_tok) / 1e9
+
+    eff_step_tokens = max(1.0, float(tokens_per_verify_step or 1.0))
+    if drafter == "off":
+        eff_step_tokens = 1.0
+
+    if not decode_tok_per_s or decode_tok_per_s <= 0:
+        return {
+            "provenance": "modeled",
+            "soc_peak_bw_gbps": peak_bw_gbps,
+            "soc_tier_source": tier_source,
+            "active_weights_gb_est": round(active_weights_gb, 3),
+            "drafter_weights_gb_est": round(drafter_weights_gb, 3),
+            "kv_read_gb_est": round(kv_read_gb, 4),
+            "tokens_per_verify_step_used": round(eff_step_tokens, 2),
+            "physical_bw_gbps_est": None,
+            "single_token_equiv_bw_gbps": None,
+            "bandwidth_utilization_pct": None,
+        }
+
+    verify_steps_per_s = decode_tok_per_s / eff_step_tokens
+    bytes_per_verify_gb = active_weights_gb + drafter_weights_gb + kv_read_gb
+    physical_bw_gbps = verify_steps_per_s * bytes_per_verify_gb
+    single_tok_equiv_bw_gbps = decode_tok_per_s * (active_weights_gb + kv_read_gb)
+    bw_util_pct = min(100.0, (physical_bw_gbps / peak_bw_gbps) * 100.0) if peak_bw_gbps > 0 else None
+
+    return {
+        "provenance": "modeled",
+        "soc_peak_bw_gbps": round(peak_bw_gbps, 1),
+        "soc_tier_source": tier_source,
+        "active_weights_gb_est": round(active_weights_gb, 3),
+        "drafter_weights_gb_est": round(drafter_weights_gb, 3),
+        "kv_read_gb_est": round(kv_read_gb, 4),
+        "tokens_per_verify_step_used": round(eff_step_tokens, 2),
+        "physical_bw_gbps_est": round(physical_bw_gbps, 1),
+        "single_token_equiv_bw_gbps": round(single_tok_equiv_bw_gbps, 1),
+        "bandwidth_utilization_pct": round(bw_util_pct, 1) if bw_util_pct is not None else None,
+    }
+
+
+def _read_macos_thermal_state() -> str:
+    """Query NSProcessInfo.processInfo.thermalState without sudo or external dependencies."""
+    if sys.platform != "darwin":
+        return "unknown"
+    try:
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        send_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        send_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        cls = objc.objc_getClass(b"NSProcessInfo")
+        if not cls:
+            return "unknown"
+        sel_pi = objc.sel_registerName(b"processInfo")
+        sel_ts = objc.sel_registerName(b"thermalState")
+        if not sel_pi or not sel_ts:
+            return "unknown"
+        pi = send_ptr(cls, sel_pi)
+        if not pi:
+            return "unknown"
+        level = int(send_long(pi, sel_ts))
+        return {0: "nominal", 1: "fair", 2: "serious", 3: "critical"}.get(level, f"level_{level}")
+    except Exception:
+        return "unknown"
+
+
+def _read_macos_vm_snapshot() -> dict[str, Any]:
+    """Read unified-memory pressure level, swap usage, and pageout counter via sysctl and vm_stat."""
+    snap: dict[str, Any] = {
+        "vm_pressure": "unknown",
+        "swap_used_mib": None,
+        "pageouts": None,
+    }
+    if sys.platform != "darwin":
+        return snap
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "vm.swapusage"],
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+            check=False,
+        )
+        lines = [ln.strip() for ln in res.stdout.splitlines()] if res.returncode == 0 else []
+        if lines and lines[0].isdigit():
+            p_code = int(lines[0])
+            snap["vm_pressure"] = {1: "normal", 2: "warn", 4: "critical"}.get(p_code, f"level_{p_code}")
+        if len(lines) >= 2:
+            m_used = re.search(r"used\s*=\s*([0-9.]+)M", lines[1])
+            if m_used:
+                snap["swap_used_mib"] = round(float(m_used.group(1)), 1)
+    except Exception:
+        pass
+
+    try:
+        vm_res = subprocess.run(
+            ["/usr/bin/vm_stat"],
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+            check=False,
+        )
+        if vm_res.returncode == 0 and vm_res.stdout:
+            m_po = re.search(r"Pageouts:\s+(\d+)\.", vm_res.stdout)
+            if m_po:
+                snap["pageouts"] = int(m_po.group(1))
+    except Exception:
+        pass
+    return snap
+
+
+class MacHardwareSampler:
+    """Rootless Apple silicon hardware telemetry via libIOReport.dylib + thermal/VM state.
+
+    Never invokes sudo by default. In restricted sandboxes where IOKit user-client
+    subscriptions return NULL, degrades cleanly to thermal/VM telemetry without crashing.
+    """
+
+    _kCFStringEncodingUTF8 = 0x08000100
+
+    def __init__(self, use_powermetrics: bool = False) -> None:
+        self.use_powermetrics = bool(use_powermetrics)
+        self._cf: Any = None
+        self._ior: Any = None
+        self._sub: int | None = None
+        self._sub_ch = ctypes.c_void_p(0)
+        self._sample_start: int | None = None
+        self._t_start_ns: int = 0
+        self._vm_start: dict[str, Any] = {}
+        self._thermal_start: str = "unknown"
+        self._unavail_reason: str | None = None
+
+    def _bind_libraries(self) -> bool:
+        if sys.platform != "darwin":
+            self._unavail_reason = "macOS darwin required for libIOReport"
+            return False
+        try:
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            ior = ctypes.CDLL("/usr/lib/libIOReport.dylib")
+
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFDictionaryCreateMutableCopy.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+            cf.CFDictionaryCreateMutableCopy.restype = ctypes.c_void_p
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+
+            ior.IOReportCopyChannelsInGroup.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+            ]
+            ior.IOReportCopyChannelsInGroup.restype = ctypes.c_void_p
+            ior.IOReportMergeChannels.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            ior.IOReportCreateSubscription.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+            ]
+            ior.IOReportCreateSubscription.restype = ctypes.c_void_p
+            ior.IOReportCreateSamples.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            ior.IOReportCreateSamples.restype = ctypes.c_void_p
+            ior.IOReportCreateSamplesDelta.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            ior.IOReportCreateSamplesDelta.restype = ctypes.c_void_p
+            ior.IOReportChannelGetGroup.argtypes = [ctypes.c_void_p]
+            ior.IOReportChannelGetGroup.restype = ctypes.c_void_p
+            ior.IOReportChannelGetChannelName.argtypes = [ctypes.c_void_p]
+            ior.IOReportChannelGetChannelName.restype = ctypes.c_void_p
+            ior.IOReportChannelGetUnitLabel.argtypes = [ctypes.c_void_p]
+            ior.IOReportChannelGetUnitLabel.restype = ctypes.c_void_p
+            ior.IOReportSimpleGetIntegerValue.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            ior.IOReportSimpleGetIntegerValue.restype = ctypes.c_int64
+            ior.IOReportStateGetCount.argtypes = [ctypes.c_void_p]
+            ior.IOReportStateGetCount.restype = ctypes.c_int32
+            ior.IOReportStateGetNameForIndex.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            ior.IOReportStateGetNameForIndex.restype = ctypes.c_void_p
+            ior.IOReportStateGetResidency.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            ior.IOReportStateGetResidency.restype = ctypes.c_int64
+
+            self._cf = cf
+            self._ior = ior
+            return True
+        except Exception as exc:
+            self._unavail_reason = f"libIOReport load error: {exc}"
+            return False
+
+    def _cfstr(self, text: str) -> int:
+        if not self._cf:
+            return 0
+        ptr = self._cf.CFStringCreateWithCString(None, text.encode("utf-8"), self._kCFStringEncodingUTF8)
+        return int(ptr or 0)
+
+    def _pystr(self, cfs: Any) -> str:
+        if not self._cf or not cfs:
+            return ""
+        buf = ctypes.create_string_buffer(256)
+        if self._cf.CFStringGetCString(cfs, buf, 256, self._kCFStringEncodingUTF8):
+            return buf.value.decode("utf-8", errors="replace").strip()
+        return ""
+
+    def _release(self, ptr: Any) -> None:
+        val = ptr.value if isinstance(ptr, ctypes.c_void_p) else ptr
+        if self._cf and val:
+            try:
+                self._cf.CFRelease(ctypes.c_void_p(int(val)))
+            except Exception:
+                pass
+
+    def begin(self) -> None:
+        self._t_start_ns = time.perf_counter_ns()
+        self._thermal_start = _read_macos_thermal_state()
+        self._vm_start = _read_macos_vm_snapshot()
+        if not self._bind_libraries():
+            return
+
+        g_energy = self._cfstr("Energy Model")
+        g_gpu = self._cfstr("GPU Stats")
+        ch_energy = 0
+        ch_gpu = 0
+        merged = 0
+        try:
+            if g_energy:
+                ch_energy = int(self._ior.IOReportCopyChannelsInGroup(g_energy, None, 0, 0, 0) or 0)
+            if g_gpu:
+                ch_gpu = int(self._ior.IOReportCopyChannelsInGroup(g_gpu, None, 0, 0, 0) or 0)
+            base_dict = ch_energy or ch_gpu
+            if not base_dict:
+                self._unavail_reason = "IOReport returned no Energy Model or GPU Stats channels"
+                return
+            merged = int(self._cf.CFDictionaryCreateMutableCopy(None, 0, base_dict) or 0)
+            if not merged:
+                self._unavail_reason = "CFDictionaryCreateMutableCopy returned NULL"
+                return
+            if ch_energy and ch_gpu:
+                self._ior.IOReportMergeChannels(merged, ch_gpu, None)
+            sub_ch = ctypes.c_void_p(0)
+            sub = int(self._ior.IOReportCreateSubscription(None, merged, ctypes.byref(sub_ch), 0, None) or 0)
+            if not sub or not sub_ch.value:
+                self._unavail_reason = "IOReportCreateSubscription unavailable in current process sandbox"
+                return
+            s_start = int(self._ior.IOReportCreateSamples(sub, sub_ch, None) or 0)
+            if not s_start:
+                self._release(sub)
+                self._release(sub_ch)
+                self._unavail_reason = "IOReportCreateSamples returned NULL"
+                return
+            self._sub = sub
+            self._sub_ch = sub_ch
+            self._sample_start = s_start
+        except Exception as exc:
+            self._unavail_reason = f"IOReport subscription error: {exc}"
+        finally:
+            self._release(g_energy)
+            self._release(g_gpu)
+            self._release(ch_energy)
+            self._release(ch_gpu)
+            self._release(merged)
+
+    @staticmethod
+    def _unit_to_joules(raw_val: int, unit: str) -> float:
+        u = unit.strip()
+        if u == "nJ":
+            return raw_val * 1e-9
+        if u in ("uJ", chr(0x00B5) + "J", chr(0x03BC) + "J"):
+            return raw_val * 1e-6
+        if u == "mJ":
+            return raw_val * 1e-3
+        if u == "J":
+            return float(raw_val)
+        return raw_val * 1e-3
+
+    def end(self, completion_tokens: int = 0) -> dict[str, Any]:
+        elapsed_s = max(1e-6, (time.perf_counter_ns() - self._t_start_ns) / 1e9)
+        thermal_end = _read_macos_thermal_state()
+        vm_end = _read_macos_vm_snapshot()
+        po_start = self._vm_start.get("pageouts")
+        po_end = vm_end.get("pageouts")
+        pageouts_delta = (
+            max(0, int(po_end) - int(po_start))
+            if (isinstance(po_start, int) and isinstance(po_end, int))
+            else None
+        )
+
+        result: dict[str, Any] = {
+            "provenance": "unavailable",
+            "ioreport_available": False,
+            "sample_window_ms": round(elapsed_s * 1000.0, 1),
+            "thermal_state": thermal_end if thermal_end != "unknown" else self._thermal_start,
+            "thermal_throttled": thermal_end in ("serious", "critical"),
+            "vm_pressure": vm_end.get("vm_pressure", "unknown"),
+            "swap_used_mib": vm_end.get("swap_used_mib"),
+            "vm_pageouts_delta": pageouts_delta,
+            "gpu_watts": None,
+            "cpu_watts": None,
+            "ane_watts": None,
+            "dram_watts": None,
+            "package_watts": None,
+            "gpu_joules": None,
+            "package_joules": None,
+            "joules_per_token": None,
+            "gpu_joules_per_token": None,
+            "gpu_active_residency_pct": None,
+            "dram_bandwidth_gbps": None,
+        }
+
+        if self._cf and self._ior and self._sub and self._sub_ch.value and self._sample_start:
+            s_end = 0
+            delta = 0
+            k_arr = 0
+            try:
+                s_end = int(self._ior.IOReportCreateSamples(self._sub, self._sub_ch, None) or 0)
+                if s_end:
+                    delta = int(self._ior.IOReportCreateSamplesDelta(self._sample_start, s_end, None) or 0)
+                if delta:
+                    k_arr = self._cfstr("IOReportChannels")
+                    arr = int(self._cf.CFDictionaryGetValue(delta, k_arr) or 0) if k_arr else 0
+                    count = int(self._cf.CFArrayGetCount(arr)) if arr else 0
+
+                    energy_channels: dict[str, float] = {}
+                    gpu_active_ticks = 0
+                    gpu_total_ticks = 0
+
+                    for idx in range(count):
+                        item = self._cf.CFArrayGetValueAtIndex(arr, idx)
+                        if not item:
+                            continue
+                        grp = self._pystr(self._ior.IOReportChannelGetGroup(item))
+                        ch_name = self._pystr(self._ior.IOReportChannelGetChannelName(item))
+                        if grp == "Energy Model":
+                            unit = self._pystr(self._ior.IOReportChannelGetUnitLabel(item))
+                            raw_v = int(self._ior.IOReportSimpleGetIntegerValue(item, 0))
+                            if raw_v >= 0:
+                                energy_channels[ch_name] = energy_channels.get(ch_name, 0.0) + self._unit_to_joules(
+                                    raw_v, unit
+                                )
+                        elif grp == "GPU Stats" and ch_name.startswith("GPUPH"):
+                            st_count = int(self._ior.IOReportStateGetCount(item))
+                            for s_idx in range(st_count):
+                                st_name = self._pystr(self._ior.IOReportStateGetNameForIndex(item, s_idx)).upper()
+                                ticks = max(0, int(self._ior.IOReportStateGetResidency(item, s_idx)))
+                                gpu_total_ticks += ticks
+                                if st_name not in ("OFF", "IDLE", "DOWN"):
+                                    gpu_active_ticks += ticks
+
+                    if "GPU Energy" in energy_channels:
+                        gpu_j = energy_channels["GPU Energy"]
+                    else:
+                        gpu_j = sum(
+                            v
+                            for k, v in energy_channels.items()
+                            if k in ("GPU", "GPU0", "GPU1") or (k.startswith("DIE_") and "GPU" in k)
+                        )
+
+                    if "CPU Energy" in energy_channels:
+                        cpu_j = energy_channels["CPU Energy"]
+                    else:
+                        cpu_j = sum(
+                            v
+                            for k, v in energy_channels.items()
+                            if k.startswith(("ECPU", "PCPU", "CPU")) and "GPU" not in k
+                        )
+
+                    ane_j = (
+                        energy_channels["ANE Energy"]
+                        if "ANE Energy" in energy_channels
+                        else sum(v for k, v in energy_channels.items() if k == "ANE" or k.startswith("ANE"))
+                    )
+                    dram_j = (
+                        energy_channels["DRAM Energy"]
+                        if "DRAM Energy" in energy_channels
+                        else sum(v for k, v in energy_channels.items() if k == "DRAM" or k.startswith("DRAM"))
+                    )
+                    pkg_j = gpu_j + cpu_j + ane_j + dram_j
+
+                    result["provenance"] = "measured"
+                    result["ioreport_available"] = True
+                    result["gpu_joules"] = round(gpu_j, 4)
+                    result["package_joules"] = round(pkg_j, 4)
+                    result["gpu_watts"] = round(gpu_j / elapsed_s, 2)
+                    result["cpu_watts"] = round(cpu_j / elapsed_s, 2)
+                    result["ane_watts"] = round(ane_j / elapsed_s, 2)
+                    result["dram_watts"] = round(dram_j / elapsed_s, 2)
+                    result["package_watts"] = round(pkg_j / elapsed_s, 2)
+                    if completion_tokens > 0:
+                        result["joules_per_token"] = round(pkg_j / completion_tokens, 4)
+                        result["gpu_joules_per_token"] = round(gpu_j / completion_tokens, 4)
+                    if gpu_total_ticks > 0:
+                        result["gpu_active_residency_pct"] = round((gpu_active_ticks / gpu_total_ticks) * 100.0, 1)
+            except Exception as exc:
+                self._unavail_reason = f"IOReport delta error: {exc}"
+            finally:
+                self._release(k_arr)
+                self._release(delta)
+                self._release(s_end)
+                self._release(self._sample_start)
+                self._release(self._sub)
+                self._release(self._sub_ch)
+                self._sample_start = None
+                self._sub = None
+                self._sub_ch = ctypes.c_void_p(0)
+
+        if self.use_powermetrics and sys.platform == "darwin":
+            pm = self._probe_powermetrics_nonblocking()
+            if pm:
+                result.update({k: v for k, v in pm.items() if v is not None})
+                if result["provenance"] == "unavailable":
+                    result["provenance"] = "measured_powermetrics"
+
+        if not result["ioreport_available"] and self._unavail_reason:
+            result["note"] = self._unavail_reason
+        return result
+
+    @staticmethod
+    def _probe_powermetrics_nonblocking() -> dict[str, Any]:
+        """Optional CLI-only non-interactive powermetrics sample (`sudo -n`, never blocks on password)."""
+        try:
+            res = subprocess.run(
+                ["/usr/bin/sudo", "-n", "/usr/bin/powermetrics", "-n", "1", "-i", "200", "--samplers", "gpu_power,cpu_power"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if res.returncode != 0 or not res.stdout:
+                return {}
+            out: dict[str, Any] = {}
+            m_gpu_mw = re.search(r"GPU Power:\s+(\d+)\s*mW", res.stdout)
+            if m_gpu_mw:
+                out["gpu_watts"] = round(int(m_gpu_mw.group(1)) / 1000.0, 2)
+            m_res = re.search(r"GPU HW active residency:\s+([0-9.]+)%", res.stdout)
+            if m_res:
+                out["gpu_active_residency_pct"] = round(float(m_res.group(1)), 1)
+            m_dcs = re.search(r"DCS(?:\s+RD\+WR|\s+BW)?:\s+([0-9.]+)\s*GB/s", res.stdout)
+            if m_dcs:
+                out["dram_bandwidth_gbps"] = round(float(m_dcs.group(1)), 2)
+            return out
+        except Exception:
+            return {}
+
+
+def _build_synthetic_context_block(approx_tokens: int, nonce: str = "") -> str:
+    """Generate a deterministic technical context block of ~approx_tokens without external fixtures."""
+    header = f"[run-tag:{nonce}]\n" if nonce else "[shared-prefix-anchor:tokspur-litmus-v1]\n"
+    clause_template = (
+        "Module {idx}: The loopback Metal worker schedules fused attention blocks across unified memory "
+        "pages, tracks KV cache residency per slot, verifies multi-token speculative drafts in a single "
+        "forward pass, and records zero-prose timing counters.\n"
+    )
+    repeats = max(2, int(round(approx_tokens / 36.0)))
+    body = "".join(clause_template.format(idx=i + 1) for i in range(repeats))
+    return header + body
+
+
+_PROFILE_PRESET_SPECS: dict[str, dict[str, Any]] = {
+    "quick": {
+        "title": "Quick balanced check",
+        "approx_prompt_tokens": 512,
+        "default_max_tokens": 96,
+        "bust_prefix_cache": True,
+        "warmup_prefix": False,
+        "question": "List four concise bullet points summarizing how speculative draft verification reduces memory bandwidth pressure.",
+    },
+    "cold-prefill": {
+        "title": "Cold prefill (cache-busted 2K)",
+        "approx_prompt_tokens": 2048,
+        "default_max_tokens": 24,
+        "bust_prefix_cache": True,
+        "warmup_prefix": False,
+        "question": "Reply with one sentence stating the final module index in the log above.",
+    },
+    "warm-prefix": {
+        "title": "Warm shared-prefix reuse (2K)",
+        "approx_prompt_tokens": 2048,
+        "default_max_tokens": 32,
+        "bust_prefix_cache": False,
+        "warmup_prefix": True,
+        "question": "Reply with two short sentences summarizing the KV residency mechanism described above.",
+    },
+    "code-decode": {
+        "title": "Structured code decode (DFlash2 burst)",
+        "approx_prompt_tokens": 192,
+        "default_max_tokens": 160,
+        "bust_prefix_cache": True,
+        "warmup_prefix": False,
+        "question": (
+            "Write a clean, self-contained TypeScript generic RingBuffer<T> class with push, shift, "
+            "size, and toArray methods using a fixed-capacity array. Output code only."
+        ),
+    },
+    "prose-decode": {
+        "title": "Analytical prose decode (sustained BW)",
+        "approx_prompt_tokens": 192,
+        "default_max_tokens": 160,
+        "bust_prefix_cache": True,
+        "warmup_prefix": False,
+        "question": (
+            "Explain the architectural trade-offs between compute-bound prompt prefill and "
+            "memory-bandwidth-bound token decode on unified memory GPUs in two concise paragraphs."
+        ),
+    },
+}
+
 
 
 def _tail_file(path: Path, max_lines: int = 40, max_bytes: int = 16384) -> str:
@@ -596,12 +1230,15 @@ class TokspurRuntime:
         self.cloud_redaction = cloud_redaction
         self.logs_dir = data_dir / "logs"
         self.redacted_dir = data_dir / "redacted-outputs"
+        self.profiles_dir = data_dir / "profiles"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.redacted_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.data_dir, 0o700)
             os.chmod(self.logs_dir, 0o700)
             os.chmod(self.redacted_dir, 0o700)
+            os.chmod(self.profiles_dir, 0o700)
         except OSError:
             pass
 
@@ -1050,6 +1687,8 @@ class TokspurRuntime:
                 "log_tail": _safe_tail(self.logs_dir / "tokspur-pull.log", max_lines=25),
             },
             "native_mcp_tools": native_tools,
+            "profile_baselines": self.list_profile_baselines(),
+            "telemetry_log": self.inspect_telemetry_log_meta(model=resolved_model, state_root=eff_sr),
             "recommendations": {
                 "pull_command": rec_pull,
                 "serve_command": rec_serve,
@@ -1714,6 +2353,927 @@ class TokspurRuntime:
             },
         }
 
+    def _find_telemetry_jsonl(self, model: str | None = None, state_root: str | None = None) -> Path | None:
+        settings = self.load_settings()
+        eff_model = model or settings.get("model")
+        eff_sr = state_root or settings.get("state_root")
+        sr_base = Path(eff_sr) if eff_sr else (Path.home() / "Library/Application Support/tokspur/data")
+        candidates: list[Path] = []
+        if eff_model == "flash-next":
+            candidates.append(sr_base / ".tokspur-flash-next/state/telemetry.jsonl")
+        elif eff_model == "qwen4":
+            candidates.append(sr_base / ".tokspur-qwen4-35b/state/telemetry.jsonl")
+        try:
+            if sr_base.is_dir():
+                for child in sorted(sr_base.glob(".tokspur*/state/telemetry.jsonl")):
+                    if child not in candidates:
+                        candidates.append(child)
+        except OSError:
+            pass
+        candidates.extend([sr_base / ".tokspur/state/telemetry.jsonl", sr_base / "state/telemetry.jsonl"])
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+        return None
+
+    def inspect_telemetry_log_meta(self, model: str | None = None, state_root: str | None = None) -> dict[str, Any]:
+        t_path = self._find_telemetry_jsonl(model=model, state_root=state_root)
+        if not t_path:
+            return {"available": False, "path": None, "size_bytes": 0}
+        try:
+            st = t_path.stat()
+            return {
+                "available": True,
+                "path": "[REDACTED_IN_CLOUD_MODE]" if self.cloud_redaction else str(t_path),
+                "size_bytes": st.st_size,
+            }
+        except OSError:
+            return {"available": False, "path": None, "size_bytes": 0}
+
+    def read_telemetry_summary(
+        self,
+        model: str | None = None,
+        state_root: str | None = None,
+        port: int | None = None,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """Parse recent zero-prose diagnostic records from `/v1/tokspur/telemetry` or `state/telemetry.jsonl`."""
+        max_records = max(1, min(200, int(limit or 40)))
+        settings = self.load_settings()
+        eff_port = int(port or settings.get("port") or 18081)
+        eff_model = model or settings.get("model")
+        eff_sr = state_root or settings.get("state_root")
+
+        t_path = self._find_telemetry_jsonl(model=eff_model, state_root=eff_sr)
+        records: list[dict[str, Any]] = []
+        source_label: str | None = None
+
+        if t_path:
+            source_label = "[REDACTED_IN_CLOUD_MODE]" if self.cloud_redaction else str(t_path)
+            raw_tail = _tail_file(t_path, max_lines=max_records + 5, max_bytes=262144)
+            for ln in raw_tail.splitlines():
+                s = ln.strip()
+                if not s or not s.startswith("{"):
+                    continue
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        records.append(_scrub_prose_fields(parsed))
+                except json.JSONDecodeError:
+                    continue
+
+        if not records:
+            key = self.get_api_key(model=eff_model, state_root=eff_sr)
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{eff_port}/v1/tokspur/telemetry",
+                headers=headers,
+                method="GET",
+            )
+            try:
+                with _LOOPBACK_OPENER.open(req, timeout=1.5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(payload, dict) and isinstance(payload.get("records"), list):
+                        for item in payload["records"]:
+                            if isinstance(item, dict):
+                                records.append(_scrub_prose_fields(item))
+                        source_label = f"http://127.0.0.1:{eff_port}/v1/tokspur/telemetry"
+            except Exception:
+                pass
+
+        if not records and not t_path:
+            return {
+                "ok": True,
+                "action": "telemetry",
+                "available": False,
+                "record_count": 0,
+                "message": "No state/telemetry.jsonl or live /v1/tokspur/telemetry records available yet.",
+                "records": [],
+                "summary": {},
+            }
+        records = records[-max_records:]
+
+        ttfts: list[float] = []
+        dec_rates: list[float] = []
+        prefill_rates: list[float] = []
+        accept_rates: list[float] = []
+        cache_hits = 0
+
+        for rec in records:
+            tim = rec.get("timings") if isinstance(rec.get("timings"), dict) else rec
+            xt = rec.get("x_tokspur") if isinstance(rec.get("x_tokspur"), dict) else rec
+            spec = xt.get("speculative") if isinstance(xt.get("speculative"), dict) else rec
+
+            p_ms = tim.get("prompt_ms") or rec.get("ttft_ms") or rec.get("prefill_ms")
+            if isinstance(p_ms, (int, float)) and p_ms > 0:
+                ttfts.append(float(p_ms))
+            p_tps = tim.get("prompt_per_second") or rec.get("prefill_tok_per_s")
+            if isinstance(p_tps, (int, float)) and p_tps > 0:
+                prefill_rates.append(float(p_tps))
+            d_tps = tim.get("predicted_per_second") or rec.get("decode_tok_per_s") or rec.get("tokens_per_second")
+            if isinstance(d_tps, (int, float)) and d_tps > 0:
+                dec_rates.append(float(d_tps))
+            acc = spec.get("acceptance_rate") or rec.get("draft_acceptance_rate")
+            if isinstance(acc, (int, float)) and 0.0 <= float(acc) <= 1.0:
+                accept_rates.append(float(acc))
+            c_n = tim.get("cache_n") or rec.get("prefix_cache_hit_tokens")
+            if isinstance(c_n, int) and c_n > 0:
+                cache_hits += 1
+
+        ttfts.sort()
+        dec_rates.sort()
+        prefill_rates.sort()
+        accept_rates.sort()
+        return {
+            "ok": True,
+            "action": "telemetry",
+            "available": True,
+            "provenance": "server_telemetry_log",
+            "path": source_label,
+            "record_count": len(records),
+            "summary": {
+                "ttft_p50_ms": _percentile(ttfts, 50.0),
+                "ttft_p95_ms": _percentile(ttfts, 95.0),
+                "prefill_tok_per_s_p50": _percentile(prefill_rates, 50.0),
+                "decode_tok_per_s_p50": _percentile(dec_rates, 50.0),
+                "decode_tok_per_s_p95": _percentile(dec_rates, 95.0),
+                "draft_acceptance_p50": _percentile(accept_rates, 50.0),
+                "records_with_prefix_cache_hit": cache_hits,
+            },
+            "records": records[-15:],
+        }
+
+    def list_profile_baselines(self) -> list[dict[str, Any]]:
+        if not self.profiles_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for p in sorted(self.profiles_dir.glob("*.json")):
+            if p.is_symlink():
+                continue
+            data = _read_json(p)
+            if not data:
+                continue
+            items.append(
+                {
+                    "name": p.stem,
+                    "created_at": data.get("created_at"),
+                    "preset": data.get("preset") or data.get("action"),
+                    "model": data.get("selected_profile") or data.get("model"),
+                    "drafter": data.get("drafter"),
+                    "decode_tok_per_s": (data.get("metrics") or {}).get("decode_tok_per_s"),
+                    "ttft_ms": (data.get("metrics") or {}).get("ttft_ms"),
+                }
+            )
+        return items
+
+    def _resolve_baseline_path(self, raw_name: str) -> Path:
+        cleaned = raw_name.strip()
+        if not _BASELINE_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid baseline name {raw_name!r}; use 1-48 alphanumeric, '.', '_', or '-' characters."
+            )
+        target = (self.profiles_dir / f"{cleaned}.json").resolve()
+        if self.profiles_dir.resolve() not in target.parents:
+            raise ValueError(f"Refusing baseline path outside profiles directory: {raw_name!r}")
+        if target.exists() and target.is_symlink():
+            raise ValueError(f"Refusing symlink baseline file: {target}")
+        return target
+
+    def _run_sse_profile_pass(
+        self,
+        *,
+        port: int,
+        api_key: str | None,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        model_profile: str,
+        drafter: str,
+        host_hw: dict[str, Any],
+        plan: dict[str, Any],
+        telemetry_path: Path | None,
+        state_root: str | None = None,
+        use_powermetrics: bool = False,
+        timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        tel_offset_before = 0
+        if telemetry_path and telemetry_path.is_file():
+            try:
+                tel_offset_before = telemetry_path.stat().st_size
+            except OSError:
+                tel_offset_before = 0
+
+        def _open_stream(stream_opts_mode: str) -> Any:
+            body_obj: dict[str, Any] = {
+                "model": "tokspur",
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
+            if stream_opts_mode == "usage_and_timings":
+                body_obj["stream_options"] = {"include_usage": True, "include_timings": True}
+            elif stream_opts_mode == "usage_only":
+                body_obj["stream_options"] = {"include_usage": True}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body_obj).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            return _LOOPBACK_OPENER.open(req, timeout=timeout_s)
+
+        hw_sampler = MacHardwareSampler(use_powermetrics=use_powermetrics)
+        hw_sampler.begin()
+        t0_ns = time.perf_counter_ns()
+        first_tok_ns: int | None = None
+        last_tok_ns: int | None = None
+        prev_tok_ns: int | None = None
+
+        gap_ms_list: list[float] = []
+        chunk_char_lengths: list[int] = []
+        content_chars = 0
+        reasoning_chars = 0
+        usage: dict[str, Any] = {}
+        srv_timings: dict[str, Any] = {}
+        srv_xtokspur: dict[str, Any] = {}
+        model_id = "tokspur"
+
+        try:
+            resp_ctx = None
+            last_http_err: tuple[int, str] | None = None
+            for opts_mode in ("usage_and_timings", "usage_only", "none"):
+                try:
+                    resp_ctx = _open_stream(opts_mode)
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_txt = exc.read().decode("utf-8", errors="replace")
+                    exc.close()
+                    if exc.code == 400 and ("stream_options" in err_txt or "include_timings" in err_txt):
+                        last_http_err = (exc.code, err_txt)
+                        hw_sampler.end(0)
+                        hw_sampler = MacHardwareSampler(use_powermetrics=use_powermetrics)
+                        hw_sampler.begin()
+                        t0_ns = time.perf_counter_ns()
+                        continue
+                    hw_sampler.end(0)
+                    return {
+                        "ok": False,
+                        "http_status": exc.code,
+                        "error": f"tokspur server returned HTTP {exc.code}: {err_txt[:400]}",
+                    }
+            if resp_ctx is None:
+                hw_sampler.end(0)
+                code, msg_txt = last_http_err or (400, "stream_options rejected")
+                return {
+                    "ok": False,
+                    "http_status": code,
+                    "error": f"tokspur server returned HTTP {code}: {msg_txt[:400]}",
+                }
+        except Exception as exc:
+            hw_sampler.end(0)
+            return {
+                "ok": False,
+                "error": (
+                    f"Could not reach local tokspur server at {url} ({exc}). "
+                    "Start it first via `tokspur_serve` or the Server tab."
+                ),
+            }
+
+        try:
+
+            with resp_ctx as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    raw_all = resp.read().decode("utf-8", errors="replace")
+                    now_ns = time.perf_counter_ns()
+                    first_tok_ns = now_ns
+                    last_tok_ns = now_ns
+                    parsed_sync = json.loads(raw_all) if raw_all.strip().startswith("{") else {}
+                    if isinstance(parsed_sync, dict):
+                        model_id = str(parsed_sync.get("model") or model_id)
+                        if isinstance(parsed_sync.get("usage"), dict):
+                            usage = parsed_sync["usage"]
+                        if isinstance(parsed_sync.get("timings"), dict):
+                            srv_timings = parsed_sync["timings"]
+                        if isinstance(parsed_sync.get("x_tokspur"), dict):
+                            srv_xtokspur = parsed_sync["x_tokspur"]
+                        ch_list = parsed_sync.get("choices") or []
+                        if ch_list and isinstance(ch_list[0], dict):
+                            m_obj = ch_list[0].get("message") or {}
+                            c_str = str(m_obj.get("content") or "")
+                            r_str = str(m_obj.get("reasoning_content") or "")
+                            content_chars += len(c_str)
+                            reasoning_chars += len(r_str)
+                            if c_str or r_str:
+                                chunk_char_lengths.append(len(c_str) + len(r_str))
+                else:
+                    while True:
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        now_ns = time.perf_counter_ns()
+                        if chunk.get("model"):
+                            model_id = str(chunk["model"])
+                        if isinstance(chunk.get("usage"), dict):
+                            usage = chunk["usage"]
+                        if isinstance(chunk.get("timings"), dict):
+                            srv_timings = chunk["timings"]
+                        if isinstance(chunk.get("x_tokspur"), dict):
+                            srv_xtokspur = chunk["x_tokspur"]
+
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        ch0 = choices[0] if isinstance(choices[0], dict) else {}
+                        delta = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else {}
+
+                        c_piece = delta.get("content")
+                        if isinstance(c_piece, list):
+                            c_text = "".join(
+                                str(p.get("text", "")) for p in c_piece if isinstance(p, dict)
+                            )
+                        else:
+                            c_text = str(c_piece or "")
+                        r_text = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+                        tc_piece = delta.get("tool_calls")
+                        tc_chars = len(json.dumps(tc_piece)) if isinstance(tc_piece, list) and tc_piece else 0
+
+                        emitted_chars = len(c_text) + len(r_text) + tc_chars
+                        if emitted_chars > 0:
+                            content_chars += len(c_text) + tc_chars
+                            reasoning_chars += len(r_text)
+                            chunk_char_lengths.append(emitted_chars)
+                            if first_tok_ns is None:
+                                first_tok_ns = now_ns
+                            elif prev_tok_ns is not None:
+                                gap_ms_list.append((now_ns - prev_tok_ns) / 1e6)
+                            prev_tok_ns = now_ns
+                            last_tok_ns = now_ns
+        except Exception as exc:
+            hw_sampler.end(0)
+            return {"ok": False, "error": f"Streaming profile interrupted: {exc}"}
+
+        t_end_ns = time.perf_counter_ns()
+        total_ms = (t_end_ns - t0_ns) / 1e6
+        ttft_ms = ((first_tok_ns - t0_ns) / 1e6) if first_tok_ns is not None else total_ms
+        decode_window_ms = (
+            ((last_tok_ns - first_tok_ns) / 1e6)
+            if (first_tok_ns is not None and last_tok_ns is not None and last_tok_ns > first_tok_ns)
+            else 0.0
+        )
+
+        tel_record: dict[str, Any] = {}
+        eff_tel_path = (
+            telemetry_path
+            if (telemetry_path and telemetry_path.is_file())
+            else self._find_telemetry_jsonl(model=model_profile, state_root=state_root)
+        )
+        if eff_tel_path and eff_tel_path.is_file():
+            try:
+                new_size = eff_tel_path.stat().st_size
+                with eff_tel_path.open("rb") as tfh:
+                    if new_size > tel_offset_before and (new_size - tel_offset_before) <= 262144:
+                        tfh.seek(tel_offset_before)
+                    elif new_size > 32768:
+                        tfh.seek(new_size - 32768)
+                    new_lines = tfh.read().decode("utf-8", errors="replace").splitlines()
+                for ln in reversed(new_lines):
+                    s = ln.strip()
+                    if s.startswith("{"):
+                        cand = json.loads(s)
+                        if isinstance(cand, dict):
+                            tel_record = _scrub_prose_fields(cand)
+                            break
+            except Exception:
+                tel_record = {}
+
+        if not srv_timings and isinstance(tel_record.get("timings"), dict):
+            srv_timings = tel_record["timings"]
+        if not srv_xtokspur and isinstance(tel_record.get("x_tokspur"), dict):
+            srv_xtokspur = tel_record["x_tokspur"]
+
+        prompt_text_total = sum(len(str(m.get("content") or "")) for m in messages)
+        est_prompt_tokens = max(1, int(round(prompt_text_total / 4.0)))
+        est_comp_tokens = max(len(chunk_char_lengths), int(round((content_chars + reasoning_chars) / 4.0)))
+
+        prompt_tokens = int(
+            usage.get("prompt_tokens")
+            or (int(srv_timings.get("prompt_n", 0)) + int(srv_timings.get("cache_n", 0)))
+            or est_prompt_tokens
+        )
+        comp_tokens = int(
+            usage.get("completion_tokens")
+            or srv_timings.get("predicted_n")
+            or est_comp_tokens
+        )
+        token_count_provenance = (
+            "server_verified"
+            if (usage.get("completion_tokens") or srv_timings.get("predicted_n"))
+            else "estimated_from_stream"
+        )
+
+        hw_metrics = hw_sampler.end(completion_tokens=comp_tokens)
+
+        comp_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+        prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+
+        if isinstance(srv_xtokspur.get("reasoning_tokens"), int):
+            reasoning_tokens = int(srv_xtokspur["reasoning_tokens"])
+        elif isinstance(comp_details.get("reasoning_tokens"), int):
+            reasoning_tokens = int(comp_details["reasoning_tokens"])
+        elif (content_chars + reasoning_chars) > 0 and reasoning_chars > 0:
+            reasoning_tokens = int(round(comp_tokens * (reasoning_chars / float(content_chars + reasoning_chars))))
+        else:
+            reasoning_tokens = 0
+        content_tokens = max(0, comp_tokens - reasoning_tokens)
+
+        prefix_cache_hit_tokens = int(
+            srv_timings.get("cache_n")
+            if isinstance(srv_timings.get("cache_n"), int)
+            else (prompt_details.get("cached_tokens") or tel_record.get("prefix_cache_hit_tokens") or 0)
+        )
+        evaluated_prompt_tokens = (
+            int(srv_timings["prompt_n"])
+            if isinstance(srv_timings.get("prompt_n"), int)
+            else max(0, prompt_tokens - prefix_cache_hit_tokens)
+        )
+
+        if isinstance(srv_timings.get("prompt_per_second"), (int, float)) and srv_timings["prompt_per_second"] > 0:
+            prefill_tps = round(float(srv_timings["prompt_per_second"]), 2)
+            prefill_prov = "server_verified"
+        else:
+            eff_p_toks = evaluated_prompt_tokens if evaluated_prompt_tokens > 0 else prompt_tokens
+            prefill_tps = round(eff_p_toks / max(1e-6, ttft_ms / 1000.0), 2) if eff_p_toks > 0 else None
+            prefill_prov = "measured"
+
+        chunks_n = len(chunk_char_lengths)
+        first_chunk_toks = (
+            max(1.0, comp_tokens * (chunk_char_lengths[0] / float(max(1, content_chars + reasoning_chars))))
+            if chunks_n > 0 and comp_tokens > 0
+            else 1.0
+        )
+        if isinstance(srv_timings.get("predicted_per_second"), (int, float)) and srv_timings["predicted_per_second"] > 0:
+            decode_tps = round(float(srv_timings["predicted_per_second"]), 2)
+            decode_prov = "server_verified"
+        elif decode_window_ms > 0 and comp_tokens > 1:
+            rem_tokens = max(1.0, float(comp_tokens) - first_chunk_toks)
+            decode_tps = round(rem_tokens / (decode_window_ms / 1000.0), 2)
+            decode_prov = "measured"
+        elif total_ms > 0 and comp_tokens > 0:
+            decode_tps = round(comp_tokens / (total_ms / 1000.0), 2)
+            decode_prov = "measured"
+        else:
+            decode_tps = None
+            decode_prov = "unavailable"
+
+        e2e_tps = round(comp_tokens / max(1e-6, total_ms / 1000.0), 2) if comp_tokens > 0 else None
+
+        sorted_gaps = sorted(gap_ms_list)
+        mean_toks_per_chunk = round(comp_tokens / float(chunks_n), 2) if (chunks_n > 0 and comp_tokens > 0) else 1.0
+
+        spec_srv = srv_xtokspur.get("speculative") if isinstance(srv_xtokspur.get("speculative"), dict) else {}
+        metal_srv = srv_xtokspur.get("metal") if isinstance(srv_xtokspur.get("metal"), dict) else {}
+        toks_per_verify = float(
+            spec_srv.get("tokens_per_verify_step")
+            or (mean_toks_per_chunk if drafter != "off" and mean_toks_per_chunk > 1.05 else 1.0)
+        )
+
+        speculative_info: dict[str, Any] = {
+            "drafter_configured": srv_xtokspur.get("drafter") or drafter,
+            "provenance": "server_verified" if spec_srv else "measured_sse_burst",
+            "observed_sse_chunks": chunks_n,
+            "observed_tokens_per_chunk": mean_toks_per_chunk,
+            "draft_proposed_n": spec_srv.get("draft_proposed_n"),
+            "draft_accepted_n": spec_srv.get("draft_accepted_n"),
+            "verify_steps": spec_srv.get("verify_steps"),
+            "acceptance_rate": spec_srv.get("acceptance_rate"),
+            "tokens_per_verify_step": round(toks_per_verify, 2),
+        }
+
+        plan_hw = plan.get("hardware") if isinstance(plan.get("hardware"), dict) else {}
+        chip = host_hw.get("chip") or plan_hw.get("chip")
+        gpu_cores = host_hw.get("gpu_cores") if host_hw.get("chip") else plan_hw.get("gpu_cores")
+        mem_gib = host_hw.get("unified_memory_gib") or plan_hw.get("unified_memory_gib")
+
+        roofline = _compute_moe_roofline(
+            model_profile=model_profile,
+            drafter=drafter,
+            chip=chip,
+            gpu_cores=gpu_cores,
+            unified_memory_gib=mem_gib,
+            kv_format=plan.get("kv_format"),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=comp_tokens,
+            decode_tok_per_s=decode_tps,
+            tokens_per_verify_step=toks_per_verify,
+        )
+
+        return {
+            "ok": True,
+            "model": model_id,
+            "selected_profile": model_profile,
+            "drafter": drafter,
+            "metrics": {
+                "ttft_ms": round(ttft_ms, 2),
+                "decode_window_ms": round(decode_window_ms, 2),
+                "total_ms": round(total_ms, 2),
+                "queue_ms": srv_xtokspur.get("queue_ms"),
+                "prefill_tok_per_s": prefill_tps,
+                "prefill_provenance": prefill_prov,
+                "decode_tok_per_s": decode_tps,
+                "decode_provenance": decode_prov,
+                "e2e_tok_per_s": e2e_tps,
+            },
+            "tokens": {
+                "provenance": token_count_provenance,
+                "prompt_tokens": prompt_tokens,
+                "evaluated_prompt_tokens": evaluated_prompt_tokens,
+                "prefix_cache_hit_tokens": prefix_cache_hit_tokens,
+                "completion_tokens": comp_tokens,
+                "content_tokens": content_tokens,
+                "reasoning_tokens": reasoning_tokens,
+            },
+            "itl_ms": {
+                "provenance": "measured",
+                "sample_count": len(sorted_gaps),
+                "p50": _percentile(sorted_gaps, 50.0),
+                "p95": _percentile(sorted_gaps, 95.0),
+                "p99": _percentile(sorted_gaps, 99.0),
+                "min": round(sorted_gaps[0], 2) if sorted_gaps else None,
+                "max": round(sorted_gaps[-1], 2) if sorted_gaps else None,
+                "mean": round(sum(sorted_gaps) / len(sorted_gaps), 2) if sorted_gaps else None,
+                "sparkline_ms": _downsample_series(gap_ms_list, max_points=48),
+            },
+            "speculative": speculative_info,
+            "metal": {
+                "provenance": "server_verified" if metal_srv else "plan_configured",
+                "counter_source": metal_srv.get("counter_source"),
+                "gpu_prefill_ms": metal_srv.get("gpu_prefill_ms"),
+                "gpu_draft_ms": metal_srv.get("gpu_draft_ms"),
+                "gpu_verify_ms": metal_srv.get("gpu_verify_ms"),
+                "allocated_bytes": metal_srv.get("allocated_bytes"),
+                "kv_used_bytes": metal_srv.get("kv_used_bytes"),
+                "planned_metal_gib": plan.get("native_memory_gib"),
+            },
+            "hardware": hw_metrics,
+            "roofline": roofline,
+            "telemetry_log_correlated": bool(tel_record),
+        }
+
+    @staticmethod
+    def _aggregate_passes(passes: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute median metrics across repeated passes while keeping the median representative pass."""
+        if len(passes) == 1:
+            out = dict(passes[0])
+            out["runs_completed"] = 1
+            return out
+
+        ranked = sorted(
+            passes,
+            key=lambda p: float((p.get("metrics") or {}).get("decode_tok_per_s") or 0.0),
+        )
+        rep = json.loads(json.dumps(ranked[len(ranked) // 2]))
+
+        def _med_metric(sec: str, key: str) -> float | None:
+            vals = sorted(
+                float(p[sec][key])
+                for p in passes
+                if isinstance(p.get(sec), dict) and isinstance(p[sec].get(key), (int, float))
+            )
+            return _percentile(vals, 50.0)
+
+        for k in ("ttft_ms", "decode_window_ms", "total_ms", "prefill_tok_per_s", "decode_tok_per_s", "e2e_tok_per_s"):
+            mv = _med_metric("metrics", k)
+            if mv is not None:
+                rep["metrics"][k] = mv
+        for hk in ("gpu_watts", "package_watts", "joules_per_token", "gpu_active_residency_pct"):
+            hv = _med_metric("hardware", hk)
+            if hv is not None:
+                rep["hardware"][hk] = hv
+        rep["runs_completed"] = len(passes)
+        rep["telemetry_log_correlated"] = any(bool(p.get("telemetry_log_correlated")) for p in passes)
+        rep["run_distribution"] = {
+            "decode_tok_per_s_runs": [
+                (p.get("metrics") or {}).get("decode_tok_per_s") for p in passes
+            ],
+            "ttft_ms_runs": [(p.get("metrics") or {}).get("ttft_ms") for p in passes],
+        }
+        return rep
+
+    @staticmethod
+    def _compute_baseline_diff(current: dict[str, Any], baseline: dict[str, Any], baseline_name: str) -> dict[str, Any]:
+        cm = current.get("metrics") or {}
+        bm = baseline.get("metrics") or {}
+        chw = current.get("hardware") or {}
+        bhw = baseline.get("hardware") or {}
+
+        def _pct_delta(cur_v: Any, base_v: Any) -> float | None:
+            if not isinstance(cur_v, (int, float)) or not isinstance(base_v, (int, float)) or base_v == 0:
+                return None
+            return round(((float(cur_v) - float(base_v)) / float(base_v)) * 100.0, 2)
+
+        dec_delta = _pct_delta(cm.get("decode_tok_per_s"), bm.get("decode_tok_per_s"))
+        pre_delta = _pct_delta(cm.get("prefill_tok_per_s"), bm.get("prefill_tok_per_s"))
+        ttft_delta = _pct_delta(cm.get("ttft_ms"), bm.get("ttft_ms"))
+        itl_delta = _pct_delta((current.get("itl_ms") or {}).get("p95"), (baseline.get("itl_ms") or {}).get("p95"))
+        j_delta = _pct_delta(chw.get("joules_per_token"), bhw.get("joules_per_token"))
+
+        verdict = "within_noise"
+        if (dec_delta is not None and dec_delta <= -7.5) or (ttft_delta is not None and ttft_delta >= 15.0):
+            verdict = "regressed"
+        elif (dec_delta is not None and dec_delta >= 7.5) or (ttft_delta is not None and ttft_delta <= -15.0):
+            verdict = "improved"
+
+        return {
+            "baseline_name": baseline_name,
+            "baseline_model": baseline.get("selected_profile") or baseline.get("model"),
+            "baseline_drafter": baseline.get("drafter"),
+            "decode_tok_per_s_delta_pct": dec_delta,
+            "prefill_tok_per_s_delta_pct": pre_delta,
+            "ttft_ms_delta_pct": ttft_delta,
+            "itl_p95_ms_delta_pct": itl_delta,
+            "joules_per_token_delta_pct": j_delta,
+            "verdict": verdict,
+        }
+
+    def run_profile(
+        self,
+        *,
+        action: str = "run",
+        preset: str = "quick",
+        compare_preset: str | None = None,
+        runs: int = 1,
+        max_tokens: int | None = None,
+        port: int | None = None,
+        model: str | None = None,
+        state_root: str | None = None,
+        save_baseline: str | None = None,
+        compare_baseline: str | None = None,
+        use_powermetrics: bool = False,
+    ) -> dict[str, Any]:
+        """Execute rootless Apple silicon hardware + streaming SSE profiling against local tokspur."""
+        act = (action or "run").strip().lower()
+        settings = self.load_settings()
+        eff_port = int(port or settings.get("port") or 18081)
+        eff_model = model or settings.get("model") or "qwen4"
+        eff_drafter = str(settings.get("drafter") or "dflash2")
+        eff_sr = state_root or settings.get("state_root")
+
+        if act == "list_baselines":
+            return {
+                "ok": True,
+                "action": "list_baselines",
+                "baselines": self.list_profile_baselines(),
+            }
+
+        if act == "telemetry":
+            return self.read_telemetry_summary(model=eff_model, state_root=eff_sr, port=eff_port)
+
+        host_hw = _detect_host_hardware()
+        plan: dict[str, Any] = {}
+        if self.find_tokspur_bin():
+            p_code, p_out, _ = self.run_cli(["plan"], model=eff_model, state_root=eff_sr, timeout=6.0)
+            if p_code == 0 and p_out.startswith("{"):
+                try:
+                    plan = json.loads(p_out)
+                except json.JSONDecodeError:
+                    plan = {}
+
+        api_key = self.get_api_key(model=eff_model, state_root=eff_sr)
+        tel_path = self._find_telemetry_jsonl(model=eff_model, state_root=eff_sr)
+
+        def _exec_single_preset(p_name: str, nonce_tag: str, tok_override: int | None = None) -> dict[str, Any]:
+            spec = _PROFILE_PRESET_SPECS.get(p_name) or _PROFILE_PRESET_SPECS["quick"]
+            target_max = int(tok_override or max_tokens or spec["default_max_tokens"])
+            target_max = max(8, min(4096, target_max))
+
+            if spec.get("warmup_prefix"):
+                shared_ctx = _build_synthetic_context_block(spec["approx_prompt_tokens"], nonce="")
+                warm_msgs = [
+                    {"role": "system", "content": "You are a concise technical systems assistant."},
+                    {"role": "user", "content": shared_ctx + "\nReply with OK."},
+                ]
+                warm_res = self._run_sse_profile_pass(
+                    port=eff_port,
+                    api_key=api_key,
+                    messages=warm_msgs,
+                    max_tokens=8,
+                    model_profile=eff_model,
+                    drafter=eff_drafter,
+                    host_hw=host_hw,
+                    plan=plan,
+                    telemetry_path=self._find_telemetry_jsonl(model=eff_model, state_root=eff_sr),
+                    state_root=eff_sr,
+                    use_powermetrics=False,
+                )
+                if not warm_res.get("ok"):
+                    return warm_res
+                meas_msgs = [
+                    {"role": "system", "content": "You are a concise technical systems assistant."},
+                    {"role": "user", "content": shared_ctx + "\n" + spec["question"]},
+                ]
+                hit_res = self._run_sse_profile_pass(
+                    port=eff_port,
+                    api_key=api_key,
+                    messages=meas_msgs,
+                    max_tokens=target_max,
+                    model_profile=eff_model,
+                    drafter=eff_drafter,
+                    host_hw=host_hw,
+                    plan=plan,
+                    telemetry_path=self._find_telemetry_jsonl(model=eff_model, state_root=eff_sr),
+                    state_root=eff_sr,
+                    use_powermetrics=use_powermetrics,
+                )
+                if hit_res.get("ok"):
+                    cold_ttft = float((warm_res.get("metrics") or {}).get("ttft_ms") or 0.0)
+                    warm_ttft = float((hit_res.get("metrics") or {}).get("ttft_ms") or 0.0)
+                    hit_res["prefix_cache_probe"] = {
+                        "provenance": "measured",
+                        "seed_pass_ttft_ms": round(cold_ttft, 2),
+                        "warm_pass_ttft_ms": round(warm_ttft, 2),
+                        "ttft_speedup_x": round(cold_ttft / warm_ttft, 2) if warm_ttft > 0 else None,
+                    }
+                return hit_res
+
+            ctx_nonce = nonce_tag if spec.get("bust_prefix_cache") else ""
+            ctx_block = _build_synthetic_context_block(spec["approx_prompt_tokens"], nonce=ctx_nonce)
+            msgs = [
+                {"role": "system", "content": "You are a concise technical systems assistant."},
+                {"role": "user", "content": ctx_block + "\n" + spec["question"]},
+            ]
+            return self._run_sse_profile_pass(
+                port=eff_port,
+                api_key=api_key,
+                messages=msgs,
+                max_tokens=target_max,
+                model_profile=eff_model,
+                drafter=eff_drafter,
+                host_hw=host_hw,
+                plan=plan,
+                telemetry_path=self._find_telemetry_jsonl(model=eff_model, state_root=eff_sr),
+                state_root=eff_sr,
+                use_powermetrics=use_powermetrics,
+            )
+
+        stamp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if act == "suite":
+            suite_order = ("cold-prefill", "warm-prefix", "code-decode", "prose-decode")
+            workloads: dict[str, Any] = {}
+            for idx, w_name in enumerate(suite_order):
+                w_res = _exec_single_preset(w_name, nonce_tag=f"{os.getpid()}-{time.time_ns()}-{idx}")
+                if not w_res.get("ok"):
+                    return w_res
+                workloads[w_name] = w_res
+
+            cold_pre_tps = (workloads["cold-prefill"].get("metrics") or {}).get("prefill_tok_per_s") or 0.0
+            warm_ttft = (workloads["warm-prefix"].get("metrics") or {}).get("ttft_ms") or 0.0
+            warm_speedup = (workloads["warm-prefix"].get("prefix_cache_probe") or {}).get("ttft_speedup_x")
+            code_tps = (workloads["code-decode"].get("metrics") or {}).get("decode_tok_per_s") or 0.0
+            prose_tps = (workloads["prose-decode"].get("metrics") or {}).get("decode_tok_per_s") or 0.0
+
+            if cold_pre_tps > 0 and code_tps > 0 and prose_tps > 0:
+                avg_dec = (code_tps + prose_tps) / 2.0
+                ttft_factor = 1000.0 / max(
+                    25.0, float((workloads["cold-prefill"].get("metrics") or {}).get("ttft_ms") or 500.0)
+                )
+                composite_index = int(
+                    round(10.0 * ((cold_pre_tps ** 0.3) * (avg_dec ** 0.55) * (ttft_factor ** 0.15)))
+                )
+            else:
+                composite_index = None
+
+            primary = dict(workloads["code-decode"])
+            payload: dict[str, Any] = {
+                **primary,
+                "ok": True,
+                "action": "suite",
+                "preset": "suite",
+                "preset_title": "Full 4-workload matrix",
+                "created_at": stamp_iso,
+                "suite_summary": {
+                    "provenance": "measured",
+                    "cold_prefill_tok_per_s": cold_pre_tps,
+                    "warm_prefix_ttft_ms": warm_ttft,
+                    "warm_prefix_speedup_x": warm_speedup,
+                    "code_decode_tok_per_s": code_tps,
+                    "prose_decode_tok_per_s": prose_tps,
+                    "speculative_code_vs_prose_x": round(code_tps / prose_tps, 2) if prose_tps > 0 else None,
+                    "composite_index": composite_index,
+                },
+                "workloads": workloads,
+            }
+        elif act == "abba":
+            preset_a = preset if preset in _PROFILE_PRESET_SPECS else "code-decode"
+            preset_b = (
+                compare_preset
+                if (compare_preset and compare_preset in _PROFILE_PRESET_SPECS)
+                else ("prose-decode" if preset_a != "prose-decode" else "code-decode")
+            )
+            schedule = (("A", preset_a), ("B", preset_b), ("B", preset_b), ("A", preset_a))
+            a_passes: list[dict[str, Any]] = []
+            b_passes: list[dict[str, Any]] = []
+            for step_idx, (arm, p_key) in enumerate(schedule):
+                p_res = _exec_single_preset(p_key, nonce_tag=f"abba-{time.time_ns()}-{step_idx}")
+                if not p_res.get("ok"):
+                    return p_res
+                if arm == "A":
+                    a_passes.append(p_res)
+                else:
+                    b_passes.append(p_res)
+            agg_a = self._aggregate_passes(a_passes)
+            agg_b = self._aggregate_passes(b_passes)
+            abba_diff = self._compute_baseline_diff(agg_a, agg_b, baseline_name=preset_b)
+            payload = {
+                **agg_a,
+                "ok": True,
+                "action": "abba",
+                "preset": preset_a,
+                "compare_preset": preset_b,
+                "preset_title": f"ABBA interleaved ({preset_a} vs {preset_b})",
+                "created_at": stamp_iso,
+                "abba_comparison": {
+                    "schedule": ["A", "B", "B", "A"],
+                    "arm_a_preset": preset_a,
+                    "arm_b_preset": preset_b,
+                    "arm_a_decode_tok_per_s": (agg_a.get("metrics") or {}).get("decode_tok_per_s"),
+                    "arm_b_decode_tok_per_s": (agg_b.get("metrics") or {}).get("decode_tok_per_s"),
+                    "arm_a_ttft_ms": (agg_a.get("metrics") or {}).get("ttft_ms"),
+                    "arm_b_ttft_ms": (agg_b.get("metrics") or {}).get("ttft_ms"),
+                    "arm_a_vs_b": abba_diff,
+                },
+            }
+        else:
+            eff_preset = preset if preset in _PROFILE_PRESET_SPECS else "quick"
+            num_runs = max(1, min(10, int(runs or 1)))
+            passes = []
+            for r_idx in range(num_runs):
+                p_res = _exec_single_preset(eff_preset, nonce_tag=f"run-{time.time_ns()}-{r_idx}")
+                if not p_res.get("ok"):
+                    return p_res
+                passes.append(p_res)
+            agg = self._aggregate_passes(passes)
+            payload = {
+                **agg,
+                "ok": True,
+                "action": "run",
+                "preset": eff_preset,
+                "preset_title": _PROFILE_PRESET_SPECS[eff_preset]["title"],
+                "created_at": stamp_iso,
+            }
+
+        if compare_baseline:
+            try:
+                b_path = self._resolve_baseline_path(compare_baseline)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            b_data = _read_json(b_path)
+            if not b_data:
+                return {"ok": False, "error": f"Saved baseline {compare_baseline!r} not found."}
+            payload["baseline_diff"] = self._compute_baseline_diff(
+                payload, b_data, baseline_name=compare_baseline.strip()
+            )
+
+        if save_baseline:
+            try:
+                s_path = self._resolve_baseline_path(save_baseline)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            _write_json_atomic(s_path, payload, mode=0o600)
+            payload["saved_baseline"] = save_baseline.strip()
+            payload["saved_baseline_path"] = "[REDACTED_IN_CLOUD_MODE]" if self.cloud_redaction else str(s_path)
+
+        payload["available_baselines"] = self.list_profile_baselines()
+        return payload
+
 
 class TokspurAntigravityMcpServer:
     """MCP 2025-03-26 + SEP-1865 MCP Apps core supporting both stdio and Streamable HTTP."""
@@ -1745,7 +3305,7 @@ class TokspurAntigravityMcpServer:
                     "properties": {
                         "tab": {
                             "type": "string",
-                            "enum": ["engine", "chat", "contracts", "integrations"],
+                            "enum": ["engine", "chat", "profile", "contracts", "integrations"],
                             "description": "Optional initial tab to focus in the tokspur panel.",
                         },
                         "model": {
@@ -1979,6 +3539,76 @@ class TokspurAntigravityMcpServer:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "tokspur_profile",
+                "title": "tokspur Apple silicon Inference Profiler",
+                "description": (
+                    "Profile local tokspur Metal inference with streaming TTFT, separate prefill vs decode "
+                    "tok/s, inter-token latency (p50/p95/p99), speculative burst & prefix-cache telemetry, "
+                    "rootless macOS libIOReport GPU Watts & Joules/token, modeled MoE Roofline efficiency, "
+                    "ABBA thermal comparisons, and saved baseline regression diffs."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["run", "suite", "abba", "telemetry", "list_baselines"],
+                            "description": (
+                                "Profiler mode: `run` (single preset), `suite` (4-workload matrix), "
+                                "`abba` (interleaved A-B-B-A comparison), `telemetry` (read state/telemetry.jsonl), "
+                                "or `list_baselines`."
+                            ),
+                        },
+                        "preset": {
+                            "type": "string",
+                            "enum": ["quick", "cold-prefill", "warm-prefix", "code-decode", "prose-decode"],
+                            "description": "Deterministic zero-prose workload preset (default `quick`).",
+                        },
+                        "compare_preset": {
+                            "type": "string",
+                            "enum": ["quick", "cold-prefill", "warm-prefix", "code-decode", "prose-decode"],
+                            "description": "Second arm preset when `action` is `abba`.",
+                        },
+                        "runs": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10,
+                            "description": "Repeated run count for median aggregation (default 1).",
+                        },
+                        "max_tokens": {
+                            "type": "integer",
+                            "minimum": 8,
+                            "maximum": 4096,
+                            "description": "Optional completion token cap override.",
+                        },
+                        "save_baseline": {
+                            "type": "string",
+                            "description": "Optional baseline name (`[A-Za-z0-9._-]+`) to save under 0600 permissions.",
+                        },
+                        "compare_baseline": {
+                            "type": "string",
+                            "description": "Optional saved baseline name to diff against for regression checks.",
+                        },
+                        "port": {
+                            "type": "integer",
+                            "minimum": 1024,
+                            "maximum": 65535,
+                            "description": "Optional tokspur server port override (default 18081).",
+                        },
+                        "model": {
+                            "type": "string",
+                            "enum": ["qwen4", "flash-next"],
+                            "description": "Optional model profile override.",
+                        },
+                        "state_root": {
+                            "type": "string",
+                            "description": "Optional state root path override.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
             # App-only tools for the MCP App UI (`visibility: ["app"]`)
             {
                 "name": "app_get_state",
@@ -2053,6 +3683,115 @@ class TokspurAntigravityMcpServer:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "app_profile",
+                "description": "Run local Apple silicon Metal profiling, suite benchmarks, or telemetry inspection from the tokspur UI.",
+                "_meta": APP_ONLY_META,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["run", "suite", "abba", "telemetry", "list_baselines"],
+                        },
+                        "preset": {"type": "string"},
+                        "compare_preset": {"type": "string"},
+                        "runs": {"type": "integer"},
+                        "max_tokens": {"type": "integer"},
+                        "save_baseline": {"type": "string"},
+                        "compare_baseline": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "playbook_remember",
+                "title": "Remember Playbook Rule",
+                "description": "Store a scoped local Markdown playbook rule with YAML frontmatter under the tokspur state root.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string"},
+                        "title": {"type": "string"},
+                        "body": {"type": "string"},
+                        "source": {"type": "string"},
+                        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                    },
+                    "required": ["scope", "title", "body"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "playbook_recall",
+                "title": "Recall Playbook Rules",
+                "description": "Search scoped local tokspur playbook rules with deterministic lexical and CJK BM25 ranking.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string"},
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "include_superseded": {"type": "boolean"},
+                    },
+                    "required": ["scope", "query"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "playbook_correct",
+                "title": "Supersede Playbook Rule",
+                "description": "Supersede an existing scoped tokspur playbook rule with a corrected active rule and audit provenance.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string"},
+                        "target_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "body": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "source": {"type": "string"},
+                    },
+                    "required": ["scope", "target_id", "title", "body"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "playbook_list",
+                "title": "List Playbook Rules",
+                "description": "List scoped tokspur playbook rules from disk, rebuilding the derived BM25 cache when stale.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string"},
+                        "include_superseded": {"type": "boolean"},
+                    },
+                    "required": ["scope"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "app_playbook_action",
+                "description": "Invoke scoped playbook remember/recall/correct/list actions from the tokspur UI.",
+                "_meta": APP_ONLY_META,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["remember", "recall", "correct", "list"]},
+                        "scope": {"type": "string"},
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                        "target_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "body": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "source": {"type": "string"},
+                        "confidence": {"type": "string"},
+                        "include_superseded": {"type": "boolean"},
+                    },
+                    "required": ["action", "scope"],
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     def _all_tools(self) -> list[dict[str, Any]]:
@@ -2118,6 +3857,109 @@ class TokspurAntigravityMcpServer:
         ]
         if pull.get("running"):
             lines.append(f"- Active background pull job: pid {pull.get('pid')} (`{pull.get('model')}` / `{pull.get('drafter')}`)")
+        return "\n".join(lines)
+
+    def _format_profile_summary(self, res: dict[str, Any]) -> str:
+        act = res.get("action") or "run"
+        if act == "list_baselines":
+            b_list = res.get("baselines") or []
+            if not b_list:
+                return "No saved tokspur profile baselines yet."
+            rows = [
+                f"- `{b.get('name')}`: {b.get('decode_tok_per_s') or '?'} tok/s decode, "
+                f"TTFT {b.get('ttft_ms') or '?'} ms ({b.get('model')}, drafter={b.get('drafter')})"
+                for b in b_list
+            ]
+            return "Saved tokspur profile baselines:\n" + "\n".join(rows)
+
+        if act == "telemetry":
+            if not res.get("available"):
+                return str(res.get("message") or "No state/telemetry.jsonl found.")
+            s = res.get("summary") or {}
+            return (
+                f"tokspur server telemetry log (`{res.get('path')}`, {res.get('record_count', 0)} recent records)\n"
+                f"- TTFT p50 / p95: {s.get('ttft_p50_ms')} ms / {s.get('ttft_p95_ms')} ms [server_telemetry_log]\n"
+                f"- Prefill p50: {s.get('prefill_tok_per_s_p50')} tok/s | Decode p50 / p95: "
+                f"{s.get('decode_tok_per_s_p50')} / {s.get('decode_tok_per_s_p95')} tok/s\n"
+                f"- Draft acceptance p50: {s.get('draft_acceptance_p50')} | Prefix-cache hit records: "
+                f"{s.get('records_with_prefix_cache_hit', 0)}"
+            )
+
+        m = res.get("metrics") or {}
+        tok = res.get("tokens") or {}
+        itl = res.get("itl_ms") or {}
+        spec = res.get("speculative") or {}
+        hw = res.get("hardware") or {}
+        roof = res.get("roofline") or {}
+
+        lines = [
+            f"tokspur profile [{act}:{res.get('preset')}] (model=`{res.get('selected_profile')}`, drafter=`{res.get('drafter')}`)",
+            (
+                f"- TTFT & Prefill: {m.get('ttft_ms')} ms, {m.get('prefill_tok_per_s')} tok/s "
+                f"[{m.get('prefill_provenance')}] "
+                f"(prompt={tok.get('prompt_tokens')}, prefix_hit={tok.get('prefix_cache_hit_tokens')})"
+            ),
+            (
+                f"- Decode: {m.get('decode_tok_per_s')} tok/s [{m.get('decode_provenance')}], "
+                f"window={m.get('decode_window_ms')} ms, e2e={m.get('e2e_tok_per_s')} tok/s "
+                f"(content={tok.get('content_tokens')}, reasoning={tok.get('reasoning_tokens')})"
+            ),
+            (
+                f"- Token gaps (ITL): p50={itl.get('p50')} ms, p95={itl.get('p95')} ms, "
+                f"p99={itl.get('p99')} ms, max={itl.get('max')} ms [measured]"
+            ),
+            (
+                f"- Speculative cadence: {spec.get('observed_tokens_per_chunk')} tok/chunk across "
+                f"{spec.get('observed_sse_chunks')} SSE bursts "
+                + (
+                    f"(acceptance={spec.get('acceptance_rate')}, {spec.get('tokens_per_verify_step')} tok/verify) "
+                    if spec.get("acceptance_rate") is not None
+                    else ""
+                )
+                + f"[{spec.get('provenance')}]"
+            ),
+            (
+                f"- Hardware: GPU={hw.get('gpu_watts')} W, pkg={hw.get('package_watts')} W, "
+                f"energy={hw.get('joules_per_token')} J/tok, GPU residency={hw.get('gpu_active_residency_pct')}%, "
+                f"thermal={hw.get('thermal_state')}, VM={hw.get('vm_pressure')} (pageouts_delta={hw.get('vm_pageouts_delta')}) "
+                f"[{hw.get('provenance')}]"
+            ),
+            (
+                f"- MoE Roofline: {roof.get('physical_bw_gbps_est')} / {roof.get('soc_peak_bw_gbps')} GB/s "
+                f"({roof.get('bandwidth_utilization_pct')}% of {roof.get('soc_tier_source')}; "
+                f"1-tok equiv {roof.get('single_token_equiv_bw_gbps')} GB/s) [modeled]"
+            ),
+        ]
+        if isinstance(res.get("prefix_cache_probe"), dict):
+            pcp = res["prefix_cache_probe"]
+            lines.append(
+                f"- Shared prefix reuse: seed TTFT {pcp.get('seed_pass_ttft_ms')} ms -> "
+                f"warm TTFT {pcp.get('warm_pass_ttft_ms')} ms ({pcp.get('ttft_speedup_x')}x) [measured]"
+            )
+        if isinstance(res.get("suite_summary"), dict):
+            ss = res["suite_summary"]
+            lines.append(
+                f"- Suite summary: cold prefill {ss.get('cold_prefill_tok_per_s')} tok/s, "
+                f"warm prefix {ss.get('warm_prefix_ttft_ms')} ms ({ss.get('warm_prefix_speedup_x')}x), "
+                f"code decode {ss.get('code_decode_tok_per_s')} tok/s, prose decode {ss.get('prose_decode_tok_per_s')} tok/s, "
+                f"composite index={ss.get('composite_index')}"
+            )
+        if isinstance(res.get("abba_comparison"), dict):
+            ab = res["abba_comparison"]
+            diff = ab.get("arm_a_vs_b") or {}
+            lines.append(
+                f"- ABBA ({ab.get('arm_a_preset')} vs {ab.get('arm_b_preset')}): "
+                f"{ab.get('arm_a_decode_tok_per_s')} vs {ab.get('arm_b_decode_tok_per_s')} tok/s "
+                f"({diff.get('decode_tok_per_s_delta_pct')}% decode delta)"
+            )
+        if isinstance(res.get("baseline_diff"), dict):
+            bd = res["baseline_diff"]
+            lines.append(
+                f"- Baseline diff vs `{bd.get('baseline_name')}`: decode {bd.get('decode_tok_per_s_delta_pct')}%, "
+                f"TTFT {bd.get('ttft_ms_delta_pct')}%, verdict={bd.get('verdict')}"
+            )
+        if res.get("saved_baseline"):
+            lines.append(f"- Saved baseline: `{res.get('saved_baseline')}`")
         return "\n".join(lines)
 
     def _handle_tool_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -2247,6 +4089,31 @@ class TokspurAntigravityMcpServer:
                 "structuredContent": res,
             }
 
+        if name == "tokspur_profile":
+            res = self.runtime.run_profile(
+                action=str(args.get("action") or "run"),
+                preset=str(args.get("preset") or "quick"),
+                compare_preset=args.get("compare_preset"),
+                runs=int(args.get("runs") or 1),
+                max_tokens=args.get("max_tokens"),
+                port=args.get("port"),
+                model=args.get("model"),
+                state_root=args.get("state_root"),
+                save_baseline=args.get("save_baseline"),
+                compare_baseline=args.get("compare_baseline"),
+                use_powermetrics=False,
+            )
+            if not res.get("ok"):
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": res.get("error", "tokspur profile failed.")}],
+                    "structuredContent": res,
+                }
+            return {
+                "content": [{"type": "text", "text": self._format_profile_summary(res)}],
+                "structuredContent": res,
+            }
+
         # App-only UI endpoints
         if name == "app_get_state":
             state = self.runtime.collect_state(model=args.get("model"))
@@ -2338,6 +4205,23 @@ class TokspurAntigravityMcpServer:
                 state_root=settings.get("state_root"),
             )
             return _redact_contract_result(subtool, res) if self.runtime.cloud_redaction else res
+
+        if name == "app_profile":
+            res = self.runtime.run_profile(
+                action=str(args.get("action") or "run"),
+                preset=str(args.get("preset") or "quick"),
+                compare_preset=args.get("compare_preset"),
+                runs=int(args.get("runs") or 1),
+                max_tokens=args.get("max_tokens"),
+                save_baseline=args.get("save_baseline"),
+                compare_baseline=args.get("compare_baseline"),
+                use_powermetrics=False,
+            )
+            return {
+                "isError": not res.get("ok", False),
+                "content": [{"type": "text", "text": res.get("error") or "ok"}],
+                "structuredContent": res,
+            }
 
         # Forward to native `tokspur mcp`
         native_names = {

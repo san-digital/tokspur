@@ -284,6 +284,7 @@
 
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 3px;
       background: var(--bg-secondary);
       padding: 3px;
@@ -299,9 +300,9 @@
       background: transparent;
       color: var(--text-secondary);
       font-family: inherit;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: var(--fw-medium);
-      padding: 5px 6px;
+      padding: 5px 5px;
       border-radius: var(--radius-sm);
       white-space: nowrap;
       cursor: pointer;
@@ -454,6 +455,137 @@
       .contract-grid {
         grid-template-columns: minmax(0, 2.2fr) minmax(140px, 1fr);
       }
+    }
+
+    .profile-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    @media (min-width: 560px) {
+      .profile-grid {
+        grid-template-columns: minmax(190px, 1.8fr) minmax(120px, 1fr) minmax(120px, 1fr);
+      }
+    }
+
+    .prov-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: var(--radius-full);
+      font-family: var(--font-code);
+      font-size: 10px;
+      font-weight: var(--fw-medium);
+      border: var(--border-w) solid var(--border-primary);
+      background: var(--bg-tertiary);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .prov-tag.measured {
+      background: var(--bg-ok);
+      color: var(--text-ok);
+      border-color: var(--border-ok);
+    }
+    .prov-tag.modeled {
+      background: var(--bg-warn);
+      color: var(--text-warn);
+      border-color: var(--border-warn);
+    }
+
+    .phase-box {
+      background: var(--bg-primary);
+      border: var(--border-w) solid var(--border-primary);
+      border-radius: var(--radius-md);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .phase-track {
+      display: flex;
+      width: 100%;
+      height: 10px;
+      border-radius: var(--radius-full);
+      overflow: hidden;
+      background: var(--bg-tertiary);
+      border: var(--border-w) solid var(--border-primary);
+    }
+    .phase-seg-prefill {
+      background: var(--tokspur-spur);
+      height: 100%;
+      transition: width 0.18s ease;
+    }
+    .phase-seg-decode {
+      background: var(--text-ok);
+      height: 100%;
+      transition: width 0.18s ease;
+    }
+    .phase-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .legend-swatch.prefill { background: var(--tokspur-spur); }
+    .legend-swatch.decode { background: var(--text-ok); }
+
+    .spark-box {
+      background: var(--bg-primary);
+      border: var(--border-w) solid var(--border-primary);
+      border-radius: var(--radius-md);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .spark-svg {
+      width: 100%;
+      height: 46px;
+      display: block;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: var(--border-w) solid var(--border-primary);
+      border-radius: var(--radius-md);
+      background: var(--bg-primary);
+    }
+    table.prof-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    table.prof-table th,
+    table.prof-table td {
+      text-align: left;
+      padding: 6px 9px;
+      border-bottom: var(--border-w) solid var(--border-primary);
+      white-space: nowrap;
+    }
+    table.prof-table th {
+      font-size: 10.5px;
+      font-weight: var(--fw-semibold);
+      color: var(--text-secondary);
+      background: var(--bg-tertiary);
+    }
+    table.prof-table tr:last-child td {
+      border-bottom: none;
     }
 
     .controls-row {
@@ -774,6 +906,7 @@
     <div class="tabs" role="tablist" aria-label="tokspur workspaces">
       <button type="button" class="tab-btn active" role="tab" id="tabbtn-engine" aria-selected="true" aria-controls="tab-engine" tabindex="0" data-tab="engine">Server</button>
       <button type="button" class="tab-btn" role="tab" id="tabbtn-chat" aria-selected="false" aria-controls="tab-chat" tabindex="-1" data-tab="chat">Chat</button>
+      <button type="button" class="tab-btn" role="tab" id="tabbtn-profile" aria-selected="false" aria-controls="tab-profile" tabindex="-1" data-tab="profile">Profile</button>
       <button type="button" class="tab-btn" role="tab" id="tabbtn-contracts" aria-selected="false" aria-controls="tab-contracts" tabindex="-1" data-tab="contracts">Contracts</button>
       <button type="button" class="tab-btn" role="tab" id="tabbtn-integrations" aria-selected="false" aria-controls="tab-integrations" tabindex="-1" data-tab="integrations">Clients</button>
     </div>
@@ -893,6 +1026,170 @@
           <button type="button" class="btn hidden" id="attachReplyBtn">Attach last reply</button>
           <button type="button" class="btn ghost" id="clearChatBtn">Clear</button>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-profile" class="tab-pane hidden" role="tabpanel" aria-labelledby="tabbtn-profile" tabindex="0">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Apple silicon inference profiler</span>
+          <span class="pill" id="profileStatusBadge"><span class="dot" aria-hidden="true"></span><span id="profileStatusText">Ready</span></span>
+        </div>
+        <div class="profile-grid">
+          <label class="field">
+            <span>Workload or mode</span>
+            <select id="profMode">
+              <option value="run:quick">Quick balanced check (512 in / 96 out)</option>
+              <option value="run:cold-prefill">Cold prefill (2K cache-busted)</option>
+              <option value="run:warm-prefix">Warm shared-prefix reuse (2K KV hit)</option>
+              <option value="run:code-decode">Structured code decode (DFlash2 burst)</option>
+              <option value="run:prose-decode">Analytical prose decode (sustained BW)</option>
+              <option value="suite:suite">Full 4-workload matrix</option>
+              <option value="abba:code-decode">ABBA thermal compare (code vs prose)</option>
+              <option value="telemetry:telemetry">Server state/telemetry.jsonl summary</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Compare baseline</span>
+            <select id="profCompareBaseline">
+              <option value="">None</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Save baseline as</span>
+            <input id="profSaveBaseline" type="text" placeholder="dflash2-m5" />
+          </label>
+        </div>
+        <div class="controls-row">
+          <button type="button" class="btn primary" id="runProfileBtn">Run profile</button>
+          <button type="button" class="btn" id="readTelemetryBtn">Read telemetry log</button>
+          <button type="button" class="btn ghost hidden" id="attachProfileBtn">Attach profile</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Phase timings, hardware and Roofline</span>
+          <span class="brand-sub tabular" id="profRunHeadline">Provenance-labeled metrics</span>
+        </div>
+
+        <div class="msg" id="profileEmptyHint">
+          <div class="msg-meta"><span>Zero-prose loopback telemetry</span><span>libIOReport + SSE</span></div>
+          <div class="msg-body">Run a workload against <code>127.0.0.1:18081</code> to separate prefill TTFT from decode <code>tok/s</code>, inspect speculative SSE bursts, sample rootless macOS GPU power (<code>J/tok</code>), and compare against your Mac's MoE memory-bandwidth Roofline. Or click <b>Read telemetry log</b> to summarize <code>state/telemetry.jsonl</code> while stopped.</div>
+        </div>
+
+        <div id="profileResultsBody" class="tab-pane hidden">
+          <div class="phase-box" id="profPhaseWrap">
+            <div class="phase-legend">
+              <span class="legend-item"><span class="legend-swatch prefill" aria-hidden="true"></span><span>Prefill (TTFT)</span></span>
+              <span class="legend-item"><span class="legend-swatch decode" aria-hidden="true"></span><span>Decode window</span></span>
+              <span id="profPhaseLegend" class="tabular">--</span>
+            </div>
+            <div class="phase-track" role="img" aria-label="Prefill versus decode duration split">
+              <div class="phase-seg-prefill" id="profSegPrefill" style="width: 25%"></div>
+              <div class="phase-seg-decode" id="profSegDecode" style="width: 75%"></div>
+            </div>
+          </div>
+
+          <div class="grid-stats">
+            <div class="stat">
+              <div class="stat-top">
+                <span class="stat-label">TTFT &amp; prefill</span>
+                <span class="prov-tag measured" id="profProvPrefill">measured</span>
+              </div>
+              <span class="stat-value tabular" id="profStatPrefill">--</span>
+              <span class="stat-note tabular" id="profNotePrefill">--</span>
+            </div>
+
+            <div class="stat">
+              <div class="stat-top">
+                <span class="stat-label">Decode throughput</span>
+                <span class="prov-tag measured" id="profProvDecode">measured</span>
+              </div>
+              <span class="stat-value tabular" id="profStatDecode">--</span>
+              <span class="stat-note tabular" id="profNoteDecode">--</span>
+            </div>
+
+            <div class="stat">
+              <div class="stat-top">
+                <span class="stat-label">Token gaps (ITL)</span>
+                <span class="prov-tag measured">measured</span>
+              </div>
+              <span class="stat-value tabular" id="profStatItl">--</span>
+              <span class="stat-note tabular" id="profNoteItl">--</span>
+            </div>
+
+            <div class="stat">
+              <div class="stat-top">
+                <span class="stat-label">Power &amp; Roofline</span>
+                <span class="prov-tag modeled" id="profProvHardware">modeled</span>
+              </div>
+              <span class="stat-value tabular" id="profStatHardware">--</span>
+              <span class="stat-note tabular" id="profNoteHardware">--</span>
+            </div>
+          </div>
+
+          <div class="spark-box" id="profSparkWrap">
+            <div class="stat-top">
+              <span class="stat-label">Inter-burst token gap trace (p95 spikes highlighted)</span>
+              <span class="stat-note tabular" id="profSparkCaption">--</span>
+            </div>
+            <svg class="spark-svg" id="profSparkSvg" viewBox="0 0 240 46" preserveAspectRatio="none" role="img" aria-label="Inter-token gap trace"></svg>
+          </div>
+
+          <div class="tab-pane hidden" id="profMatrixWrap">
+            <span class="stat-label" id="profMatrixTitle">Workload breakdown</span>
+            <div class="table-wrap">
+              <table class="prof-table">
+                <thead>
+                  <tr>
+                    <th>Arm / workload</th>
+                    <th>Prefill</th>
+                    <th>TTFT</th>
+                    <th>Decode</th>
+                    <th>Note / delta</th>
+                  </tr>
+                </thead>
+                <tbody id="profMatrixBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-toolbar">
+            <span class="code-label" id="profileJsonLabel">provenance-tagged json</span>
+            <button type="button" class="btn ghost compact" data-copy-target="profileJsonOut">Copy JSON</button>
+          </div>
+          <pre class="codebox" id="profileJsonOut">No profile run recorded in this session yet.</pre>
+        </div>
+      </div>
+
+      <div class="card" id="siliconTelemetryCard">
+        <div class="card-header">
+          <span class="card-title">Silicon, lanes &amp; memory matrix</span>
+          <span class="prov-tag" id="silCaptureBadge">idle</span>
+        </div>
+        <div class="grid-stats">
+          <div class="stat">
+            <div class="stat-top">
+              <span class="stat-label">Live throughput</span>
+              <span class="prov-tag" id="silLaneBadge">0 active</span>
+            </div>
+            <span class="stat-value tabular" id="silDecodeVal">--</span>
+            <span class="stat-note tabular" id="silTtftNote">TTFT -- | Effective --</span>
+          </div>
+          <div class="stat">
+            <div class="stat-top">
+              <span class="stat-label">Footprint &amp; ANE</span>
+              <span class="prov-tag" id="silThermalBadge">unknown</span>
+            </div>
+            <span class="stat-value tabular" id="silFootprintVal">--</span>
+            <span class="stat-note tabular" id="silAneNote">ANE -- | Page-ins --</span>
+          </div>
+        </div>
+        <div class="stat-note tabular" id="silClientsNote">Recent clients: none yet</div>
+        <div class="stat-note tabular" id="silMatrixNote">Hardware matrix: checking Mac unified memory...</div>
       </div>
     </section>
 
