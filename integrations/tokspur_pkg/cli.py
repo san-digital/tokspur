@@ -38,3 +38,7 @@ def run_gemini_gateway() -> None:
 
 def run_installer() -> None:
     _exec_script("scripts/install_hosts.py")
+
+
+def run_profiler() -> None:
+    _exec_script("bin/tokspur-profile")

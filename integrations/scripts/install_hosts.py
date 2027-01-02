@@ -39,6 +39,7 @@ LAUNCHERS = (
     "tokspur-gemini",
     "tokspur-opencode",
     "tokspur-chatgpt-connector",
+    "tokspur-profile",
 )
 
 

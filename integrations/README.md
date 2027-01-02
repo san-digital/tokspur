@@ -63,6 +63,7 @@ tokspur-agy        # Antigravity CLI via the local Gemini /v1beta gateway (:1808
 tokspur-aider      # Aider with --model openai/tokspur and local context settings
 tokspur-gemini     # Gemini CLI via the local Gemini /v1beta gateway (:18082)
 tokspur-opencode   # OpenCode with --model tokspur/tokspur and local MCP
+tokspur-profile    # Apple silicon Metal TTFT, decode, IOReport power and Roofline profiler
 ```
 
 For an opt-in ChatGPT custom MCP connector over HTTPS (cloud redaction stays on unless you pass `--allow-cloud-egress`):

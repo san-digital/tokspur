@@ -7,11 +7,12 @@ import {
 
 type AnyRecord = Record<string, any>;
 
-const TAB_ORDER = ['engine', 'chat', 'contracts', 'integrations'] as const;
+const TAB_ORDER = ['engine', 'chat', 'profile', 'contracts', 'integrations'] as const;
 const app = new App({ name: 'tokspur', version: '1.2.0' }, {});
 
 let currentState: AnyRecord | null = null;
 let lastLocalReply = '';
+let lastProfileJson = '';
 let currentEndpointUrl = 'http://127.0.0.1:18081/v1';
 let canMessageHost = false;
 let canUpdateContext = false;
@@ -172,6 +173,7 @@ function applyCapabilities(): void {
   const cloudRedacted = Boolean(currentState?.cloud_redaction);
   $('attachStatusBtn').classList.toggle('hidden', !canUpdateContext);
   $('attachReplyBtn').classList.toggle('hidden', !canUpdateContext || !lastLocalReply || cloudRedacted);
+  $('attachProfileBtn').classList.toggle('hidden', !canUpdateContext || !lastProfileJson);
   $('askAgentReviewBtn').classList.toggle('hidden', !canMessageHost);
   $('openDocPaneBtn').classList.toggle('hidden', !auxPaneSupported || cloudRedacted);
 }
@@ -420,9 +422,294 @@ function renderState(state: AnyRecord): void {
   const nTools: string[] = state.native_mcp_tools || [];
   $('nativeToolsCount').textContent = `${nTools.length || 6} native tools`;
 
+  syncBaselineOptions(state.profile_baselines || []);
   populateSnippets(srvPort, gwPort, connPort, conn.token_masked || 'ready');
   applyCapabilities();
   syncBackgroundPoll(Boolean(srv.starting) || Boolean(pull.running));
+}
+
+function syncBaselineOptions(baselines: AnyRecord[]): void {
+  const sel = $('profCompareBaseline') as HTMLSelectElement;
+  if (document.activeElement === sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = 'None';
+  sel.appendChild(noneOpt);
+  for (const b of baselines) {
+    if (!b || !b.name) continue;
+    const opt = document.createElement('option');
+    opt.value = String(b.name);
+    const tps = b.decode_tok_per_s ? ` (${b.decode_tok_per_s} tok/s)` : '';
+    opt.textContent = `${b.name}${tps}`;
+    sel.appendChild(opt);
+  }
+  if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function fmtNum(val: unknown, digits = 1, fallback = '--'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
+function renderSparklineSvg(gaps: number[], p50: number | null, p95: number | null): void {
+  const svg = $('profSparkSvg') as unknown as SVGSVGElement;
+  svg.innerHTML = '';
+  const wrap = $('profSparkWrap');
+  if (!Array.isArray(gaps) || gaps.length === 0) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const ns = 'http://www.w3.org/2000/svg';
+  const width = 240;
+  const height = 46;
+  const padTop = 4;
+  const padBot = 3;
+  const usableH = height - padTop - padBot;
+  const maxVal = Math.max(...gaps, p95 || 1, 1);
+
+  if (typeof p50 === 'number' && p50 > 0) {
+    const y50 = padTop + usableH * (1 - Math.min(1, p50 / maxVal));
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', '0');
+    line.setAttribute('x2', String(width));
+    line.setAttribute('y1', y50.toFixed(1));
+    line.setAttribute('y2', y50.toFixed(1));
+    line.setAttribute('stroke', 'var(--border-secondary)');
+    line.setAttribute('stroke-width', '1');
+    line.setAttribute('stroke-dasharray', '3 3');
+    svg.appendChild(line);
+  }
+
+  const n = gaps.length;
+  const slotW = width / n;
+  const barW = Math.max(1.8, slotW - 1.2);
+  const spikeCutoff = typeof p95 === 'number' && p95 > 0 ? p95 * 0.98 : maxVal * 0.9;
+
+  gaps.forEach((g, idx) => {
+    const ratio = Math.max(0.05, Math.min(1, g / maxVal));
+    const bh = ratio * usableH;
+    const x = idx * slotW + (slotW - barW) * 0.5;
+    const y = padTop + (usableH - bh);
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', x.toFixed(2));
+    rect.setAttribute('y', y.toFixed(2));
+    rect.setAttribute('width', barW.toFixed(2));
+    rect.setAttribute('height', bh.toFixed(2));
+    rect.setAttribute('rx', '1');
+    rect.setAttribute('fill', g >= spikeCutoff && n > 3 ? 'var(--tokspur-spur)' : 'var(--text-secondary)');
+    rect.setAttribute('opacity', g >= spikeCutoff && n > 3 ? '0.95' : '0.62');
+    svg.appendChild(rect);
+  });
+
+  $('profSparkCaption').textContent = `${n} bursts, max ${fmtNum(Math.max(...gaps), 1)} ms`;
+  svg.setAttribute(
+    'aria-label',
+    `Inter-burst token gap trace across ${n} intervals, median ${fmtNum(p50, 1)} milliseconds, 95th percentile ${fmtNum(p95, 1)} milliseconds`,
+  );
+}
+
+function appendMatrixRow(tbody: HTMLElement, cells: string[]): void {
+  const tr = document.createElement('tr');
+  for (const text of cells) {
+    const td = document.createElement('td');
+    td.textContent = text;
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+}
+
+function renderProfileResult(res: AnyRecord): void {
+  lastProfileJson = JSON.stringify(res, null, 2);
+  $('profileJsonOut').textContent = lastProfileJson;
+  $('profileEmptyHint').classList.add('hidden');
+  $('profileResultsBody').classList.remove('hidden');
+
+  if (Array.isArray(res.available_baselines)) {
+    syncBaselineOptions(res.available_baselines);
+  }
+
+  const badge = $('profileStatusBadge');
+  const badgeText = $('profileStatusText');
+  const act = String(res.action || 'run');
+
+  if (act === 'telemetry') {
+    badge.className = res.available ? 'pill live' : 'pill';
+    badgeText.textContent = res.available ? `${res.record_count || 0} log records` : 'No log yet';
+    $('profRunHeadline').textContent = 'state/telemetry.jsonl';
+    $('profileJsonLabel').textContent = 'telemetry.jsonl summary';
+    $('profPhaseWrap').classList.add('hidden');
+    $('profSparkWrap').classList.add('hidden');
+    $('profMatrixWrap').classList.add('hidden');
+
+    const s = res.summary || {};
+    $('profProvPrefill').textContent = 'telemetry_log';
+    $('profProvPrefill').className = 'prov-tag measured';
+    $('profStatPrefill').textContent = s.ttft_p50_ms ? `${fmtNum(s.ttft_p50_ms, 1)} ms p50` : 'No entries';
+    $('profNotePrefill').textContent = s.prefill_tok_per_s_p50
+      ? `${fmtNum(s.prefill_tok_per_s_p50, 1)} tok/s, p95 ${fmtNum(s.ttft_p95_ms, 1)} ms`
+      : (res.message || 'Start server and run requests to populate telemetry.jsonl');
+
+    $('profProvDecode').textContent = 'telemetry_log';
+    $('profProvDecode').className = 'prov-tag measured';
+    $('profStatDecode').textContent = s.decode_tok_per_s_p50 ? `${fmtNum(s.decode_tok_per_s_p50, 1)} tok/s p50` : '--';
+    $('profNoteDecode').textContent = s.decode_tok_per_s_p95 ? `p95 ${fmtNum(s.decode_tok_per_s_p95, 1)} tok/s` : '--';
+
+    $('profStatItl').textContent = `${s.records_with_prefix_cache_hit || 0} prefix hits`;
+    $('profNoteItl').textContent =
+      s.draft_acceptance_p50 !== null && s.draft_acceptance_p50 !== undefined
+        ? `Draft accept p50: ${fmtNum(Number(s.draft_acceptance_p50) * 100, 1)}%`
+        : 'Zero-prose server ring (16 MiB cap)';
+
+    $('profProvHardware').textContent = 'zero_prose';
+    $('profProvHardware').className = 'prov-tag';
+    $('profStatHardware').textContent = `${res.record_count || 0} records`;
+    $('profNoteHardware').textContent = 'Prompts and token IDs omitted by design';
+    applyCapabilities();
+    return;
+  }
+
+  const m = res.metrics || {};
+  const tok = res.tokens || {};
+  const itl = res.itl_ms || {};
+  const spec = res.speculative || {};
+  const hw = res.hardware || {};
+  const roof = res.roofline || {};
+
+  const isServerVerified = m.decode_provenance === 'server_verified' || m.prefill_provenance === 'server_verified';
+  badge.className = 'pill live';
+  badgeText.textContent = isServerVerified ? 'Server verified' : 'Measured';
+  $('profileJsonLabel').textContent = `${act}:${res.preset || 'quick'}, zero-prose json`;
+  $('profRunHeadline').textContent = `${res.selected_profile || 'qwen4'}, drafter=${res.drafter || 'dflash2'}`;
+
+  // Phase split bar
+  $('profPhaseWrap').classList.remove('hidden');
+  const ttft = Math.max(0.1, Number(m.ttft_ms) || 0.1);
+  const decWin = Math.max(0, Number(m.decode_window_ms) || 0);
+  const sumMs = Math.max(0.1, ttft + decWin);
+  const prePct = Math.max(4, Math.min(96, Math.round((ttft / sumMs) * 100)));
+  const decPct = 100 - prePct;
+  $('profSegPrefill').style.width = `${prePct}%`;
+  $('profSegDecode').style.width = `${decPct}%`;
+  const pcp = res.prefix_cache_probe;
+  if (pcp && pcp.ttft_speedup_x) {
+    $('profPhaseLegend').textContent = `Warm TTFT ${fmtNum(ttft, 1)} ms (${pcp.ttft_speedup_x}x vs ${fmtNum(pcp.seed_pass_ttft_ms, 1)} ms seed)`;
+  } else {
+    $('profPhaseLegend').textContent = `${fmtNum(ttft, 1)} ms prefill (${prePct}%) / ${fmtNum(decWin, 1)} ms decode (${decPct}%)`;
+  }
+
+  // Stat 1: TTFT & prefill
+  $('profProvPrefill').textContent = String(m.prefill_provenance || 'measured');
+  $('profProvPrefill').className = 'prov-tag measured';
+  $('profStatPrefill').textContent = `${fmtNum(m.ttft_ms, 1)} ms, ${fmtNum(m.prefill_tok_per_s, 1)} tok/s`;
+  $('profNotePrefill').textContent = `${tok.prompt_tokens || 0} prompt tok, ${tok.prefix_cache_hit_tokens || 0} prefix hit`;
+
+  // Stat 2: Decode & speculative cadence
+  $('profProvDecode').textContent = String(m.decode_provenance || 'measured');
+  $('profProvDecode').className = 'prov-tag measured';
+  $('profStatDecode').textContent = `${fmtNum(m.decode_tok_per_s, 1)} tok/s`;
+  const accNote =
+    typeof spec.acceptance_rate === 'number'
+      ? `, accept ${fmtNum(spec.acceptance_rate * 100, 0)}%`
+      : `, ${fmtNum(spec.observed_tokens_per_chunk, 2)} tok/burst`;
+  $('profNoteDecode').textContent = `${tok.content_tokens || 0} out, ${tok.reasoning_tokens || 0} think${accNote}`;
+
+  // Stat 3: ITL percentiles
+  $('profStatItl').textContent =
+    typeof itl.p50 === 'number' ? `p50 ${fmtNum(itl.p50, 1)} / p95 ${fmtNum(itl.p95, 1)} ms` : 'Single burst';
+  $('profNoteItl').textContent =
+    typeof itl.max === 'number'
+      ? `max ${fmtNum(itl.max, 1)} ms (${itl.sample_count || 0} gaps)`
+      : `${spec.observed_sse_chunks || 1} SSE chunk(s)`;
+
+  // Stat 4: Hardware IOReport + Modeled Roofline
+  if (hw.ioreport_available && typeof hw.gpu_watts === 'number') {
+    $('profProvHardware').textContent = 'measured + modeled';
+    $('profProvHardware').className = 'prov-tag measured';
+    const jTok = typeof hw.joules_per_token === 'number' ? `, ${fmtNum(hw.joules_per_token, 3)} J/tok` : '';
+    $('profStatHardware').textContent = `${fmtNum(hw.gpu_watts, 1)} W GPU${jTok}`;
+  } else {
+    $('profProvHardware').textContent = 'modeled roofline';
+    $('profProvHardware').className = 'prov-tag modeled';
+    $('profStatHardware').textContent = `Thermal: ${hw.thermal_state || 'nominal'}, VM: ${hw.vm_pressure || 'normal'}`;
+  }
+  const bwPct =
+    typeof roof.bandwidth_utilization_pct === 'number'
+      ? `Roofline: ${fmtNum(roof.bandwidth_utilization_pct, 1)}% of ${fmtNum(roof.soc_peak_bw_gbps, 0)} GB/s [modeled]`
+      : 'Roofline: awaiting decode sample';
+  $('profNoteHardware').textContent = bwPct;
+
+  // Sparkline
+  renderSparklineSvg(itl.sparkline_ms || [], itl.p50 ?? null, itl.p95 ?? null);
+
+  // Suite / ABBA / Baseline comparison matrix
+  const matrixWrap = $('profMatrixWrap');
+  const tbody = $('profMatrixBody');
+  tbody.innerHTML = '';
+  let hasRows = false;
+
+  if (act === 'suite' && res.workloads && typeof res.workloads === 'object') {
+    const ss = res.suite_summary || {};
+    $('profMatrixTitle').textContent = ss.composite_index
+      ? `4-workload matrix (composite index: ${ss.composite_index})`
+      : '4-workload matrix';
+    for (const [wKey, wVal] of Object.entries<AnyRecord>(res.workloads)) {
+      const wm = wVal?.metrics || {};
+      const wp = wVal?.prefix_cache_probe;
+      const note = wp?.ttft_speedup_x
+        ? `${wp.ttft_speedup_x}x warm speedup`
+        : `${fmtNum((wVal?.speculative || {}).observed_tokens_per_chunk, 2)} tok/burst`;
+      appendMatrixRow(tbody, [
+        wKey,
+        `${fmtNum(wm.prefill_tok_per_s, 1)} tok/s`,
+        `${fmtNum(wm.ttft_ms, 1)} ms`,
+        `${fmtNum(wm.decode_tok_per_s, 1)} tok/s`,
+        note,
+      ]);
+      hasRows = true;
+    }
+  } else if (act === 'abba' && res.abba_comparison) {
+    const ab = res.abba_comparison;
+    const diff = ab.arm_a_vs_b || {};
+    $('profMatrixTitle').textContent = 'ABBA thermal-interleaved comparison (A -> B -> B -> A)';
+    appendMatrixRow(tbody, [
+      `A: ${ab.arm_a_preset}`,
+      '--',
+      `${fmtNum(ab.arm_a_ttft_ms, 1)} ms`,
+      `${fmtNum(ab.arm_a_decode_tok_per_s, 1)} tok/s`,
+      `vs B: ${fmtNum(diff.decode_tok_per_s_delta_pct, 1)}% decode`,
+    ]);
+    appendMatrixRow(tbody, [
+      `B: ${ab.arm_b_preset}`,
+      '--',
+      `${fmtNum(ab.arm_b_ttft_ms, 1)} ms`,
+      `${fmtNum(ab.arm_b_decode_tok_per_s, 1)} tok/s`,
+      'Reference arm',
+    ]);
+    hasRows = true;
+  }
+
+  if (res.baseline_diff) {
+    const bd = res.baseline_diff;
+    if (!hasRows) {
+      $('profMatrixTitle').textContent = `Baseline comparison vs ${bd.baseline_name}`;
+    }
+    appendMatrixRow(tbody, [
+      `vs ${bd.baseline_name}`,
+      `${fmtNum(bd.prefill_tok_per_s_delta_pct, 1)}%`,
+      `${fmtNum(bd.ttft_ms_delta_pct, 1)}%`,
+      `${fmtNum(bd.decode_tok_per_s_delta_pct, 1)}%`,
+      String(bd.verdict || 'compared'),
+    ]);
+    hasRows = true;
+  }
+
+  matrixWrap.classList.toggle('hidden', !hasRows);
+  applyCapabilities();
 }
 
 function syncBackgroundPoll(shouldPoll: boolean): void {
@@ -739,6 +1026,74 @@ function wireEvents(): void {
         'Generated locally on Apple Silicon Metal',
       );
       showBanner('Attached local Metal output to your next message.', 'ok');
+    });
+  });
+
+  // Profile tab
+  const runProfileBtn = $('runProfileBtn') as HTMLButtonElement;
+  runProfileBtn.addEventListener('click', () => {
+    void runBusy(runProfileBtn, async () => {
+      const modeRaw = ($('profMode') as HTMLSelectElement).value || 'run:quick';
+      const [action, preset] = modeRaw.split(':');
+      const compare_baseline = ($('profCompareBaseline') as HTMLSelectElement).value.trim() || undefined;
+      const save_baseline = ($('profSaveBaseline') as HTMLInputElement).value.trim() || undefined;
+
+      const badge = $('profileStatusBadge');
+      badge.className = 'pill starting';
+      $('profileStatusText').textContent = 'Running...';
+      showBanner(`Running tokspur ${action} (${preset})...`, 'warn');
+
+      const res = await callServer('app_profile', {
+        action,
+        preset,
+        compare_baseline,
+        save_baseline,
+      });
+      const sc = res.structuredContent || {};
+      if (!sc.ok || res.isError) {
+        badge.className = 'pill';
+        $('profileStatusText').textContent = 'Error';
+        showBanner(sc.error || res.content?.[0]?.text || 'Profile run failed.', 'err');
+        return;
+      }
+      renderProfileResult(sc);
+      if (save_baseline) {
+        ($('profSaveBaseline') as HTMLInputElement).value = '';
+      }
+      const savedNote = sc.saved_baseline ? ` (saved baseline "${sc.saved_baseline}")` : '';
+      showBanner(`Profile complete${savedNote}.`, 'ok');
+    });
+  });
+
+  const readTelemetryBtn = $('readTelemetryBtn') as HTMLButtonElement;
+  readTelemetryBtn.addEventListener('click', () => {
+    void runBusy(readTelemetryBtn, async () => {
+      const res = await callServer('app_profile', { action: 'telemetry' });
+      const sc = res.structuredContent || {};
+      if (!sc.ok || res.isError) {
+        showBanner(sc.error || 'Could not read state/telemetry.jsonl.', 'err');
+        return;
+      }
+      renderProfileResult(sc);
+      showBanner(
+        sc.available
+          ? `Loaded ${sc.record_count || 0} records from state/telemetry.jsonl.`
+          : sc.message || 'No state/telemetry.jsonl recorded yet.',
+        sc.available ? 'ok' : 'warn',
+      );
+    });
+  });
+
+  const attachProfileBtn = $('attachProfileBtn') as HTMLButtonElement;
+  attachProfileBtn.addEventListener('click', () => {
+    void runBusy(attachProfileBtn, async () => {
+      if (!canUpdateContext || !lastProfileJson) return;
+      await attachContextSafe(
+        lastProfileJson,
+        'tokspur Apple silicon Profile',
+        'Zero-prose latency, IOReport energy, and MoE Roofline snapshot',
+      );
+      showBanner('Attached profile JSON to your next message.', 'ok');
     });
   });
 

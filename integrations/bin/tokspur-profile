@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Profile local Apple silicon Metal inference on tokspur (`127.0.0.1:18081`).
+
+Separates prefill TTFT from decode tok/s, measures inter-token gap percentiles
+(p50/p95/p99) and speculative burst cadence, correlates zero-prose records from
+`state/telemetry.jsonl`, samples rootless macOS `libIOReport.dylib` GPU Watts
+and Joules/token, computes modeled MoE Roofline bandwidth efficiency, and
+supports 4-workload matrices, ABBA thermal-cancelled comparisons, and saved
+`0600` baseline regression checks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+BIN_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = BIN_DIR.parent
+sys.path.insert(0, str(BIN_DIR))
+
+import tokspur_ag_mcp as ag_mcp  # noqa: E402
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokspur-profile",
+        description="Apple silicon inference, hardware energy, and MoE Roofline profiler for tokspur.",
+    )
+    p.add_argument(
+        "--action",
+        choices=["run", "suite", "abba", "telemetry", "list_baselines"],
+        default=None,
+        help="Profiler action (default: `run`).",
+    )
+    p.add_argument("--suite", action="store_true", help="Shorthand for `--action suite` (4-workload matrix).")
+    p.add_argument("--abba", action="store_true", help="Shorthand for `--action abba` (A-B-B-A thermal comparison).")
+    p.add_argument(
+        "--telemetry",
+        action="store_true",
+        help="Shorthand for `--action telemetry` (summarize state/telemetry.jsonl).",
+    )
+    p.add_argument(
+        "--list-baselines",
+        action="store_true",
+        help="Shorthand for `--action list_baselines`.",
+    )
+    p.add_argument(
+        "--preset",
+        choices=["quick", "cold-prefill", "warm-prefix", "code-decode", "prose-decode"],
+        default="quick",
+        help="Workload preset for `run` or Arm A of `abba` (default: `quick`).",
+    )
+    p.add_argument(
+        "--compare-preset",
+        choices=["quick", "cold-prefill", "warm-prefix", "code-decode", "prose-decode"],
+        default=None,
+        help="Arm B workload preset when running `--abba`.",
+    )
+    p.add_argument("--runs", type=int, default=1, help="Number of passes to aggregate by median (1-10).")
+    p.add_argument("--max-tokens", type=int, default=None, help="Optional completion token cap override.")
+    p.add_argument("--save-baseline", default=None, help="Save result as a named 0600 baseline snapshot.")
+    p.add_argument("--compare-baseline", default=None, help="Compare run against a saved baseline snapshot.")
+    p.add_argument("--port", type=int, default=None, help="Loopback tokspur server port (default: 18081).")
+    p.add_argument("--model", choices=["qwen4", "flash-next"], default=None, help="Model profile override.")
+    p.add_argument("--state-root", default=None, help="Optional tokspur state root override.")
+    p.add_argument(
+        "--data-dir",
+        default=str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "tokspur"),
+        help="Directory for settings and saved 0600 profile baselines.",
+    )
+    p.add_argument(
+        "--powermetrics",
+        action="store_true",
+        help="Opt-in non-interactive `sudo -n powermetrics` probe for DRAM DCS bandwidth counters.",
+    )
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    p.add_argument("--check", action="store_true", help="Print readiness JSON without sending inference traffic.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    runtime = ag_mcp.TokspurRuntime(plugin_root=PLUGIN_ROOT, data_dir=data_dir)
+
+    if args.check:
+        settings = runtime.load_settings()
+        eff_port = int(args.port or settings.get("port") or 18081)
+        eff_model = args.model or settings.get("model") or "qwen4"
+        eff_sr = args.state_root or settings.get("state_root")
+        probe = runtime.probe_server_http(port=eff_port, model=eff_model, state_root=eff_sr)
+        hw = ag_mcp._detect_host_hardware()
+        peak_bw, tier_src = ag_mcp._estimate_soc_peak_bandwidth_gbps(
+            hw.get("chip"), hw.get("gpu_cores"), hw.get("unified_memory_gib")
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "host_hardware": hw,
+                    "soc_peak_bw_gbps": peak_bw,
+                    "soc_tier_source": tier_src,
+                    "server_listening": probe.get("listening", False),
+                    "base_url": probe.get("base_url"),
+                    "telemetry_log": runtime.inspect_telemetry_log_meta(model=eff_model, state_root=eff_sr),
+                    "saved_baselines": len(runtime.list_profile_baselines()),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    action = args.action
+    if not action:
+        if args.suite:
+            action = "suite"
+        elif args.abba:
+            action = "abba"
+        elif args.telemetry:
+            action = "telemetry"
+        elif args.list_baselines:
+            action = "list_baselines"
+        else:
+            action = "run"
+
+    port = args.port or (int(os.environ["TOKSPUR_PORT"]) if os.environ.get("TOKSPUR_PORT") else None)
+    res = runtime.run_profile(
+        action=action,
+        preset=args.preset,
+        compare_preset=args.compare_preset,
+        runs=args.runs,
+        max_tokens=args.max_tokens,
+        port=port,
+        model=args.model,
+        state_root=args.state_root,
+        save_baseline=args.save_baseline,
+        compare_baseline=args.compare_baseline,
+        use_powermetrics=bool(args.powermetrics),
+    )
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if not res.get("ok"):
+        sys.stderr.write(f"tokspur-profile: {res.get('error', 'profile failed')}\n")
+        return 1
+
+    server = ag_mcp.TokspurAntigravityMcpServer(runtime=runtime)
+    print(server._format_profile_summary(res))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

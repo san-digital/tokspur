@@ -60,6 +60,7 @@ Issues = "https://github.com/san-digital/tokspur/issues"
 tokspur-mcp = "tokspur_pkg.cli:run_mcp"
 tokspur-gemini-gateway = "tokspur_pkg.cli:run_gemini_gateway"
 tokspur-install = "tokspur_pkg.cli:run_installer"
+tokspur-profile = "tokspur_pkg.cli:run_profiler"
 
 [tool.setuptools]
 packages = ["sdk", "tokspur_pkg"]
