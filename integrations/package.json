@@ -1,0 +1,88 @@
+{
+  "name": "@tokspur/mcp",
+  "version": "1.2.0",
+  "mcpName": "com.tokspur/tokspur",
+  "description": "Local Apple silicon Metal MCP server, interactive panel and editor integrations for tokspur.",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "San Digital",
+    "url": "https://tokspur.com"
+  },
+  "homepage": "https://tokspur.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/san-digital/tokspur.git",
+    "directory": "integrations"
+  },
+  "bugs": {
+    "url": "https://github.com/san-digital/tokspur/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "tokspur-mcp": "./bin/tokspur-mcp.mjs",
+    "tokspur-install": "./bin/tokspur-install.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "plugin.json",
+    "mcp_config.json",
+    ".mcp.json",
+    "server.json",
+    ".claude-plugin/",
+    ".cursor-plugin/",
+    ".codex-plugin/",
+    "assets/",
+    "agents/",
+    "bin/",
+    "commands/",
+    "configs/",
+    "rules/",
+    "scripts/install_hosts.py",
+    "sdk/",
+    "skills/",
+    "ui/dist/app.html"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "keywords": [
+    "tokspur",
+    "mcp",
+    "mcp-server",
+    "mcp-app",
+    "apple-silicon",
+    "metal",
+    "local-llm",
+    "contract-review",
+    "antigravity",
+    "claude",
+    "chatgpt",
+    "codex",
+    "cursor",
+    "vscode",
+    "windsurf",
+    "zed"
+  ],
+  "scripts": {
+    "build:ui": "node scripts/build_ui.mjs",
+    "build:mcpb": "python3 scripts/build_mcpb.py",
+    "build:vsix": "python3 scripts/build_vsix.py",
+    "build": "npm run build:ui && npm run build:mcpb && npm run build:vsix",
+    "verify:public": "python3 scripts/verify_public_readiness.py",
+    "test": "python3 -m unittest discover -s tests -p 'test_*.py' -v"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "esbuild": "^0.25.0"
+  }
+}

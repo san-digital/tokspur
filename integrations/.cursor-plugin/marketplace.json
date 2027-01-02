@@ -1,0 +1,13 @@
+{
+  "name": "tokspur",
+  "owner": {
+    "name": "San Digital"
+  },
+  "plugins": [
+    {
+      "name": "tokspur",
+      "source": "./",
+      "description": "Local Apple silicon Metal inference, clause-by-clause contract review and tokspur MCP panel."
+    }
+  ]
+}

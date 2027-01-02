@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Launch Antigravity CLI (`agy`) backed by local Apple Silicon Metal via tokspur.
+
+Automatically ensures the local tokspur Gemini `/v1beta` gateway (`127.0.0.1:18082`)
+is running, configures `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL` for the child
+`agy` session, and restores any previous `~/.gemini/antigravity-cli/settings.json`
+`modelProvider` after `agy` exits (including on SIGINT/SIGTERM) so normal cloud
+`agy` sessions remain untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+_LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _gateway_healthy(port: int) -> bool:
+    try:
+        with _LOOPBACK.open(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _resolve_tokspur_key() -> str:
+    env_key = os.environ.get("TOKSPUR_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    tokspur_bin = (
+        os.environ.get("TOKSPUR_BIN")
+        or (str(Path.home() / ".local/bin/tokspur") if (Path.home() / ".local/bin/tokspur").is_file() else None)
+        or shutil.which("tokspur")
+    )
+    if tokspur_bin and Path(tokspur_bin).is_file():
+        env = dict(os.environ)
+        env["TOKSPUR_AUTO_UPDATE"] = "0"
+        res = subprocess.run([tokspur_bin, "key"], capture_output=True, text=True, env=env, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            first = res.stdout.strip().splitlines()[0].strip()
+            if first and " " not in first:
+                return first
+    sr_base = Path(os.environ.get("TOKSPUR_STATE_ROOT") or (Path.home() / "Library/Application Support/tokspur/data"))
+    if sr_base.is_dir():
+        for p in [*sorted(sr_base.glob(".tokspur*/state/api-key")), sr_base / "state/api-key"]:
+            if p.is_file():
+                try:
+                    val = p.read_text(encoding="utf-8").strip()
+                    if val:
+                        return val
+                except OSError:
+                    pass
+    return "tokspur-local"
+
+
+def _write_bytes_0600_atomic(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)
+    tmp.replace(target)
+
+
+def _merge_no_proxy(env: dict[str, str]) -> None:
+    for var in ("NO_PROXY", "no_proxy"):
+        existing = [p.strip() for p in env.get(var, "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in existing:
+                existing.append(host)
+        env[var] = ",".join(existing)
+
+
+def main() -> int:
+    gw_port = int(os.environ.get("TOKSPUR_GEMINI_PORT", "18082"))
+    ts_port = int(os.environ.get("TOKSPUR_PORT", "18081"))
+    here = Path(__file__).resolve().parent
+    gw_script = here / "tokspur_gemini_gateway.py"
+    agy_bin = os.environ.get("AGY_BIN") or shutil.which("agy")
+    key = _resolve_tokspur_key()
+
+    user_args = list(sys.argv[1:])
+    if "--check" in user_args:
+        print(
+            json.dumps(
+                {
+                    "agy_bin": agy_bin,
+                    "gateway_url": f"http://127.0.0.1:{gw_port}",
+                    "gateway_healthy": _gateway_healthy(gw_port),
+                    "tokspur_port": ts_port,
+                    "has_api_key": key != "tokspur-local",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not _gateway_healthy(gw_port):
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(gw_script),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(gw_port),
+                "--tokspur-url",
+                f"http://127.0.0.1:{ts_port}/v1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(25):
+            if _gateway_healthy(gw_port):
+                break
+            time.sleep(0.1)
+
+    if not agy_bin:
+        sys.stderr.write(
+            f"tokspur Gemini /v1beta gateway is live at http://127.0.0.1:{gw_port}\n"
+            "Note: `agy` CLI binary was not found on PATH. Once `agy` is installed, run `tokspur-agy` "
+            "or export:\n"
+            '  export GEMINI_API_KEY="$(tokspur key)"\n'
+            f'  export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:{gw_port}"\n'
+            "  agy --model tokspur\n"
+        )
+        return 1
+
+    settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    had_prev = settings_path.is_file()
+    prev_bytes = settings_path.read_bytes() if had_prev else None
+
+    try:
+        loaded = json.loads(prev_bytes.decode("utf-8")) if prev_bytes else {}
+        prev_cfg = loaded if isinstance(loaded, dict) else {}
+    except json.JSONDecodeError:
+        prev_cfg = {}
+
+    had_prev_provider = "modelProvider" in prev_cfg
+    prev_provider = prev_cfg.get("modelProvider")
+    prev_cc = prev_cfg.get("customModelsConfig")
+    prev_cm = prev_cc.get("customModels") if isinstance(prev_cc, dict) else None
+    had_prev_tokspur = isinstance(prev_cm, dict) and "tokspur" in prev_cm
+    prev_tokspur_val = prev_cm.get("tokspur") if isinstance(prev_cm, dict) else None
+
+    cfg = dict(prev_cfg)
+    cfg["modelProvider"] = "gemini"
+    custom_cfg = dict(cfg.get("customModelsConfig")) if isinstance(cfg.get("customModelsConfig"), dict) else {}
+    custom_models = dict(custom_cfg.get("customModels")) if isinstance(custom_cfg.get("customModels"), dict) else {}
+    custom_models["tokspur"] = {"modelName": f"gemini-api://127.0.0.1:{gw_port}/models/tokspur"}
+    custom_cfg["customModels"] = custom_models
+    cfg["customModelsConfig"] = custom_cfg
+
+    _write_bytes_0600_atomic(settings_path, (json.dumps(cfg, indent=2) + "\n").encode("utf-8"))
+
+    restored = False
+    child_proc: subprocess.Popen[bytes] | None = None
+
+    def _restore_settings() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        try:
+            if not had_prev:
+                if settings_path.is_file():
+                    settings_path.unlink()
+                return
+            try:
+                cur = json.loads(settings_path.read_text(encoding="utf-8"))
+                if not isinstance(cur, dict):
+                    raise ValueError("non-dict settings")
+                if had_prev_provider:
+                    cur["modelProvider"] = prev_provider
+                else:
+                    cur.pop("modelProvider", None)
+                cur_cc = cur.get("customModelsConfig")
+                if isinstance(cur_cc, dict) and isinstance(cur_cc.get("customModels"), dict):
+                    if had_prev_tokspur:
+                        cur_cc["customModels"]["tokspur"] = prev_tokspur_val
+                    else:
+                        cur_cc["customModels"].pop("tokspur", None)
+                _write_bytes_0600_atomic(settings_path, (json.dumps(cur, indent=2) + "\n").encode("utf-8"))
+            except Exception:
+                if prev_bytes is not None:
+                    _write_bytes_0600_atomic(settings_path, prev_bytes)
+        except OSError:
+            pass
+
+    def _handle_term(signum: int, _frame: object) -> None:
+        if child_proc is not None and child_proc.poll() is None:
+            try:
+                child_proc.send_signal(signum)
+            except OSError:
+                pass
+        _restore_settings()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _handle_term)
+
+    env = dict(os.environ)
+    env["GEMINI_API_KEY"] = key
+    env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{gw_port}"
+    _merge_no_proxy(env)
+
+    has_model_flag = any(
+        a in ("--model", "-m") or a.startswith("--model=") or a.startswith("-m=")
+        for a in user_args
+    )
+    if not has_model_flag:
+        user_args = ["--model", "tokspur", *user_args]
+
+    try:
+        child_proc = subprocess.Popen([agy_bin, *user_args], env=env)
+        return child_proc.wait()
+    except KeyboardInterrupt:
+        if child_proc is not None and child_proc.poll() is None:
+            try:
+                child_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                child_proc.terminate()
+        return 130
+    finally:
+        _restore_settings()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

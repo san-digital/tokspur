@@ -1,0 +1,30 @@
+# Continue.dev (`~/.continue/config.yaml`) for VS Code & JetBrains IDEs
+# Set `export TOKSPUR_API_KEY="$(tokspur key)"` in your shell profile or pass via Continue secrets.
+name: tokspur Local Metal
+version: 1.2.0
+schema: v1
+
+models:
+  - name: tokspur (Apple Silicon Metal)
+    provider: openai
+    model: tokspur
+    apiBase: http://127.0.0.1:18081/v1
+    apiKey: ${{ secrets.TOKSPUR_API_KEY }}
+    roles:
+      - chat
+      - edit
+      - apply
+    defaultCompletionOptions:
+      contextLength: 65536
+      maxTokens: 8192
+      temperature: 0.0
+
+mcpServers:
+  - name: tokspur
+    command: npx
+    args:
+      - -y
+      - "@tokspur/mcp"
+    env:
+      PYTHONUNBUFFERED: "1"
+      TOKSPUR_AUTO_UPDATE: "0"

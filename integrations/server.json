@@ -1,0 +1,47 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.tokspur/tokspur",
+  "title": "tokspur",
+  "description": "Local Apple silicon Metal inference, clause-by-clause contract review and interactive MCP panel.",
+  "version": "1.2.0",
+  "websiteUrl": "https://tokspur.com",
+  "repository": {
+    "url": "https://github.com/san-digital/tokspur",
+    "source": "github",
+    "subfolder": "integrations"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@tokspur/mcp",
+      "version": "1.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TOKSPUR_STATE_ROOT",
+          "description": "Optional custom tokspur state root directory.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    },
+    {
+      "registryType": "pypi",
+      "identifier": "tokspur-mcp",
+      "version": "1.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TOKSPUR_STATE_ROOT",
+          "description": "Optional custom tokspur state root directory.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "context_servers": {
+    "tokspur": {
+      "source": "custom",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@tokspur/mcp"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0"
+      }
+    }
+  },
+  "language_models": {
+    "openai_compatible": {
+      "tokspur": {
+        "api_url": "http://127.0.0.1:18081/v1",
+        "available_models": [
+          {
+            "name": "tokspur",
+            "display_name": "tokspur (Apple Silicon Metal)",
+            "max_tokens": 65536,
+            "max_output_tokens": 16384,
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false
+            }
+          }
+        ]
+      }
+    }
+  }
+}

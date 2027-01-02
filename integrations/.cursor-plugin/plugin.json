@@ -1,0 +1,23 @@
+{
+  "name": "tokspur",
+  "version": "1.2.0",
+  "description": "Local Apple silicon Metal inference, clause-by-clause contract review and tokspur MCP panel.",
+  "mcpServers": "./.mcp.json",
+  "author": {
+    "name": "San Digital",
+    "email": "office@sandigital.uk",
+    "url": "https://tokspur.com"
+  },
+  "homepage": "https://tokspur.com",
+  "repository": "https://github.com/san-digital/tokspur",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tokspur",
+    "apple-silicon",
+    "metal",
+    "local-llm",
+    "contract-review",
+    "mcp"
+  ],
+  "logo": "assets/logo.svg"
+}

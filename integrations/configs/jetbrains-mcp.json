@@ -1,0 +1,22 @@
+{
+  "_comment": "Import into JetBrains IDE -> Settings -> Tools -> AI Assistant -> Model Context Protocol (MCP), and configure Third-Party AI Providers -> OpenAI-Compatible at http://127.0.0.1:18081/v1 with API key from `tokspur key`.",
+  "mcpServers": {
+    "tokspur": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@tokspur/mcp"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "TOKSPUR_AUTO_UPDATE": "0"
+      }
+    }
+  },
+  "localModelProvider": {
+    "provider": "OpenAI-Compatible",
+    "url": "http://127.0.0.1:18081/v1",
+    "model": "tokspur",
+    "apiKeyCommand": "tokspur key"
+  }
+}
